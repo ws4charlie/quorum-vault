@@ -19,6 +19,8 @@ d="$WORK/gate-sepolia-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 trap 'wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-gate-sep-out kind-gate-sep-key >/dev/null 2>&1; rm -rf "$d"' EXIT
 t0=$SECONDS
 
+echo "-- the guards that need no cluster"
+ci/kind/gate-sepolia_test.sh || bad "gate-sepolia_test.sh"
 echo "-- the stand-in chain"
 sed "s/@QV_KIND_SEPOLIA_CHAIN_ID@/$QV_KIND_SEPOLIA_CHAIN_ID/g" ci/kind/deps/sepolia-sim.yaml | k apply -f - > /dev/null
 kn "$SIMNS" rollout status deploy/base-sepolia --timeout=180s > /dev/null || { bad "the stand-in did not start"; exit 1; }
