@@ -96,6 +96,23 @@ setup "$t/h2.json"
 out="$(gs env QV_KIND_KEEP_GATE=1 QV_KIND_GATE_STOP_AFTER=mode ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o4" --rpc-url-file "$t/sim" 2>&1)"
 if grep -qF "stand-in), keep off" <<< "$out" && [ ! -e "$t/kd2" ]; then ok; else no "the stand-in kept keep mode from QV_KIND_KEEP_GATE=1 (or made a keep dir): $out"; fi
 
+# ---- a keep dir made by 5bb907b's real mode (AgentGate's funded one has this exact layout): accepted unchanged by the later guards
+fx="$t/kd-5bb907b"; mkdir -p "$fx"
+( umask 077; cd "$fx"; echo qv-kind-other > .qv-kind-keep; echo "QuorumVault kind lane ..." > README; echo base-sepolia > chain
+  for f in hot-1-a.backup hot-1-b.backup hot-1-c.backup recovery.private recovery.public; do echo opaque > "$f"; done
+  echo '{"keyset":"hot-1","public_key":"02aa","address":"0x00000000000000000000000000000000000000cC"}' > hot-1.json
+  echo 11111111-2222-4333-8444-555555555555 > wallet_id )
+chmod 700 "$fx"; before="$(cd "$fx" && ls -la | awk '{print $1, $NF}' | sort; shasum ./* ./.qv-kind-keep)"
+rm -rf "$W"; mkdir -p "$W/cfg"; echo '{}' > "$W/cfg/signing.json"; echo '{}' > "$W/cfg/custody-evm.json"
+out="$(QV_KIND_NAME=$FAKE HOME="$t/home2" QV_KIND_KEEP_DIR="$fx" QV_KIND_GATE_STOP_AFTER=mode ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o6" 2>&1)"
+grep -qF "mode base-sepolia, keep 1" <<< "$out" && ok || no "a 5bb907b keep dir was not accepted by real mode's checks: $out"
+mkdir -p "$G2"; cp "$fx/hot-1.json" "$G2/hot-1.json"   # also with the cluster's work dir holding the same key (a later run on the same cluster)
+out="$(QV_KIND_NAME=$FAKE HOME="$t/home2" QV_KIND_KEEP_DIR="$fx" QV_KIND_GATE_STOP_AFTER=mode ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o7" 2>&1)"
+grep -qF "mode base-sepolia, keep 1" <<< "$out" && ok || no "a 5bb907b keep dir with the same key in the work dir was refused: $out"
+[ "$before" = "$(cd "$fx" && ls -la | awk '{print $1, $NF}' | sort; shasum ./* ./.qv-kind-keep)" ] && ok || no "real mode's checks changed the 5bb907b keep dir"
+refused "forget: a 5bb907b keep dir without REAL=1" "funded on the real Base Sepolia (base-sepolia) at 0x00000000000000000000000000000000000000cC" env QV_KIND_NAME=$FAKE QV_KIND_KEEP_DIR="$fx" YES=1 ci/kind/forget.sh
+rm -rf "$W"
+
 # ---- kind-gate-forget
 mk_keep() { rm -rf "$t/kd3"; mkdir -p "$t/kd3"; echo x > "$t/kd3/.qv-kind-keep"; cp "$t/h1.json" "$t/kd3/hot-1.json"; [ -z "$1" ] || echo "$1" > "$t/kd3/chain"; }
 fg() { QV_KIND_NAME=$FAKE QV_KIND_KEEP_DIR="$t/kd3" "$@" < /dev/null; }
