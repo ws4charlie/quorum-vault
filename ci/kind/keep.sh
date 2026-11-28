@@ -64,7 +64,7 @@ keep_save() {
     pget "$r" b "$t/hot-1-$r.backup"
     ptmp_clear "$r"
     [ -s "$t/hot-1-$r.backup" ] || { echo "gate.sh: keep: no backup came back from party $r" >&2; return 1; }
-    echo "keep: party $r: $(head -1 <<< "$out" | sed 's/ written to .* and VERIFIED/ VERIFIED/')" >&2
+    echo "keep: party $r: $(grep VERIFIED <<< "$out" | head -1 | sed 's/ written to .* and VERIFIED/ VERIFIED/')" >&2
   done
   ( umask 077; cp "$G/wallet_id" "$t/wallet_id"; cp "$G/hot-1.json" "$t/hot-1.json" )
   for r in a b c; do mv "$t/hot-1-$r.backup" "$KEEP/"; done
