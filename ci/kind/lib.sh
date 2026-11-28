@@ -119,6 +119,11 @@ keep_dir() {
   printf %s "$d"
 }
 KEEP_MARK=.qv-kind-keep   # the file that marks a keep dir as the lane's own: forget.sh removes only a dir that has it
+# A file's permission bits (e.g. 600) and its modification time (epoch seconds), on Linux (GNU stat) and macOS (BSD stat). GNU first: GNU `stat -f`
+# is valid (filesystem status) and prints something else, while BSD `stat -c` fails, so the fallback is reached only on BSD. The one place in ci/kind
+# that calls stat (gate-sepolia_test.sh fails on any other).
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 # Waits for each background job by pid: a bare `wait` returns 0 whatever the jobs returned, so a failed `helm upgrade ... &` would pass. Fails if any job failed (after all have ended).
 #   job_a & pa=$!; job_b & pb=$!; wait_all "$pa" "$pb"
 wait_all() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }

@@ -44,7 +44,7 @@ done
 [ "$(cat "$d/out/chain_id")" = "$QV_KIND_SEPOLIA_CHAIN_ID" ] || bad "chain_id is $(cat "$d/out/chain_id")"
 [ "$(tr A-Z a-z < "$d/out/usdc_address")" = "$(tr A-Z a-z <<< "$USDC")" ] || bad "usdc_address is $(cat "$d/out/usdc_address"), want Circle's"
 [ "$(cat "$d/out/rpc_url")" = "$(cat "$d/rpc_url")" ] || bad "rpc_url is not the given URL"
-[ "$(stat -f %Lp "$d/out/rpc_url" 2>/dev/null || stat -c %a "$d/out/rpc_url")" = 600 ] || bad "rpc_url is not 0600"
+[ "$(file_mode "$d/out/rpc_url")" = 600 ] || bad "rpc_url is not 0600"
 kn "$NS_BIZ" get configmap -o json | grep -q "base-sepolia.$SIMNS.svc" && bad "the RPC URL is in a ConfigMap"
 
 echo "-- the human funds the wallet; gate.sh books it"

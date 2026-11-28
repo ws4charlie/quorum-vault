@@ -68,7 +68,7 @@ until mkdir "$LOCK" 2>/dev/null; do
   owner=""; [ ! -s "$LOCK/pid" ] || owner="$(cat "$LOCK/pid" 2>/dev/null || true)"
   stale=""
   if [ -n "$owner" ]; then kill -0 "$owner" 2>/dev/null || stale="pid $owner is gone"
-  elif [ -d "$LOCK" ] && [ $(( $(date +%s) - $(stat -f %m "$LOCK" 2>/dev/null || stat -c %Y "$LOCK" 2>/dev/null || date +%s) )) -gt 10 ]; then stale="no pid after 10 s"; fi
+  elif [ -d "$LOCK" ] && [ $(( $(date +%s) - $(file_mtime "$LOCK" 2>/dev/null || date +%s) )) -gt 10 ]; then stale="no pid after 10 s"; fi
   if [ -n "$stale" ] && mv "$LOCK" "$LOCK.stale.$$" 2>/dev/null; then echo "gate.sh: taking over a stale lock ($stale)" >&2; rm -rf "$LOCK.stale.$$"; continue; fi
   echo "gate.sh: another run (pid ${owner:-?}) holds $LOCK; waiting" >&2; sleep 2
 done

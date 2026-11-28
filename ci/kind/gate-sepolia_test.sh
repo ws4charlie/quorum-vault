@@ -23,6 +23,15 @@ export GOPATH="$(go env GOPATH)" GOMODCACHE="$(go env GOMODCACHE)" GOCACHE="$(go
 trap 'rm -rf "$t" "$root/ci/kind/.work/$FAKE"' EXIT
 echo x > "$t/pub"
 
+# ---- stat: only lib.sh calls it (file_mode, file_mtime): GNU stat takes -f too (filesystem status), with another meaning, so a BSD-first call passes on a Mac and
+# lies on Linux (KS1b CI, #183). file_mode of a 0600 file is 600 on either
+others="$(grep -rlE '(^|[^a-z_])stat -[fc]' ci/kind --include='*.sh' --exclude-dir=.work | grep -vx ci/kind/lib.sh || true)"
+[ -z "$others" ] && ok || no "a stat call outside lib.sh (use file_mode / file_mtime): $others"
+( umask 077; : > "$t/mode600" ); touch -t 202601020304.05 "$t/mode600"
+m="$( . ci/kind/lib.sh > /dev/null 2>&1; file_mode "$t/mode600"; file_mtime "$t/mode600" )"
+[ "$m" = "600
+$(date -j -f %Y%m%d%H%M.%S 202601020304.05 +%s 2>/dev/null || date -d '2026-01-02 03:04:05' +%s)" ] && ok || no "file_mode / file_mtime of a 0600 file touched at 2026-01-02 03:04:05: got $(tr '\n' ' ' <<< "$m")"
+
 # ---- the interface
 refused "make: FUND with CHAIN=base-sepolia" "FUND is refused" make -s kind-gate CHAIN=base-sepolia PUBKEY="$t/pub" KID=k OUT="$t/o" FUND=1
 refused "gate.sh: --fund with --chain base-sepolia" "--fund is refused" ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o" --fund 1
@@ -43,7 +52,7 @@ mkdir -p "$t/g"; go build -o "$t/g/kindgate" ./ci/kind/tools/kindgate || { echo 
   [ "$(cat "$G/rpc_url")" = "http://base-sepolia.qv-sepolia-sim.svc:8545" ] && [ "$SEP_SIM" = 1 ] && [ "$SEP_PORT" = 8545 ] || fail "stand-in URL not read ($SEP_SIM $SEP_PORT)"
   echo "https://rpc.example.com:8443/?k=KEY" > "$t/u"; sep_init "$t/u"
   [ -z "$SEP_SIM" ] && [ "$SEP_HOST" = rpc.example.com ] && [ "$SEP_PORT" = 8443 ] || fail "real URL: host $SEP_HOST port $SEP_PORT (egress goes to the URL's port)"
-  [ "$(stat -f %Lp "$G/rpc_url" 2>/dev/null || stat -c %a "$G/rpc_url")" = 600 ] || fail "the URL file is not 0600"
+  [ "$(file_mode "$G/rpc_url")" = 600 ] || fail "the URL file is not 0600"
   for c in "http://sepolia.base.org|must be https" "http://10.0.0.1:8545|must be https" "ftp://x|must be https" "https://u:SECRET@rpc.example.com/|user part"; do
     echo "${c%%|*}" > "$t/u"
     if sep_init "$t/u" 2> "$t/err"; then fail "sep_init accepted ${c%%|*}"
