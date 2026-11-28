@@ -59,9 +59,11 @@ mkdir -p "$t/g"; go build -o "$t/g/kindgate" ./ci/kind/tools/kindgate || { echo 
   KEEP="$kd"; sep_mark_keep
   sep_guard_real_key "$t/h1.json" test 2> "$t/err" && fail "guard: the kept real key (keep dir mark) was not refused"
   grep -qF "is the key kept for the real Base Sepolia" "$t/err" || fail "guard: wrong message: $(cat "$t/err")"
+  [ "$(cat "$G/$SEP_REAL_MARK" 2>/dev/null)" = 0x00000000000000000000000000000000000000aa ] || fail "guard: a trip on the keep dir's mark did not write the work dir's mark"
   sep_guard_real_key "$t/h2.json" test 2> /dev/null || fail "guard refused another key"
   # the work dir's mark alone (the keep dir forgotten)
-  rm -rf "$kd"; sep_mark_work 0x00000000000000000000000000000000000000AA
+  rm -rf "$kd" "$G/$SEP_REAL_MARK"; sep_guard_real_key "$t/h1.json" test 2> /dev/null || fail "guard refused with no mark left"
+  sep_mark_work 0x00000000000000000000000000000000000000AA
   sep_guard_real_key "$t/h1.json" test 2> "$t/err" && fail "guard: the work dir's mark alone did not refuse the real key"
   grep -qF "is the key kept for the real Base Sepolia" "$t/err" || fail "guard (work dir mark): wrong message: $(cat "$t/err")"
   # real mode never promotes a key another mode made
@@ -85,6 +87,11 @@ echo "http://base-sepolia.qv-sepolia-sim.svc:8545" > "$t/sim"
 refused "gate.sh stand-in on a cluster with the real key" "refusing base-sepolia mode: this cluster's hot-1" gs ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o2" --rpc-url-file "$t/sim"
 setup "$t/h2.json"
 refused "gate.sh real mode with a key another mode made" "was made by another mode" gs ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o3"
+rm -rf "$W"; mkdir -p "$W/cfg" "$G2"; echo '{}' > "$W/cfg/signing.json"; echo '{}' > "$W/cfg/custody-evm.json"
+rm -rf "$t/kd2"; mkdir -p "$t/kd2"; echo x > "$t/kd2/.qv-kind-keep"; cp "$t/h2.json" "$t/kd2/hot-1.json"
+refused "gate.sh real mode with an unmarked keep dir (anvil mode's KEEP=1)" "that anvil mode kept (no base-sepolia mark)" gs ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o5"
+[ ! -e "$t/kd2/chain" ] && ok || no "real mode marked an anvil keep dir before refusing it"
+rm -rf "$t/kd2"
 setup "$t/h2.json"
 out="$(gs env QV_KIND_KEEP_GATE=1 QV_KIND_GATE_STOP_AFTER=mode ci/kind/gate.sh --chain base-sepolia --pubkey "$t/pub" --kid k --out "$t/o4" --rpc-url-file "$t/sim" 2>&1)"
 if grep -qF "stand-in), keep off" <<< "$out" && [ ! -e "$t/kd2" ]; then ok; else no "the stand-in kept keep mode from QV_KIND_KEEP_GATE=1 (or made a keep dir): $out"; fi
@@ -93,7 +100,7 @@ if grep -qF "stand-in), keep off" <<< "$out" && [ ! -e "$t/kd2" ]; then ok; else
 mk_keep() { rm -rf "$t/kd3"; mkdir -p "$t/kd3"; echo x > "$t/kd3/.qv-kind-keep"; cp "$t/h1.json" "$t/kd3/hot-1.json"; [ -z "$1" ] || echo "$1" > "$t/kd3/chain"; }
 fg() { QV_KIND_NAME=$FAKE QV_KIND_KEEP_DIR="$t/kd3" "$@" < /dev/null; }
 mk_keep base-sepolia
-refused "forget: a real-chain keep dir without REAL=1" "this key is funded on the real base-sepolia at 0x00000000000000000000000000000000000000aa" fg env YES=1 ci/kind/forget.sh
+refused "forget: a real-chain keep dir without REAL=1" "this key is funded on the real Base Sepolia (base-sepolia) at 0x00000000000000000000000000000000000000aa" fg env YES=1 ci/kind/forget.sh
 [ -d "$t/kd3" ] && ok || no "forget removed the real-chain keep dir without REAL=1"
 refused "make kind-gate-forget YES=1 (no REAL=1)" "Give YES=1 REAL=1" fg make -s kind-gate-forget YES=1
 if fg env YES=1 REAL=1 ci/kind/forget.sh > /dev/null 2>&1 && [ ! -e "$t/kd3" ]; then ok; else no "forget YES=1 REAL=1 did not remove the real-chain keep dir"; fi
@@ -101,5 +108,10 @@ mk_keep base-sepolia
 if fg make -s kind-gate-forget YES=1 REAL=1 > /dev/null 2>&1 && [ ! -e "$t/kd3" ]; then ok; else no "make kind-gate-forget YES=1 REAL=1 did not pass REAL"; fi
 mk_keep ""
 if fg env YES=1 ci/kind/forget.sh > /dev/null 2>&1 && [ ! -e "$t/kd3" ]; then ok; else no "forget of an unmarked keep dir needs no REAL=1"; fi
+# an unmarked keep dir whose cluster's work dir records the real key: refused too (the work dir's mark counts as a chain mark)
+mk_keep ""; mkdir -p "$G2"; echo 0x00000000000000000000000000000000000000aa > "$G2/real-chain"
+refused "forget: the work dir's real mark without REAL=1" "funded on the real Base Sepolia" fg env YES=1 ci/kind/forget.sh
+[ -d "$t/kd3" ] && ok || no "forget removed a keep dir of a cluster with the work dir's real mark"
+rm -f "$G2/real-chain"
 
 [ "$fails" = 0 ] && echo "gate-sepolia_test: $n/$n checks passed" || { echo "gate-sepolia_test: $fails of $n failed"; exit 1; }

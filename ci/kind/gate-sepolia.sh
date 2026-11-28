@@ -56,6 +56,7 @@ sep_guard_real_key() {
   got="$(jq -r .address "$1")"
   if [ "$(tr A-Z a-z <<< "$got")" = "$(tr A-Z a-z <<< "$real")" ]; then
     echo "gate.sh: refusing $2: this cluster's hot-1 ($got) is the key kept for the real Base Sepolia (a funded address), and on this chain id what it signs would be valid there too. Use another cluster (QV_KIND_NAME), or kind-down and kind-up without restoring it" >&2
+    sep_mark_work "$got"   # the work dir remembers it too: a later kind-gate-forget of the keep dir does not disarm the guard on this cluster
     return 1
   fi
 }
@@ -64,16 +65,22 @@ sep_guard_real_key() {
 # dir: the kept hot-1 is the funded key (sep_guard_real_key, forget.sh)
 sep_mark_work() { ( umask 077; echo "$1" > "$G/$SEP_REAL_MARK" ); }
 sep_mark_keep() { ( umask 077; echo "$SEP_CHAIN" > "$KEEP/$SEP_MARK_FILE" ); }
+USED_KEY_MSG="was made by another mode (anvil or the stand-in) and has signed at this chain id; it never becomes the funded key. Run make kind-down and make kind-up first"
 
 # sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed at this
 # chain id already (on anvil, and for the stand-in's token, which has the real token's address and domain), so it never becomes the funded key. A
 # real-mode key is born in real mode (the work dir's mark) or restored from a keep dir a real-mode run marked.
 sep_refuse_used_key() {
   local kd; kd="$(keep_dir 2>/dev/null || true)"
+  # a keep dir's hot-1 counts only when a real-mode run marked the dir; an unmarked one was kept by anvil mode (KEEP=1): that key has signed there
+  if [ -n "$kd" ] && [ -s "$kd/hot-1.json" ]; then
+    [ "$(cat "$kd/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_CHAIN" ] && return 0
+    echo "gate.sh: refusing base-sepolia mode: the keep dir $kd holds a hot-1 ($(jq -r .address "$kd/hot-1.json")) that anvil mode kept (no $SEP_CHAIN mark); it has signed at this chain id and never becomes the funded key. Run make kind-gate-forget for it, or use another QV_KIND_NAME" >&2
+    return 1
+  fi
   [ -s "$G/hot-1.json" ] || return 0
-  [ -z "$kd" ] || [ ! -s "$kd/hot-1.json" ] || return 0
   if [ -s "$G/$SEP_REAL_MARK" ] && [ "$(tr A-Z a-z < "$G/$SEP_REAL_MARK")" = "$(jq -r .address "$G/hot-1.json" | tr A-Z a-z)" ]; then return 0; fi
-  echo "gate.sh: refusing base-sepolia mode: this cluster's hot-1 ($(jq -r .address "$G/hot-1.json")) was made by another mode (anvil or the stand-in) and has signed at this chain id; it never becomes the funded key. Run make kind-down and make kind-up first" >&2
+  echo "gate.sh: refusing base-sepolia mode: this cluster's hot-1 ($(jq -r .address "$G/hot-1.json")) $USED_KEY_MSG" >&2
   return 1
 }
 

@@ -12,14 +12,20 @@ KEEP="$(keep_dir)"
 addr="$(jq -r '.address // "?"' "$KEEP/hot-1.json" 2>/dev/null || echo '?')"
 # a keep dir a real-mode run marked (kind-gate CHAIN=base-sepolia, gate-sepolia.sh) holds a key funded on a real chain: a second explicit flag
 chain=""; [ ! -s "$KEEP/chain" ] || chain="$(cat "$KEEP/chain")"
+# so is a keep dir whose cluster's work dir records the real-mode key (gate-sepolia.sh sep_mark_work: the mark outlives the keep dir's own)
+if [ -s "$WORK/gate/real-chain" ]; then chain="${chain:-base-sepolia}"; [ "$addr" != "?" ] || addr="$(cat "$WORK/gate/real-chain")"; fi
 if [ -n "$chain" ]; then
-  warn="this key is funded on the real $chain at $addr; deleting the keep dir loses it"
+  warn="this key is funded on the real Base Sepolia ($chain) at $addr; deleting the keep dir loses it"
   [ "${REAL:-}" = 1 ] || { echo "forget.sh: refusing: $warn. Give YES=1 REAL=1 (make kind-gate-forget YES=1 REAL=1) if that is meant" >&2; exit 1; }
   echo "forget.sh: $warn" >&2
 fi
 if [ "${YES:-}" != 1 ]; then
   [ -t 0 ] || { echo "forget.sh: not a terminal: give YES=1 to delete $KEEP" >&2; exit 2; }
-  printf 'Delete %s (Gate keyset hot-1, address %s)? The key cannot be recovered; funds on that address are lost to the lane. Type yes: ' "$KEEP" "$addr"
+  if [ -n "$chain" ]; then
+    printf 'Delete %s (Gate keyset hot-1, address %s, funded on the real Base Sepolia)? The key cannot be recovered; the funds on that address are lost. Type yes: ' "$KEEP" "$addr"
+  else
+    printf 'Delete %s (Gate keyset hot-1, address %s)? The key cannot be recovered; funds on that address are lost to the lane. Type yes: ' "$KEEP" "$addr"
+  fi
   read -r ans; [ "$ans" = yes ] || { echo "kept $KEEP"; exit 1; }
 fi
 rm -rf "$KEEP"

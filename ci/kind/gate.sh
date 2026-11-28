@@ -95,6 +95,8 @@ fi
 # ---- 1. Gate's hot shard 1: keyset hot-1 (once; kindctl rebuilds its public result from the party's keyset status if a run lost the file). In keep mode
 # (QV_KIND_KEEP_GATE=1, keep.sh) a keep dir that holds hot-1 is restored into the parties instead of a DKG, so the address survives kind-down / kind-up.
 KEEP_MODE=""; [ "${QV_KIND_KEEP_GATE:-}" != 1 ] || { KEEP_MODE=1; . "$here/keep.sh"; keep_open; }
+# real mode: the keep dir carries the base-sepolia mark from the start, before any backup lands in it (sep_refuse_used_key accepted it above)
+if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_keep; fi
 if [ ! -s "$G/hot-1.json" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; }; then
   g() { kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath="{.data.$1}" | base64 -d; }
   g 'tls\.crt' > "$G/tmp/gwp.crt"; ( umask 077; g 'tls\.key' > "$G/tmp/gwp.key" )
@@ -107,6 +109,16 @@ if [ ! -s "$G/hot-1.json" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" 
   else
     PA="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
     fwd P_A "$NS_SIGN" svc/qv-party-a-caller 7001
+    # real mode makes hot-1 only where none exists: a hot-1 party A already holds (the work dir lost its record) came from another mode (kindctl dkg
+    # would hand back that existing keyset)
+    if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then
+      rc=0; "$G/kindctl" status -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id hot-1 > "$G/tmp/hot-1.status" 2>&1 || rc=$?
+      case "$rc" in
+        3) ;;   # no hot-1 on party A: make it here
+        0|4) echo "gate.sh: refusing base-sepolia mode: party A already holds a hot-1 ($(jq -r .address "$G/tmp/hot-1.status" 2>/dev/null)) that no base-sepolia keep dir holds: it $USED_KEY_MSG" >&2; exit 1 ;;
+        *) echo "gate.sh: cannot read party A's keyset hot-1 (kindctl status rc=$rc): $(tail -1 "$G/tmp/hot-1.status")" >&2; exit 1 ;;
+      esac
+    fi
     log "DKG: keyset hot-1 (Gate's hot shard 1) on parties A, B, C"
     # as dkg.sh: a pod is Ready before its peer port takes calls, so a DKG that fails before it starts is tried again
     for i in 1 2 3 4 5 6; do
