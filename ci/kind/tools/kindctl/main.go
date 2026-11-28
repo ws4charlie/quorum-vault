@@ -4,8 +4,8 @@
 //	kindctl adminkey -seed FILE                       makes the seed if missing, prints the public key (hex)
 //	kindctl dkg  -addr HOST:PORT -cert C -key K -pin SHA256HEX -seed FILE -id ID -scheme ecdsa-2of3|hd   prints {"keyset","public_key","address"} (JSON)
 //	kindctl xpub -addr HOST:PORT -cert C -key K -pin SHA256HEX -id ID                                      prints the regtest account xpub of an hd keyset
-//	kindctl status -addr HOST:PORT -cert C -key K -pin SHA256HEX -id ID   prints {"keyset","public_key","address"} of a keyset party A holds, resolved; exit 3 when A
-//	                                                                      has no such keyset. Read only: it never makes a keyset (gate.sh's restore checks with it)
+//	kindctl status -addr HOST:PORT -cert C -key K -pin SHA256HEX -id ID   one party's view of a keyset: {"keyset","public_key","address","generation","resolved"};
+//	                                                                      exit 3 = no such keyset, 4 = present but not resolved. Read only: it never makes a keyset (gate.sh keep mode)
 package main
 
 import (
@@ -56,6 +56,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "kindctl:", err)
 		if errors.Is(err, errAbsent) {
 			os.Exit(3)
+		}
+		if errors.Is(err, errUnresolved) {
+			os.Exit(4)
 		}
 		os.Exit(1)
 	}
@@ -179,10 +182,14 @@ func dkg(args []string) error {
 	return printResult(*id, r.RootPublicKey)
 }
 
-// errAbsent: party A has no keyset of that id (kindctl status exits 3).
-var errAbsent = fmt.Errorf("no such keyset at party A")
+// errAbsent: the party has no keyset of that id (kindctl status exits 3). errUnresolved: it has one that is not resolved (exit 4).
+var (
+	errAbsent     = fmt.Errorf("no such keyset at this party")
+	errUnresolved = fmt.Errorf("the keyset exists at this party but is not resolved")
+)
 
-// keysetStatus prints the public result of a keyset that party A holds and has resolved. It makes nothing: a keyset that is not there is errAbsent.
+// keysetStatus prints what ONE party (the one -addr reaches, pinned by -pin) reports about a keyset: {"keyset","public_key","address","generation","resolved"}.
+// It makes nothing. Absent is errAbsent; present but not resolved prints the status and returns errUnresolved.
 func keysetStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	cl, closeFn, id, _, err := connect(fs, args)
@@ -192,14 +199,31 @@ func keysetStatus(args []string) error {
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	done, err := existing(ctx, cl, *id)
+	h, err := cl.Health(ctx, &pb.HealthRequest{})
 	if err != nil {
-		return err
+		return fmt.Errorf("Health: %w", err)
 	}
-	if done == nil {
-		return fmt.Errorf("keyset %q: %w", *id, errAbsent)
+	for _, k := range h.Keysets {
+		if k.KeysetId != *id || k.Generation == 0 {
+			continue
+		}
+		out := map[string]any{"keyset": *id, "generation": k.Generation, "resolved": k.Resolved}
+		if len(k.PublicKey) != 0 {
+			pk, err := crypto.DecompressPubkey(k.PublicKey)
+			if err != nil {
+				return err
+			}
+			out["public_key"], out["address"] = hex.EncodeToString(crypto.FromECDSAPub(pk)), crypto.PubkeyToAddress(*pk).Hex()
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(out); err != nil {
+			return err
+		}
+		if !k.Resolved {
+			return fmt.Errorf("keyset %q: %w", *id, errUnresolved)
+		}
+		return nil
 	}
-	return printResult(*id, done.PublicKey)
+	return fmt.Errorf("keyset %q: %w", *id, errAbsent)
 }
 
 // existing is the status of keyset id at party A when it exists and is resolved; nil when there is none yet. An existing keyset that is not resolved is an error (the caller retries).

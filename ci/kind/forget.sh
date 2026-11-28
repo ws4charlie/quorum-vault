@@ -5,6 +5,7 @@
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 KEEP="$(keep_dir)"
+[ ! -L "$KEEP" ] || { echo "forget.sh: $KEEP is a symbolic link: not removed" >&2; exit 1; }
 [ -e "$KEEP" ] || { echo "no keep dir for $QV_KIND_NAME ($KEEP): nothing to forget"; exit 0; }
 [ -d "$KEEP" ] && [ -f "$KEEP/$KEEP_MARK" ] || { echo "forget.sh: $KEEP is not a lane keep dir (no $KEEP_MARK): not removed" >&2; exit 1; }
 addr="$(jq -r '.address // "?"' "$KEEP/hot-1.json" 2>/dev/null || echo '?')"
