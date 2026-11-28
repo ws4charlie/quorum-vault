@@ -87,6 +87,35 @@ biz_values() {
   local f; for f in "$WORK"/values-business-*.yaml; do if [ -e "$f" ]; then printf -- '-f %s ' "$f"; fi; done
   return 0
 }
+# The keep dir of Gate's keyset hot-1 (keep mode, QV_KIND_KEEP_GATE=1; README "Keep mode"): outside .work, so kind-down leaves it. The one place that decides it:
+# QV_KIND_KEEP_DIR wins, else ~/.qv-kind-keep/<cluster name>. It must be absolute, and its real path (symbolic links resolved, letter case ignored on macOS)
+# must be neither inside nor an ancestor of this checkout or the main checkout of its repository (it holds testnet key material, which never goes near git).
+# real_path P: P with every symbolic link resolved (the deepest existing ancestor through cd -P, the rest appended as written)
+real_path() {
+  local p="$1" rest=""
+  while [ ! -d "$p" ]; do rest="/${p##*/}$rest"; p="${p%/*}"; [ -n "$p" ] || p=/; done
+  p="$(cd -P "$p" && pwd -P)"; p="${p%/}"
+  printf '%s%s' "$p" "$rest"
+}
+keep_dir() {
+  local d="${QV_KIND_KEEP_DIR:-$HOME/.qv-kind-keep/$QV_KIND_NAME}" real real_cmp r rr main
+  case "$d" in /*) ;; *) echo "keep dir $d: must be an absolute path" >&2; return 1;; esac
+  case "/$d/" in */../*|*/./*) echo "keep dir $d: no . or .. parts" >&2; return 1;; esac
+  d="${d%/}"; [ -n "$d" ] || d=/
+  real="$(real_path "$d")"
+  # the repository: this checkout and the main checkout of its repository (git worktree list: the first entry), both through their real paths
+  main="$(git -C "$QV_KIND_ROOT" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
+  for r in "$QV_KIND_ROOT" "$main"; do
+    [ -n "$r" ] || continue
+    rr="$(real_path "$r")"
+    # macOS file systems ignore letter case: compare lower case there
+    if [ "$(uname -s)" = Darwin ]; then rr="$(tr A-Z a-z <<< "$rr")"; real_cmp="$(tr A-Z a-z <<< "$real")"; else real_cmp="$real"; fi
+    case "$real_cmp/" in "$rr"/*) echo "keep dir $d is inside the repository ($r): refused" >&2; return 1;; esac
+    case "$rr/" in "${real_cmp%/}"/*) echo "keep dir $d contains the repository ($r): refused" >&2; return 1;; esac
+  done
+  printf %s "$d"
+}
+KEEP_MARK=.qv-kind-keep   # the file that marks a keep dir as the lane's own: forget.sh removes only a dir that has it
 # Waits for each background job by pid: a bare `wait` returns 0 whatever the jobs returned, so a failed `helm upgrade ... &` would pass. Fails if any job failed (after all have ended).
 #   job_a & pa=$!; job_b & pb=$!; wait_all "$pa" "$pb"
 wait_all() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }
