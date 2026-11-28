@@ -48,10 +48,16 @@ done
 kn "$NS_BIZ" get configmap -o json | grep -q "base-sepolia.$SIMNS.svc" && bad "the RPC URL is in a ConfigMap"
 
 echo "-- the human funds the wallet; gate.sh books it"
-sim -to "$W" -amount 1000000 || bad "the human's transfer"
+# a top-up to 1 USDC (the stand-in outlives the case: on a second run the wallet holds what the first one left, already booked)
+sim -to "$W" -amount 1000000 2> "$d/fund.log" || { cat "$d/fund.log"; bad "the human's transfer"; }
+cat "$d/fund.log"; sent="$(sed -n 's/.*the human sent \([0-9]*\) USDC.*/\1/p' "$d/fund.log")"
 gate > "$d/run2.log" 2>&1 || { cat "$d/run2.log"; bad "the second gate.sh failed"; }
 grep "books:" "$d/run2.log"
-grep -q "books: 1000000 USDC base units on hot:qv-us/base-sepolia/USDC/hot/omnibus/1" "$d/run2.log" || bad "the funding was not booked on Gate's shard"
+if [ -n "$sent" ]; then
+  grep -q "books: $sent USDC base units on hot:qv-us/base-sepolia/USDC/hot/omnibus/1" "$d/run2.log" || bad "the funding ($sent) was not booked on Gate's shard"
+else
+  grep -q "books: nothing booked" "$d/run2.log" || bad "nothing was sent, but something was booked"
+fi
 
 echo "-- pay from a pod in $GNS with only the output files"
 CGO_ENABLED=0 GOOS=linux GOARCH="$(arch)" go build -o "$d/kindgatepay" ./ci/kind/tools/kindgatepay || bad "build kindgatepay"

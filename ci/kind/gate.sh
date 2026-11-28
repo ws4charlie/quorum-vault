@@ -273,6 +273,7 @@ if [ -n "$CHAIN" ]; then
   sep_restart qv-business "$G/custody.restarted-hash"
   sep_apply_custody "$SEP_REL" "$SEP_SECRET" "$G/custody-base-sepolia.json" "$G/custody-base-sepolia.restarted-hash"
   sep_values "$G/values-base-sepolia.yaml"; sep_egress_values "$G/values-base-sepolia-egress.json"
+  sep_idp_policy
   hm upgrade --install "$SEP_REL" deploy/helm/qv-business -n "$NS_BIZ" -f deploy/helm/qv-business/values-kind.yaml -f "$G/values-base-sepolia.yaml" \
     -f "$G/values-base-sepolia-egress.json" $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null
   sep_restart "$SEP_REL" "$G/custody-base-sepolia.restarted-hash"

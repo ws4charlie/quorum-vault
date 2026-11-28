@@ -89,12 +89,20 @@ ingress: { public: { enabled: false } }
 EOF
 }
 
+# sep_idp_policy: the lane admits only release qv-business to Keycloak (install.sh, kind-chain-idp-archive-in); the second release's core verifies
+# tokens too, so it gets Keycloak's port, and nothing else of the lane's stubs (not anvil, not the archive store)
+sep_idp_policy() {
+  jq -n --arg ns "$NS_BIZ" --arg rel "$SEP_REL" '{apiVersion:"networking.k8s.io/v1",kind:"NetworkPolicy",metadata:{name:"kind-idp-in-base-sepolia",namespace:$ns},
+    spec:{podSelector:{matchLabels:{app:"keycloak"}},policyTypes:["Ingress"],ingress:[{from:[{podSelector:{matchLabels:{"app.kubernetes.io/instance":$rel}}}],ports:[{port:8443,protocol:"TCP"}]}]}}' \
+    | k apply -f - > /dev/null
+}
+
 # sep_apply_custody RELEASE SECRET FILE RECORD: puts FILE into SECRET and restarts RELEASE's core, worker and relay unless the last restart that
 # finished ran this file (gate.sh's restart gating, KG1: the record goes before the Secret changes, and is written only after the rollout)
 sep_apply_custody() {
   local rel="$1" sec="$2" file="$3" rec="$4" want old d
   want="$(shasum < "$file" | cut -c1-40)"
-  old="$(kn "$NS_BIZ" get secret "$sec" -o jsonpath='{.data.config\.json}' 2>/dev/null | base64 -d | shasum | cut -c1-40)"
+  old="$( { kn "$NS_BIZ" get secret "$sec" -o jsonpath='{.data.config\.json}' 2>/dev/null || true; } | base64 -d | shasum | cut -c1-40)"   # no Secret yet: the hash of nothing
   [ "$old" = "$want" ] || rm -f "$rec"
   kn "$NS_BIZ" create secret generic "$sec" --from-file=config.json="$file" --dry-run=client -o yaml | k apply -f - > /dev/null
   SEP_RESTART_NEEDED=""; [ -s "$rec" ] && [ "$(cat "$rec")" = "$want" ] || SEP_RESTART_NEEDED="$want"
@@ -116,5 +124,6 @@ sep_remove_release() {
     hm uninstall "$SEP_REL" -n "$NS_BIZ" --wait --timeout 3m > /dev/null
   fi
   kn "$NS_BIZ" delete secret "$SEP_SECRET" --ignore-not-found > /dev/null
+  kn "$NS_BIZ" delete networkpolicy kind-idp-in-base-sepolia --ignore-not-found > /dev/null
   rm -f "$G/custody-base-sepolia.restarted-hash"
 }
