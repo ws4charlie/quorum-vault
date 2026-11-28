@@ -368,13 +368,22 @@ kind-down:
 	ci/kind/down.sh
 # Onboards an AgentGate into the kind cluster (after kind-up) and writes its connection files into OUT (ci/kind/README.md, "AgentGate onboarding"). Idempotent.
 #   make kind-gate PUBKEY=gate.pub KID=gate-1 FUND=1000000 OUT=/abs/out [NAMESPACE=agentgate] [KEEP=1]   (with make -C, give absolute paths)
+#   make kind-gate CHAIN=base-sepolia PUBKEY=gate.pub KID=gate-1 OUT=/abs/out [NAMESPACE=agentgate] [RPC_URL_FILE=/abs/url]   Gate's shard 1 on the real Base
+#     Sepolia (README "Gate on Base Sepolia"): no FUND (it prints the address to fund from Circle's faucet), keep mode implied
 NAMESPACE ?= agentgate
 kind-gate:
-	@test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }
-	$(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"
-# Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1.
+	@if [ -n "$(CHAIN)" ] && [ "$(CHAIN)" != evm-kind ]; then \
+	  test -z "$(FUND)" || { echo "kind-gate: FUND is refused with CHAIN=$(CHAIN): nothing is minted there; fund the address it prints from Circle's faucet" >&2; exit 2; }; \
+	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" || { echo "usage: make kind-gate CHAIN=base-sepolia PUBKEY=<file> KID=<kid> OUT=<dir> [NAMESPACE=agentgate] [RPC_URL_FILE=<file>]" >&2; exit 2; }; \
+	  ci/kind/gate.sh --chain "$(CHAIN)" --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" $(if $(RPC_URL_FILE),--rpc-url-file "$(RPC_URL_FILE)"); \
+	else \
+	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }; \
+	  $(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"; \
+	fi
+# Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1. A keep dir of the real Base Sepolia
+# (kind-gate CHAIN=base-sepolia) is refused unless REAL=1 too: its key is funded.
 kind-gate-forget:
-	ci/kind/forget.sh
+	YES="$(YES)" REAL="$(REAL)" ci/kind/forget.sh
 
 # ---- The local load test (loadtest/README.md, docs/measurements/load-local.md). Not a CI gate: a real run takes minutes and its numbers depend on the machine.
 # Needs what test-e2e-evm needs (`make setup infra-up softhsm mpc-build`). The stack is the e2e stack of this checkout's lane; the generator drives the core's API.

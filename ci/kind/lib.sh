@@ -13,6 +13,9 @@ NS_BIZ=qv; NS_SIGN=qv-signing; NS_B=qv-party-b; NS_C=qv-party-c
 NS_PTEST=qv-ptest                           # the namespace the policy chart labels (policy.sh); not part of ALL_NS
 ALL_NS="$NS_BIZ $NS_SIGN $NS_B $NS_C"
 export QV_KIND_CHAIN_ID="${QV_KIND_CHAIN_ID:-84532}" # the lane's EVM chain id (anvil, kindcfg, kindwd, the load target), decided only here; 84532 = Base Sepolia (Gate x402, USDC EIP-3009)
+# Base Sepolia's chain id: the real chain Gate's shard 1 pays on in kind-gate's base-sepolia mode (gate-sepolia.sh), fixed (not the lane's choice). It equals the
+# lane's default above, which is why that mode keeps everything of Gate's off the anvil chain.
+export QV_KIND_SEPOLIA_CHAIN_ID=84532
 export KUBECONFIG="${QV_KIND_KUBECONFIG:-$WORK/kubeconfig}"
 mkdir -p "$WORK"
 k()  { kubectl --context "$CTX" "$@"; }
@@ -116,6 +119,11 @@ keep_dir() {
   printf %s "$d"
 }
 KEEP_MARK=.qv-kind-keep   # the file that marks a keep dir as the lane's own: forget.sh removes only a dir that has it
+# A file's permission bits (e.g. 600) and its modification time (epoch seconds), on Linux (GNU stat) and macOS (BSD stat). GNU first: GNU `stat -f`
+# is valid (filesystem status) and prints something else, while BSD `stat -c` fails, so the fallback is reached only on BSD. The one place in ci/kind
+# that calls stat (gate-sepolia_test.sh fails on any other).
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+file_mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 # Waits for each background job by pid: a bare `wait` returns 0 whatever the jobs returned, so a failed `helm upgrade ... &` would pass. Fails if any job failed (after all have ended).
 #   job_a & pa=$!; job_b & pb=$!; wait_all "$pa" "$pb"
 wait_all() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }
