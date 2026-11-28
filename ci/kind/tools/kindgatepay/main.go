@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -60,7 +61,7 @@ func main() {
 	}
 }
 
-func pay(args []string) error {
+func pay(args []string) (err error) {
 	fs := flag.NewFlagSet("kindgatepay", flag.ExitOnError)
 	dir := fs.String("out", "", "the onboarding output directory")
 	keyPath := fs.String("key", "", "Gate's Ed25519 seed (hex)")
@@ -93,8 +94,10 @@ func pay(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	// 0. the chain and the token's own EIP-712 name and version (read, never assumed)
-	rc, err := rpc.DialContext(ctx, rd("rpc_url"))
+	// 0. the chain and the token's own EIP-712 name and version (read, never assumed). rpc_url may carry an API key: every error leaves with it replaced
+	rpcURL := rd("rpc_url")
+	defer func() { err = scrubURL(err, rpcURL) }()
+	rc, err := rpc.DialContext(ctx, rpcURL)
 	if err != nil {
 		return err
 	}
@@ -328,6 +331,34 @@ func send(ctx context.Context, ec *ethclient.Client, key *ecdsa.PrivateKey, to *
 		time.Sleep(100 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("no receipt for %s", signed.Hash())
+}
+
+// scrubURL returns err with every form of the RPC URL in its text replaced by <rpc-url> (go-ethereum wraps url.Error, which prints the URL; it may
+// carry an API key). The same rule as ci/kind/tools/kindgate's scrubURL (this tool is built alone for the pod and imports no lane package).
+func scrubURL(err error, raw string) error {
+	if err == nil || raw == "" {
+		return err
+	}
+	msg := err.Error()
+	forms := []string{raw, strings.TrimRight(raw, "/")}
+	if u, perr := url.Parse(raw); perr == nil {
+		forms = append(forms, u.String(), u.Redacted())
+		if p := u.EscapedPath(); len(p) > 1 {
+			forms = append(forms, p, u.Path)
+		}
+		if u.RawQuery != "" {
+			forms = append(forms, u.RawQuery)
+		}
+		if u.User != nil {
+			forms = append(forms, u.User.String())
+		}
+	}
+	for _, f := range forms {
+		if len(f) > 1 {
+			msg = strings.ReplaceAll(msg, f, "<rpc-url>")
+		}
+	}
+	return errors.New(msg)
 }
 
 // domainOf reads the token's EIP-712 name and version from the chain.

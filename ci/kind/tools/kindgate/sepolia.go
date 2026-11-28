@@ -129,10 +129,15 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common
 		return nil, err
 	}
 	ti.Block = h.Number.Uint64()
-	bal, err := balanceOf(ctx, ec, a, tok, wallet)
+	data, _ = a.Pack("balanceOf", wallet)
+	out, err = ec.CallContract(ctx, callMsg(tok, data), h.Number) // the same block as the ETH balance and the block printed
 	if err != nil {
 		return nil, err
 	}
+	if len(out) != 32 {
+		return nil, fmt.Errorf("balanceOf: a %d-byte answer, want 32", len(out))
+	}
+	bal := new(big.Int).SetBytes(out)
 	eth, err := ec.BalanceAt(ctx, wallet, h.Number)
 	if err != nil {
 		return nil, err
@@ -142,7 +147,7 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common
 }
 
 // chaininfo checks the node (chain id, the token has code) and prints the token's domain fields and the wallet's balances (JSON). Read only.
-func chaininfo(args []string) error {
+func chaininfo(args []string) (err error) {
 	fs := flag.NewFlagSet("chaininfo", flag.ExitOnError)
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
 	tok := fs.String("usdc", circleUSDC, "the token")
@@ -160,11 +165,12 @@ func chaininfo(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { err = scrubURL(err, url) }()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	rc, ec, err := dialChain(ctx, url)
 	if err != nil {
-		return fmt.Errorf("dial the RPC: %w", err) // the URL is not in the message: it may carry a key
+		return fmt.Errorf("dial the RPC: %w", err)
 	}
 	defer rc.Close()
 	ti, err := readTokenInfo(ctx, ec, common.HexToAddress(*tok), common.HexToAddress(*wallet), *chainID)
@@ -438,11 +444,31 @@ func cfgSepolia(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"partition": part, "wallet_address": hot1.Address})
 }
 
+// toBook is what seed books for one asset and shard: the chain's balance minus what the books hold (posted is the hot account's posted balance,
+// negative for an asset held). It is an error when the chain holds less, unless inFlight (an x402 authorization is open: one used on chain but not yet
+// booked makes the chain lower for a moment), when it books nothing.
+func toBook(chainBal *big.Int, posted string, inFlight bool) (*big.Int, error) {
+	books, ok := new(big.Int).SetString(posted, 10)
+	if !ok {
+		return nil, fmt.Errorf("posted balance %q is not an integer", posted)
+	}
+	held := new(big.Int).Neg(books)
+	d := new(big.Int).Sub(chainBal, held)
+	if d.Sign() < 0 {
+		if inFlight {
+			return new(big.Int), nil
+		}
+		return nil, fmt.Errorf("the chain holds %s, the books %s: less on chain than booked (Reconcile shows it); nothing booked", chainBal, held)
+	}
+	return d, nil
+}
+
 // seed books what the chain holds and the books do not on base-sepolia's hot shards (the human's faucet funding: the operator's seed step), each
 // asset and shard: chain balance minus the hot account, booked with FundHotAsset under an id that names the chain, asset, shard and block. It books
 // only while no x402 authorization of the chain is open or waiting to be booked, read before and after the chain (a payment in flight would make the
-// difference a lie), and waits up to -wait for that. A chain that holds less than the books is an error (Reconcile shows it).
-func seed(args []string) error {
+// difference a lie), and waits up to -wait for that. With authorizations open and nothing to book it warns and books nothing. A chain that holds less
+// than the books (with none open) is an error (Reconcile shows it). Every error has the RPC URL replaced (it may carry a key).
+func seed(args []string) (err error) {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	cfgPath := fs.String("cfg", "", "the base-sepolia custody config")
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
@@ -453,6 +479,7 @@ func seed(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer func() { err = scrubURL(err, url) }()
 	ctx, cancel := context.WithTimeout(context.Background(), *wait+2*time.Minute)
 	defer cancel()
 	svc, closeSvc, err := service(ctx, *cfgPath, url, *dsn)
@@ -461,10 +488,11 @@ func seed(args []string) error {
 	}
 	defer closeSvc()
 	cfg := svc.Cfg
-	_, ec, err := dialChain(ctx, url)
+	rc, ec, err := dialChain(ctx, url)
 	if err != nil {
 		return fmt.Errorf("dial the RPC: %w", err)
 	}
+	defer rc.Close()
 	a, err := tokenABI()
 	if err != nil {
 		return err
@@ -475,27 +503,23 @@ func seed(args []string) error {
 			FROM x402_authorizations WHERE chain=$1`, cfg.Chain).Scan(&open, &done)
 		return
 	}
+	type row struct {
+		sym   string
+		shard int
+		diff  *big.Int
+	}
 	deadline := time.Now().Add(*wait)
-	for {
+	for try := 0; ; try++ {
+		if try > 0 {
+			time.Sleep(time.Duration(1+try%3) * time.Second) // 1-3 s between reads
+		}
 		open, done0, err := state()
 		if err != nil {
 			return err
 		}
-		if open > 0 {
-			if time.Now().After(deadline) {
-				return fmt.Errorf("refusing: %d x402 authorization(s) of %s still open after %s: run again once they are used or expired", open, cfg.Chain, *wait)
-			}
-			time.Sleep(3 * time.Second)
-			continue
-		}
 		h, err := ec.HeaderByNumber(ctx, nil)
 		if err != nil {
 			return err
-		}
-		type row struct {
-			sym   string
-			shard int
-			diff  *big.Int
 		}
 		var todo []row
 		for _, sym := range cfg.AssetList {
@@ -503,30 +527,43 @@ func seed(args []string) error {
 			for i := range cfg.HotShards {
 				var chainBal *big.Int
 				if as.Native() {
-					chainBal, err = ec.BalanceAt(ctx, cfg.HotShards[i], h.Number)
+					if chainBal, err = ec.BalanceAt(ctx, cfg.HotShards[i], h.Number); err != nil {
+						return err
+					}
 				} else {
 					data, _ := a.Pack("balanceOf", cfg.HotShards[i])
-					var out []byte
-					out, err = ec.CallContract(ctx, callMsg(as.Address, data), h.Number)
+					out, err := ec.CallContract(ctx, callMsg(as.Address, data), h.Number)
+					if err != nil {
+						return err
+					}
+					if len(out) != 32 {
+						return fmt.Errorf("%s balanceOf: a %d-byte answer, want 32", sym, len(out))
+					}
 					chainBal = new(big.Int).SetBytes(out)
-				}
-				if err != nil {
-					return err
 				}
 				var posted string
 				err = svc.Pool.QueryRow(ctx, `SELECT coalesce((SELECT posted::text FROM ledger_accounts WHERE id=$1),'0')`, "hot:"+cfg.PartitionKey(sym, i).String()).Scan(&posted)
 				if err != nil {
 					return err
 				}
-				books, _ := new(big.Int).SetString(posted, 10)
-				d := new(big.Int).Sub(chainBal, new(big.Int).Neg(books))
-				switch d.Sign() {
-				case -1:
-					return fmt.Errorf("%s shard %d: the chain holds %s, the books %s: less on chain than booked (Reconcile shows it); nothing booked", sym, i, chainBal, new(big.Int).Neg(books))
-				case 1:
+				d, err := toBook(chainBal, posted, open > 0)
+				if err != nil {
+					return fmt.Errorf("%s shard %d: %w", sym, i, err)
+				}
+				if d.Sign() > 0 {
 					todo = append(todo, row{sym, i, d})
 				}
 			}
+		}
+		if open > 0 {
+			if len(todo) == 0 {
+				fmt.Printf("books: nothing booked; WARNING: %d x402 authorization(s) of %s are open, so a payment may be in flight: run again once they are used or expired to check\n", open, cfg.Chain)
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("refusing: %d x402 authorization(s) of %s still open after %s, and the chain holds more than the books: run again once they are used or expired", open, cfg.Chain, *wait)
+			}
+			continue
 		}
 		open2, done1, err := state()
 		if err != nil {

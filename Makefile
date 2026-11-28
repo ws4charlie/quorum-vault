@@ -380,9 +380,10 @@ kind-gate:
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }; \
 	  $(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"; \
 	fi
-# Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1.
+# Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1. A keep dir of the real Base Sepolia
+# (kind-gate CHAIN=base-sepolia) is refused unless REAL=1 too: its key is funded.
 kind-gate-forget:
-	ci/kind/forget.sh
+	YES="$(YES)" REAL="$(REAL)" ci/kind/forget.sh
 
 # ---- The local load test (loadtest/README.md, docs/measurements/load-local.md). Not a CI gate: a real run takes minutes and its numbers depend on the machine.
 # Needs what test-e2e-evm needs (`make setup infra-up softhsm mpc-build`). The stack is the e2e stack of this checkout's lane; the generator drives the core's API.

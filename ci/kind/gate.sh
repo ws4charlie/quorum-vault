@@ -85,9 +85,12 @@ go build -o "$G/kindgate" ./ci/kind/tools/kindgate
 . "$here/gate-sepolia.sh"
 if [ -n "$CHAIN" ]; then
   sep_init "$RPC_URL_FILE"
-  # the real chain: keep mode is implied (a funded address must survive kind-down). The in-cluster stand-in keeps nothing
-  if [ -z "$SEP_SIM" ]; then export QV_KIND_KEEP_GATE=1; fi
+  # the real chain: keep mode is implied (a funded address must survive kind-down), and never with a key another mode made. The in-cluster stand-in
+  # never reads or writes any keep dir, whatever the caller's QV_KIND_KEEP_GATE / KEEP=1 says
+  if [ -z "$SEP_SIM" ]; then sep_refuse_used_key; export QV_KIND_KEEP_GATE=1; else unset QV_KIND_KEEP_GATE; fi
 fi
+# test hook of the lane (gate-sepolia_test.sh): stop after the mode is decided, before anything touches the cluster
+[ "${QV_KIND_GATE_STOP_AFTER:-}" != mode ] || { echo "gate.sh: mode ${CHAIN:-evm-kind}${SEP_SIM:+ (stand-in)}, keep ${QV_KIND_KEEP_GATE:-off}; stopping (QV_KIND_GATE_STOP_AFTER=mode)" >&2; exit 3; }
 
 # ---- 1. Gate's hot shard 1: keyset hot-1 (once; kindctl rebuilds its public result from the party's keyset status if a run lost the file). In keep mode
 # (QV_KIND_KEEP_GATE=1, keep.sh) a keep dir that holds hot-1 is restored into the parties instead of a DKG, so the address survives kind-down / kind-up.
@@ -114,6 +117,9 @@ if [ ! -s "$G/hot-1.json" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" 
     mv "$G/tmp/hot-1.json" "$G/hot-1.json"
   fi
 fi
+
+# real mode: the work dir records the key the parties now hold as the real-mode key, before the backup (sep_mark_work: forget cannot clear it)
+if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_work "$(jq -r .address "$G/hot-1.json")"; fi
 
 # dkg_keyset ID FILE: a DKG of keyset ID through party A (retried as dkg.sh does). base-sepolia mode makes sep-0 with it (gate-sepolia.sh)
 dkg_keyset() {

@@ -13,20 +13,19 @@ SEP_CHAIN=base-sepolia SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID" SEP_USDC=0x036Cb
 SEP_REL=qv-business-base-sepolia          # the second release of chart qv-business (its pods: $SEP_REL-core, -worker, -relay)
 SEP_SECRET=qv-custody-config-base-sepolia # its custody config (holds the RPC URL, which may carry an API key: a Secret, never a ConfigMap)
 SEP_MARK_FILE=chain                       # in a keep dir: "base-sepolia" marks the key a real-mode run kept (funded on the real chain)
+SEP_REAL_MARK=real-chain                  # in the cluster's gate work dir ($G): the address of the real-mode key the parties hold. kind-gate-forget cannot
+                                          # clear it (only kind-down does, together with the parties), so the guard holds while the cluster lives
 
-# sep_init RPC_URL_FILE|"" : sets SEP_URL_FILE (the URL the pods use, 0600 in $G), SEP_SIM (1 = in-cluster stand-in), SEP_HOST, SEP_PORT
+# sep_init RPC_URL_FILE|"" : sets SEP_URL_FILE (the URL the pods use, 0600 in $G), SEP_SIM (1 = in-cluster stand-in), SEP_HOST, SEP_PORT. The URL is
+# parsed by `kindgate urlinfo` (it reads the file: the URL, which may carry a key, is never an argument): https = the real chain, http to
+# <svc>.<ns>.svc[.cluster.local] = the stand-in; user:password@ refused
 sep_init() {
-  local src="$1" url
+  local src="$1" info
   ( umask 077; if [ -n "$src" ]; then tr -d '\r' < "$src" | sed -n '/./{p;q;}' | tr -d ' \t' > "$G/rpc_url"; else echo "$SEP_DEFAULT_RPC" > "$G/rpc_url"; fi )
-  SEP_URL_FILE="$G/rpc_url"; url="$(cat "$SEP_URL_FILE")"
-  SEP_SIM=""
-  case "$url" in
-    https://*) SEP_HOST="$(sed -E 's#^https://([^/:@]*@)?([^/:]+).*#\2#' <<< "$url")"; SEP_PORT=443 ;;
-    http://*.svc:*|http://*.svc.cluster.local:*)
-      SEP_SIM=1; SEP_HOST="$(sed -E 's#^http://([^/:]+):([0-9]+).*#\1#' <<< "$url")"; SEP_PORT="$(sed -E 's#^http://[^/:]+:([0-9]+).*#\1#' <<< "$url")" ;;
-    *) echo "gate.sh: the RPC URL must be https://... (the real chain) or http://<service>.<namespace>.svc:<port> (a stand-in in this cluster)" >&2; return 2 ;;
-  esac
-  [ -n "$SEP_HOST" ] && [[ "$SEP_PORT" =~ ^[0-9]+$ ]] || { echo "gate.sh: cannot read a host and port from the RPC URL" >&2; return 2; }
+  SEP_URL_FILE="$G/rpc_url"
+  info="$("$G/kindgate" urlinfo -file "$SEP_URL_FILE")" || return 2
+  SEP_HOST="$(jq -r .host <<< "$info")"; SEP_PORT="$(jq -r .port <<< "$info")"; SEP_SIM=""
+  [ "$(jq -r .stand_in <<< "$info")" != true ] || SEP_SIM=1
 }
 
 # sep_host_url FILE: writes the URL this machine reaches the chain at (the real URL, or a port-forward to the stand-in) into FILE (0600)
@@ -37,9 +36,11 @@ sep_host_url() {
   ( umask 077; echo "http://127.0.0.1:$P_SEP" > "$1" )
 }
 
-# sep_real_keep_addr: the address of hot-1 that a real-mode run kept for this cluster (empty if none). Every keep dir this cluster may use is looked at.
+# sep_real_keep_addr: the address of hot-1 that a real-mode run made or kept for this cluster (empty if none): the work dir's mark first (it outlives
+# kind-gate-forget), then every keep dir this cluster may use.
 sep_real_keep_addr() {
   local d
+  if [ -s "$G/$SEP_REAL_MARK" ]; then cat "$G/$SEP_REAL_MARK"; return 0; fi
   for d in "$(keep_dir 2>/dev/null || true)" "${QV_KIND_KEEP_DIR:-}" "$HOME/.qv-kind-keep/$QV_KIND_NAME"; do
     [ -n "$d" ] && [ -s "$d/$SEP_MARK_FILE" ] && [ "$(cat "$d/$SEP_MARK_FILE")" = "$SEP_CHAIN" ] && [ -s "$d/hot-1.json" ] || continue
     jq -r .address "$d/hot-1.json"; return 0
@@ -59,8 +60,22 @@ sep_guard_real_key() {
   fi
 }
 
-# sep_mark_keep: a real-mode run marks its keep dir: the kept hot-1 is the funded key (sep_guard_real_key)
+# sep_mark_work ADDR: a real-mode run marks the cluster's work dir as soon as the parties hold its hot-1 (before the backup), and sep_mark_keep its keep
+# dir: the kept hot-1 is the funded key (sep_guard_real_key, forget.sh)
+sep_mark_work() { ( umask 077; echo "$1" > "$G/$SEP_REAL_MARK" ); }
 sep_mark_keep() { ( umask 077; echo "$SEP_CHAIN" > "$KEEP/$SEP_MARK_FILE" ); }
+
+# sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed at this
+# chain id already (on anvil, and for the stand-in's token, which has the real token's address and domain), so it never becomes the funded key. A
+# real-mode key is born in real mode (the work dir's mark) or restored from a keep dir a real-mode run marked.
+sep_refuse_used_key() {
+  local kd; kd="$(keep_dir 2>/dev/null || true)"
+  [ -s "$G/hot-1.json" ] || return 0
+  [ -z "$kd" ] || [ ! -s "$kd/hot-1.json" ] || return 0
+  if [ -s "$G/$SEP_REAL_MARK" ] && [ "$(tr A-Z a-z < "$G/$SEP_REAL_MARK")" = "$(jq -r .address "$G/hot-1.json" | tr A-Z a-z)" ]; then return 0; fi
+  echo "gate.sh: refusing base-sepolia mode: this cluster's hot-1 ($(jq -r .address "$G/hot-1.json")) was made by another mode (anvil or the stand-in) and has signed at this chain id; it never becomes the funded key. Run make kind-down and make kind-up first" >&2
+  return 1
+}
 
 # sep_egress_values FILE: the second release's chain egress (the chart's network.chain: core and worker), as a values overlay
 sep_egress_values() {
@@ -119,10 +134,7 @@ sep_restart() { # RELEASE RECORD: after the release exists (helm), the restart s
 
 # sep_remove_release: anvil mode on a cluster that ran base-sepolia mode: the second release goes (it would keep polling the chain), with its Secret
 sep_remove_release() {
-  if hm status "$SEP_REL" -n "$NS_BIZ" > /dev/null 2>&1; then
-    log "base-sepolia release $SEP_REL: removed (anvil mode)"
-    hm uninstall "$SEP_REL" -n "$NS_BIZ" --wait --timeout 3m > /dev/null
-  fi
+  hm uninstall "$SEP_REL" -n "$NS_BIZ" --ignore-not-found --wait --timeout 3m > /dev/null
   kn "$NS_BIZ" delete secret "$SEP_SECRET" --ignore-not-found > /dev/null
   kn "$NS_BIZ" delete networkpolicy kind-idp-in-base-sepolia --ignore-not-found > /dev/null
   rm -f "$G/custody-base-sepolia.restarted-hash"

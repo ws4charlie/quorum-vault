@@ -65,7 +65,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|book|direct|chaininfo|simchain|cfg-sepolia|seed ...")
+		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|book|direct|chaininfo|simchain|cfg-sepolia|seed|urlinfo ...")
 		os.Exit(2)
 	}
 	var err error
@@ -89,6 +89,8 @@ func main() {
 		err = cfgSepolia(args)
 	case "seed":
 		err = seed(args)
+	case "urlinfo":
+		err = urlinfo(args)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
