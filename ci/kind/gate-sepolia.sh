@@ -40,7 +40,7 @@ sep_host_url() {
 # sep_real_keep_addr: the address of hot-1 that a real-mode run kept for this cluster (empty if none). Every keep dir this cluster may use is looked at.
 sep_real_keep_addr() {
   local d
-  for d in "${QV_KIND_KEEP_DIR:-}" "$HOME/.qv-kind-keep/$QV_KIND_NAME"; do
+  for d in "$(keep_dir 2>/dev/null || true)" "${QV_KIND_KEEP_DIR:-}" "$HOME/.qv-kind-keep/$QV_KIND_NAME"; do
     [ -n "$d" ] && [ -s "$d/$SEP_MARK_FILE" ] && [ "$(cat "$d/$SEP_MARK_FILE")" = "$SEP_CHAIN" ] && [ -s "$d/hot-1.json" ] || continue
     jq -r .address "$d/hot-1.json"; return 0
   done

@@ -77,7 +77,7 @@ AUDIENCE=qv-kind CLIENT=agentgate
 PF_PIDS=() PF_LOGS=()
 fwd() { pf_start "$2" "$3" "$4"; PF_PIDS+=("$PF_PID"); PF_LOGS+=("$PF_LOG"); printf -v "$1" %s "$PF_PORT"; }
 fwd_stop() { local p; for p in "${PF_PIDS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; for p in "${PF_LOGS[@]:-}"; do [ -z "$p" ] || rm -f "$p"; done; PF_PIDS=() PF_LOGS=(); }
-cleanup() { fwd_stop; rm -rf "$G/tmp" "$LOCK"; }
+cleanup() { [ -z "${KEEP_MODE:-}" ] || keep_cleanup; fwd_stop; rm -rf "$G/tmp" "$LOCK"; }
 trap cleanup EXIT
 mkdir -p "$G/tmp"; chmod 700 "$G/tmp"
 log "build the lane's gate helper"
@@ -92,47 +92,45 @@ fi
 # ---- 1. Gate's hot shard 1: keyset hot-1 (once; kindctl rebuilds its public result from the party's keyset status if a run lost the file). In keep mode
 # (QV_KIND_KEEP_GATE=1, keep.sh) a keep dir that holds hot-1 is restored into the parties instead of a DKG, so the address survives kind-down / kind-up.
 KEEP_MODE=""; [ "${QV_KIND_KEEP_GATE:-}" != 1 ] || { KEEP_MODE=1; . "$here/keep.sh"; keep_open; }
-# kindctl against party A (made on first use): kctl CMD [args] for keyset $KCTL_ID; dkg_keyset ID FILE makes a keyset by DKG (retried as dkg.sh does)
-P_A="" KCTL_ID=hot-1
-kctl_up() {
-  [ -z "$P_A" ] || return 0
+if [ ! -s "$G/hot-1.json" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; }; then
   g() { kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath="{.data.$1}" | base64 -d; }
   g 'tls\.crt' > "$G/tmp/gwp.crt"; ( umask 077; g 'tls\.key' > "$G/tmp/gwp.key" )
-  PA="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
   go build -o "$G/kindctl" ./ci/kind/tools/kindctl
-  fwd P_A "$NS_SIGN" svc/qv-party-a-caller 7001
-}
-kctl() { "$G/kindctl" "$1" -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id "$KCTL_ID" "${@:2}"; }
+  if [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; then
+    # keep mode with a kept hot-1, on every run: each party (A, B, C) must hold it, and the ones that lack it restore it (keep.sh keep_sync: status
+    # calls and restores only, never a DKG). The address check below compares the result with the keep dir.
+    keep_sync "$G/tmp/hot-1.json"
+    [ -s "$G/hot-1.json" ] || mv "$G/tmp/hot-1.json" "$G/hot-1.json"
+  else
+    PA="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
+    fwd P_A "$NS_SIGN" svc/qv-party-a-caller 7001
+    log "DKG: keyset hot-1 (Gate's hot shard 1) on parties A, B, C"
+    # as dkg.sh: a pod is Ready before its peer port takes calls, so a DKG that fails before it starts is tried again
+    for i in 1 2 3 4 5 6; do
+      "$G/kindctl" dkg -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id hot-1 -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$G/tmp/hot-1.json" && break
+      [ "$i" = 6 ] && { echo "gate.sh: DKG hot-1 failed 6 times" >&2; exit 1; }
+      sleep 10
+    done
+    mv "$G/tmp/hot-1.json" "$G/hot-1.json"
+  fi
+fi
+
+# dkg_keyset ID FILE: a DKG of keyset ID through party A (retried as dkg.sh does). base-sepolia mode makes sep-0 with it (gate-sepolia.sh)
 dkg_keyset() {
-  local i; kctl_up; KCTL_ID="$1"
-  # as dkg.sh: a pod is Ready before its peer port takes calls, so a DKG that fails before it starts is tried again
+  local i pin port
+  if [ ! -s "$G/tmp/gwp.key" ]; then
+    kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > "$G/tmp/gwp.crt"
+    ( umask 077; kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath='{.data.tls\.key}' | base64 -d > "$G/tmp/gwp.key" )
+  fi
+  [ -x "$G/kindctl" ] || go build -o "$G/kindctl" ./ci/kind/tools/kindctl
+  pin="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
+  fwd port "$NS_SIGN" svc/qv-party-a-caller 7001
   for i in 1 2 3 4 5 6; do
-    kctl dkg -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$2" && break
+    "$G/kindctl" dkg -addr "127.0.0.1:$port" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$pin" -id "$1" -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$2" && break
     [ "$i" = 6 ] && { echo "gate.sh: DKG $1 failed 6 times" >&2; exit 1; }
     sleep 10
   done
-  KCTL_ID=hot-1
 }
-if [ ! -s "$G/hot-1.json" ]; then
-  kctl_up
-  if [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; then
-    rc=0; kctl status > "$G/tmp/hot-1.json" || rc=$?
-    if [ "$rc" = 3 ]; then   # party A has no hot-1: restore it from the keep dir, then read it back (status only: this path never makes a keyset)
-      keep_restore
-      fwd_stop; fwd P_A "$NS_SIGN" svc/qv-party-a-caller 7001   # the forward went with the old pod of A
-      for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        rc=0; kctl status > "$G/tmp/hot-1.json" || rc=$?
-        [ "$rc" = 0 ] && break
-        [ "$i" = 12 ] && { echo "gate.sh: keep: party A does not show a resolved hot-1 after the restore" >&2; exit 1; }
-        sleep 10
-      done
-    elif [ "$rc" != 0 ]; then echo "gate.sh: keep: cannot read keyset hot-1 from party A" >&2; exit 1; fi
-  else
-    log "DKG: keyset hot-1 (Gate's hot shard 1) on parties A, B, C"
-    dkg_keyset hot-1 "$G/tmp/hot-1.json"
-  fi
-  mv "$G/tmp/hot-1.json" "$G/hot-1.json"
-fi
 
 # ---- 2. the wallet and the token
 [ -z "$KEEP_MODE" ] || [ ! -s "$KEEP/wallet_id" ] || [ -s "$G/wallet_id" ] || cp "$KEEP/wallet_id" "$G/wallet_id"   # keep mode: the kept wallet id
