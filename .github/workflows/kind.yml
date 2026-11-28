@@ -34,7 +34,7 @@ jobs:
         run: |
           grep -E "Elapsed|Maximum resident" /tmp/up.log || true
           docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | grep kind || true
-      - name: gate case in keep mode (the save path; the restore needs a second kind-up and is shown locally: the README, section Keep mode)
+      - name: gate case in keep mode (the save path; the restore round trip needs a second kind-up, see the README section Keep mode)
         shell: bash
         run: QV_KIND_KEEP_GATE=1 QV_KIND_KEEP_DIR="$RUNNER_TEMP/qv-kind-keep" ci/kind/smoke/run.sh gate 2>&1 | tee /tmp/keep.log
       - name: smoke
