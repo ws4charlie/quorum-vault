@@ -1,0 +1,550 @@
+package main
+
+// The base-sepolia mode of kind-gate (gate.sh --chain base-sepolia, README "Gate on Base Sepolia"): Gate's hot shard 1 on a second EVM chain whose
+// node is outside the lane (the real Base Sepolia, or in CI a second anvil that stands in for it). Nothing here deploys, mints or sets a balance on
+// that chain; simchain, the stand-in's setup, refuses any node that is not anvil.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
+)
+
+const (
+	sepoliaChain = "base-sepolia"
+	// CircleUSDC is Circle's USDC on Base Sepolia (FiatTokenV2_2, EIP-3009).
+	circleUSDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
+)
+
+// sepoliaChainID is Base Sepolia's chain id, from lib.sh (QV_KIND_SEPOLIA_CHAIN_ID): no other file of the lane carries a chain id
+// (kindcfg TestKindChainIDDecidedInLibOnly). It equals the lane's anvil id, QV_KIND_CHAIN_ID, which is why the lane's anvil chain carries nothing of
+// Gate's in this mode (gate-sepolia.sh).
+func sepoliaChainID() (uint64, error) {
+	v := os.Getenv("QV_KIND_SEPOLIA_CHAIN_ID")
+	var id uint64
+	if _, err := fmt.Sscan(v, &id); err != nil || id == 0 {
+		return 0, fmt.Errorf("QV_KIND_SEPOLIA_CHAIN_ID %q: run through ci/kind/gate.sh (lib.sh sets it)", v)
+	}
+	return id, nil
+}
+
+// readURL reads an RPC URL from a file (it may carry an API key: it is never an argument, never printed).
+func readURL(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	u := strings.TrimSpace(string(b))
+	if u == "" || strings.ContainsAny(u, " \n\t") {
+		return "", fmt.Errorf("%s: want one URL", path)
+	}
+	return u, nil
+}
+
+// stringCall calls a view function that returns one string.
+func stringCall(ctx context.Context, ec *ethclient.Client, a abi.ABI, tok common.Address, m string) (string, error) {
+	data, err := a.Pack(m)
+	if err != nil {
+		return "", err
+	}
+	out, err := ec.CallContract(ctx, callMsg(tok, data), nil)
+	if err != nil {
+		return "", fmt.Errorf("%s(): %w", m, err)
+	}
+	v, err := a.Unpack(m, out)
+	if err != nil || len(v) != 1 {
+		return "", fmt.Errorf("%s(): not a string: %v", m, err)
+	}
+	s, _ := v[0].(string)
+	if s == "" {
+		return "", fmt.Errorf("%s(): empty", m)
+	}
+	return s, nil
+}
+
+// tokenInfo is what chaininfo reads: the token's EIP-712 domain fields and decimals, and the wallet's balances.
+type tokenInfo struct {
+	ChainID  uint64 `json:"chain_id"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+	Decimals uint8  `json:"decimals"`
+	USDC     string `json:"usdc_balance"`
+	ETH      string `json:"eth_balance"`
+	Block    uint64 `json:"block"`
+}
+
+func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common.Address, chainID uint64) (*tokenInfo, error) {
+	id, err := ec.ChainID(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("chain id: %w", err)
+	}
+	if id.Uint64() != chainID {
+		return nil, fmt.Errorf("refusing: the node's chain id is %d, want %d", id, chainID)
+	}
+	code, err := ec.CodeAt(ctx, tok, nil)
+	if err != nil {
+		return nil, err
+	}
+	if len(code) == 0 {
+		return nil, fmt.Errorf("refusing: no contract at %s on this chain", tok.Hex())
+	}
+	a, err := tokenABI()
+	if err != nil {
+		return nil, err
+	}
+	ti := &tokenInfo{ChainID: chainID}
+	if ti.Name, err = stringCall(ctx, ec, a, tok, "name"); err != nil {
+		return nil, err
+	}
+	if ti.Version, err = stringCall(ctx, ec, a, tok, "version"); err != nil {
+		return nil, err
+	}
+	data, _ := a.Pack("decimals")
+	out, err := ec.CallContract(ctx, callMsg(tok, data), nil)
+	if err != nil || len(out) != 32 {
+		return nil, fmt.Errorf("decimals(): %v", err)
+	}
+	ti.Decimals = out[31]
+	if ti.Decimals != 6 {
+		return nil, fmt.Errorf("refusing: %s has %d decimals, want 6 (USDC)", tok.Hex(), ti.Decimals)
+	}
+	h, err := ec.HeaderByNumber(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	ti.Block = h.Number.Uint64()
+	bal, err := balanceOf(ctx, ec, a, tok, wallet)
+	if err != nil {
+		return nil, err
+	}
+	eth, err := ec.BalanceAt(ctx, wallet, h.Number)
+	if err != nil {
+		return nil, err
+	}
+	ti.USDC, ti.ETH = bal.String(), eth.String()
+	return ti, nil
+}
+
+// chaininfo checks the node (chain id, the token has code) and prints the token's domain fields and the wallet's balances (JSON). Read only.
+func chaininfo(args []string) error {
+	fs := flag.NewFlagSet("chaininfo", flag.ExitOnError)
+	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
+	tok := fs.String("usdc", circleUSDC, "the token")
+	wallet := fs.String("wallet", "", "the Gate wallet's address")
+	fs.Parse(args)
+	sid, err := sepoliaChainID()
+	if err != nil {
+		return err
+	}
+	chainID := &sid
+	if !common.IsHexAddress(*tok) || !common.IsHexAddress(*wallet) {
+		return errors.New("-usdc and -wallet must be addresses")
+	}
+	url, err := readURL(*rpcFile)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	rc, ec, err := dialChain(ctx, url)
+	if err != nil {
+		return fmt.Errorf("dial the RPC: %w", err) // the URL is not in the message: it may carry a key
+	}
+	defer rc.Close()
+	ti, err := readTokenInfo(ctx, ec, common.HexToAddress(*tok), common.HexToAddress(*wallet), *chainID)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(ti)
+}
+
+// simchain sets up the CI stand-in for Base Sepolia on an anvil node: the EIP-3009 mock's runtime code at Circle's address with its name "USDC" in
+// storage (the mock computes DOMAIN_SEPARATOR from its own address and the chain id, so the domain is that of the real token), and, with -to, a
+// transfer from a pre-funded account (the "human" with the faucet's USDC) that tops -to up to -amount. It is the smoke case's own step, never
+// gate.sh's: kind-gate on base-sepolia mints nothing.
+func simchain(args []string) error {
+	fs := flag.NewFlagSet("simchain", flag.ExitOnError)
+	rpcURL := fs.String("rpc", "", "the stand-in's RPC address as this machine sees it")
+	to := fs.String("to", "", "fund this address (optional)")
+	amount := fs.String("amount", "0", "the USDC balance -to should hold afterwards (base units)")
+	fs.Parse(args)
+	want, ok := new(big.Int).SetString(*amount, 10)
+	if !ok || want.Sign() < 0 {
+		return fmt.Errorf("-amount %q", *amount)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	rc, ec, err := dialChain(ctx, *rpcURL)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	sid, err := sepoliaChainID()
+	if err != nil {
+		return err
+	}
+	if id, err := ec.ChainID(ctx); err != nil || id.Uint64() != sid {
+		return fmt.Errorf("refusing: chain id %v, want %d", id, sid)
+	}
+	tok := common.HexToAddress(circleUSDC)
+	a, err := tokenABI()
+	if err != nil {
+		return err
+	}
+	// the "human": a fixed-purpose account made here, given gas and the faucet's USDC by anvil (refused by any other node)
+	key, _ := crypto.GenerateKey()
+	human := crypto.PubkeyToAddress(key.PublicKey)
+	if err := rc.CallContext(ctx, nil, "anvil_setBalance", human, (*hexutil.Big)(big.NewInt(1e18))); err != nil {
+		return fmt.Errorf("refusing: not an anvil node: %w", err)
+	}
+	code, err := ec.CodeAt(ctx, tok, nil)
+	if err != nil {
+		return err
+	}
+	if len(code) == 0 {
+		bin, err := os.ReadFile("internal/chain/evm/testdata/Eip3009Token.bin")
+		if err != nil {
+			return err
+		}
+		ctor, _ := a.Pack("", "USDC")
+		r, err := send(ctx, ec, key, nil, append(common.FromHex(strings.TrimSpace(string(bin))), ctor...))
+		if err != nil {
+			return fmt.Errorf("deploy the mock: %w", err)
+		}
+		rt, err := ec.CodeAt(ctx, r.ContractAddress, nil)
+		if err != nil {
+			return err
+		}
+		if err := rc.CallContext(ctx, nil, "anvil_setCode", tok, hexutil.Bytes(rt)); err != nil {
+			return err
+		}
+		// slot 0: `string name` = "USDC" (a short string: the bytes left-aligned, length*2 in the last byte)
+		var slot [32]byte
+		copy(slot[:], "USDC")
+		slot[31] = 4 * 2
+		if err := rc.CallContext(ctx, nil, "anvil_setStorageAt", tok, common.Hash{}, common.Hash(slot)); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "simchain: the mock token is at %s\n", tok.Hex())
+	}
+	if *to == "" {
+		return nil
+	}
+	dst := common.HexToAddress(*to)
+	have, err := balanceOf(ctx, ec, a, tok, dst)
+	if err != nil {
+		return err
+	}
+	d := new(big.Int).Sub(want, have)
+	if d.Sign() <= 0 {
+		fmt.Fprintf(os.Stderr, "simchain: %s holds %s, nothing sent\n", dst.Hex(), have)
+		return nil
+	}
+	data, _ := a.Pack("mint", human, d)
+	if _, err := send(ctx, ec, key, &tok, data); err != nil {
+		return fmt.Errorf("faucet: %w", err)
+	}
+	data, _ = a.Pack("transfer", dst, d)
+	if _, err := send(ctx, ec, key, &tok, data); err != nil {
+		return fmt.Errorf("transfer: %w", err)
+	}
+	fmt.Fprintf(os.Stderr, "simchain: the human sent %s USDC base units to %s\n", d, dst.Hex())
+	return nil
+}
+
+// placeholderFactory is base-sepolia's deposit factory: the chain has no deposits (no deposit address is ever made, so nothing is scanned for, swept
+// or computed against it). Both configs require a non-zero address; nothing calls it (a sweep would, and finds no code: sweeping frozen). Deposits on
+// that chain would need a factory deployed there with shard 0 as its destination: KS1b deploys nothing on Base Sepolia.
+const placeholderFactory = "0x000000000000000000000000000000000000fAc7"
+
+type keysetPub struct {
+	Keyset    string `json:"keyset"`
+	PublicKey string `json:"public_key"`
+	Address   string `json:"address"`
+}
+
+func readKeyset(path string) (keysetPub, error) {
+	var k keysetPub
+	if err := readJSON(path, &k); err != nil || k.Keyset == "" || k.PublicKey == "" || !common.IsHexAddress(k.Address) {
+		return k, fmt.Errorf("%s: want {keyset, public_key, address}: %v", path, err)
+	}
+	k.Address = common.HexToAddress(k.Address).Hex()
+	return k, nil
+}
+
+// cfgSepolia writes the base-sepolia mode's configs into -out: the second release's custody config (custody-base-sepolia.json: shard 0 = keyset
+// sep-0, Vault's unfunded sweep destination; shard 1 = hot-1, Gate's; Circle USDC with x402 on shard 1; the gate section), the zone's configs
+// (signing.json, cosigner.json: the lane's evm-kind exactly as kind-up made it, so no shard 1 and no x402 there, plus the chain base-sepolia) and the
+// gate setting (setting.json, the wallet on base-sepolia). Prints {"partition","wallet_address"}.
+func cfgSepolia(args []string) error {
+	fs := flag.NewFlagSet("cfg-sepolia", flag.ExitOnError)
+	in := fs.String("in", "", "the lane's generated configs (signing.json, cosigner.json, custody-evm.json)")
+	out := fs.String("out", "", "output directory")
+	rpcFile := fs.String("rpc-url-file", "", "file with the RPC URL the core's pods use (it may carry a key: it goes into the custody config only)")
+	walletID := fs.String("wallet-id", "", "Gate's wallet id (lower-case UUID)")
+	audience := fs.String("audience", "", "this deployment's name (the credential's audience)")
+	kid := fs.String("kid", "", "Gate's key id")
+	pubPath := fs.String("pubkey", "", "Gate's Ed25519 public key file")
+	ops := fs.String("ops", "", "directory of the zone operators' keys (made once)")
+	hot1Path := fs.String("hot1", "", "hot-1.json: Gate's keyset (shard 1)")
+	sep0Path := fs.String("sep0", "", "sep-0.json: the keyset of base-sepolia's shard 0 (Vault's sweep destination, never funded)")
+	name := fs.String("name", "", "the token's EIP-712 name, as read from the chain (chaininfo)")
+	version := fs.String("version", "", "the token's EIP-712 version, as read from the chain (chaininfo)")
+	l1fee := fs.String("l1-fee", "", "the custody config's l1_fee: empty (Base Sepolia: required) or none (an anvil stand-in)")
+	confirmations := fs.Uint64("confirmations", 2, "blocks before the core counts an event final")
+	startHeight := fs.Uint64("start-height", 0, "the scan's first block (the chain has no deposits: its head when the mode was set up)")
+	perPayment := fs.String("per-payment", "50000", "fast lane and x402: the largest single payment (base units; 50000 = 0.05 USDC)")
+	perHour := fs.String("per-hour", "500000", "fast lane: the total in a rolling hour")
+	perDay := fs.String("per-day", "1000000", "fast lane: the total in a rolling day")
+	fs.Parse(args)
+	if *name == "" || *version == "" {
+		return errors.New("-name and -version: the token's own, read from the chain")
+	}
+	sid, err := sepoliaChainID()
+	if err != nil {
+		return err
+	}
+	url, err := readURL(*rpcFile)
+	if err != nil {
+		return err
+	}
+	hot1, err := readKeyset(*hot1Path)
+	if err != nil {
+		return err
+	}
+	sep0, err := readKeyset(*sep0Path)
+	if err != nil {
+		return err
+	}
+	if hot1.Address == sep0.Address {
+		return errors.New("hot-1 and sep-0 are the same key")
+	}
+	pub, err := readPub(*pubPath)
+	if err != nil {
+		return err
+	}
+	var gf, cos gateway.File
+	var lane custody.File
+	for p, v := range map[string]any{"signing.json": &gf, "cosigner.json": &cos, "custody-evm.json": &lane} {
+		if err := readJSON(filepath.Join(*in, p), v); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	if err := os.MkdirAll(*out, 0o700); err != nil {
+		return err
+	}
+	if _, ok := gf.Chains[sepoliaChain]; ok {
+		return fmt.Errorf("the lane's signing.json already has a chain %s", sepoliaChain)
+	}
+	token := common.HexToAddress(circleUSDC).Hex()
+
+	// ---- the core: the second release's own custody config
+	cf := custody.File{Entity: lane.Entity,
+		Chain: custody.ChainFile{Name: sepoliaChain, ChainID: sid, RPCURL: url, Confirmations: *confirmations, Factory: placeholderFactory,
+			SweepDestination: sep0.Address, HotShards: []string{sep0.Address, hot1.Address}, MaxTxFeeWei: "10000000000000000", L1Fee: *l1fee,
+			Assets: map[string]custody.AssetFile{"ETH": {Decimals: 18, MinDeposit: "0", PriceWei: "1"},
+				asset: {Address: token, Decimals: 6, MinDeposit: "1000", PriceWei: "300000000"}},
+			X402: map[string]custody.X402File{asset: {Name: *name, Version: *version, MaxWindowSeconds: 600, PerPaymentLimit: *perPayment, Shard: gateShard}}},
+		// nothing to sweep (no deposits); the scan reads one block number per interval (public RPC limits), and the same interval settles x402
+		Sweep:      custody.SweepFile{K: 20, MinSweepWei: "1000000000000000000000", PlanInterval: "30s"},
+		Withdrawal: lane.Withdrawal,
+		Scan:       custody.ScanFile{Interval: "10s", StartHeight: *startHeight},
+		Cold:       custody.ColdFile{PlanInterval: "60s"},
+	}
+	cf.Withdrawal.Tiers = map[string][]custody.TierFile{"ETH": {{MinAmount: "0", Approvals: 1, Auto: true}}, asset: {{MinAmount: "0", Approvals: 1, Auto: true}}}
+	custodyPath := filepath.Join(*out, "custody-base-sepolia.json")
+	if err := writeJSON(custodyPath, cf); err != nil {
+		return err
+	}
+	c, err := custody.LoadConfig(custodyPath)
+	if err != nil {
+		return fmt.Errorf("custody-base-sepolia.json: %w", err)
+	}
+	part := c.PartitionKey(asset, gateShard).String()
+	if c.SinkShard != 0 {
+		return fmt.Errorf("custody-base-sepolia.json: sweeps land on shard %d, want 0 (shard 1 is Gate's)", c.SinkShard)
+	}
+	cf.Gate = &custody.GateFile{Audience: *audience, Wallets: map[string]custody.GateWalletFile{*walletID: {Partition: part}}}
+	if err := writeJSON(custodyPath, cf); err != nil {
+		return err
+	}
+	if _, err := custody.LoadConfig(custodyPath); err != nil {
+		return fmt.Errorf("custody-base-sepolia.json: %w", err)
+	}
+
+	// ---- the zone: evm-kind as the lane made it (no shard 1, no x402), and base-sepolia
+	opf, err := operators(*ops)
+	if err != nil {
+		return err
+	}
+	laneEVMPart := (&custody.Config{Entity: c.Entity, Chain: lane.Chain.Name}).PartitionKey(c.Native, 0).String()
+	if lane.Chain.Name == sepoliaChain {
+		return fmt.Errorf("custody-evm.json is chain %s, want the lane's anvil", sepoliaChain)
+	}
+	sep := gateway.ChainFile{
+		EVM: &gateway.EVMFile{ChainID: sid, Factory: placeholderFactory, SweepDestination: sep0.Address, HotAddresses: map[string]string{},
+			MaxTxFeeWei: "10000000000000000", Tokens: map[string]gateway.TokenFile{asset: {Address: token, Decimals: 6}},
+			X402: map[string]gateway.X402File{asset: {Name: *name, Version: *version, MaxWindowSeconds: 600, PerPaymentLimit: *perPayment}}},
+		Assets: map[string]gateway.AssetFile{
+			"ETH": {AnyDestination: true, PerTxCap: "10000000000000000", DailyCap: "10000000000000000", ToColdDailyCap: "0", RebalanceDailyCap: "0", Tiers: []gateway.TierFile{{MinAmount: "0", Approvals: 1}}},
+			asset: {AnyDestination: true, PerTxCap: *perPayment, DailyCap: *perDay, ToColdDailyCap: "0", RebalanceDailyCap: "0", Tiers: []gateway.TierFile{{MinAmount: "0", Approvals: 1}}}},
+		SweepsPerHour: 1, WithdrawalsPerHour: 60, CancelsPerHour: 6, ToColdPerHour: 0}
+	for _, sym := range []string{c.Native, asset} {
+		sep.EVM.HotAddresses[c.PartitionKey(sym, 0).String()] = sep0.Address
+		sep.EVM.HotAddresses[c.PartitionKey(sym, gateShard).String()] = hot1.Address
+	}
+	for fname, f := range map[string]*gateway.File{"signing.json": &gf, "cosigner.json": &cos} {
+		f.Chains[sepoliaChain] = sep
+		if s, ok := gf.Signers[laneEVMPart]; ok && f == &gf { // the gateway's signers: the lane's coordinators, each base-sepolia shard with its own keyset
+			s0, s1 := s, s
+			s0.KeysetID, s0.PublicKey = sep0.Keyset, sep0.PublicKey
+			s1.KeysetID, s1.PublicKey = hot1.Keyset, hot1.PublicKey
+			for _, sym := range []string{c.Native, asset} {
+				f.Signers[c.PartitionKey(sym, 0).String()] = s0
+				f.Signers[c.PartitionKey(sym, gateShard).String()] = s1
+			}
+		} else if f == &gf {
+			return fmt.Errorf("signing.json: no signer for the lane's %s", laneEVMPart)
+		}
+		f.Operators = opf
+		p := filepath.Join(*out, fname)
+		if err := writeJSON(p, f); err != nil {
+			return err
+		}
+		b, _ := os.ReadFile(p)
+		if _, err := gateway.ParseConfig(b); err != nil {
+			return fmt.Errorf("%s: %w", fname, err)
+		}
+	}
+	if err := writeSetting(*out, *audience, *kid, pub, *walletID, part, *perPayment, *perHour, *perDay); err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]string{"partition": part, "wallet_address": hot1.Address})
+}
+
+// seed books what the chain holds and the books do not on base-sepolia's hot shards (the human's faucet funding: the operator's seed step), each
+// asset and shard: chain balance minus the hot account, booked with FundHotAsset under an id that names the chain, asset, shard and block. It books
+// only while no x402 authorization of the chain is open or waiting to be booked, read before and after the chain (a payment in flight would make the
+// difference a lie), and waits up to -wait for that. A chain that holds less than the books is an error (Reconcile shows it).
+func seed(args []string) error {
+	fs := flag.NewFlagSet("seed", flag.ExitOnError)
+	cfgPath := fs.String("cfg", "", "the base-sepolia custody config")
+	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	wait := fs.Duration("wait", 90*time.Second, "how long to wait for open x402 authorizations to close")
+	fs.Parse(args)
+	url, err := readURL(*rpcFile)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *wait+2*time.Minute)
+	defer cancel()
+	svc, closeSvc, err := service(ctx, *cfgPath, url, *dsn)
+	if err != nil {
+		return fmt.Errorf("the custody service (RPC or database): %w", err)
+	}
+	defer closeSvc()
+	cfg := svc.Cfg
+	_, ec, err := dialChain(ctx, url)
+	if err != nil {
+		return fmt.Errorf("dial the RPC: %w", err)
+	}
+	a, err := tokenABI()
+	if err != nil {
+		return err
+	}
+	// the state of the chain's authorizations: open ones (requested, signed) and the count of finished ones
+	state := func() (open int, done int, err error) {
+		err = svc.Pool.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status IN ('requested','signed')), count(*) FILTER (WHERE status NOT IN ('requested','signed'))
+			FROM x402_authorizations WHERE chain=$1`, cfg.Chain).Scan(&open, &done)
+		return
+	}
+	deadline := time.Now().Add(*wait)
+	for {
+		open, done0, err := state()
+		if err != nil {
+			return err
+		}
+		if open > 0 {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("refusing: %d x402 authorization(s) of %s still open after %s: run again once they are used or expired", open, cfg.Chain, *wait)
+			}
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		h, err := ec.HeaderByNumber(ctx, nil)
+		if err != nil {
+			return err
+		}
+		type row struct {
+			sym   string
+			shard int
+			diff  *big.Int
+		}
+		var todo []row
+		for _, sym := range cfg.AssetList {
+			as := cfg.Assets[sym]
+			for i := range cfg.HotShards {
+				var chainBal *big.Int
+				if as.Native() {
+					chainBal, err = ec.BalanceAt(ctx, cfg.HotShards[i], h.Number)
+				} else {
+					data, _ := a.Pack("balanceOf", cfg.HotShards[i])
+					var out []byte
+					out, err = ec.CallContract(ctx, callMsg(as.Address, data), h.Number)
+					chainBal = new(big.Int).SetBytes(out)
+				}
+				if err != nil {
+					return err
+				}
+				var posted string
+				err = svc.Pool.QueryRow(ctx, `SELECT coalesce((SELECT posted::text FROM ledger_accounts WHERE id=$1),'0')`, "hot:"+cfg.PartitionKey(sym, i).String()).Scan(&posted)
+				if err != nil {
+					return err
+				}
+				books, _ := new(big.Int).SetString(posted, 10)
+				d := new(big.Int).Sub(chainBal, new(big.Int).Neg(books))
+				switch d.Sign() {
+				case -1:
+					return fmt.Errorf("%s shard %d: the chain holds %s, the books %s: less on chain than booked (Reconcile shows it); nothing booked", sym, i, chainBal, new(big.Int).Neg(books))
+				case 1:
+					todo = append(todo, row{sym, i, d})
+				}
+			}
+		}
+		open2, done1, err := state()
+		if err != nil {
+			return err
+		}
+		if open2 > 0 || done1 != done0 {
+			continue // an authorization started or finished meanwhile: read again
+		}
+		for _, r := range todo {
+			id := fmt.Sprintf("kind-gate-seed-%s-%s-%d-b%d", cfg.Chain, strings.ToLower(r.sym), r.shard, h.Number.Uint64())
+			if err := svc.FundHotAsset(ctx, id, r.shard, r.sym, r.diff); err != nil {
+				return err
+			}
+			fmt.Printf("books: %s %s base units on hot:%s (on chain, not booked: the operator's seed, block %d)\n", r.diff, r.sym, cfg.PartitionKey(r.sym, r.shard), h.Number)
+		}
+		if len(todo) == 0 {
+			fmt.Println("books: nothing booked (the books hold what the chain holds)")
+		}
+		return nil
+	}
+}

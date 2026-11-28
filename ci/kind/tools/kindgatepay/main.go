@@ -1,7 +1,12 @@
 // Command kindgatepay is AgentGate's side of one x402 payment in the kind lane's gate smoke case (ci/kind/smoke/gate.sh). It runs in a pod in the Gate namespace with
 // only the onboarding output (ci/kind/gate.sh) and Gate's own key mounted, so it is built static for linux and imports nothing with cgo.
 //
-//	kindgatepay -out DIR -key FILE -kid K [-amount N] [-refuse no-cert|no-credential]
+//	kindgatepay -out DIR -key FILE -kid K [-amount N] [-refuse no-cert|no-credential] [-facilitator-key FILE]
+//
+// The token's EIP-712 name and version are read from the chain (name(), version()), never assumed: the anvil mock and Circle's USDC on Base Sepolia
+// both say "USDC" and "2" today, and a token that says otherwise is signed for under its own domain. -facilitator-key is the facilitator's own
+// funded key (hex secp256k1, a file) for a chain where gas cannot be conjured (kind-gate CHAIN=base-sepolia, the real chain); without it a fresh
+// account gets gas from anvil_setBalance (anvil only).
 //
 // -refuse sends the same request with one proof missing and succeeds only when the core refuses it with nothing signed: no-cert (Gate's token without
 // its client certificate: 403 client_not_authorized, or the TLS handshake refused), no-credential (the payment from Gate's shard without a credential:
@@ -62,6 +67,7 @@ func pay(args []string) error {
 	kid := fs.String("kid", "", "Gate's key id")
 	amount := fs.Int64("amount", 10000, "the payment, USDC base units (10000 = 0.01 USDC)")
 	refuse := fs.String("refuse", "", "no-cert or no-credential: expect the core to refuse the request (see the command's doc)")
+	facKey := fs.String("facilitator-key", "", "file with the facilitator's funded key (hex); default: a fresh account funded by anvil_setBalance (anvil only)")
 	fs.Parse(args)
 	if *refuse != "" && *refuse != "no-cert" && *refuse != "no-credential" {
 		return fmt.Errorf("-refuse %q: want no-cert or no-credential", *refuse)
@@ -84,8 +90,27 @@ func pay(args []string) error {
 		return fmt.Errorf("chain_id: %w", err)
 	}
 	token, wallet := common.HexToAddress(rd("usdc_address")), common.HexToAddress(rd("wallet_address"))
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
+
+	// 0. the chain and the token's own EIP-712 name and version (read, never assumed)
+	rc, err := rpc.DialContext(ctx, rd("rpc_url"))
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	ec := ethclient.NewClient(rc)
+	if id, err := ec.ChainID(ctx); err != nil || id.Uint64() != chainID {
+		return fmt.Errorf("rpc_url: chain id %v, want %d: %v", id, chainID, err)
+	}
+	a, err := abi.JSON(strings.NewReader(eip3009ABI))
+	if err != nil {
+		return err
+	}
+	tokName, tokVersion, err := domainOf(ctx, ec, a, token)
+	if err != nil {
+		return err
+	}
 
 	// 1. the token
 	tokCA, err := pool(filepath.Join(*dir, "token_ca.crt"))
@@ -120,7 +145,7 @@ func pay(args []string) error {
 			"TransferWithAuthorization": []map[string]string{{"name": "from", "type": "address"}, {"name": "to", "type": "address"}, {"name": "value", "type": "uint256"}, {"name": "validAfter", "type": "uint256"}, {"name": "validBefore", "type": "uint256"}, {"name": "nonce", "type": "bytes32"}},
 		},
 		"primaryType": "TransferWithAuthorization",
-		"domain":      map[string]any{"name": "USDC", "version": "2", "chainId": chainID, "verifyingContract": strings.ToLower(token.Hex())},
+		"domain":      map[string]any{"name": tokName, "version": tokVersion, "chainId": chainID, "verifyingContract": strings.ToLower(token.Hex())},
 		"message": map[string]string{"from": strings.ToLower(wallet.Hex()), "to": strings.ToLower(payee.Hex()), "value": strconv.FormatInt(*amount, 10),
 			"validAfter": strconv.FormatUint(validAfter, 10), "validBefore": strconv.FormatUint(validBefore, 10), "nonce": "0x" + hex.EncodeToString(nonce[:])},
 	}
@@ -182,30 +207,17 @@ func pay(args []string) error {
 		return fmt.Errorf("signature %q is not r||s||v with v 27 or 28", signed.Signature)
 	}
 
-	// 4. the signature against the token's own domain: DOMAIN_SEPARATOR() on the chain equals the one of (USDC, 2, chain id, usdc_address), and the
-	// digest recovers wallet_address
-	rc, err := rpc.DialContext(ctx, rd("rpc_url"))
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	ec := ethclient.NewClient(rc)
-	if id, err := ec.ChainID(ctx); err != nil || id.Uint64() != chainID {
-		return fmt.Errorf("rpc_url: chain id %v, want %d: %v", id, chainID, err)
-	}
-	a, err := abi.JSON(strings.NewReader(eip3009ABI))
-	if err != nil {
-		return err
-	}
+	// 4. the signature against the token's own domain: DOMAIN_SEPARATOR() on the chain equals the one of (name, version, chain id, usdc_address), and
+	// the digest recovers wallet_address
 	data, _ := a.Pack("DOMAIN_SEPARATOR")
 	ds, err := ec.CallContract(ctx, callMsg(token, data), nil)
 	if err != nil {
 		return err
 	}
-	if want := evm.DomainSeparator("USDC", "2", chainID, token); !bytes.Equal(ds, want[:]) {
-		return fmt.Errorf("the token's DOMAIN_SEPARATOR %x is not the one of (USDC, 2, %d, %s)", ds, chainID, token.Hex())
+	if want := evm.DomainSeparator(tokName, tokVersion, chainID, token); !bytes.Equal(ds, want[:]) {
+		return fmt.Errorf("the token's DOMAIN_SEPARATOR %x is not the one of (%s, %s, %d, %s)", ds, tokName, tokVersion, chainID, token.Hex())
 	}
-	digest := evm.Digest712("USDC", "2", chainID, token, wallet, payee, big.NewInt(*amount), validAfter, validBefore, nonce)
+	digest := evm.Digest712(tokName, tokVersion, chainID, token, wallet, payee, big.NewInt(*amount), validAfter, validBefore, nonce)
 	rsv := append([]byte(nil), sig...)
 	rsv[64] -= 27
 	pub, err := crypto.SigToPub(digest[:], rsv)
@@ -217,10 +229,18 @@ func pay(args []string) error {
 		return fmt.Errorf("the signature recovers %s, not wallet_address %s", got.Hex(), wallet.Hex())
 	}
 
-	// 5. the facilitator: a fresh account with gas (anvil_setBalance) submits transferWithAuthorization; it must mine and pay the payee
-	fac, _ := crypto.GenerateKey()
-	if err := rc.CallContext(ctx, nil, "anvil_setBalance", crypto.PubkeyToAddress(fac.PublicKey), (*hexutil.Big)(big.NewInt(1e18))); err != nil {
-		return err
+	// 5. the facilitator submits transferWithAuthorization and pays its gas; it must mine and pay the payee. Its key: -facilitator-key (a real chain),
+	// else a fresh account with gas from anvil_setBalance
+	var fac *ecdsa.PrivateKey
+	if *facKey != "" {
+		if fac, err = crypto.HexToECDSA(strings.TrimPrefix(rd2(*facKey), "0x")); err != nil {
+			return fmt.Errorf("-facilitator-key: not a hex secp256k1 key")
+		}
+	} else {
+		fac, _ = crypto.GenerateKey()
+		if err := rc.CallContext(ctx, nil, "anvil_setBalance", crypto.PubkeyToAddress(fac.PublicKey), (*hexutil.Big)(big.NewInt(1e18))); err != nil {
+			return fmt.Errorf("no -facilitator-key and not an anvil node: %w", err)
+		}
 	}
 	var r, s [32]byte
 	copy(r[:], sig[:32])
@@ -298,7 +318,7 @@ func send(ctx context.Context, ec *ethclient.Client, key *ecdsa.PrivateKey, to *
 	if err := ec.SendTransaction(ctx, signed); err != nil {
 		return nil, err
 	}
-	for i := 0; i < 300; i++ {
+	for i := 0; i < 1200; i++ { // up to 2 minutes: anvil mines at once, a public chain takes a few blocks
 		if r, err := ec.TransactionReceipt(ctx, signed.Hash()); err == nil {
 			if r.Status != 1 {
 				return nil, fmt.Errorf("transaction %s reverted", signed.Hash())
@@ -310,8 +330,30 @@ func send(ctx context.Context, ec *ethclient.Client, key *ecdsa.PrivateKey, to *
 	return nil, fmt.Errorf("no receipt for %s", signed.Hash())
 }
 
+// domainOf reads the token's EIP-712 name and version from the chain.
+func domainOf(ctx context.Context, ec *ethclient.Client, a abi.ABI, token common.Address) (string, string, error) {
+	var out [2]string
+	for i, m := range []string{"name", "version"} {
+		data, _ := a.Pack(m)
+		b, err := ec.CallContract(ctx, callMsg(token, data), nil)
+		if err != nil {
+			return "", "", fmt.Errorf("%s(): %w", m, err)
+		}
+		v, err := a.Unpack(m, b)
+		if err != nil || len(v) != 1 {
+			return "", "", fmt.Errorf("%s(): %x is not a string: %v", m, b, err)
+		}
+		if out[i], _ = v[0].(string); out[i] == "" {
+			return "", "", fmt.Errorf("%s(): empty", m)
+		}
+	}
+	return out[0], out[1], nil
+}
+
 // eip3009ABI is the part of the token's ABI the facilitator and the check use (the pod has no repository checkout).
 const eip3009ABI = `[
+{"type":"function","name":"name","stateMutability":"view","inputs":[],"outputs":[{"type":"string"}]},
+{"type":"function","name":"version","stateMutability":"view","inputs":[],"outputs":[{"type":"string"}]},
 {"type":"function","name":"DOMAIN_SEPARATOR","stateMutability":"view","inputs":[],"outputs":[{"type":"bytes32"}]},
 {"type":"function","name":"balanceOf","stateMutability":"view","inputs":[{"name":"a","type":"address"}],"outputs":[{"type":"uint256"}]},
 {"type":"function","name":"transferWithAuthorization","stateMutability":"nonpayable","inputs":[{"name":"from","type":"address"},{"name":"to","type":"address"},{"name":"value","type":"uint256"},{"name":"validAfter","type":"uint256"},{"name":"validBefore","type":"uint256"},{"name":"nonce","type":"bytes32"},{"name":"v","type":"uint8"},{"name":"r","type":"bytes32"},{"name":"s","type":"bytes32"}],"outputs":[]}

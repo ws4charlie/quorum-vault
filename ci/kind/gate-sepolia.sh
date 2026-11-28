@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# The base-sepolia mode of kind-gate (gate.sh --chain base-sepolia; README "Gate on Base Sepolia"). Sourced by gate.sh after lib.sh, with $G, $C, $S,
+# $OUT, fwd/fwd_stop and log set. Gate's hot shard 1 pays real Circle USDC on Base Sepolia through a SECOND EVM chain `base-sepolia` in the zone and a
+# second qv-business release (one release serves one chain), while the lane's own anvil chain `evm-kind` goes back to its plain config: no shard 1, no
+# x402, no gate section. Nothing is deployed, minted or funded on that chain; the human funds the wallet from Circle's faucet.
+#
+# Two RPC forms, told apart by the URL (RPC_URL_FILE, default https://sepolia.base.org):
+#   https://...             the real chain. The release's core and worker get egress to the host's addresses on 443 (resolved now), nothing else
+#                            gets internet egress. Keep mode is implied: hot-1 survives kind-down (the funded address stays).
+#   http://<svc>.<ns>.svc:P a node in the cluster that stands in for it (the smoke case's anvil, CI). Egress to that namespace's port only. No keep mode,
+#                            and the cluster's hot-1 must not be the key of a real-mode keep dir (the stand-in has the real token's domain).
+SEP_CHAIN=base-sepolia SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID" SEP_USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e SEP_DEFAULT_RPC=https://sepolia.base.org
+SEP_REL=qv-business-base-sepolia          # the second release of chart qv-business (its pods: $SEP_REL-core, -worker, -relay)
+SEP_SECRET=qv-custody-config-base-sepolia # its custody config (holds the RPC URL, which may carry an API key: a Secret, never a ConfigMap)
+SEP_MARK_FILE=chain                       # in a keep dir: "base-sepolia" marks the key a real-mode run kept (funded on the real chain)
+
+# sep_init RPC_URL_FILE|"" : sets SEP_URL_FILE (the URL the pods use, 0600 in $G), SEP_SIM (1 = in-cluster stand-in), SEP_HOST, SEP_PORT
+sep_init() {
+  local src="$1" url
+  ( umask 077; if [ -n "$src" ]; then tr -d '\r' < "$src" | sed -n '/./{p;q;}' | tr -d ' \t' > "$G/rpc_url"; else echo "$SEP_DEFAULT_RPC" > "$G/rpc_url"; fi )
+  SEP_URL_FILE="$G/rpc_url"; url="$(cat "$SEP_URL_FILE")"
+  SEP_SIM=""
+  case "$url" in
+    https://*) SEP_HOST="$(sed -E 's#^https://([^/:@]*@)?([^/:]+).*#\2#' <<< "$url")"; SEP_PORT=443 ;;
+    http://*.svc:*|http://*.svc.cluster.local:*)
+      SEP_SIM=1; SEP_HOST="$(sed -E 's#^http://([^/:]+):([0-9]+).*#\1#' <<< "$url")"; SEP_PORT="$(sed -E 's#^http://[^/:]+:([0-9]+).*#\1#' <<< "$url")" ;;
+    *) echo "gate.sh: the RPC URL must be https://... (the real chain) or http://<service>.<namespace>.svc:<port> (a stand-in in this cluster)" >&2; return 2 ;;
+  esac
+  [ -n "$SEP_HOST" ] && [[ "$SEP_PORT" =~ ^[0-9]+$ ]] || { echo "gate.sh: cannot read a host and port from the RPC URL" >&2; return 2; }
+}
+
+# sep_host_url FILE: writes the URL this machine reaches the chain at (the real URL, or a port-forward to the stand-in) into FILE (0600)
+sep_host_url() {
+  if [ -z "$SEP_SIM" ]; then cp "$SEP_URL_FILE" "$1"; chmod 600 "$1"; return; fi
+  local svc ns; svc="${SEP_HOST%%.*}"; ns="$(cut -d. -f2 <<< "$SEP_HOST")"
+  fwd P_SEP "$ns" "svc/$svc" "$SEP_PORT"
+  ( umask 077; echo "http://127.0.0.1:$P_SEP" > "$1" )
+}
+
+# sep_real_keep_addr: the address of hot-1 that a real-mode run kept for this cluster (empty if none). Every keep dir this cluster may use is looked at.
+sep_real_keep_addr() {
+  local d
+  for d in "${QV_KIND_KEEP_DIR:-}" "$HOME/.qv-kind-keep/$QV_KIND_NAME"; do
+    [ -n "$d" ] && [ -s "$d/$SEP_MARK_FILE" ] && [ "$(cat "$d/$SEP_MARK_FILE")" = "$SEP_CHAIN" ] && [ -s "$d/hot-1.json" ] || continue
+    jq -r .address "$d/hot-1.json"; return 0
+  done
+}
+
+# sep_guard_real_key HOT1_JSON WHAT: refuses when the cluster's hot-1 is the key a real-mode run funded on Base Sepolia. The lane's anvil has Base
+# Sepolia's chain id (lib.sh), so a plain transaction the zone signs there from that key, or an authorization for the stand-in's token (the real
+# token's address and domain), would also be valid on the real chain.
+sep_guard_real_key() {
+  local real got
+  real="$(sep_real_keep_addr)"; [ -n "$real" ] || return 0
+  got="$(jq -r .address "$1")"
+  if [ "$(tr A-Z a-z <<< "$got")" = "$(tr A-Z a-z <<< "$real")" ]; then
+    echo "gate.sh: refusing $2: this cluster's hot-1 ($got) is the key kept for the real Base Sepolia (a funded address), and on this chain id what it signs would be valid there too. Use another cluster (QV_KIND_NAME), or kind-down and kind-up without restoring it" >&2
+    return 1
+  fi
+}
+
+# sep_mark_keep: a real-mode run marks its keep dir: the kept hot-1 is the funded key (sep_guard_real_key)
+sep_mark_keep() { ( umask 077; echo "$SEP_CHAIN" > "$KEEP/$SEP_MARK_FILE" ); }
+
+# sep_egress_values FILE: the second release's chain egress (the chart's network.chain: core and worker), as a values overlay
+sep_egress_values() {
+  local ips ns
+  if [ -n "$SEP_SIM" ]; then
+    ns="$(cut -d. -f2 <<< "$SEP_HOST")"
+    jq -n --arg ns "$ns" --argjson p "$SEP_PORT" '{network:{chain:{peers:[{namespaceSelector:{matchLabels:{"kubernetes.io/metadata.name":$ns}}}], ports:[$p]}}}' > "$1"
+    return
+  fi
+  # NetworkPolicy matches addresses, not names: the RPC host's addresses now (a CDN may move them: kind-gate again refreshes the rule)
+  ips="$(dig +short A "$SEP_HOST" 2>/dev/null | grep -E '^[0-9]+(\.[0-9]+){3}$' | sort -u || true)"
+  [ -n "$ips" ] || { echo "gate.sh: cannot resolve the RPC host (dig +short A)" >&2; return 1; }
+  jq -n --arg ips "$ips" --argjson p "$SEP_PORT" '{network:{chain:{peers:[$ips | split("\n")[] | select(. != "") | {ipBlock:{cidr:(. + "/32")}}], ports:[$p]}}}' > "$1"
+}
+
+# sep_values FILE: the second release's values overlay (after values-kind.yaml): its own custody Secret, AgentGate on, no archiver (one per audit
+# topic), no migration Jobs (release qv-business migrates the shared database), no public ingress (Gate dials the Service qv-core)
+sep_values() {
+  cat > "$1" <<EOF
+custody: { existingSecret: $SEP_SECRET }
+agentgate: { enabled: true }
+oidc: { serviceClients: "$CLIENT" }
+archiver: { enabled: false }
+migration: { enabled: false }
+ingress: { public: { enabled: false } }
+EOF
+}
+
+# sep_apply_custody RELEASE SECRET FILE RECORD: puts FILE into SECRET and restarts RELEASE's core, worker and relay unless the last restart that
+# finished ran this file (gate.sh's restart gating, KG1: the record goes before the Secret changes, and is written only after the rollout)
+sep_apply_custody() {
+  local rel="$1" sec="$2" file="$3" rec="$4" want old d
+  want="$(shasum < "$file" | cut -c1-40)"
+  old="$(kn "$NS_BIZ" get secret "$sec" -o jsonpath='{.data.config\.json}' 2>/dev/null | base64 -d | shasum | cut -c1-40)"
+  [ "$old" = "$want" ] || rm -f "$rec"
+  kn "$NS_BIZ" create secret generic "$sec" --from-file=config.json="$file" --dry-run=client -o yaml | k apply -f - > /dev/null
+  SEP_RESTART_NEEDED=""; [ -s "$rec" ] && [ "$(cat "$rec")" = "$want" ] || SEP_RESTART_NEEDED="$want"
+}
+sep_restart() { # RELEASE RECORD: after the release exists (helm), the restart sep_apply_custody found needed
+  local rel="$1" rec="$2" d
+  if [ -n "$SEP_RESTART_NEEDED" ]; then
+    kn "$NS_BIZ" rollout restart "deploy/$rel-core" "deploy/$rel-worker" "deploy/$rel-relay" > /dev/null
+    for d in core worker relay; do kn "$NS_BIZ" rollout status "deploy/$rel-$d" --timeout=180s > /dev/null; done
+    echo "$SEP_RESTART_NEEDED" > "$rec"
+  fi
+  for d in core worker relay; do kn "$NS_BIZ" rollout status "deploy/$rel-$d" --timeout=180s > /dev/null; done
+}
+
+# sep_remove_release: anvil mode on a cluster that ran base-sepolia mode: the second release goes (it would keep polling the chain), with its Secret
+sep_remove_release() {
+  if hm status "$SEP_REL" -n "$NS_BIZ" > /dev/null 2>&1; then
+    log "base-sepolia release $SEP_REL: removed (anvil mode)"
+    hm uninstall "$SEP_REL" -n "$NS_BIZ" --wait --timeout 3m > /dev/null
+  fi
+  kn "$NS_BIZ" delete secret "$SEP_SECRET" --ignore-not-found > /dev/null
+  rm -f "$G/custody-base-sepolia.restarted-hash"
+}

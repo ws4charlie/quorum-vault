@@ -24,7 +24,7 @@ crash() { # name command-that-kills
 ready() { local ns="$1"; shift; kn "$ns" wait --for=condition=Ready pod "$@" --timeout=180s > /dev/null; }
 crash "party A deleted mid-sign" kn "$NS_SIGN" delete pod qv-party-a-0 --wait=false
 ready "$NS_SIGN" -l app.kubernetes.io/name=qv-party
-crash "worker deleted after the sign job" kn "$NS_BIZ" delete pod -l app.kubernetes.io/component=worker --wait=false
+crash "worker deleted after the sign job" kn "$NS_BIZ" delete pod -l app.kubernetes.io/instance=qv-business,app.kubernetes.io/component=worker --wait=false
 kn "$NS_BIZ" rollout status deploy/qv-business-worker --timeout=180s > /dev/null
 crash "gateway rolled while signing" kn "$NS_SIGN" rollout restart deploy/qv-signing-core-gateway
 kn "$NS_SIGN" rollout status deploy/qv-signing-core-gateway --timeout=180s > /dev/null

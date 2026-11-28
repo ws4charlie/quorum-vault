@@ -65,7 +65,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|book|direct ...")
+		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|book|direct|chaininfo|simchain|cfg-sepolia|seed ...")
 		os.Exit(2)
 	}
 	var err error
@@ -81,6 +81,14 @@ func main() {
 		err = book(args)
 	case "direct":
 		err = direct(args)
+	case "chaininfo":
+		err = chaininfo(args)
+	case "simchain":
+		err = simchain(args)
+	case "cfg-sepolia":
+		err = cfgSepolia(args)
+	case "seed":
+		err = seed(args)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -388,13 +396,9 @@ func cfg(args []string) error {
 	}
 
 	// ---- the zone: the token, its x402 domain and bounds, the USDC partition of hot shard 0 (the same key), an asset policy, two operators
-	opf := &gateway.OperatorsFile{Keys: map[string]gateway.OperatorFile{}, MinOperators: 2}
-	for _, n := range []string{"op1", "op2"} {
-		k, err := opKey(*ops, n)
-		if err != nil {
-			return err
-		}
-		opf.Keys[n] = gateway.OperatorFile{PublicKey: k}
+	opf, err := operators(*ops)
+	if err != nil {
+		return err
 	}
 	zone := func(f *gateway.File) error {
 		for name, ch := range f.Chains {
@@ -448,14 +452,32 @@ func cfg(args []string) error {
 	}
 
 	// ---- the gate setting the operators sign: Gate's key, the wallet, its fast lane
-	setting := gateway.GateSettingFile{Audience: *audience, SkewSeconds: 30, MaxTTLSeconds: 600,
-		Keys: []gateway.GateKeyFile{{KID: *kid, PublicKey: base64.RawURLEncoding.EncodeToString(pub)}},
-		Wallets: []gateway.GateWalletFile{{WalletID: *walletID, Partition: part,
-			Limits: map[string]gateway.GateLimitFile{asset: {PerPayment: *perPayment, PerHour: *perHour, PerDay: *perDay}}}}}
-	if err := writeJSON(filepath.Join(*out, "setting.json"), setting); err != nil {
+	if err := writeSetting(*out, *audience, *kid, pub, *walletID, part, *perPayment, *perHour, *perDay); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"partition": part, "wallet_address": common.HexToAddress(wallet).Hex()})
+}
+
+// operators makes (once, in dir) the two zone operators' keys and returns the operators section.
+func operators(dir string) (*gateway.OperatorsFile, error) {
+	opf := &gateway.OperatorsFile{Keys: map[string]gateway.OperatorFile{}, MinOperators: 2}
+	for _, n := range []string{"op1", "op2"} {
+		k, err := opKey(dir, n)
+		if err != nil {
+			return nil, err
+		}
+		opf.Keys[n] = gateway.OperatorFile{PublicKey: k}
+	}
+	return opf, nil
+}
+
+// writeSetting writes the gate setting the operators sign: Gate's key, the wallet, its fast lane.
+func writeSetting(out, audience, kid string, pub ed25519.PublicKey, walletID, part, perPayment, perHour, perDay string) error {
+	setting := gateway.GateSettingFile{Audience: audience, SkewSeconds: 30, MaxTTLSeconds: 600,
+		Keys: []gateway.GateKeyFile{{KID: kid, PublicKey: base64.RawURLEncoding.EncodeToString(pub)}},
+		Wallets: []gateway.GateWalletFile{{WalletID: walletID, Partition: part,
+			Limits: map[string]gateway.GateLimitFile{asset: {PerPayment: perPayment, PerHour: perHour, PerDay: perDay}}}}}
+	return writeJSON(filepath.Join(out, "setting.json"), setting)
 }
 
 // ---- book, direct ----
