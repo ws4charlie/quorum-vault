@@ -17,7 +17,7 @@ S="$WORK/secrets"; d="$WORK/console-smoke"; rm -rf "$d"; mkdir -p "$d/shim" "$d/
 PFS=()
 trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; rm -rf "$d"' EXIT
 ORG=tenant-kind-smoke R1=http://localhost:5173/callback R2=https://console.kind.test/auth/cb OUT="$d/out"
-ISS=https://keycloak:8443/realms/quorumvault
+ISS=https://keycloak.localhost:8443/realms/quorumvault
 
 # every external command console.sh runs goes through a shim that logs its argv (NUL-separated) and then runs the real one
 for c in curl jq kubectl openssl tr head cat cmp mv cp mkdir mktemp chmod rm sed grep awk base64 sort; do
@@ -43,7 +43,7 @@ cp "$OUT/users.json" "$d/old/users-1.json"
 
 pf_start "$NS_BIZ" svc/keycloak 8443; PFS+=("$PF_PID"); P_KC="$PF_PORT"
 pf_start "$NS_BIZ" svc/qv-business-core 8443; PFS+=("$PF_PID"); P_CORE="$PF_PORT"
-kc() { curl -sS --cacert "$OUT/ca.crt" --connect-to "keycloak:8443:127.0.0.1:$P_KC" "$@"; }
+kc() { curl -sS --cacert "$OUT/ca.crt" --connect-to "keycloak.localhost:8443:127.0.0.1:$P_KC" "$@"; }
 claims() { jq -R 'split(".")[1] | gsub("-";"+") | gsub("_";"/") | . + ("=" * ((4 - length % 4) % 4)) | @base64d | fromjson'; }
 pwfile() { # USER [users.json]: the user's password into $d/<user>.pwf
   jq -j --arg u "$1" '.[] | select(.username==$u) | .password' "${2:-$OUT/users.json}" > "$d/$1.pwf"
@@ -141,10 +141,10 @@ grep -q 'console: no change' "$d/run$N.out" || bad "the run after the reset chan
 
 echo "-- drift is repaired: a loosened org attribute and a stray flow override"
 tr -d '\n' < "$S/kc-admin" > "$d/kc-admin"
-kc -o "$d/adm.json" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode password@"$d/kc-admin" https://keycloak:8443/realms/master/protocol/openid-connect/token
+kc -o "$d/adm.json" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode password@"$d/kc-admin" https://keycloak.localhost:8443/realms/master/protocol/openid-connect/token
 jq -r '"Authorization: Bearer " + .access_token' "$d/adm.json" > "$d/adm.h"; rm -f "$d/adm.json" "$d/kc-admin"
 adm() { kc --fail-with-body -H @"$d/adm.h" -H 'Content-Type: application/json' "$@"; }
-A=https://keycloak:8443/admin/realms/quorumvault
+A=https://keycloak.localhost:8443/admin/realms/quorumvault
 CID="$(adm "$A/clients?clientId=allowra-console" | jq -r '.[0].id')"
 DG="$(adm "$A/authentication/flows" | jq -r '.[] | select(.alias=="direct grant") | .id')"
 adm "$A/users/profile" | jq '(.attributes[] | select(.name=="org") | .permissions) = {view:["admin","user"], edit:["admin","user"]}' > "$d/up.json"

@@ -393,7 +393,7 @@ kind_console_q = '$(subst ','\'',$(value $(1)))'
 kind-console:
 	@test -n $(call kind_console_q,REDIRECTS) -a -n $(call kind_console_q,ORG) -a -n $(call kind_console_q,OUT) || { echo "usage: make kind-console REDIRECTS=<URL[,URL...]> ORG=<tenant id> OUT=<dir>" >&2; exit 2; }
 	ci/kind/console.sh --redirects $(call kind_console_q,REDIRECTS) --org $(call kind_console_q,ORG) --out $(call kind_console_q,OUT)
-# The browser's way to the issuer https://keycloak:8443: a port-forward 127.0.0.1:8443 -> Keycloak in the foreground (and '127.0.0.1 keycloak' in /etc/hosts)
+# The browser's way to the issuer https://keycloak.localhost:8443: a port-forward 127.0.0.1:8443 -> Keycloak in the foreground (*.localhost is loopback: no /etc/hosts entry)
 kind-console-forward:
 	ci/kind/console.sh --forward
 # Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1. A keep dir of the real Base Sepolia

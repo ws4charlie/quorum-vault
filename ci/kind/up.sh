@@ -21,6 +21,22 @@ phase_images() {
   if [ "${QV_KIND_SKIP_BUILD:-}" != 1 ]; then log "building the service images"; QV_IMAGE_PREFIX=qv-image/ QV_IMAGE_TAG=local deploy/images/build.sh $LOCAL_IMAGES >&2; fi
 }
 
+# Keycloak's name is keycloak.localhost (deps/keycloak.yaml KC_HOSTNAME, the issuer): browsers and curl on the Mac resolve *.localhost to loopback, where
+# kind-console-forward listens. A pod must reach the Keycloak Service under the same name (the core fetches the issuer's discovery document and JWKS), so the
+# cluster's CoreDNS answers keycloak.localhost with the Service's address. Go's resolver (CGO off), glibc and musl send *.localhost to DNS like any name;
+# a resolver that answered it with loopback itself would make the core fail to reach the issuer (no token verifies), not reach something else.
+keycloak_dns() {
+  local rule="rewrite name exact keycloak.localhost keycloak.$NS_BIZ.svc.cluster.local" cf
+  cf="$(kn kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
+  if grep -qxF "    $rule" <<<"$cf"; then return 0; fi
+  grep -q '^    kubernetes cluster.local ' <<<"$cf" || { echo "FATAL: CoreDNS Corefile has no 'kubernetes cluster.local' line to put the keycloak.localhost rewrite before" >&2; exit 1; }
+  log "CoreDNS: keycloak.localhost -> keycloak.$NS_BIZ.svc"
+  cf="$(awk -v r="    $rule" '/^    kubernetes cluster.local / && !done { print r; done=1 } { print }' <<<"$cf")"
+  kn kube-system create configmap coredns --from-literal=Corefile="$cf" --dry-run=client -o yaml | k replace -f - >/dev/null
+  kn kube-system rollout restart deployment/coredns >/dev/null
+  kn kube-system rollout status deployment/coredns --timeout=120s >/dev/null
+}
+
 phase_cluster() {
   if kind get clusters 2>/dev/null | grep -qx "$QV_KIND_NAME"; then log "cluster $QV_KIND_NAME exists"; else
     log "kind cluster $QV_KIND_NAME"
@@ -34,6 +50,7 @@ phase_cluster() {
   for t in $LOCAL_IMAGES; do imgs+=("qv-image/$t:local"); done
   load_images "${imgs[@]}"
   for n in $ALL_NS; do k create namespace "$n" --dry-run=client -o yaml | k apply -f - >/dev/null; done
+  keycloak_dns
   hm repo add jetstack https://charts.jetstack.io --force-update >/dev/null
   hm repo add cnpg https://cloudnative-pg.github.io/charts --force-update >/dev/null
   log "cert-manager $CERT_MANAGER_CHART"

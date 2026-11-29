@@ -52,7 +52,7 @@ extraDNSNames:
   temporal-db: [qv-temporal-db-rw, qv-temporal-db-rw.$NS_BIZ.svc]
   kafka: [redpanda.$NS_BIZ, redpanda.$NS_BIZ.svc, redpanda.$NS_BIZ.svc.cluster.local]
   temporal: [temporal-gate, temporal-gate.$NS_BIZ.svc]
-  keycloak: [keycloak.$NS_BIZ.svc]
+  keycloak: [keycloak.localhost, keycloak.$NS_BIZ.svc]
   seaweedfs: [seaweedfs.$NS_BIZ.svc]
   core: [qv-core.$NS_BIZ.svc]
 Y

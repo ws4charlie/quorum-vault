@@ -41,7 +41,7 @@ ROLES=(console-admin console-operator console-approver console-viewer)
 
 if [ -n "$FORWARD" ]; then
   . "$here/lib.sh"
-  echo "Keycloak on https://keycloak:8443 (127.0.0.1:8443; /etc/hosts needs '127.0.0.1 keycloak'), cluster $QV_KIND_NAME; Ctrl-C stops it" >&2
+  echo "Keycloak on https://keycloak.localhost:8443 (127.0.0.1:8443; browsers and curl resolve *.localhost to loopback, no /etc/hosts entry), cluster $QV_KIND_NAME; Ctrl-C stops it" >&2
   exec kubectl --context "$CTX" -n "$NS_BIZ" port-forward --address 127.0.0.1 svc/keycloak 8443:8443
 fi
 
@@ -99,14 +99,14 @@ CHANGES=()
 changed() { CHANGES+=("$*"); log "console: $*"; }
 
 pf_start "$NS_BIZ" svc/keycloak 8443
-# Keycloak's own name (KC_HOSTNAME https://keycloak:8443, also the issuer): curl dials the forward and keeps that name for TLS and Host
-KC=https://keycloak:8443
+# Keycloak's own name (KC_HOSTNAME https://keycloak.localhost:8443, also the issuer): curl dials the forward and keeps that name for TLS and Host
+KC=https://keycloak.localhost:8443
 tr -d '\n' < "$S/kc-admin" > "$T/kc-admin"
-( umask 077; curl -sS --fail-with-body --cacert "$S/ca-business.crt" --connect-to "keycloak:8443:127.0.0.1:$PF_PORT" "$KC/realms/master/protocol/openid-connect/token" \
+( umask 077; curl -sS --fail-with-body --cacert "$S/ca-business.crt" --connect-to "keycloak.localhost:8443:127.0.0.1:$PF_PORT" "$KC/realms/master/protocol/openid-connect/token" \
   --data-urlencode grant_type=password --data-urlencode client_id=admin-cli --data-urlencode username=admin --data-urlencode password@"$T/kc-admin" \
   | jq -r '"Authorization: Bearer " + .access_token' > "$T/kc-auth" )
 # the admin token goes to curl in a header file, never on a command line
-kc() { curl -sS --fail-with-body --cacert "$S/ca-business.crt" --connect-to "keycloak:8443:127.0.0.1:$PF_PORT" -H @"$T/kc-auth" "$@"; }
+kc() { curl -sS --fail-with-body --cacert "$S/ca-business.crt" --connect-to "keycloak.localhost:8443:127.0.0.1:$PF_PORT" -H @"$T/kc-auth" "$@"; }
 kcj() { kc -H 'Content-Type: application/json' "$@"; }
 R="$KC/admin/realms/$REALM"
 

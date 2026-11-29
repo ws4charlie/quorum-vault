@@ -18,7 +18,7 @@ addr="$(go run ./loadtest/cmd/qv-load addr -key-file "$WORK/load/funder.key")"
 curl -fsS -X POST -H 'content-type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"anvil_setBalance\",\"params\":[\"$addr\",\"0x$(printf '%x' 1000000)000000000000000000\"]}" "http://127.0.0.1:$P_ANVIL" > /dev/null
 cat > "$WORK/load/target.json" <<JSON
 {"api": ["https://qv-core.qv.svc:8443"], "dial_addr": "127.0.0.1:$P_CORE", "ca_file": "$S/ca-business.crt", "tls_server_name": "qv-core.qv.svc",
- "token": {"kind": "keycloak", "url": "https://keycloak:8443", "dial_addr": "127.0.0.1:$P_KC", "ca_file": "$S/ca-business.crt", "tls_server_name": "keycloak", "secrets_dir": "$S"},
+ "token": {"kind": "keycloak", "url": "https://keycloak.localhost:8443", "dial_addr": "127.0.0.1:$P_KC", "ca_file": "$S/ca-business.crt", "tls_server_name": "keycloak.localhost", "secrets_dir": "$S"},
  "actors": {"initiator": "alice", "ops": "ops", "approvers": []},
  "evm": {"chain": "evm-kind", "rpc": "http://127.0.0.1:$P_ANVIL", "funder_key_file": "$WORK/load/funder.key", "chain_id": $QV_KIND_CHAIN_ID}}
 JSON
