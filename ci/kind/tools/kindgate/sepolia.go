@@ -32,16 +32,31 @@ const (
 	circleUSDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
 )
 
-// sepoliaChainID is Base Sepolia's chain id, from lib.sh (QV_KIND_SEPOLIA_CHAIN_ID): no other file of the lane carries a chain id
-// (kindcfg TestKindChainIDDecidedInLibOnly). It equals the lane's anvil id, QV_KIND_CHAIN_ID, which is why the lane's anvil chain carries nothing of
-// Gate's in this mode (gate-sepolia.sh).
-func sepoliaChainID() (uint64, error) {
-	v := os.Getenv("QV_KIND_SEPOLIA_CHAIN_ID")
-	var id uint64
-	if _, err := fmt.Sscan(v, &id); err != nil || id == 0 {
-		return 0, fmt.Errorf("QV_KIND_SEPOLIA_CHAIN_ID %q: run through ci/kind/gate.sh (lib.sh sets it)", v)
+// sepoliaChainID is the chain id base-sepolia mode expects of the node, from lib.sh: Base Sepolia's (QV_KIND_SEPOLIA_CHAIN_ID) for the real chain, the
+// stand-in's (QV_KIND_SEPOLIA_SIM_CHAIN_ID, anvil's own) for the in-cluster stand-in. No other file of the lane carries a chain id (kindcfg
+// TestKindChainIDDecidedInLibOnly). The two must differ: a signature made for the stand-in's token (Circle's address and domain) must not be valid on
+// the real chain.
+func sepoliaChainID(standIn bool) (uint64, error) {
+	read := func(name string) (uint64, error) {
+		v := os.Getenv(name)
+		var id uint64
+		if _, err := fmt.Sscan(v, &id); err != nil || id == 0 || fmt.Sprint(id) != v {
+			return 0, fmt.Errorf("%s %q: run through ci/kind/gate.sh (lib.sh sets it)", name, v)
+		}
+		return id, nil
 	}
-	return id, nil
+	real, err := read("QV_KIND_SEPOLIA_CHAIN_ID")
+	if err != nil || !standIn {
+		return real, err
+	}
+	sim, err := read("QV_KIND_SEPOLIA_SIM_CHAIN_ID")
+	if err != nil {
+		return 0, err
+	}
+	if sim == real {
+		return 0, fmt.Errorf("refusing: the stand-in's chain id %d is Base Sepolia's (QV_KIND_SEPOLIA_SIM_CHAIN_ID must be a private id, lib.sh)", sim)
+	}
+	return sim, nil
 }
 
 // readURL reads an RPC URL from a file (it may carry an API key: it is never an argument, never printed).
@@ -152,8 +167,9 @@ func chaininfo(args []string) (err error) {
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
 	tok := fs.String("usdc", circleUSDC, "the token")
 	wallet := fs.String("wallet", "", "the Gate wallet's address")
+	standIn := fs.Bool("stand-in", false, "the node is the in-cluster stand-in (its chain id is QV_KIND_SEPOLIA_SIM_CHAIN_ID), not Base Sepolia")
 	fs.Parse(args)
-	sid, err := sepoliaChainID()
+	sid, err := sepoliaChainID(*standIn)
 	if err != nil {
 		return err
 	}
@@ -201,7 +217,7 @@ func simchain(args []string) error {
 		return err
 	}
 	defer rc.Close()
-	sid, err := sepoliaChainID()
+	sid, err := sepoliaChainID(true)
 	if err != nil {
 		return err
 	}
@@ -322,11 +338,15 @@ func cfgSepolia(args []string) error {
 	if *name == "" || *version == "" {
 		return errors.New("-name and -version: the token's own, read from the chain")
 	}
-	sid, err := sepoliaChainID()
+	url, err := readURL(*rpcFile)
 	if err != nil {
 		return err
 	}
-	url, err := readURL(*rpcFile)
+	ui, err := parseRPCURL(url) // the URL the pods use decides the mode, as in gate.sh (sep_init): the stand-in's chain id only for an in-cluster node
+	if err != nil {
+		return err
+	}
+	sid, err := sepoliaChainID(ui.StandIn)
 	if err != nil {
 		return err
 	}

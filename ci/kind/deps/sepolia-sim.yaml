@@ -1,5 +1,5 @@
-# The CI stand-in for Base Sepolia (smoke/gate-sepolia.sh): an anvil in a namespace of its own, outside the business namespace, with Base Sepolia's chain
-# id (@QV_KIND_SEPOLIA_CHAIN_ID@: the case fills it in from ci/kind/lib.sh). kind-gate CHAIN=base-sepolia with RPC_URL_FILE naming this Service treats it
+# The CI stand-in for Base Sepolia (smoke/gate-sepolia.sh): an anvil in a namespace of its own, outside the business namespace, with a private chain id
+# (@QV_KIND_SEPOLIA_SIM_CHAIN_ID@, anvil's own, not Base Sepolia's: the case fills it in from ci/kind/lib.sh, so nothing signed here is valid there). kind-gate CHAIN=base-sepolia with RPC_URL_FILE naming this Service treats it
 # as the external chain: Circle's USDC address holds the EIP-3009 mock (set by `kindgate simchain`), and a pre-funded account plays the human with the
 # faucet's USDC. --network ethereum: anvil would charge Base's L1 fee without a receipt field for it (ci/kind/deps/chains.yaml); the release's custody
 # config says l1_fee none for this stand-in.
@@ -28,7 +28,7 @@ spec:
         - name: anvil
           image: ghcr.io/foundry-rs/foundry:v1.8.5
           imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "-c", "exec anvil --host 0.0.0.0 --chain-id @QV_KIND_SEPOLIA_CHAIN_ID@ --network ethereum"]
+          command: ["/bin/sh", "-c", "exec anvil --host 0.0.0.0 --chain-id @QV_KIND_SEPOLIA_SIM_CHAIN_ID@ --network ethereum"]
           ports: [{ containerPort: 8545 }]
           readinessProbe: { exec: { command: ["cast", "chain-id", "--rpc-url", "http://127.0.0.1:8545"] }, periodSeconds: 2, failureThreshold: 60 }
           resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 384Mi } }
