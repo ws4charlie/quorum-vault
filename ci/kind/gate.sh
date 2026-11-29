@@ -164,7 +164,7 @@ if [ -n "$KEEP_MODE" ]; then
     keep_save
   fi
 fi
-# a key a real-mode run funded on Base Sepolia never signs on a chain with its chain id elsewhere (anvil, the stand-in): gate-sepolia.sh
+# a key a real-mode run funded on Base Sepolia never signs anywhere else (anvil, the stand-in), although both have private chain ids: gate-sepolia.sh
 if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_keep; else sep_guard_real_key "$G/hot-1.json" "${CHAIN:-evm-kind} mode"; fi
 if [ -z "$CHAIN" ]; then
   log "mock USDC on anvil ($QV_KIND_CHAIN_ID), wallet $WALLET topped up to $FUND"
@@ -174,15 +174,15 @@ if [ -z "$CHAIN" ]; then
   # ---- 3. the configs: the zone's and the core's, and the gate setting (validated by the services' own parsers)
   "$G/kindgate" cfg -in "$C" -out "$G" -usdc "$USDC" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" -hot1 "$G/hot-1.json" > "$G/tmp/cfg.json"
 else
-  # base-sepolia: shard 0 is Vault's own sweep destination there, a keyset of its own (sep-0, never funded, never kept), so no transaction the zone
-  # signs from the lane's hot-0 on anvil (same chain id) is ever valid for an address of Vault's on that chain
+  # base-sepolia: shard 0 is Vault's own sweep destination there, a keyset of its own (sep-0, never funded, never kept), not the lane's hot-0 that signs
+  # on anvil
   if [ ! -s "$G/sep-0.json" ]; then
     log "DKG: keyset sep-0 (base-sepolia shard 0, Vault's sweep destination, unfunded)"
     dkg_keyset sep-0 "$G/tmp/sep-0.json"; mv "$G/tmp/sep-0.json" "$G/sep-0.json"
   fi
   log "$SEP_CHAIN: the node, Circle USDC $SEP_USDC and the wallet's balance (read only)"
   sep_host_url "$G/tmp/host_rpc"
-  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" > "$G/tmp/info.json"
+  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   USDC="$SEP_USDC"
   [ -s "$G/sep-start-height" ] || jq -r .block "$G/tmp/info.json" > "$G/sep-start-height"   # the scan starts at the head the mode was set up at (no deposits)
   if [ -n "$SEP_SIM" ]; then l1=none conf=0; else l1="" conf=2; fi   # anvil reports no OP-stack l1Fee; Base Sepolia does (custody l1_fee default)
@@ -374,7 +374,7 @@ fi
 w usdc_address "$USDC"
 log "done: Gate $KID onboarded, wallet $WALLET_ID ($WALLET), USDC $USDC"
 if [ -n "$CHAIN" ]; then
-  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" > "$G/tmp/info.json"
+  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   echo "$SEP_CHAIN: $WALLET holds $(jq -r .usdc_balance "$G/tmp/info.json") USDC base units (block $(jq -r .block "$G/tmp/info.json"))"
   echo "fund $WALLET with ~1 USDC (Circle faucet), then run the same kind-gate again: it books the funding"
 fi

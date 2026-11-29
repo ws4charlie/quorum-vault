@@ -12,10 +12,15 @@ WORK="$KDIR/.work/$QV_KIND_NAME"            # generated, gitignored: CAs, passwo
 NS_BIZ=qv; NS_SIGN=qv-signing; NS_B=qv-party-b; NS_C=qv-party-c
 NS_PTEST=qv-ptest                           # the namespace the policy chart labels (policy.sh); not part of ALL_NS
 ALL_NS="$NS_BIZ $NS_SIGN $NS_B $NS_C"
-export QV_KIND_CHAIN_ID="${QV_KIND_CHAIN_ID:-84532}" # the lane's EVM chain id (anvil, kindcfg, kindwd, the load target), decided only here; 84532 = Base Sepolia (Gate x402, USDC EIP-3009)
-# Base Sepolia's chain id: the real chain Gate's shard 1 pays on in kind-gate's base-sepolia mode (gate-sepolia.sh), fixed (not the lane's choice). It equals the
-# lane's default above, which is why that mode keeps everything of Gate's off the anvil chain.
+# The lane's EVM chain id (anvil, kindcfg, kindwd, kindgate, the load target), decided only here and not from the environment: 31337, anvil's own, a chain
+# id no public network uses, so nothing the zone signs on the lane's anvil (a transaction, an EIP-3009 authorization) is valid on any public chain
+# (kindcfg TestKindChainIDNotPublic).
+export QV_KIND_CHAIN_ID=31337
+# Base Sepolia's chain id: the real chain Gate's shard 1 pays on in kind-gate's base-sepolia mode (gate-sepolia.sh), fixed (not the lane's choice).
 export QV_KIND_SEPOLIA_CHAIN_ID=84532
+# The chain id of the in-cluster stand-in for Base Sepolia (deps/sepolia-sim.yaml, the gate-sepolia case): anvil's own, like the lane's, so no signature
+# made in CI for the stand-in's token (Circle's address and domain) is valid on the real chain.
+export QV_KIND_SEPOLIA_SIM_CHAIN_ID=31337
 export KUBECONFIG="${QV_KIND_KUBECONFIG:-$WORK/kubeconfig}"
 mkdir -p "$WORK"
 k()  { kubectl --context "$CTX" "$@"; }

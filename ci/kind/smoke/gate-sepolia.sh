@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Case: kind-gate's base-sepolia mode (ci/kind/gate.sh --chain base-sepolia, gate-sepolia.sh) against a stand-in for the real chain: an anvil in its own
-# namespace (deps/sepolia-sim.yaml) with Base Sepolia's chain id and the EIP-3009 mock at Circle's USDC address (kindgate simchain). gate.sh treats it
-# as external: it deploys, mints and funds nothing there.
+# namespace (deps/sepolia-sim.yaml) with a private chain id (lib.sh QV_KIND_SEPOLIA_SIM_CHAIN_ID, not Base Sepolia's) and the EIP-3009 mock at Circle's
+# USDC address (kindgate simchain). gate.sh treats it as external: it deploys, mints and funds nothing there.
 #   1. gate.sh onboards Gate on base-sepolia; the wallet holds 0, and gate.sh says to fund it
 #   2. "the human" funds it by a transfer from a pre-funded account; gate.sh again books that funding as the operator's seed
 #   3. a pod in agentgate with only the output files pays 0.01 USDC: 200, the signature recovers wallet_address under the token's own domain (read from
@@ -22,7 +22,7 @@ t0=$SECONDS
 echo "-- the guards that need no cluster"
 ci/kind/gate-sepolia_test.sh || bad "gate-sepolia_test.sh"
 echo "-- the stand-in chain"
-sed "s/@QV_KIND_SEPOLIA_CHAIN_ID@/$QV_KIND_SEPOLIA_CHAIN_ID/g" ci/kind/deps/sepolia-sim.yaml | k apply -f - > /dev/null
+sed "s/@QV_KIND_SEPOLIA_SIM_CHAIN_ID@/$QV_KIND_SEPOLIA_SIM_CHAIN_ID/g" ci/kind/deps/sepolia-sim.yaml | k apply -f - > /dev/null
 kn "$SIMNS" rollout status deploy/base-sepolia --timeout=180s > /dev/null || { bad "the stand-in did not start"; exit 1; }
 fwd P_SIM "$SIMNS" svc/base-sepolia 8545
 sim() { go run ./ci/kind/tools/kindgate simchain -rpc "http://127.0.0.1:$P_SIM" "$@"; }
@@ -41,7 +41,7 @@ grep -q "^fund $W with ~1 USDC (Circle faucet)" "$d/run1.log" || bad "gate.sh di
 for f in vault_url ca.crt tls.crt tls.key token_url token_ca.crt client_id client_secret audience wallet_id wallet_address chain_id rpc_url usdc_address; do
   [ -s "$d/out/$f" ] || bad "output file $f is missing or empty"
 done
-[ "$(cat "$d/out/chain_id")" = "$QV_KIND_SEPOLIA_CHAIN_ID" ] || bad "chain_id is $(cat "$d/out/chain_id")"
+[ "$(cat "$d/out/chain_id")" = "$QV_KIND_SEPOLIA_SIM_CHAIN_ID" ] || bad "chain_id is $(cat "$d/out/chain_id"), want the stand-in's $QV_KIND_SEPOLIA_SIM_CHAIN_ID"
 [ "$(tr A-Z a-z < "$d/out/usdc_address")" = "$(tr A-Z a-z <<< "$USDC")" ] || bad "usdc_address is $(cat "$d/out/usdc_address"), want Circle's"
 [ "$(cat "$d/out/rpc_url")" = "$(cat "$d/rpc_url")" ] || bad "rpc_url is not the given URL"
 [ "$(file_mode "$d/out/rpc_url")" = 600 ] || bad "rpc_url is not 0600"

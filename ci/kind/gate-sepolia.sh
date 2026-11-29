@@ -9,14 +9,15 @@
 #                            gets internet egress. Keep mode is implied: hot-1 survives kind-down (the funded address stays).
 #   http://<svc>.<ns>.svc:P a node in the cluster that stands in for it (the smoke case's anvil, CI). Egress to that namespace's port only. No keep mode,
 #                            and the cluster's hot-1 must not be the key of a real-mode keep dir (the stand-in has the real token's domain).
-SEP_CHAIN=base-sepolia SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID" SEP_USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e SEP_DEFAULT_RPC=https://sepolia.base.org
+SEP_CHAIN=base-sepolia SEP_USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e SEP_DEFAULT_RPC=https://sepolia.base.org
 SEP_REL=qv-business-base-sepolia          # the second release of chart qv-business (its pods: $SEP_REL-core, -worker, -relay)
 SEP_SECRET=qv-custody-config-base-sepolia # its custody config (holds the RPC URL, which may carry an API key: a Secret, never a ConfigMap)
 SEP_MARK_FILE=chain                       # in a keep dir: "base-sepolia" marks the key a real-mode run kept (funded on the real chain)
 SEP_REAL_MARK=real-chain                  # in the cluster's gate work dir ($G): the address of the real-mode key the parties hold. kind-gate-forget cannot
                                           # clear it (only kind-down does, together with the parties), so the guard holds while the cluster lives
 
-# sep_init RPC_URL_FILE|"" : sets SEP_URL_FILE (the URL the pods use, 0600 in $G), SEP_SIM (1 = in-cluster stand-in), SEP_HOST, SEP_PORT. The URL is
+# sep_init RPC_URL_FILE|"" : sets SEP_URL_FILE (the URL the pods use, 0600 in $G), SEP_SIM (1 = in-cluster stand-in), SEP_HOST, SEP_PORT, SEP_CHAIN_ID
+# (Base Sepolia's, or the stand-in's private id: lib.sh; kindgate decides it from the same URL, cfg-sepolia, or from -stand-in, chaininfo). The URL is
 # parsed by `kindgate urlinfo` (it reads the file: the URL, which may carry a key, is never an argument): https = the real chain, http to
 # <svc>.<ns>.svc[.cluster.local] = the stand-in; user:password@ refused
 sep_init() {
@@ -26,6 +27,7 @@ sep_init() {
   info="$("$G/kindgate" urlinfo -file "$SEP_URL_FILE")" || return 2
   SEP_HOST="$(jq -r .host <<< "$info")"; SEP_PORT="$(jq -r .port <<< "$info")"; SEP_SIM=""
   [ "$(jq -r .stand_in <<< "$info")" != true ] || SEP_SIM=1
+  if [ -n "$SEP_SIM" ]; then SEP_CHAIN_ID="$QV_KIND_SEPOLIA_SIM_CHAIN_ID"; else SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID"; fi
 }
 
 # sep_host_url FILE: writes the URL this machine reaches the chain at (the real URL, or a port-forward to the stand-in) into FILE (0600)
@@ -47,15 +49,15 @@ sep_real_keep_addr() {
   done
 }
 
-# sep_guard_real_key HOT1_JSON WHAT: refuses when the cluster's hot-1 is the key a real-mode run funded on Base Sepolia. The lane's anvil has Base
-# Sepolia's chain id (lib.sh), so a plain transaction the zone signs there from that key, or an authorization for the stand-in's token (the real
-# token's address and domain), would also be valid on the real chain.
+# sep_guard_real_key HOT1_JSON WHAT: refuses when the cluster's hot-1 is the key a real-mode run funded on Base Sepolia. The lane's anvil and the
+# stand-in have private chain ids (lib.sh), so what the zone signs there is not valid on the real chain; this guard is the second line behind that: the
+# funded key signs only in real mode.
 sep_guard_real_key() {
   local real got
   real="$(sep_real_keep_addr)"; [ -n "$real" ] || return 0
   got="$(jq -r .address "$1")"
   if [ "$(tr A-Z a-z <<< "$got")" = "$(tr A-Z a-z <<< "$real")" ]; then
-    echo "gate.sh: refusing $2: this cluster's hot-1 ($got) is the key kept for the real Base Sepolia (a funded address), and on this chain id what it signs would be valid there too. Use another cluster (QV_KIND_NAME), or kind-down and kind-up without restoring it" >&2
+    echo "gate.sh: refusing $2: this cluster's hot-1 ($got) is the key kept for the real Base Sepolia (a funded address), and it signs only in real mode. Use another cluster (QV_KIND_NAME), or kind-down and kind-up without restoring it" >&2
     sep_mark_work "$got"   # the work dir remembers it too: a later kind-gate-forget of the keep dir does not disarm the guard on this cluster
     return 1
   fi
@@ -65,17 +67,17 @@ sep_guard_real_key() {
 # dir: the kept hot-1 is the funded key (sep_guard_real_key, forget.sh)
 sep_mark_work() { ( umask 077; echo "$1" > "$G/$SEP_REAL_MARK" ); }
 sep_mark_keep() { [ "$(cat "$KEEP/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_CHAIN" ] || ( umask 077; echo "$SEP_CHAIN" > "$KEEP/$SEP_MARK_FILE" ); }   # an existing mark is left as it is
-USED_KEY_MSG="was made by another mode (anvil or the stand-in) and has signed at this chain id; it never becomes the funded key. Run make kind-down and make kind-up first"
+USED_KEY_MSG="was made by another mode (anvil or the stand-in) and has signed there; it never becomes the funded key. Run make kind-down and make kind-up first"
 
-# sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed at this
-# chain id already (on anvil, and for the stand-in's token, which has the real token's address and domain), so it never becomes the funded key. A
-# real-mode key is born in real mode (the work dir's mark) or restored from a keep dir a real-mode run marked.
+# sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed there
+# already (on anvil, and for the stand-in's token, which has the real token's address and domain; both at private chain ids, lib.sh), so it never
+# becomes the funded key. A real-mode key is born in real mode (the work dir's mark) or restored from a keep dir a real-mode run marked.
 sep_refuse_used_key() {
   local kd; kd="$(keep_dir 2>/dev/null || true)"
   # a keep dir's hot-1 counts only when a real-mode run marked the dir; an unmarked one was kept by anvil mode (KEEP=1): that key has signed there
   if [ -n "$kd" ] && [ -s "$kd/hot-1.json" ]; then
     [ "$(cat "$kd/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_CHAIN" ] && return 0
-    echo "gate.sh: refusing base-sepolia mode: the keep dir $kd holds a hot-1 ($(jq -r .address "$kd/hot-1.json")) that anvil mode kept (no $SEP_CHAIN mark); it has signed at this chain id and never becomes the funded key. Run make kind-gate-forget for it, or use another QV_KIND_NAME" >&2
+    echo "gate.sh: refusing base-sepolia mode: the keep dir $kd holds a hot-1 ($(jq -r .address "$kd/hot-1.json")) that anvil mode kept (no $SEP_CHAIN mark); it has signed on anvil and never becomes the funded key. Run make kind-gate-forget for it, or use another QV_KIND_NAME" >&2
     return 1
   fi
   [ -s "$G/hot-1.json" ] || return 0
