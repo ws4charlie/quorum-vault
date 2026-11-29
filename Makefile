@@ -360,6 +360,8 @@ helm-check:
 
 # The kind lane (ci/kind/README.md): a local cluster for THIS checkout with the dependencies and the charts installed; `kind-smoke` runs the checks against it; `kind-down` removes it.
 .PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-forget kind-console kind-console-forward
+# QV_KIND_PROFILE=small (environment or command line: make hands both to the scripts): lower CPU requests for a 2-vCPU machine
+# (ci/kind/README.md, "Small machines"); ci/kind/lib.sh reads and checks it
 # KEEP=1 (or QV_KIND_KEEP_GATE=1 in the environment): keep mode, Gate's keyset hot-1 survives kind-down in ~/.qv-kind-keep/<cluster> (ci/kind/README.md, "Keep mode")
 KIND_KEEP_ENV := $(if $(filter 1,$(KEEP)),QV_KIND_KEEP_GATE=1 )
 kind-up:
