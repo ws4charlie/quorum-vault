@@ -3,6 +3,7 @@ package auth_test
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -78,10 +79,7 @@ func TestProductionRefusesATokenOfADevRealmTestClient(t *testing.T) {
 // Every test client of the dev realm must be in auth.E2EClients, so a new one cannot slip past the production check. A test client is one
 // named "TEST ONLY", one whose id says e2e, or one with any mapper that sets the acr claim.
 func TestE2EClientsMatchesTheDevRealm(t *testing.T) {
-	raw, err := os.ReadFile("../../deploy/keycloak/quorumvault-realm.json")
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := devRealm(t)
 	var realm struct {
 		Clients []struct {
 			ClientID string `json:"clientId"`
@@ -113,5 +111,84 @@ func TestE2EClientsMatchesTheDevRealm(t *testing.T) {
 	sort.Strings(have)
 	if strings.Join(found, ",") != strings.Join(have, ",") {
 		t.Fatalf("realm test clients %v, auth.E2EClients %v: keep them equal", found, have)
+	}
+}
+
+// devRealm is the dev realm file (deploy/keycloak), which Keycloak imports in compose and in the kind lane.
+func devRealm(t *testing.T) []byte {
+	t.Helper()
+	raw, err := os.ReadFile("../../deploy/keycloak/quorumvault-realm.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// The core refuses a person's token without acr=aal3 on every route (Authenticate), so the dev realm must (1) ask for the passkey on every login
+// through its browser flow, as a REQUIRED step that no acr_values can skip, and (2) put the acr claim into the tokens of every person client that
+// logs in through that flow for the core (audience scope qv-core-audience). Keycloak 26 keeps the level (acr=aal3) only through the conditional
+// level-of-authentication subflow, which stays next to the REQUIRED passkey.
+func TestDevRealmPersonLoginsNeedAPasskeyAndCarryACR(t *testing.T) {
+	var realm struct {
+		BrowserFlow string `json:"browserFlow"`
+		Flows       []struct {
+			Alias string `json:"alias"`
+			Execs []struct {
+				Authenticator string `json:"authenticator"`
+				FlowAlias     string `json:"flowAlias"`
+				Requirement   string `json:"requirement"`
+			} `json:"authenticationExecutions"`
+		} `json:"authenticationFlows"`
+		Clients []struct {
+			ClientID     string            `json:"clientId"`
+			StandardFlow bool              `json:"standardFlowEnabled"`
+			Overrides    map[string]string `json:"authenticationFlowBindingOverrides"`
+			Scopes       []string          `json:"defaultClientScopes"`
+		} `json:"clients"`
+	}
+	if err := json.Unmarshal(devRealm(t), &realm); err != nil {
+		t.Fatal(err)
+	}
+	flows := map[string]int{}
+	for i, f := range realm.Flows {
+		flows[f.Alias] = i
+	}
+	top, ok := flows[realm.BrowserFlow]
+	if !ok {
+		t.Fatalf("browser flow %q not in the realm", realm.BrowserFlow)
+	}
+	branches := 0
+	for _, e := range realm.Flows[top].Execs {
+		if e.Authenticator == "auth-cookie" || e.Requirement == "DISABLED" {
+			continue // the SSO cookie of a session that was itself opened with the passkey
+		}
+		branches++
+		sub, ok := flows[e.FlowAlias]
+		if !ok {
+			t.Fatalf("browser flow step %+v is not a subflow with a passkey step", e)
+		}
+		passkey := false
+		for _, x := range realm.Flows[sub].Execs {
+			passkey = passkey || (x.Authenticator == "webauthn-authenticator-passwordless" && x.Requirement == "REQUIRED")
+		}
+		if !passkey {
+			t.Errorf("login branch %q has no REQUIRED webauthn-authenticator-passwordless step: a request could log in without the passkey", e.FlowAlias)
+		}
+	}
+	if branches == 0 {
+		t.Fatal("no login branch found in the browser flow")
+	}
+	persons := 0
+	for _, c := range realm.Clients {
+		if !c.StandardFlow || c.Overrides["browser"] != "" || !slices.Contains(c.Scopes, "qv-core-audience") {
+			continue
+		}
+		persons++
+		if !slices.Contains(c.Scopes, "acr") {
+			t.Errorf("client %s logs people in for the core but has no acr scope: its tokens carry no acr and the core refuses them", c.ClientID)
+		}
+	}
+	if persons == 0 {
+		t.Fatal("no person client found in the realm file: the markers changed, update this test")
 	}
 }

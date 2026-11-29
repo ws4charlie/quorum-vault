@@ -596,10 +596,18 @@
           "userSetupAllowed": false
         },
         {
+          "authenticator": "webauthn-authenticator-passwordless",
+          "authenticatorFlow": false,
+          "autheticatorFlow": false,
+          "priority": 1,
+          "requirement": "REQUIRED",
+          "userSetupAllowed": false
+        },
+        {
           "authenticatorFlow": true,
           "autheticatorFlow": true,
           "flowAlias": "qv-passkey",
-          "priority": 1,
+          "priority": 2,
           "requirement": "CONDITIONAL",
           "userSetupAllowed": false
         }
@@ -1790,6 +1798,7 @@
       "clientId": "qv-cli",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
@@ -1837,6 +1846,7 @@
       "clientId": "qv-approval",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
@@ -1881,6 +1891,7 @@
       "clientId": "qv-approve",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
