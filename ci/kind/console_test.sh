@@ -92,7 +92,12 @@ passes() { local name="$1" out rc; shift
   if [ $rc = 1 ] && grep -qF "no lane secrets" <<< "$out"; then ok; else no "$name: rc $rc: $out"; fi; }
 passes "local http and https" --redirects 'http://localhost:5173/cb,http://127.0.0.1:3000/a/b,http://[::1]:8080/cb,https://console.test:443/cb' --org t1 --out "$t/new"
 passes "OUT with this tool's files" --redirects http://localhost:5173/cb --org t1 --out "$t/mine"
-passes "OUT ignored by git" --redirects http://localhost:5173/cb --org t1 --out ci/kind/.work/qv-kind-consoletest/out
+if git -C ci/kind rev-parse --show-toplevel > /dev/null 2>&1; then
+  passes "OUT ignored by git" --redirects http://localhost:5173/cb --org t1 --out ci/kind/.work/qv-kind-consoletest/out
+else
+  # git cannot read this checkout (a worktree mounted into a container): console.sh fails closed, every OUT inside it is refused
+  refused "OUT in the repository, git unreadable" "inside the repository" --redirects http://localhost:5173/cb --org t1 --out ci/kind/.work/qv-kind-consoletest/out
+fi
 [ ! -e "$t/new" ] && [ ! -e ci/kind/.work/qv-kind-consoletest/out ] && ok || no "a run that stopped before the lane made OUT"
 rm -rf ci/kind/.work/qv-kind-consoletest
 # make kind-console: a quote, $( or backquote in a value is text, never run (by make or the shell); the org is then refused by console.sh

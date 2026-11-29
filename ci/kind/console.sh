@@ -63,7 +63,8 @@ done
 
 # OUT: never inside the repository unless git ignores it; an existing OUT is used only if it is 0700 (or tighter) and empty or holds only this tool's
 # files (issuer, client_id, ca.crt, users.json). The script chmods only a directory it made.
-repo="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || true)"
+# the repository: git's answer, or (git cannot read it) this checkout's root, where nothing then counts as ignored: refused, fail closed
+repo="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || (cd "$here/../.." && pwd))"
 if [ -n "$repo" ]; then
   p="$OUT" rest=""; while [ ! -d "$p" ]; do rest="/${p##*/}$rest"; p="${p%/*}"; [ -n "$p" ] || p=/; done
   real="$(cd -P "$p" && pwd -P)"; real="${real%/}$rest"; rrepo="$(cd -P "$repo" && pwd -P)"
