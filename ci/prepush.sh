@@ -21,6 +21,7 @@ step "ci/e2e-groups-check.sh" ci/e2e-groups-check.sh
 step "ci/skip-guard_test.sh" ci/skip-guard_test.sh
 step "ci/skip-guard.sh" ci/skip-guard.sh
 step "ci/tracked-files.sh" ci/tracked-files.sh
+step "ci/tracked-files.sh --range origin/main..HEAD (every blob the branch adds, even one a later commit removes)" ci/tracked-files.sh --range origin/main..HEAD
 step "workflow files parse (GitHub skips a broken one silently)" sh -c "cd ci/helm && go test -count=1 -run TestWorkflowsParse ."
 step "e2e/mpcstack prebuilt keys" go test -count=1 -run 'Prebuilt|Prebuild|GoBuild' ./e2e/mpcstack
 out=".ci-prebuilt"

@@ -45,6 +45,36 @@ t fail "an exception does not cover a Mach-O"          data/big.bin cffaedfe0c00
 printf 'data/gone.bin\tnot tracked any more\n' > "$QV_TRACKED_EXCEPTIONS"
 t fail "a stale exception"                             notes.txt 68656c6c6f0a
 : > "$QV_TRACKED_EXCEPTIONS"
+# range mode: blobs added anywhere in <base>..<head>, even when a later commit removes them (a merge commit would keep them in main's history)
+g() { git -C "$r" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+rt() { # rt <ok|fail> <description> <base> <head>
+  local out rc; out="$(cd "$r" && "$here/tracked-files.sh" --range "$3..$4" 2>&1)"; rc=$?; echo . >> "$tmp/n"
+  if [ "$1" = ok ] && [ "$rc" != 0 ]; then echo . >> "$tmp/f"; echo "FAIL: $2: failed: $out"; fi
+  if [ "$1" = fail ] && [ "$rc" = 0 ]; then echo . >> "$tmp/f"; echo "FAIL: $2: passed but must fail"; fi
+  if [ "$1" = fail ] && [ "$rc" != 0 ] && ! printf '%s' "$out" | grep -q "added in commit"; then echo . >> "$tmp/f"; echo "FAIL: $2: no commit named: $out"; fi
+}
+rc_commit() { # rc_commit <message> <file> <hex> <size>: commit a file
+  mkdir -p "$(dirname "$r/$2")"; printf '%b' "$(printf '%s' "$3" | sed 's/../\\x&/g')" > "$r/$2"
+  [ "$4" -gt "$(wc -c < "$r/$2")" ] && head -c $(($4 - $(wc -c < "$r/$2"))) /dev/zero >> "$r/$2"
+  g add -A; g commit -q -m "$1"; }
+: > "$QV_TRACKED_EXCEPTIONS"; g checkout -q --orphan hist; g rm -q -rf --cached . >/dev/null 2>&1; rm -rf "$r"/*
+rc_commit base base.txt 68656c6c6f0a 0; base="$(g rev-parse HEAD)"
+rc_commit "add text" ok.txt 6f6b0a 0; c_ok="$(g rev-parse HEAD)"
+rt ok   "range: a clean range" "$base" "$c_ok"
+rc_commit "add elf" bin/tool 7f454c4602010100 100; g rm -q bin/tool; g commit -q -m "remove elf"; c_elf="$(g rev-parse HEAD)"
+rt fail "range: an ELF added then removed" "$base" "$c_elf"
+rc_commit "add macho" qv-keysets cffaedfe0c000001 4096; g rm -q qv-keysets; g commit -q -m "remove macho"; c_macho="$(g rev-parse HEAD)"
+rt fail "range: a Mach-O added then removed" "$c_elf" "$c_macho"
+rc_commit "add big" data/big.bin 00 600000; g rm -q data/big.bin; g commit -q -m "remove big"; c_big="$(g rev-parse HEAD)"
+rt fail "range: a large file added then removed" "$c_macho" "$c_big"
+printf 'data/big.bin\tdocumented large file\n' > "$QV_TRACKED_EXCEPTIONS"
+rt ok   "range: a large file with an exception" "$c_macho" "$c_big"
+: > "$QV_TRACKED_EXCEPTIONS"
+rc_commit "add small" s.txt 73 0; c_small="$(g rev-parse HEAD)"
+rt ok   "range: a clean range after the bad ones (base past them)" "$c_big" "$c_small"
+g checkout -q -b side "$base"; rc_commit "side elf" side.bin 7f454c46 20; g rm -q side.bin; g commit -q -m "side remove"
+g checkout -q hist; g merge -q --no-ff -m "merge side" side >/dev/null 2>&1; c_merge="$(g rev-parse HEAD)"
+rt fail "range: a bad blob on a merged side branch" "$c_small" "$c_merge"
 # the real tree
 echo . >> "$tmp/n"; (cd "$here/.." && QV_TRACKED_EXCEPTIONS="$here/tracked-files-exceptions" "$here/tracked-files.sh" > "$tmp/real" 2>&1) || { echo . >> "$tmp/f"; echo "FAIL: this repository does not pass: $(cat "$tmp/real")"; }
 total="$(wc -l < "$tmp/n" | tr -d ' ')"; fails="$(wc -l < "$tmp/f" | tr -d ' ')"
