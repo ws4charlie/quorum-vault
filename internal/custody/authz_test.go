@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +73,71 @@ func TestEveryRouteHasARuleAndEveryRuleARoute(t *testing.T) {
 			t.Errorf("route %q has no rule", p)
 		}
 	}
+}
+
+// A user token below aal3 (no passkey login) is refused on every route, whatever roles it carries: the check is in Authenticate, which handle runs
+// for every route. A route registered on the mux without handle would skip it, so no file but authz.go may register one.
+func TestEveryRouteRefusesUserTokensBelowAAL3(t *testing.T) {
+	is, h := apiWith(t, nil, false)
+	all := []string{"requester", "approver", "operator", "admin"} // not gate: AgentGate's role is refused off its route for another reason
+	for pattern := range routeRules {
+		method, path, _ := strings.Cut(pattern, " ")
+		path = strings.ReplaceAll(strings.ReplaceAll(path, "{id}", "x1"), "{", "")
+		for _, acr := range []string{"-", "1", "aal2"} {
+			code, chal := func() (code int, chal string) {
+				defer func() {
+					if recover() != nil {
+						code = 200 // the handler ran: the token was accepted
+					}
+				}()
+				w := do(h, method, path, tok(is, authtest.Spec{Sub: "u1", Roles: all, ACR: acr}), map[string]any{})
+				return w.Code, w.Header().Get("WWW-Authenticate")
+			}()
+			if code != 401 || !strings.Contains(chal, "insufficient_user_authentication") {
+				t.Errorf("%s with acr %q: %d %q", pattern, acr, code, chal)
+			}
+		}
+	}
+	for _, bad := range routeRegistrationsOutsideHandle(t, ".") {
+		t.Errorf("%s registers a route outside (*API).handle; register it with a.handle so it gets authenticated", bad)
+	}
+}
+
+// routeRegistrationsOutsideHandle lists every call of a method named Handle or HandleFunc (on any mux, http's default one included) in the
+// package's non-test files that is not inside (*API).handle, the one place that puts Authenticate and the rule in front of a route.
+func routeRegistrationsOutsideHandle(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	var out []string
+	for _, f := range files {
+		n := f.Name()
+		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			inHandle := ok && fd.Name.Name == "handle" && fd.Recv != nil && len(fd.Recv.List) == 1 && types.ExprString(fd.Recv.List[0].Type) == "*API"
+			ast.Inspect(d, func(x ast.Node) bool {
+				call, ok := x.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Handle" || sel.Sel.Name == "HandleFunc") && !inHandle {
+					out = append(out, fset.Position(call.Pos()).String())
+				}
+				return true
+			})
+		}
+	}
+	return out
 }
 
 func routePatterns(t *testing.T) map[string]bool {

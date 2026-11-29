@@ -19,9 +19,13 @@ The core accepts a token only if the provider's published keys verify it and the
 
 Roles do not include each other: whoever requests a withdrawal never approves it. Every write first records who did it. If that cannot be written, nothing changes.
 
+## Every call needs a passkey login
+
+A person's token must show a login with a passkey, the strongest level, on every route and not only on big actions. The core refuses a person's token without it and asks for a passkey login, whatever level the provider was asked for. The development provider asks for the passkey at every new login.
+
 ## Big actions need a fresh login
 
-Approving a withdrawal, booking cold funds, closing a parked refill and changing the factory need a recent login at the strongest level. Someone with an older login is told to log in again. Sessions have an overall limit, checked by the core, and an idle limit, enforced by the provider, which is the only one that sees activity.
+Big actions also need that login to be recent. Approving a withdrawal, booking cold funds, closing a parked refill and changing the factory need a recent login at the strongest level. Someone with an older login is told to log in again. Sessions have an overall limit, checked by the core, and an idle limit, enforced by the provider, which is the only one that sees activity.
 
 ## The approval page
 
@@ -31,7 +35,7 @@ For a high-value approval there is also a small command-line tool that runs on a
 
 ## Services
 
-Workers and scripts that call the core use their own service identity with a client-credentials token, not a person's. A service skips the fresh-login rule, since nobody logs in for it, and it can never approve or change the factory.
+Workers and scripts that call the core use their own service identity with a client-credentials token, not a person's. A service skips the fresh-login rule, since nobody logs in for it, and it can never approve or change the factory. The core treats a token as a service's when its client is on the service list and it has no login time, so a client on that list must allow client credentials only: no browser login, no password grant and no token exchange.
 
 ## A login does not approve a payment
 
