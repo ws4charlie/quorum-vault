@@ -26,6 +26,8 @@ jobs:
           helm version
       - name: keep mode guards (no cluster)
         run: ci/kind/keep_test.sh
+      - name: console guards (no cluster)
+        run: ci/kind/console_test.sh
       - name: up
         shell: bash
         run: /usr/bin/time -v make kind-up 2>&1 | tee /tmp/up.log | tail -40

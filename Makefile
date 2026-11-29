@@ -1,3 +1,5 @@
+# kind-console's values (REDIRECTS, ORG, OUT) are never exported, and this comes before any $(shell): see kind_console_q below.
+unexport REDIRECTS ORG OUT
 # Load .env if present (written by `make dev-env`; see .env.example).
 ifneq (,$(wildcard .env))
 include .env
@@ -357,7 +359,7 @@ helm-check:
 	ci/helm/check.sh
 
 # The kind lane (ci/kind/README.md): a local cluster for THIS checkout with the dependencies and the charts installed; `kind-smoke` runs the checks against it; `kind-down` removes it.
-.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-forget
+.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-forget kind-console kind-console-forward
 # KEEP=1 (or QV_KIND_KEEP_GATE=1 in the environment): keep mode, Gate's keyset hot-1 survives kind-down in ~/.qv-kind-keep/<cluster> (ci/kind/README.md, "Keep mode")
 KIND_KEEP_ENV := $(if $(filter 1,$(KEEP)),QV_KIND_KEEP_GATE=1 )
 kind-up:
@@ -380,6 +382,20 @@ kind-gate:
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }; \
 	  $(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"; \
 	fi
+# Sets up the login of AgentGate's console in the kind cluster's Keycloak (after kind-up): public PKCE client allowra-console, roles console-admin/-operator/
+# -approver/-viewer, one dev user per role, and writes issuer, client_id, ca.crt and users.json (0600) into OUT (ci/kind/README.md, "Console login"). Idempotent.
+#   make kind-console REDIRECTS=http://localhost:5173/callback[,URL...] ORG=<tenant id> OUT=/abs/out   (with make -C, give absolute paths)
+# kind-console's values reach the shell single-quoted from their raw text ($(value)) and are never exported: make expands an exported variable to put
+# it in the environment of every $(shell) (make 4.4 does that at parse time, line `$(foreach kv,$(shell ...` below) and of every recipe, so a
+# `$(shell ...)` in a value would run. Hence the unexport at the top of this file, before any $(shell): a quote, $( or backquote in a value is passed on as text, never run
+# (ci/kind/console_test.sh checks it; make 3.81, 4.3 and 4.4.1).
+kind_console_q = '$(subst ','\'',$(value $(1)))'
+kind-console:
+	@test -n $(call kind_console_q,REDIRECTS) -a -n $(call kind_console_q,ORG) -a -n $(call kind_console_q,OUT) || { echo "usage: make kind-console REDIRECTS=<URL[,URL...]> ORG=<tenant id> OUT=<dir>" >&2; exit 2; }
+	ci/kind/console.sh --redirects $(call kind_console_q,REDIRECTS) --org $(call kind_console_q,ORG) --out $(call kind_console_q,OUT)
+# The browser's way to the issuer https://keycloak:8443: a port-forward 127.0.0.1:8443 -> Keycloak in the foreground (and '127.0.0.1 keycloak' in /etc/hosts)
+kind-console-forward:
+	ci/kind/console.sh --forward
 # Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1. A keep dir of the real Base Sepolia
 # (kind-gate CHAIN=base-sepolia) is refused unless REAL=1 too: its key is funded.
 kind-gate-forget:
