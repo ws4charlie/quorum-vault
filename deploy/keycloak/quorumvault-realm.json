@@ -596,18 +596,10 @@
           "userSetupAllowed": false
         },
         {
-          "authenticator": "webauthn-authenticator-passwordless",
-          "authenticatorFlow": false,
-          "autheticatorFlow": false,
-          "priority": 1,
-          "requirement": "REQUIRED",
-          "userSetupAllowed": false
-        },
-        {
           "authenticatorFlow": true,
           "autheticatorFlow": true,
           "flowAlias": "qv-passkey",
-          "priority": 2,
+          "priority": 1,
           "requirement": "CONDITIONAL",
           "userSetupAllowed": false
         }

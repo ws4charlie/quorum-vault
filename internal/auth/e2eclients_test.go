@@ -124,59 +124,94 @@ func devRealm(t *testing.T) []byte {
 	return raw
 }
 
-// The core refuses a person's token without acr=aal3 on every route (Authenticate), so the dev realm must (1) ask for the passkey on every login
-// through its browser flow, as a REQUIRED step that no acr_values can skip, and (2) put the acr claim into the tokens of every person client that
-// logs in through that flow for the core (audience scope qv-core-audience). Keycloak 26 keeps the level (acr=aal3) only through the conditional
-// level-of-authentication subflow, which stays next to the REQUIRED passkey.
+// The core refuses a person's token without acr=aal3 on every route (Authenticate), so in the dev realm (1) every way to the level aal3 must run
+// the passkey, and (2) every person client that logs in through the browser flow for the core (audience scope qv-core-audience) must put the acr
+// claim into its tokens. The level is set only by conditional-level-of-authentication executions: each one must sit in a subflow with a REQUIRED
+// passkey, the level map must have the one level aal3, and the browser flow may use only the authenticators listed here, so a new step that could
+// reach a level is reviewed against this rule. (Keycloak also runs the lowest level on every new login, so a fresh login asks for the passkey
+// whatever acr_values says; a lower acr comes only over the SSO cookie, and the core refuses it.)
 func TestDevRealmPersonLoginsNeedAPasskeyAndCarryACR(t *testing.T) {
+	type exec struct {
+		Authenticator string `json:"authenticator"`
+		FlowAlias     string `json:"flowAlias"`
+		Requirement   string `json:"requirement"`
+		Config        string `json:"authenticatorConfig"`
+	}
 	var realm struct {
-		BrowserFlow string `json:"browserFlow"`
+		BrowserFlow string            `json:"browserFlow"`
+		Attributes  map[string]string `json:"attributes"`
 		Flows       []struct {
 			Alias string `json:"alias"`
-			Execs []struct {
-				Authenticator string `json:"authenticator"`
-				FlowAlias     string `json:"flowAlias"`
-				Requirement   string `json:"requirement"`
-			} `json:"authenticationExecutions"`
+			Execs []exec `json:"authenticationExecutions"`
 		} `json:"authenticationFlows"`
+		Configs []struct {
+			Alias  string            `json:"alias"`
+			Config map[string]string `json:"config"`
+		} `json:"authenticatorConfig"`
 		Clients []struct {
 			ClientID     string            `json:"clientId"`
 			StandardFlow bool              `json:"standardFlowEnabled"`
 			Overrides    map[string]string `json:"authenticationFlowBindingOverrides"`
 			Scopes       []string          `json:"defaultClientScopes"`
+			Attributes   map[string]string `json:"attributes"`
 		} `json:"clients"`
 	}
 	if err := json.Unmarshal(devRealm(t), &realm); err != nil {
 		t.Fatal(err)
 	}
-	flows := map[string]int{}
-	for i, f := range realm.Flows {
-		flows[f.Alias] = i
-	}
-	top, ok := flows[realm.BrowserFlow]
-	if !ok {
-		t.Fatalf("browser flow %q not in the realm", realm.BrowserFlow)
-	}
-	branches := 0
-	for _, e := range realm.Flows[top].Execs {
-		if e.Authenticator == "auth-cookie" || e.Requirement == "DISABLED" {
-			continue // the SSO cookie of a session that was itself opened with the passkey
+	oneLevel := func(where, raw string) {
+		var m map[string]int
+		if err := json.Unmarshal([]byte(raw), &m); err != nil || len(m) != 1 || m["aal3"] != 3 {
+			t.Errorf("%s acr.loa.map is %q, want exactly {\"aal3\": 3}", where, raw)
 		}
-		branches++
-		sub, ok := flows[e.FlowAlias]
-		if !ok {
-			t.Fatalf("browser flow step %+v is not a subflow with a passkey step", e)
+	}
+	oneLevel("realm", realm.Attributes["acr.loa.map"])
+	flows := map[string][]exec{}
+	for _, f := range realm.Flows {
+		flows[f.Alias] = f.Execs
+	}
+	configs := map[string]map[string]string{}
+	for _, c := range realm.Configs {
+		configs[c.Alias] = c.Config
+	}
+	allowed := map[string]bool{"auth-cookie": true, "auth-username-form": true, "webauthn-authenticator-passwordless": true, "conditional-level-of-authentication": true}
+	levels := 0
+	var walk func(alias string, depth int)
+	walk = func(alias string, depth int) {
+		execs, ok := flows[alias]
+		if !ok || depth > 10 {
+			t.Fatalf("flow %q not in the realm (or nested too deep)", alias)
 		}
 		passkey := false
-		for _, x := range realm.Flows[sub].Execs {
-			passkey = passkey || (x.Authenticator == "webauthn-authenticator-passwordless" && x.Requirement == "REQUIRED")
+		for _, e := range execs {
+			passkey = passkey || (e.Authenticator == "webauthn-authenticator-passwordless" && e.Requirement == "REQUIRED")
 		}
-		if !passkey {
-			t.Errorf("login branch %q has no REQUIRED webauthn-authenticator-passwordless step: a request could log in without the passkey", e.FlowAlias)
+		for _, e := range execs {
+			if e.Requirement == "DISABLED" {
+				continue
+			}
+			if e.FlowAlias != "" {
+				walk(e.FlowAlias, depth+1)
+				continue
+			}
+			if !allowed[e.Authenticator] {
+				t.Errorf("flow %q uses %q: review whether it can reach a level without the passkey, then list it in this test", alias, e.Authenticator)
+			}
+			if e.Authenticator != "conditional-level-of-authentication" {
+				continue
+			}
+			levels++
+			if lvl := configs[e.Config]["loa-condition-level"]; lvl != "3" {
+				t.Errorf("flow %q sets level %q (config %q); the realm has only level 3 (aal3)", alias, lvl, e.Config)
+			}
+			if !passkey {
+				t.Errorf("flow %q reaches a level without a REQUIRED webauthn-authenticator-passwordless step: a token could say aal3 without the passkey", alias)
+			}
 		}
 	}
-	if branches == 0 {
-		t.Fatal("no login branch found in the browser flow")
+	walk(realm.BrowserFlow, 0)
+	if levels == 0 {
+		t.Fatal("the browser flow sets no level: no login could reach aal3, update this test with the realm")
 	}
 	persons := 0
 	for _, c := range realm.Clients {
@@ -186,6 +221,9 @@ func TestDevRealmPersonLoginsNeedAPasskeyAndCarryACR(t *testing.T) {
 		persons++
 		if !slices.Contains(c.Scopes, "acr") {
 			t.Errorf("client %s logs people in for the core but has no acr scope: its tokens carry no acr and the core refuses them", c.ClientID)
+		}
+		if raw, ok := c.Attributes["acr.loa.map"]; ok {
+			oneLevel("client "+c.ClientID, raw)
 		}
 	}
 	if persons == 0 {
