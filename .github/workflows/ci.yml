@@ -101,6 +101,14 @@ jobs:
       - name: No compiled binary or oversized file is tracked
         id: files
         run: ci/tracked-files.sh
+      # A blob that a pull request adds and a later commit removes passes the check above, but a merge commit keeps it in main's history for good (a 34 MB binary once did).
+      # The checkout above has the full history, so the base commit is there. Plain step: if it fails, the job fails and nothing below publishes a skip.
+      - name: No compiled binary or oversized file in any commit of the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          QV_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          QV_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ci/tracked-files.sh --range "$QV_BASE_SHA..$QV_HEAD_SHA"
       # Fails open by itself: its EXIT trap writes skip=false, and continue-on-error keeps even a crash from failing the job (the verdict is then not success).
       - name: Classify the changed files
         id: classify
