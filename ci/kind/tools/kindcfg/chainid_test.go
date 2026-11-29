@@ -62,6 +62,11 @@ var publicChainIDs = map[string]string{
 	"43114": "Avalanche", "59144": "Linea", "324": "zkSync Era", "7000": "ZetaChain", "7001": "ZetaChain testnet",
 }
 
+// localDevChainIDs are the ids local development nodes use (anvil and hardhat 31337, geth --dev and ganache 1337). The lane and the stand-in must use
+// one of these: publicChainIDs above names the networks most likely to be chosen by mistake, but no list of public networks is complete. The lane and the
+// stand-in may share an id: their tokens and contracts differ, and neither is a public chain.
+var localDevChainIDs = map[string]bool{"31337": true, "1337": true}
+
 // The lane's anvil chain id and the Base Sepolia stand-in's are not a public network's, whatever the caller's environment says, and they are what the
 // manifests run anvil with. Real Base Sepolia mode keeps Base Sepolia's id.
 func TestKindChainIDNotPublic(t *testing.T) {
@@ -97,6 +102,8 @@ func TestKindChainIDNotPublic(t *testing.T) {
 			t.Errorf("%s: %q is not a chain id", c.what, c.id)
 		} else if net, ok := publicChainIDs[c.id]; ok {
 			t.Errorf("%s is %s, %s's chain id: what the zone signs there would be valid on %s", c.what, c.id, net, net)
+		} else if !localDevChainIDs[c.id] {
+			t.Errorf("%s is %s, not a local development chain id (%v): a public list can never be complete, so the lane uses only ids reserved for local nodes", c.what, c.id, localDevChainIDs)
 		}
 	}
 	if ids[1] == ids[2] {
