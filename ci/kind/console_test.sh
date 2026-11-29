@@ -100,6 +100,10 @@ else
 fi
 [ ! -e "$t/new" ] && [ ! -e ci/kind/.work/qv-kind-consoletest/out ] && ok || no "a run that stopped before the lane made OUT"
 rm -rf ci/kind/.work/qv-kind-consoletest
+# the Makefile unexports the three before its first $(shell): make 4.4 expands exported variables into the environment of a parse-time $(shell), so a
+# later unexport let `$(shell ...)` in ORG run on the CI runner's make 4.4.1 (KC2 r3) while make 3.81 passed
+u="$(grep -n '^unexport REDIRECTS ORG OUT$' Makefile | head -1 | cut -d: -f1)"; f="$(grep -n '\$(shell' Makefile | grep -v '^[0-9]*:[[:space:]]*#' | head -1 | cut -d: -f1)"
+[ -n "$u" ] && { [ -z "$f" ] || [ "$u" -lt "$f" ]; } && ok || no "Makefile: 'unexport REDIRECTS ORG OUT' must come before the first \$(shell (line ${u:-none} vs ${f:-none})"
 # make kind-console: a quote, $( or backquote in a value is text, never run (by make or the shell); the org is then refused by console.sh
 mrc=0; mout="$(make -s kind-console REDIRECTS=http://localhost:5173/cb OUT="$t/m" ORG="x\"\$(shell touch $t/pwned-make)\`touch $t/pwned-sh\`'\$(touch $t/pwned-sh2)" 2>&1)" || mrc=$?
 [ ! -e "$t/pwned-make" ] && [ ! -e "$t/pwned-sh" ] && [ ! -e "$t/pwned-sh2" ] && grep -qF -- "--org must be" <<< "$mout" && ok || no "make kind-console ran a value or lost it: rc $mrc: $mout; $(ls "$t" | grep pwned)"

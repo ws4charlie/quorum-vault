@@ -1,3 +1,5 @@
+# kind-console's values (REDIRECTS, ORG, OUT) are never exported, and this comes before any $(shell): see kind_console_q below.
+unexport REDIRECTS ORG OUT
 # Load .env if present (written by `make dev-env`; see .env.example).
 ifneq (,$(wildcard .env))
 include .env
@@ -383,9 +385,10 @@ kind-gate:
 # Sets up the login of AgentGate's console in the kind cluster's Keycloak (after kind-up): public PKCE client allowra-console, roles console-admin/-operator/
 # -approver/-viewer, one dev user per role, and writes issuer, client_id, ca.crt and users.json (0600) into OUT (ci/kind/README.md, "Console login"). Idempotent.
 #   make kind-console REDIRECTS=http://localhost:5173/callback[,URL...] ORG=<tenant id> OUT=/abs/out   (with make -C, give absolute paths)
-# The three values reach the shell single-quoted from their raw text ($(value)), and are not exported (make would expand them for the environment), so a
-# quote, $( or backquote in a value is passed on as text, never run.
-unexport REDIRECTS ORG OUT
+# kind-console's values reach the shell single-quoted from their raw text ($(value)) and are never exported: make expands an exported variable to put
+# it in the environment of every $(shell) (make 4.4 does that at parse time, line `$(foreach kv,$(shell ...` below) and of every recipe, so a
+# `$(shell ...)` in a value would run. Hence the unexport at the top of this file, before any $(shell): a quote, $( or backquote in a value is passed on as text, never run
+# (ci/kind/console_test.sh checks it; make 3.81, 4.3 and 4.4.1).
 kind_console_q = '$(subst ','\'',$(value $(1)))'
 kind-console:
 	@test -n $(call kind_console_q,REDIRECTS) -a -n $(call kind_console_q,ORG) -a -n $(call kind_console_q,OUT) || { echo "usage: make kind-console REDIRECTS=<URL[,URL...]> ORG=<tenant id> OUT=<dir>" >&2; exit 2; }
