@@ -157,6 +157,13 @@ func TestUserTokensBelowAAL3AreRefusedOnEveryRoute(t *testing.T) {
 			t.Fatalf("acr %q: challenge %q", acr, f.Challenge)
 		}
 	}
+	// an acr that is not a string counts as missing: refused for its level, not as a malformed token
+	for name, v := range map[string]any{"array": []string{"aal3"}, "number": 3, "object": map[string]string{"v": "aal3"}, "null": nil} {
+		_, f := a.Authenticate(bearer(is.Token(authtest.Spec{Sub: "u", Roles: []string{"requester"}, Claims: map[string]any{"acr": v}})))
+		if f == nil || f.Status != 401 || !strings.Contains(f.Challenge, `error="insufficient_user_authentication"`) {
+			t.Fatalf("%s acr: %+v", name, f)
+		}
+	}
 	p, f := a.Authenticate(bearer(is.Token(authtest.Spec{Sub: "u", Roles: []string{"requester"}})))
 	if f != nil || p.ACR != "aal3" {
 		t.Fatalf("aal3: %v %+v", f, p)

@@ -5,10 +5,15 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,25 +98,46 @@ func TestEveryRouteRefusesUserTokensBelowAAL3(t *testing.T) {
 			}
 		}
 	}
-	files, err := os.ReadDir(".")
+	for _, bad := range routeRegistrationsOutsideHandle(t, ".") {
+		t.Errorf("%s registers a route outside (*API).handle; register it with a.handle so it gets authenticated", bad)
+	}
+}
+
+// routeRegistrationsOutsideHandle lists every call of a method named Handle or HandleFunc (on any mux, http's default one included) in the
+// package's non-test files that is not inside (*API).handle, the one place that puts Authenticate and the rule in front of a route.
+func routeRegistrationsOutsideHandle(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	fset := token.NewFileSet()
+	var out []string
 	for _, f := range files {
 		n := f.Name()
-		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || n == "authz.go" {
+		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
 			continue
 		}
-		b, err := os.ReadFile(n)
+		file, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{".HandleFunc(", ".Handle("} {
-			if strings.Contains(string(b), bad) {
-				t.Errorf("%s registers a route with %s; register it with a.handle so it gets authenticated", n, bad)
-			}
+		for _, d := range file.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			inHandle := ok && fd.Name.Name == "handle" && fd.Recv != nil && len(fd.Recv.List) == 1 && types.ExprString(fd.Recv.List[0].Type) == "*API"
+			ast.Inspect(d, func(x ast.Node) bool {
+				call, ok := x.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok && (sel.Sel.Name == "Handle" || sel.Sel.Name == "HandleFunc") && !inHandle {
+					out = append(out, fset.Position(call.Pos()).String())
+				}
+				return true
+			})
 		}
 	}
+	return out
 }
 
 func routePatterns(t *testing.T) map[string]bool {

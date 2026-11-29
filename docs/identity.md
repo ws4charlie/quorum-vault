@@ -35,7 +35,7 @@ For a high-value approval there is also a small command-line tool that runs on a
 
 ## Services
 
-Workers and scripts that call the core use their own service identity with a client-credentials token, not a person's. A service skips the fresh-login rule, since nobody logs in for it, and it can never approve or change the factory.
+Workers and scripts that call the core use their own service identity with a client-credentials token, not a person's. A service skips the fresh-login rule, since nobody logs in for it, and it can never approve or change the factory. The core treats a token as a service's when its client is on the service list and it has no login time, so a client on that list must allow client credentials only: no browser login, no password grant and no token exchange.
 
 ## A login does not approve a payment
 
