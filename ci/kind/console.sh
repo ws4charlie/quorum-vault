@@ -18,7 +18,7 @@
 #   - users console-admin-1, console-operator-1, console-approver-1, console-viewer-1: each only its role (not the realm's default roles), org = --org, no
 #     required action. Passwords: 32 random characters, made on the first run, read back from OUT/users.json on later runs; a user that exists while
 #     OUT/users.json does not gets a new password (said so)
-# Output: OUT/issuer, OUT/client_id, OUT/ca.crt (the business CA that signs Keycloak's certificate), OUT/users.json (0600). OUT is made 0700.
+# Output: OUT/issuer, OUT/client_id, OUT/ca.crt (the business CA that signs Keycloak's certificate), OUT/users.json (0600). A new OUT is made 0700; an existing one must be 0700 and hold only these files; none inside the repository unless git ignores it.
 #
 # Passwords never reach a command line, stdout, a log, a ConfigMap or git: they are made into files of the run's 0700 temp dir, go to Keycloak in request
 # bodies read from stdin, and to users.json through jq's stdin. console_test.sh fails on a line here that could put one on a command line or the output.
@@ -47,22 +47,50 @@ fi
 
 [ -n "$REDIRECTS" ] && [ -n "$ORG" ] && [ -n "$OUT" ] || usage
 [[ "$ORG" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]] || { echo "console.sh: --org must be 1-128 of [A-Za-z0-9._:-], starting with a letter or digit" >&2; exit 2; }
-# each redirect: an absolute http(s) URL with a host, no wildcard, no fragment, no space; its origin is scheme://host[:port]
+# each redirect: https://, or http:// only for localhost, 127.0.0.1 and [::1]; a lower-case host (Keycloak stores what is given, exactly), a port 1-65535,
+# no wildcard, fragment or space; its origin is scheme://host[:port]
 IFS=, read -r -a REDIR <<< "$REDIRECTS"
 [ ${#REDIR[@]} -gt 0 ] || usage
 ORIGINS=()
 for u in "${REDIR[@]}"; do
-  [[ "$u" =~ ^(https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?)(/[^*#[:space:]]*)?$ ]] || { echo "console.sh: redirect '$u' is not an absolute http(s) URL without wildcard, fragment or space" >&2; exit 2; }
-  o="${BASH_REMATCH[1]}"; case " ${ORIGINS[*]:-} " in *" $o "*) ;; *) ORIGINS+=("$o");; esac
+  [[ "$u" =~ ^((https?)://([a-z0-9.-]+|\[::1\])(:([0-9]{1,5}))?)(/[^*#[:space:]]*)?$ ]] || {
+    echo "console.sh: redirect '$u' is not an absolute http(s) URL with a lower-case host and no wildcard, fragment or space" >&2; exit 2; }
+  o="${BASH_REMATCH[1]}" scheme="${BASH_REMATCH[2]}" host="${BASH_REMATCH[3]}" port="${BASH_REMATCH[5]}"
+  [ -z "$port" ] || { [ "$((10#$port))" -ge 1 ] && [ "$((10#$port))" -le 65535 ]; } || { echo "console.sh: redirect '$u': port must be 1-65535" >&2; exit 2; }
+  [ "$scheme" = https ] || case "$host" in localhost|127.0.0.1|"[::1]") ;; *) echo "console.sh: redirect '$u': http only for localhost, 127.0.0.1 or [::1]; other hosts need https" >&2; exit 2;; esac
+  case " ${ORIGINS[*]:-} " in *" $o "*) ;; *) ORIGINS+=("$o");; esac
 done
+
+# OUT: never inside the repository unless git ignores it; an existing OUT is used only if it is 0700 (or tighter) and empty or holds only this tool's
+# files (issuer, client_id, ca.crt, users.json). The script chmods only a directory it made.
+repo="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null || true)"
+if [ -n "$repo" ]; then
+  p="$OUT" rest=""; while [ ! -d "$p" ]; do rest="/${p##*/}$rest"; p="${p%/*}"; [ -n "$p" ] || p=/; done
+  real="$(cd -P "$p" && pwd -P)"; real="${real%/}$rest"; rrepo="$(cd -P "$repo" && pwd -P)"
+  if [ "$(uname -s)" = Darwin ]; then cmp_real="$(tr A-Z a-z <<< "$real")" cmp_repo="$(tr A-Z a-z <<< "$rrepo")"; else cmp_real="$real" cmp_repo="$rrepo"; fi
+  case "$cmp_real/" in "$cmp_repo"/*)
+    rel="${real:${#rrepo}}"; rel="${rel#/}"
+    [ -n "$rel" ] && git -C "$rrepo" check-ignore -q "$rel" 2>/dev/null \
+      || { echo "console.sh: --out $OUT is inside the repository and not ignored by git: choose a directory outside it (users.json holds passwords)" >&2; exit 2; } ;;
+  esac
+fi
+MADE_OUT=""
+if [ -e "$OUT" ]; then
+  [ -d "$OUT" ] && [ ! -L "$OUT" ] || { echo "console.sh: --out $OUT exists and is not a directory" >&2; exit 2; }
+  perm="$(ls -ld "$OUT" | cut -c5-10)"
+  [ "$perm" = ------ ] || { echo "console.sh: --out $OUT is readable by others ($(ls -ld "$OUT" | cut -c1-10)): chmod 700 it first" >&2; exit 2; }
+  extra="$(ls -A "$OUT" | grep -vxE 'issuer|client_id|ca\.crt|users\.json' || true)"
+  [ -z "$extra" ] || { echo "console.sh: --out $OUT holds files that are not this tool's ($(printf '%s' "$extra" | tr '\n' ' ')): use an empty directory" >&2; exit 2; }
+else
+  MADE_OUT=1   # made below, once the lane is known to be up
+fi
 
 . "$here/lib.sh"
 trace_failures
 cd "$QV_KIND_ROOT"
 S="$WORK/secrets"
 [ -s "$S/kc-admin" ] && [ -s "$S/ca-business.crt" ] || { echo "console.sh: no lane secrets in $S: run make kind-up first (cluster $QV_KIND_NAME)" >&2; exit 1; }
-[ -d "$OUT" ] || mkdir -p "$OUT"
-chmod 700 "$OUT"
+[ -z "$MADE_OUT" ] || { ( umask 077; mkdir -p "$OUT" ); chmod 700 "$OUT"; }
 T="$(mktemp -d "$WORK/console.XXXXXX")"; chmod 700 "$T"
 cleanup() { pf_stop; rm -rf "$T"; }
 trap cleanup EXIT
@@ -94,6 +122,9 @@ if ! jq -e 'any(.attributes[]; .name=="org")' "$T/up.json" > /dev/null; then
   jq '.attributes += [{name:"org", displayName:"Organization (tenant id)", multivalued:false, permissions:{view:["admin"], edit:["admin"]}, validations:{}, annotations:{}}]' \
     "$T/up.json" | kcj -X PUT -d @- "$R/users/profile" > /dev/null
   changed "user profile attribute org added"
+elif ! jq -e '.attributes[] | select(.name=="org") | .permissions == {view:["admin"], edit:["admin"]}' "$T/up.json" > /dev/null; then
+  jq '(.attributes[] | select(.name=="org") | .permissions) = {view:["admin"], edit:["admin"]}' "$T/up.json" | kcj -X PUT -d @- "$R/users/profile" > /dev/null
+  changed "user profile attribute org: permissions made admin-only again"
 fi
 
 # ---- 3. the client
@@ -119,7 +150,9 @@ else
   diff="$(jq -r --slurpfile w "$T/want.json" '. as $h | $w[0] as $w | ($w | to_entries | map(select(.key!="attributes" and (if (.value|type)=="array" then (($h[.key] // [])|sort) != (.value|sort) else $h[.key] != .value end)) | .key))
     + ($w.attributes | to_entries | map(select($h.attributes[.key] != .value) | "attributes." + .key)) | join(" ")' "$T/have.json")"
   if [ -n "$diff" ]; then
-    jq --slurpfile w "$T/want.json" '. * $w[0] | .redirectUris = $w[0].redirectUris | .webOrigins = $w[0].webOrigins' "$T/have.json" | kcj -X PUT -d @- "$R/clients/$CID"
+    # exactly the wanted flow overrides: Keycloak keeps an override the update does not name, and removes one sent as ""
+    jq --slurpfile w "$T/want.json" '. * $w[0] | .redirectUris = $w[0].redirectUris | .webOrigins = $w[0].webOrigins
+      | .authenticationFlowBindingOverrides = (((.authenticationFlowBindingOverrides // {}) | map_values("")) + $w[0].authenticationFlowBindingOverrides)' "$T/have.json" | kcj -X PUT -d @- "$R/clients/$CID"
     changed "client $CLIENT updated: $diff"
   fi
 fi

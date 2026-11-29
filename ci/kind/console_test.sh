@@ -63,16 +63,41 @@ refused() { local name="$1" want="$2" out rc; shift 2
 refused "no inputs" "usage:"
 refused "no org" "usage:" --redirects http://localhost:5173/cb --out "$t/o"
 refused "no out" "usage:" --redirects http://localhost:5173/cb --org t1
-refused "wildcard" "without wildcard" --redirects 'http://localhost:5173/*' --org t1 --out "$t/o"
-refused "wildcard host" "without wildcard" --redirects 'https://*.example.test/cb' --org t1 --out "$t/o"
-refused "fragment" "without wildcard" --redirects 'http://localhost:5173/cb#x' --org t1 --out "$t/o"
-refused "relative" "without wildcard" --redirects '/cb' --org t1 --out "$t/o"
-refused "not http" "without wildcard" --redirects 'javascript:alert(1)' --org t1 --out "$t/o"
-refused "one bad of two" "without wildcard" --redirects 'http://localhost:5173/cb,http://localhost:*/cb' --org t1 --out "$t/o"
+refused "wildcard" "is not an absolute" --redirects 'http://localhost:5173/*' --org t1 --out "$t/o"
+refused "wildcard host" "is not an absolute" --redirects 'https://*.example.test/cb' --org t1 --out "$t/o"
+refused "fragment" "is not an absolute" --redirects 'http://localhost:5173/cb#x' --org t1 --out "$t/o"
+refused "relative" "is not an absolute" --redirects '/cb' --org t1 --out "$t/o"
+refused "not http" "is not an absolute" --redirects 'javascript:alert(1)' --org t1 --out "$t/o"
+refused "one bad of two" "is not an absolute" --redirects 'http://localhost:5173/cb,http://localhost:*/cb' --org t1 --out "$t/o"
+refused "http to another host" "http only for localhost" --redirects 'http://console.test/cb' --org t1 --out "$t/o"
+refused "http to a name with localhost in it" "http only for localhost" --redirects 'http://localhost.evil.test/cb' --org t1 --out "$t/o"
+refused "upper-case host" "lower-case host" --redirects 'https://Console.test/cb' --org t1 --out "$t/o"
+refused "port 0" "port must be 1-65535" --redirects 'http://localhost:0/cb' --org t1 --out "$t/o"
+refused "port 65536" "port must be 1-65535" --redirects 'https://console.test:65536/cb' --org t1 --out "$t/o"
 refused "org" "--org must be" --redirects http://localhost:5173/cb --org 'a b' --out "$t/o"
 refused "unknown flag" "usage:" --redirect http://localhost:5173/cb
 [ ! -e "$t/o" ] && [ ! -e ci/kind/.work/qv-kind-consoletest ] && ok || no "a refused run made a directory"
+# OUT: an existing directory is used only if it is 0700 and holds only this tool's files; never in the repository unless git ignores it
+mkdir -p "$t/loose" "$t/foreign" "$t/mine"; chmod 755 "$t/loose"; chmod 700 "$t/foreign" "$t/mine"; : > "$t/foreign/notes.txt"; : > "$t/mine/issuer"; : > "$t/file"
+refused "OUT 0755" "chmod 700 it first" --redirects http://localhost:5173/cb --org t1 --out "$t/loose"
+[ "$(ls -ld "$t/loose" | cut -c1-10)" = drwxr-xr-x ] && ok || no "a refused OUT was chmodded"
+refused "OUT with another file" "not this tool's" --redirects http://localhost:5173/cb --org t1 --out "$t/foreign"
+refused "OUT a file" "not a directory" --redirects http://localhost:5173/cb --org t1 --out "$t/file"
+refused "OUT in the repository" "inside the repository" --redirects http://localhost:5173/cb --org t1 --out ci/kind/console-out-test
+refused "OUT is the repository" "inside the repository" --redirects http://localhost:5173/cb --org t1 --out "$PWD"
+[ ! -e ci/kind/console-out-test ] && ok || no "a refused OUT in the repository was made"
+# accepted inputs get past the checks to the lane (none is up under this name): "no lane secrets", exit 1, and OUT not made
+passes() { local name="$1" out rc; shift
+  out="$(QV_KIND_NAME=qv-kind-consoletest ci/kind/console.sh "$@" 2>&1)"; rc=$?
+  if [ $rc = 1 ] && grep -qF "no lane secrets" <<< "$out"; then ok; else no "$name: rc $rc: $out"; fi; }
+passes "local http and https" --redirects 'http://localhost:5173/cb,http://127.0.0.1:3000/a/b,http://[::1]:8080/cb,https://console.test:443/cb' --org t1 --out "$t/new"
+passes "OUT with this tool's files" --redirects http://localhost:5173/cb --org t1 --out "$t/mine"
+passes "OUT ignored by git" --redirects http://localhost:5173/cb --org t1 --out ci/kind/.work/qv-kind-consoletest/out
+[ ! -e "$t/new" ] && [ ! -e ci/kind/.work/qv-kind-consoletest/out ] && ok || no "a run that stopped before the lane made OUT"
 rm -rf ci/kind/.work/qv-kind-consoletest
+# make kind-console: a quote, $( or backquote in a value is text, never run (by make or the shell); the org is then refused by console.sh
+mrc=0; mout="$(make -s kind-console REDIRECTS=http://localhost:5173/cb OUT="$t/m" ORG="x\"\$(shell touch $t/pwned-make)\`touch $t/pwned-sh\`'\$(touch $t/pwned-sh2)" 2>&1)" || mrc=$?
+[ ! -e "$t/pwned-make" ] && [ ! -e "$t/pwned-sh" ] && [ ! -e "$t/pwned-sh2" ] && grep -qF -- "--org must be" <<< "$mout" && ok || no "make kind-console ran a value or lost it: rc $mrc: $mout; $(ls "$t" | grep pwned)"
 
 echo "console_test: $((n - fails))/$n ok"
 [ "$fails" = 0 ]

@@ -7,7 +7,8 @@
 #      longer path of a listed one), a password grant, a wrong password; and the core refuses the console's access token (401, as no token)
 #   4. a second run changes nothing (same users.json, "no change"); new REDIRECTS update only the client; a missing users.json resets the passwords and
 #      the new one logs in
-#   5. no password in any run's output, in the argv of any command console.sh ran (PATH shims log every argv of curl, jq, kubectl, openssl and the
+#   5. drift is repaired: an org attribute an admin loosened is admin-only again, a stray direct_grant flow override is removed; then no change
+#   6. no password in any run's output, in the argv of any command console.sh ran (PATH shims log every argv of curl, jq, kubectl, openssl and the
 #      text tools), or in any ConfigMap
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"; set +e
 cd "$QV_KIND_ROOT"
@@ -83,9 +84,11 @@ if login console-admin-1 "$R1"; then
     echo "access token: $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/at.json")"
     echo "id token:     $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/it.json")"
     jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
-    core() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -o /dev/null -w '%{http_code}' "$@" https://qv-core.qv.svc:8443/v2/reconcile; }
-    a="$(core -H @"$d/auth.h")"; n="$(core)"
-    [ "$a" = 401 ] && [ "$n" = 401 ] && echo "core: console token $a, no token $n" || bad "the core answered the console token $a (no token: $n), want 401"
+    # the core's 401 body says why: the console token's audience is not qv-core (internal/auth verify.go "wrong audience")
+    core() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -o "$d/core.body" -w '%{http_code}' "$@" https://qv-core.qv.svc:8443/v2/reconcile; }
+    a="$(core -H @"$d/auth.h")"; ab="$(tr -d '\n' < "$d/core.body")"; n="$(core)"; nb="$(tr -d '\n' < "$d/core.body")"
+    [ "$a" = 401 ] && grep -q 'wrong audience' <<< "$ab" && [ "$n" = 401 ] && echo "core: console token $a $ab; no token $n $nb" \
+      || bad "the core did not refuse the console token for its audience: $a $ab (no token: $n $nb)"
   else bad "code exchange with the verifier: HTTP $st $(jq -c '{error,error_description}' "$d/tok.json" 2>/dev/null)"; fi
 else bad "login of console-admin-1 gave no code (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 
@@ -135,6 +138,29 @@ pwfile console-viewer-1 "$d/old/users-1.json"
 login console-viewer-1 "$R1" && bad "the old password still logs in"
 run_console "$R1,$R2" || bad "last run failed"
 grep -q 'console: no change' "$d/run$N.out" || bad "the run after the reset changed something"
+
+echo "-- drift is repaired: a loosened org attribute and a stray flow override"
+tr -d '\n' < "$S/kc-admin" > "$d/kc-admin"
+kc -o "$d/adm.json" -d grant_type=password -d client_id=admin-cli -d username=admin --data-urlencode password@"$d/kc-admin" https://keycloak:8443/realms/master/protocol/openid-connect/token
+jq -r '"Authorization: Bearer " + .access_token' "$d/adm.json" > "$d/adm.h"; rm -f "$d/adm.json" "$d/kc-admin"
+adm() { kc --fail-with-body -H @"$d/adm.h" -H 'Content-Type: application/json' "$@"; }
+A=https://keycloak:8443/admin/realms/quorumvault
+CID="$(adm "$A/clients?clientId=allowra-console" | jq -r '.[0].id')"
+DG="$(adm "$A/authentication/flows" | jq -r '.[] | select(.alias=="direct grant") | .id')"
+adm "$A/users/profile" | jq '(.attributes[] | select(.name=="org") | .permissions) = {view:["admin","user"], edit:["admin","user"]}' > "$d/up.json"
+adm -X PUT -d @"$d/up.json" -o /dev/null "$A/users/profile" || bad "loosen the org attribute"
+adm "$A/clients/$CID" | jq --arg f "$DG" '.authenticationFlowBindingOverrides.direct_grant = $f' > "$d/cl.json"
+adm -X PUT -d @"$d/cl.json" "$A/clients/$CID" || bad "add a direct_grant override"
+adm "$A/users/profile" | jq -e '.attributes[] | select(.name=="org") | .permissions.edit | index("user")' > /dev/null || bad "the org attribute was not loosened (test setup)"
+adm "$A/clients/$CID" | jq -e '.authenticationFlowBindingOverrides.direct_grant' > /dev/null || bad "no direct_grant override (test setup)"
+run_console "$R1,$R2" || bad "run after the drift failed"
+grep -q 'org: permissions made admin-only again' "$d/run$N.out" || bad "the run did not repair the org attribute's permissions"
+grep -qE 'client allowra-console updated: authenticationFlowBindingOverrides($|[^A-Za-z. ])' "$d/run$N.out" || bad "the run did not reset the flow overrides (alone)"
+adm "$A/users/profile" | jq -e '.attributes[] | select(.name=="org") | .permissions == {view:["admin"], edit:["admin"]}' > /dev/null && echo "org attribute: admin-only again" || bad "the org attribute is not admin-only after the run"
+adm "$A/clients/$CID" | jq -e '.authenticationFlowBindingOverrides | keys == ["browser"]' > /dev/null && echo "flow overrides: browser only again" || bad "flow overrides after the run: $(adm "$A/clients/$CID" | jq -c .authenticationFlowBindingOverrides)"
+run_console "$R1,$R2" || bad "run after the repair failed"
+grep -q 'console: no change' "$d/run$N.out" || bad "the run after the repair changed something"
+rm -f "$d/adm.h"
 
 echo "-- no password in the output, an argv or a ConfigMap"
 jq -r '.[].password' "$OUT/users.json" "$d/old/users-1.json" > "$d/pats"

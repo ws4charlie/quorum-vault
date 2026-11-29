@@ -383,9 +383,13 @@ kind-gate:
 # Sets up the login of AgentGate's console in the kind cluster's Keycloak (after kind-up): public PKCE client allowra-console, roles console-admin/-operator/
 # -approver/-viewer, one dev user per role, and writes issuer, client_id, ca.crt and users.json (0600) into OUT (ci/kind/README.md, "Console login"). Idempotent.
 #   make kind-console REDIRECTS=http://localhost:5173/callback[,URL...] ORG=<tenant id> OUT=/abs/out   (with make -C, give absolute paths)
+# The three values reach the shell single-quoted from their raw text ($(value)), and are not exported (make would expand them for the environment), so a
+# quote, $( or backquote in a value is passed on as text, never run.
+unexport REDIRECTS ORG OUT
+kind_console_q = '$(subst ','\'',$(value $(1)))'
 kind-console:
-	@test -n "$(REDIRECTS)" -a -n "$(ORG)" -a -n "$(OUT)" || { echo "usage: make kind-console REDIRECTS=<URL[,URL...]> ORG=<tenant id> OUT=<dir>" >&2; exit 2; }
-	ci/kind/console.sh --redirects "$(REDIRECTS)" --org "$(ORG)" --out "$(OUT)"
+	@test -n $(call kind_console_q,REDIRECTS) -a -n $(call kind_console_q,ORG) -a -n $(call kind_console_q,OUT) || { echo "usage: make kind-console REDIRECTS=<URL[,URL...]> ORG=<tenant id> OUT=<dir>" >&2; exit 2; }
+	ci/kind/console.sh --redirects $(call kind_console_q,REDIRECTS) --org $(call kind_console_q,ORG) --out $(call kind_console_q,OUT)
 # The browser's way to the issuer https://keycloak:8443: a port-forward 127.0.0.1:8443 -> Keycloak in the foreground (and '127.0.0.1 keycloak' in /etc/hosts)
 kind-console-forward:
 	ci/kind/console.sh --forward
