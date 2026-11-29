@@ -9,7 +9,7 @@ images:
   migrate:  { digest: "", tag: local, repository: qv-image/qv-migrate }
   approval: { digest: "", tag: local, repository: qv-image/qv-approval-web }
 database: { host: qv-business-db-rw }
-oidc: { issuer: https://keycloak:8443/realms/quorumvault, caSecret: qv-oidc-ca }
+oidc: { issuer: https://keycloak.localhost:8443/realms/quorumvault, caSecret: qv-oidc-ca }
 archive:
   endpoint: https://seaweedfs:8333
   bucket: qv-audit

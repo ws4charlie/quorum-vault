@@ -87,7 +87,7 @@ func (e *env) run(cmd string, args []string) error {
 				return (&net.Dialer{}).DialContext(ctx, n, addr)
 			}}}
 	}
-	e.coreC, e.kcC = client(e.core, "qv-core.qv.svc"), client(e.kc, "keycloak")
+	e.coreC, e.kcC = client(e.core, "qv-core.qv.svc"), client(e.kc, "keycloak.localhost")
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	asset := fs.String("asset", "ETH", "ETH or BTC")
 	customer := fs.String("customer", "", "customer id")
@@ -129,7 +129,7 @@ func readSecret(dir, name string) (string, error) {
 // ---- Keycloak ----
 
 func (e *env) form(path string, v url.Values) (map[string]any, error) {
-	resp, err := e.kcC.PostForm("https://keycloak:8443"+path, v)
+	resp, err := e.kcC.PostForm("https://keycloak.localhost:8443"+path, v)
 	if err != nil {
 		return nil, err
 	}
@@ -153,7 +153,7 @@ func (e *env) token(user string) (string, error) {
 	jar, _ := cookiejar.New(nil)
 	c := &http.Client{Timeout: 30 * time.Second, Jar: jar, Transport: e.kcC.Transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	redirect := "http://127.0.0.1/cb"
-	base := "https://keycloak:8443/realms/quorumvault/protocol/openid-connect/"
+	base := "https://keycloak.localhost:8443/realms/quorumvault/protocol/openid-connect/"
 	resp, err := c.Get(base + "auth?" + url.Values{"client_id": {"qv-e2e"}, "response_type": {"code"}, "scope": {"openid"}, "redirect_uri": {redirect}, "state": {"s"}}.Encode())
 	if err != nil {
 		return "", err
