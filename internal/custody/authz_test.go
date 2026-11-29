@@ -70,6 +70,50 @@ func TestEveryRouteHasARuleAndEveryRuleARoute(t *testing.T) {
 	}
 }
 
+// A user token below aal3 (no passkey login) is refused on every route, whatever roles it carries: the check is in Authenticate, which handle runs
+// for every route. A route registered on the mux without handle would skip it, so no file but authz.go may register one.
+func TestEveryRouteRefusesUserTokensBelowAAL3(t *testing.T) {
+	is, h := apiWith(t, nil, false)
+	all := []string{"requester", "approver", "operator", "admin"} // not gate: AgentGate's role is refused off its route for another reason
+	for pattern := range routeRules {
+		method, path, _ := strings.Cut(pattern, " ")
+		path = strings.ReplaceAll(strings.ReplaceAll(path, "{id}", "x1"), "{", "")
+		for _, acr := range []string{"-", "1", "aal2"} {
+			code, chal := func() (code int, chal string) {
+				defer func() {
+					if recover() != nil {
+						code = 200 // the handler ran: the token was accepted
+					}
+				}()
+				w := do(h, method, path, tok(is, authtest.Spec{Sub: "u1", Roles: all, ACR: acr}), map[string]any{})
+				return w.Code, w.Header().Get("WWW-Authenticate")
+			}()
+			if code != 401 || !strings.Contains(chal, "insufficient_user_authentication") {
+				t.Errorf("%s with acr %q: %d %q", pattern, acr, code, chal)
+			}
+		}
+	}
+	files, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range files {
+		n := f.Name()
+		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || n == "authz.go" {
+			continue
+		}
+		b, err := os.ReadFile(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{".HandleFunc(", ".Handle("} {
+			if strings.Contains(string(b), bad) {
+				t.Errorf("%s registers a route with %s; register it with a.handle so it gets authenticated", n, bad)
+			}
+		}
+	}
+}
+
 func routePatterns(t *testing.T) map[string]bool {
 	t.Helper()
 	b, err := osReadFile("api.go")

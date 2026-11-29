@@ -131,11 +131,59 @@ func TestStepUp(t *testing.T) {
 	if f == nil || f.Status != 401 || !strings.Contains(f.Challenge, "insufficient_user_authentication") || !strings.Contains(f.Challenge, `acr_values="aal3"`) {
 		t.Fatalf("stale login: %+v", f)
 	}
-	if f := check(authtest.Spec{Sub: "u", Roles: []string{"approver"}, ACR: "1"}); f == nil || f.Status != 401 {
-		t.Fatalf("weak acr: %+v", f)
-	}
 	if f := check(authtest.Spec{Sub: "u", Roles: []string{"requester"}}); f == nil || f.Status != 403 {
 		t.Fatalf("missing role: %+v", f)
+	}
+}
+
+// Every user token must carry acr=aal3 (a passkey login), on every route, not only on step-up routes: an IdP flow that lets a request ask a lower
+// level must not reach the core. Services (no login) and the dev header are not affected; step-up routes still need a fresh login.
+func TestUserTokensBelowAAL3AreRefusedOnEveryRoute(t *testing.T) {
+	is, a := setup(t)
+	plain := auth.Rule{Roles: []auth.Role{auth.Requester}}
+	for _, acr := range []string{"-", "", "0", "1", "aal2", "AAL3", "aal3 "} {
+		spec := authtest.Spec{Sub: "u", Roles: []string{"requester"}, ACR: acr}
+		if acr == "" {
+			spec.ACR = "-" // authtest defaults "" to aal3; an empty claim is sent as missing, the closest a real IdP gets
+		}
+		p, f := a.Authenticate(bearer(is.Token(spec)))
+		if f == nil {
+			f = a.Authorize(p, plain)
+		}
+		if f == nil || f.Status != 401 {
+			t.Fatalf("acr %q on a non-step-up rule: accepted (%+v)", acr, f)
+		}
+		if !strings.Contains(f.Challenge, `error="insufficient_user_authentication"`) || !strings.Contains(f.Challenge, `acr_values="aal3"`) || strings.Contains(f.Challenge, "max_age") {
+			t.Fatalf("acr %q: challenge %q", acr, f.Challenge)
+		}
+	}
+	p, f := a.Authenticate(bearer(is.Token(authtest.Spec{Sub: "u", Roles: []string{"requester"}})))
+	if f != nil || p.ACR != "aal3" {
+		t.Fatalf("aal3: %v %+v", f, p)
+	}
+	if f := a.Authorize(p, plain); f != nil {
+		t.Fatalf("aal3 on a plain rule: %v", f)
+	}
+	svc, f := a.Authenticate(bearer(is.Token(authtest.Spec{Sub: "svc", Client: "qv-svc", Service: true, Roles: []string{"requester"}})))
+	if f != nil || !svc.Service || svc.ACR != "" {
+		t.Fatalf("service token without acr: %v %+v", f, svc)
+	}
+	dev, err := auth.New(is.Config(), auth.Dev, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("X-Actor", "alice")
+	if p, f := dev.Authenticate(r); f != nil || !p.Dev || dev.Authorize(p, auth.Rule{StepUp: true}) != nil {
+		t.Fatalf("dev principal: %v %+v", f, p)
+	}
+	// aal3 alone is not enough on a step-up rule: the login must also be fresh
+	stale, f := a.Authenticate(bearer(is.Token(authtest.Spec{Sub: "u", Roles: []string{"approver"}, AuthAge: 10 * time.Minute})))
+	if f != nil {
+		t.Fatal(f)
+	}
+	if f := a.Authorize(stale, auth.Rule{Roles: []auth.Role{auth.Approver}, StepUp: true}); f == nil || f.Status != 401 || !strings.Contains(f.Challenge, "max_age") {
+		t.Fatalf("stale aal3 on step-up: %+v", f)
 	}
 }
 
