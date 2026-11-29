@@ -142,9 +142,9 @@ phase_deps() {
   { pg_cluster "$NS_BIZ" qv-business-db quorumvault qv qv-postgres-tls qv-business deploy/postgres/business.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB"
     echo ---
     pg_cluster "$NS_BIZ" qv-temporal-db temporal temporal qv-temporal-db-tls qv-business deploy/postgres/temporal.pg_ident.conf "ALTER ROLE temporal CREATEDB"
-  } | k apply -f - >/dev/null
+  } | kind_requests | k apply -f - >/dev/null
   for ns in $NS_SIGN $NS_B $NS_C; do
-    pg_cluster "$ns" qv-guard qv_signing qv qv-signing-signing-db-tls qv-signing deploy/postgres/signing.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB" | k apply -f - >/dev/null
+    pg_cluster "$ns" qv-guard qv_signing qv qv-signing-signing-db-tls qv-signing deploy/postgres/signing.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB" | kind_requests | k apply -f - >/dev/null
   done
   # the rules the dependency pods need in default-deny namespaces (ci/kind/deps/netpol.sh)
   bash "$KDIR/deps/netpol.sh" "$(docker inspect "$QV_KIND_NAME-control-plane" --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}')" 6443 \
@@ -156,8 +156,9 @@ phase_deps() {
   kn "$NS_BIZ" create configmap temporal-dynamicconfig --from-literal=dynamicconfig.yaml='{}' --dry-run=client -o yaml | k apply -f - >/dev/null
   kn "$NS_BIZ" create configmap keycloak-realm --from-file=quorumvault-realm.json=deploy/keycloak/quorumvault-realm.json --dry-run=client -o yaml | k apply -f - >/dev/null
   # the gate dials the frontend by the name `temporal`; its upstream and certificate names are the repository's
-  for f in redpanda temporal keycloak seaweedfs; do k apply -f "$KDIR/deps/$f.yaml" >/dev/null; done
-  sed "s/@QV_KIND_CHAIN_ID@/$QV_KIND_CHAIN_ID/g" "$KDIR/deps/chains.yaml" | k apply -f - >/dev/null # anvil's chain id, from lib.sh
+  # every raw manifest goes through kind_requests (lib.sh: QV_KIND_PROFILE=small lowers the CPU requests; default copies it unchanged)
+  for f in redpanda temporal keycloak seaweedfs; do kind_requests < "$KDIR/deps/$f.yaml" | k apply -f - >/dev/null; done
+  sed "s/@QV_KIND_CHAIN_ID@/$QV_KIND_CHAIN_ID/g" "$KDIR/deps/chains.yaml" | kind_requests | k apply -f - >/dev/null # anvil's chain id, from lib.sh
   log "waiting for the dependencies"
   for ns in $NS_BIZ; do
     kn "$ns" wait cluster.postgresql.cnpg.io --all --for=condition=Ready --timeout=300s >/dev/null

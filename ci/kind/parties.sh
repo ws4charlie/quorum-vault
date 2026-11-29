@@ -93,7 +93,7 @@ COSIGNER_CONFIG="${COSIGNER_CONFIG:-}"
 if [ -n "$COSIGNER_CONFIG" ]; then src="$COSIGNER_CONFIG"; else src=internal/gateway/config.example.json; fi
 jq '{cosigner:{config:(del(._comment))}}' "$src" > "$WORK/cosigner-config.yaml"
 rel() { # role ns
-  hm upgrade --install "qv-party-$1" deploy/helm/qv-party -n "$2" --set role="$(echo $1 | tr a-z A-Z)" -f deploy/helm/qv-party/values-kind.yaml $(trust_args "$2") -f "$WORK/party-$1.yaml" $( [ "$1" != a ] && echo "-f $WORK/cosigner-config.yaml" ) --wait --timeout 6m >/dev/null
+  hm upgrade --install "qv-party-$1" deploy/helm/qv-party -n "$2" --set role="$(echo $1 | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$2") -f "$WORK/party-$1.yaml" $( [ "$1" != a ] && echo "-f $WORK/cosigner-config.yaml" ) --wait --timeout 6m >/dev/null
 }
 rel c "$NS_C" & pc=$!
 rel b "$NS_B" & pb=$!

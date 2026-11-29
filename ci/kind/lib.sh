@@ -22,6 +22,16 @@ export QV_KIND_SEPOLIA_CHAIN_ID=84532
 # made in CI for the stand-in's token (Circle's address and domain) is valid on the real chain.
 export QV_KIND_SEPOLIA_SIM_CHAIN_ID=31337
 export KUBECONFIG="${QV_KIND_KUBECONFIG:-$WORK/kubeconfig}"
+# QV_KIND_PROFILE (README "Small machines"): how much CPU the lane's pods REQUEST. Decided and checked only here.
+#   default (or unset): every request as the manifests and values-kind files write it
+#   small: CPU requests of 10-50m (charts: values-kind-small.yaml; raw manifests: kind_requests; kube-system: kind_config and kind_system_requests),
+#          for a 2-vCPU machine. CPU and memory limits and memory requests stay as they are.
+QV_KIND_PROFILE="${QV_KIND_PROFILE:-default}"
+case "$QV_KIND_PROFILE" in
+  default|small) ;;
+  *) echo "QV_KIND_PROFILE=$QV_KIND_PROFILE: unknown profile (default or small)" >&2; exit 2 ;;
+esac
+export QV_KIND_PROFILE
 mkdir -p "$WORK"
 k()  { kubectl --context "$CTX" "$@"; }
 kn() { local ns="$1"; shift; kubectl --context "$CTX" -n "$ns" "$@"; }
@@ -87,11 +97,52 @@ trust_args() {
   done
   return 0
 }
+# The lane's values files of a chart, as helm flags: its values-kind.yaml, then, with QV_KIND_PROFILE=small, its values-kind-small.yaml (CPU requests
+# only; helm merges it into values-kind.yaml, so the limits stay). Every helm install of the lane names its values-kind file through this
+# (ci/helm kind_profile_test.go checks the scripts).   kind_values qv-party
+kind_values() {
+  printf -- '-f %s ' "deploy/helm/$1/values-kind.yaml"
+  if [ "$QV_KIND_PROFILE" = small ]; then printf -- '-f %s ' "deploy/helm/$1/values-kind-small.yaml"; fi
+  return 0
+}
+# The lane's raw manifests (deps/*.yaml, the CloudNativePG clusters of install.sh) pass through this on their way to kubectl apply: default copies
+# them unchanged; small sets the CPU request of every `requests: { cpu: ... }` to KIND_SMALL_CPU and changes nothing else (limits, memory).
+KIND_SMALL_CPU=20m
+kind_requests() {
+  if [ "$QV_KIND_PROFILE" = small ]; then sed -E "s/(requests: \{ cpu: )[0-9]+m?([,} ])/\1$KIND_SMALL_CPU\2/"; else cat; fi
+}
+# kind's cluster config (up.sh): kind.yaml with the pinned node image. With small, kubeadm also applies the patches kind_kubeadm_patches writes into
+# DIR (mounted into the node): lower CPU requests of the control plane's static pods (650m by kubeadm's defaults). Takes effect when the cluster is made.
+#   kind_config DIR
+kind_config() {
+  sed "s#^    image: .*#    image: $KIND_NODE_IMAGE#" "$KDIR/kind.yaml"
+  [ "$QV_KIND_PROFILE" = small ] || return 0
+  cat <<Y
+    extraMounts:
+      - { hostPath: $1, containerPath: /kind/qv-kubeadm-patches, readOnly: true }
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        patches:
+          directory: /kind/qv-kubeadm-patches
+Y
+}
+# The kubeadm patches of the small profile (strategic merge on the static pods): CPU requests only, the limits are kubeadm's (none).
+#   kind_kubeadm_patches DIR
+kind_kubeadm_patches() {
+  local d="$1" p
+  mkdir -p "$d"
+  for p in kube-apiserver:50m kube-controller-manager:20m kube-scheduler:10m etcd:30m; do
+    printf 'spec:\n  containers:\n    - name: %s\n      resources: { requests: { cpu: %s } }\n' "${p%%:*}" "${p##*:}" > "$d/${p%%:*}+strategic.yaml"
+  done
+}
+# kube-system's own workloads with the small profile (up.sh, kubectl set resources --requests: limits stay), as kind/name:container=cpu
+KIND_SMALL_SYSTEM="deployment/coredns:coredns=10m daemonset/kindnet:kindnet-cni=10m"
 # The values files of qv-business in the lane, as helm flags: values-kind.yaml, then the overlays other lane steps registered in the work dir
 # ($WORK/values-business-*.yaml; gate.sh writes values-business-gate.yaml for AgentGate). Every later upgrade of the chart (smoke/upgrade.sh, gate.sh)
 # uses it, so it installs what the cluster runs and not values-kind.yaml alone.
 biz_values() {
-  printf -- '-f %s ' deploy/helm/qv-business/values-kind.yaml
+  kind_values qv-business
   local f; for f in "$WORK"/values-business-*.yaml; do if [ -e "$f" ]; then printf -- '-f %s ' "$f"; fi; done
   return 0
 }

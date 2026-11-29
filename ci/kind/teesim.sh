@@ -87,7 +87,7 @@ $OPS
 trustRoots: { configMap: $ROOTCM }
 network: { partyIngress: { from: [ $(sel "$(ns_of $r)") ] } }
 Y
-    hm upgrade --install "qv-tee-broker-$r" deploy/helm/qv-attest-broker -n "qv-broker-$r" -f deploy/helm/qv-attest-broker/values.yaml -f deploy/helm/qv-attest-broker/values-kind.yaml \
+    hm upgrade --install "qv-tee-broker-$r" deploy/helm/qv-attest-broker -n "qv-broker-$r" -f deploy/helm/qv-attest-broker/values.yaml $(kind_values qv-attest-broker) \
       -f "$T/broker-$r.yaml" --set-file allowlist.file="$T/list-$r.json" --wait --timeout 4m >/dev/null &
     eval "bp_$r=$!"
   done
@@ -109,7 +109,7 @@ attested:
   attester: { type: mock, mock: { caSecret: qv-tee-ca } }
 Y
 }
-party_chart() { echo "deploy/helm/qv-party -n $(ns_of $1) -f deploy/helm/qv-party/values.yaml -f deploy/helm/qv-party/values-kind.yaml -f deploy/helm/qv-party/values-kind-teesim.yaml"; }
+party_chart() { echo "deploy/helm/qv-party -n $(ns_of $1) -f deploy/helm/qv-party/values.yaml $(kind_values qv-party) -f deploy/helm/qv-party/values-kind-teesim.yaml"; }
 tmpl_file() { # role key out helm-args...: the bytes of one ConfigMap file, from the render (what the pod will mount), written to $T/<out>
   local r="$1" key="$2" out="$3"; shift 3
   # shellcheck disable=SC2046

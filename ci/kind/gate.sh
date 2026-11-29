@@ -196,11 +196,11 @@ PART="$(jq -r .partition "$G/tmp/cfg.json")"
 log "signing zone: gateway and cosigners with shard 1, USDC x402 and the operators section"
 jq '{cosigner:{config:.}}' "$G/cosigner.json" > "$G/tmp/cosigner-config.yaml"
 pids=()
-hm upgrade --install qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" -f deploy/helm/qv-signing-core/values-kind.yaml $(trust_args "$NS_SIGN") --set hsm.mode=none \
+hm upgrade --install qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" $(kind_values qv-signing-core) $(trust_args "$NS_SIGN") --set hsm.mode=none \
   --set-file config.signing="$G/signing.json" --wait --timeout 6m > /dev/null & pids+=("$!")
 for r in b c; do
   ns="$NS_B"; [ "$r" = c ] && ns="$NS_C"
-  hm upgrade --install "qv-party-$r" deploy/helm/qv-party -n "$ns" --set role="$(echo $r | tr a-z A-Z)" -f deploy/helm/qv-party/values-kind.yaml $(trust_args "$ns") \
+  hm upgrade --install "qv-party-$r" deploy/helm/qv-party -n "$ns" --set role="$(echo $r | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$ns") \
     -f "$WORK/party-$r.yaml" -f "$G/tmp/cosigner-config.yaml" --wait --timeout 6m > /dev/null & pids+=("$!")
 done
 wait_all "${pids[@]}"
@@ -290,7 +290,7 @@ if [ -n "$CHAIN" ]; then
   sep_apply_custody "$SEP_REL" "$SEP_SECRET" "$G/custody-base-sepolia.json" "$G/custody-base-sepolia.restarted-hash"
   sep_values "$G/values-base-sepolia.yaml"; sep_egress_values "$G/values-base-sepolia-egress.json"
   sep_idp_policy
-  hm upgrade --install "$SEP_REL" deploy/helm/qv-business -n "$NS_BIZ" -f deploy/helm/qv-business/values-kind.yaml -f "$G/values-base-sepolia.yaml" \
+  hm upgrade --install "$SEP_REL" deploy/helm/qv-business -n "$NS_BIZ" $(kind_values qv-business) -f "$G/values-base-sepolia.yaml" \
     -f "$G/values-base-sepolia-egress.json" $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null
   sep_restart "$SEP_REL" "$G/custody-base-sepolia.restarted-hash"
   CORE_REL="$SEP_REL"
