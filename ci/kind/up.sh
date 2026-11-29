@@ -28,11 +28,13 @@ phase_images() {
 keycloak_dns() {
   local rule="rewrite name exact keycloak.localhost keycloak.$NS_BIZ.svc.cluster.local" cf
   cf="$(kn kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
-  if grep -qxF "    $rule" <<<"$cf"; then return 0; fi
-  grep -q '^    kubernetes cluster.local ' <<<"$cf" || { echo "FATAL: CoreDNS Corefile has no 'kubernetes cluster.local' line to put the keycloak.localhost rewrite before" >&2; exit 1; }
+  local re="${rule//./\\.}" kube='^[[:space:]]+kubernetes cluster\.local([[:space:]]|$)'
+  if grep -qE "^[[:space:]]+$re[[:space:]]*\$" <<<"$cf"; then return 0; fi
+  grep -qE "$kube" <<<"$cf" || { echo "FATAL: CoreDNS Corefile has no 'kubernetes cluster.local' line to put the keycloak.localhost rewrite before" >&2; exit 1; }
   log "CoreDNS: keycloak.localhost -> keycloak.$NS_BIZ.svc"
-  cf="$(awk -v r="    $rule" '/^    kubernetes cluster.local / && !done { print r; done=1 } { print }' <<<"$cf")"
-  kn kube-system create configmap coredns --from-literal=Corefile="$cf" --dry-run=client -o yaml | k replace -f - >/dev/null
+  # the rule goes right before the kubernetes line, with its indentation; only data.Corefile changes (labels, annotations, other keys stay)
+  cf="$(KUBE="$kube" awk -v r="$rule" '$0 ~ ENVIRON["KUBE"] && !done { match($0, /^[[:space:]]+/); print substr($0, 1, RLENGTH) r; done=1 } { print }' <<<"$cf")"
+  kn kube-system patch configmap coredns --type merge -p "$(jq -n --arg c "$cf" '{data:{Corefile:$c}}')" >/dev/null
   kn kube-system rollout restart deployment/coredns >/dev/null
   kn kube-system rollout status deployment/coredns --timeout=120s >/dev/null
 }
