@@ -388,25 +388,29 @@ func TestTrioUnfreezeNeedsAllThree(t *testing.T) {
 
 // A failure in the middle of the protocol that is not cryptographic (a stalled follower) is a plain transport error: the
 // coordinator does NOT move on to the next peer and nothing is frozen.
+//
+// The trio runs with the default limits. A short receive limit would also bound every other wait of the test, the DKG's
+// mandatory three-way SelfTest above all (it signs with the receive limit, not the keygen one), and a loaded runner ran that
+// SelfTest into a 700 ms limit (FL1). Instead B stalls longer than A's receive limit: only the stalled sign comes near a limit.
 func TestTrioNoFallbackMidProtocol(t *testing.T) {
+	// B's stall outlasts A's receive limit by this much, so A gives up first even when its timer fires late on a loaded runner.
+	const margin = 3 * time.Second
 	// Both schemes: freeze, unfreeze and the fallback rule run the same code, the test proves it for each.
 	for _, sc := range []pb.Scheme{pb.Scheme_SCHEME_ECDSA_2OF3, pb.Scheme_SCHEME_ED25519_2OF3} {
 		sc := sc
 		t.Run(sc.String(), func(t *testing.T) {
 			cAuth := &countAuth{}
-			tr := startTrio(t, trioOpts{scheme: sc, recvMS: 700,
+			var stall atomic.Int64 // set before the first sign; B sleeps this long before it joins
+			tr := startTrio(t, trioOpts{scheme: sc,
 				auth: map[string]server.Authorizer{"C": cAuth},
-				fi:   map[string]*server.FaultInjection{"B": {BeforeSign: func(role string) { time.Sleep(3 * time.Second) }}}})
-			// The receive limit here is 700 ms so that the stall below is noticed: on a loaded machine the DKG itself can run into it.
-			// A DKG that ends in a transport failure leaves nothing behind (the candidate is dropped), so it is asked again.
-			var derr error
-			for try := 0; try < 5; try++ {
-				_, derr = tr.Client["A"].DKG(ctx30(t), &pb.DKGRequest{KeysetId: "k", Scheme: tr.sc(), Admin: tr.Env.Admin("dkg", "k")})
-				if k, _ := server.KindOfStatus(derr); derr == nil || k != pb.ErrorKind_ERROR_KIND_TRANSPORT {
-					break
-				}
+				fi:   map[string]*server.FaultInjection{"B": {BeforeSign: func(role string) { time.Sleep(time.Duration(stall.Load())) }}}})
+			recv := tr.Cfg["A"].Limits.RecvTimeout()
+			if recv <= 0 || recv > 10*time.Second {
+				t.Fatalf("A's receive limit is %v: the stall below must outlast it and stay short", recv)
 			}
-			mustOK(t, derr)
+			tr.dkg(t, "k")
+			stall.Store(int64(recv + margin))
+			start := time.Now()
 			_, err := tr.sign("A", "k", "stall", 1)
 			if err == nil {
 				t.Fatal("signed although B stalled")
@@ -419,6 +423,10 @@ func TestTrioNoFallbackMidProtocol(t *testing.T) {
 			}
 			if tr.frozen(t, "A", "k") || tr.frozen(t, "B", "k") {
 				t.Fatal("a stall froze the keyset")
+			}
+			// Nothing hangs: A answers once B is back (the stall plus A's own waits), inside the session limit.
+			if took := time.Since(start); took > tr.Cfg["A"].Limits.SessionTimeout() {
+				t.Fatalf("the stalled sign took %v", took)
 			}
 		})
 	}
