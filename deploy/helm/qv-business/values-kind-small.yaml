@@ -1,0 +1,9 @@
+# QV_KIND_PROFILE=small (ci/kind/README.md, "Small machines"), layered after values-kind.yaml by lib.sh kind_values: lower CPU REQUESTS only, so the lane
+# fits a 2-vCPU machine. Helm merges this into values-kind.yaml: the CPU and memory limits and the memory requests stay as they are there
+# (ci/helm kind_profile_test.go checks it). Requests only reserve; the pods still use what they need up to their limits.
+core:      { resources: { requests: { cpu: 25m } } }
+worker:    { resources: { requests: { cpu: 25m } } }
+relay:     { resources: { requests: { cpu: 15m } } }
+archiver:  { resources: { requests: { cpu: 10m } } }
+approval:  { resources: { requests: { cpu: 10m } } }
+migration: { resources: { requests: { cpu: 10m } } }

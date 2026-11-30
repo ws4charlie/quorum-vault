@@ -22,7 +22,7 @@ t0=$SECONDS
 echo "-- the guards that need no cluster"
 ci/kind/gate-sepolia_test.sh || bad "gate-sepolia_test.sh"
 echo "-- the stand-in chain"
-sed "s/@QV_KIND_SEPOLIA_SIM_CHAIN_ID@/$QV_KIND_SEPOLIA_SIM_CHAIN_ID/g" ci/kind/deps/sepolia-sim.yaml | k apply -f - > /dev/null
+sed "s/@QV_KIND_SEPOLIA_SIM_CHAIN_ID@/$QV_KIND_SEPOLIA_SIM_CHAIN_ID/g" ci/kind/deps/sepolia-sim.yaml | kind_requests | k apply -f - > /dev/null
 kn "$SIMNS" rollout status deploy/base-sepolia --timeout=180s > /dev/null || { bad "the stand-in did not start"; exit 1; }
 fwd P_SIM "$SIMNS" svc/base-sepolia 8545
 sim() { go run ./ci/kind/tools/kindgate simchain -rpc "http://127.0.0.1:$P_SIM" "$@"; }

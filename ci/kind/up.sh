@@ -39,10 +39,31 @@ keycloak_dns() {
   kn kube-system rollout status deployment/coredns --timeout=120s >/dev/null
 }
 
+# QV_KIND_PROFILE=small: kube-system's own workloads request less CPU (lib.sh KIND_SMALL_SYSTEM; requests only, the limits stay). The control plane's
+# static pods got theirs when the cluster was made (kind_config); a cluster made with the default profile keeps kubeadm's requests: make kind-down first.
+system_requests() {
+  [ "$QV_KIND_PROFILE" = small ] || return 0
+  local w obj c cpu want have
+  # a cluster made under the default profile keeps kubeadm's control-plane requests (650m): say so, do not fail
+  want="$(tr ' ' '\n' <<<"$KIND_SMALL_CONTROL_PLANE" | sed -n 's/^kube-apiserver://p')"
+  have="$(kn kube-system get pod -l component=kube-apiserver -o jsonpath='{.items[0].spec.containers[0].resources.requests.cpu}' 2>/dev/null || true)"
+  if [ "$have" != "$want" ]; then
+    echo "WARNING: QV_KIND_PROFILE=small, but cluster $QV_KIND_NAME was created under the default profile: its control plane still requests kubeadm's CPU (kube-apiserver ${have:-?}, not $want; about 650m in all). make kind-down, then make kind-up with QV_KIND_PROFILE=small, for the full saving" >&2
+  fi
+  for w in $KIND_SMALL_SYSTEM; do
+    obj="${w%%:*}"; c="${w#*:}"; cpu="${c#*=}"; c="${c%%=*}"
+    [ "$(kn kube-system get "$obj" -o jsonpath="{.spec.template.spec.containers[?(@.name==\"$c\")].resources.requests.cpu}")" = "$cpu" ] && continue
+    log "small profile: $obj $c requests cpu $cpu"
+    kn kube-system set resources "$obj" -c "$c" --requests="cpu=$cpu" >/dev/null
+    kn kube-system rollout status "$obj" --timeout=120s >/dev/null
+  done
+}
+
 phase_cluster() {
   if kind get clusters 2>/dev/null | grep -qx "$QV_KIND_NAME"; then log "cluster $QV_KIND_NAME exists"; else
     log "kind cluster $QV_KIND_NAME"
-    sed "s#^    image: .*#    image: $KIND_NODE_IMAGE#" "$KDIR/kind.yaml" > "$WORK/kind.yaml"
+    if [ "$QV_KIND_PROFILE" = small ]; then kind_kubeadm_patches "$WORK/kubeadm-patches"; fi
+    kind_config "$WORK/kubeadm-patches" > "$WORK/kind.yaml"
     KUBECONFIG="$KUBECONFIG" kind create cluster --name "$QV_KIND_NAME" --config "$WORK/kind.yaml" --wait 180s >&2
   fi
   KUBECONFIG="$KUBECONFIG" kind export kubeconfig --name "$QV_KIND_NAME" >/dev/null
@@ -53,6 +74,7 @@ phase_cluster() {
   load_images "${imgs[@]}"
   for n in $ALL_NS; do k create namespace "$n" --dry-run=client -o yaml | k apply -f - >/dev/null; done
   keycloak_dns
+  system_requests
   hm repo add jetstack https://charts.jetstack.io --force-update >/dev/null
   hm repo add cnpg https://cloudnative-pg.github.io/charts --force-update >/dev/null
   log "cert-manager $CERT_MANAGER_CHART"

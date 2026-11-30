@@ -141,6 +141,23 @@ make kind-gate CHAIN=base-sepolia PUBKEY=gate.pub KID=gate-1 OUT=/abs/out    # N
 
 An `http://<service>.<namespace>.svc:<port>` URL in `RPC_URL_FILE` names a node **in the cluster** that stands in for the chain: egress to that namespace's port only, no keep mode. The `gate-sepolia` smoke case runs this against an anvil in namespace `qv-sepolia-sim` (`deps/sepolia-sim.yaml`) with a private chain id (`lib.sh` `QV_KIND_SEPOLIA_SIM_CHAIN_ID`, anvil's own, not Base Sepolia's: `chain_id` in the output is that id, and no authorization signed for the stand-in's token is valid on the real chain) and the EIP-3009 mock at Circle's address, and a pre-funded account that plays the human: onboard (balance 0), fund by transfer, onboard again (books it), pay 0.01 USDC from a pod (200, the signature checked against the domain read from the chain, the transfer mines), the refusals, a third run changes nothing, the zone refuses a credential-less job, nothing of Gate's on the anvil chain, Reconcile clean, and only the release's core and worker reach the node.
 
+## Small machines (`QV_KIND_PROFILE=small`)
+
+Opt-in, for a machine with 2 vCPUs (a small cloud VM). Kubernetes places a pod only where its CPU **requests** fit, and the lane's requests add up to more than 2 CPUs while the real use is far lower. `small` lowers the requests; nothing else changes.
+
+```bash
+QV_KIND_PROFILE=small make kind-up     # or make kind-up QV_KIND_PROFILE=small; every later step (kind-gate, kind-smoke) reads the same variable
+```
+
+| What | How (`lib.sh`, the one place that reads the variable) |
+|---|---|
+| The charts | `kind_values`: `deploy/helm/<chart>/values-kind-small.yaml` after `values-kind.yaml`. CPU requests only; helm merges it, so the limits stay |
+| `deps/*.yaml`, the Postgres clusters | `kind_requests`: every `requests: { cpu: ... }` becomes 20m |
+| The control plane (650m by kubeadm's defaults) | kubeadm patches mounted into the node when the cluster is made (`kind_config`): 110m. A cluster made with `default` keeps its own: `make kind-down` first |
+| coredns, kindnet | `kubectl set resources --requests` after the cluster is made: 10m each |
+
+Every CPU request is 10–50m. **CPU and memory limits and memory requests are unchanged**, so the pods may use as much as before; a load test on `small` measures the same pods on a smaller machine, which is not representative either way. CI does not run `small`: `default` (or no variable) is today's lane byte for byte, and an unknown value is refused. `ci/helm/kind_profile_test.go` checks both profiles without a cluster (requests, limits, and that every install goes through `kind_values` / `kind_requests`).
+
 ## Trust bundles
 
 The charts take the CA file of their certificate volumes from the `qv-certs` trust bundle (`qv-trust-<zone>-<hash>`, an immutable ConfigMap) and not from the `ca.crt` cert-manager puts into each Secret: a projected volume (`tls.crt` and `tls.key` from the Secret, `ca.crt` from the bundle). `tls.trust.<zone>` names the bundle in each chart; the lane finds the names with `trust_args` in `lib.sh`. Empty, the charts behave as before.
