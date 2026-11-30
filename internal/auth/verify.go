@@ -25,7 +25,7 @@ type claims struct {
 	Nbf       *float64        `json:"nbf"`
 	Iat       *float64        `json:"iat"`
 	AuthTime  *float64        `json:"auth_time"`
-	ACR       string          `json:"acr"`
+	ACR       stringOrNone    `json:"acr"`
 	JTI       string          `json:"jti"`
 	SID       string          `json:"sid"`
 	AZP       string          `json:"azp"`
@@ -33,6 +33,19 @@ type claims struct {
 	Name      string          `json:"preferred_username"`
 	FullName  string          `json:"name"`
 	TokenType string          `json:"typ"`
+}
+
+// stringOrNone is a claim that counts only as a JSON string: any other value (an array, a number, an object, null) decodes as missing, so a
+// token with such an acr is refused for its level (insufficient_user_authentication), not as malformed.
+type stringOrNone string
+
+func (s *stringOrNone) UnmarshalJSON(b []byte) error {
+	var v string
+	if json.Unmarshal(b, &v) != nil {
+		v = ""
+	}
+	*s = stringOrNone(v)
+	return nil
 }
 
 func unixTime(f float64) time.Time { return time.Unix(int64(f), 0) }
@@ -123,7 +136,7 @@ func (a *Authenticator) Verify(ctx context.Context, raw string) (*Principal, err
 		}
 	}
 
-	p := &Principal{Issuer: c.Issuer, Sub: c.Subject, Client: c.AZP, ACR: c.ACR, TokenID: c.JTI, Session: c.SID, Name: c.Name}
+	p := &Principal{Issuer: c.Issuer, Sub: c.Subject, Client: c.AZP, ACR: string(c.ACR), TokenID: c.JTI, Session: c.SID, Name: c.Name}
 	if p.Client == "" {
 		p.Client = c.ClientID
 	}

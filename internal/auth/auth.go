@@ -101,7 +101,7 @@ type Config struct {
 	ClockSkew    time.Duration // default 60 s
 	MaxSession   time.Duration // overall session limit counted from `auth_time` (NIST AAL3: 12 h, the default)
 	StepUpMaxAge time.Duration // how fresh `auth_time` must be on a step-up route (default 5 min)
-	StepUpACR    string        // `acr` a step-up route needs (default "aal3")
+	StepUpACR    string        // `acr` every user token needs, on every route (default "aal3"); step-up routes also need a fresh auth_time
 
 	// JWKS refresh: a token with an unknown key id causes one refetch, at most once per JWKSMinRefresh (default 10 s); the cached
 	// set is also refreshed after JWKSMaxAge (default 10 min). An IdP that is down does not lock out tokens signed with cached keys.
@@ -318,6 +318,12 @@ func (a *Authenticator) Authenticate(r *http.Request) (*Principal, *Failure) {
 	if err != nil {
 		return nil, &Failure{Status: http.StatusUnauthorized, Message: "invalid token: " + err.Error(), Challenge: `Bearer realm="qv-core", error="invalid_token"`}
 	}
+	if !p.Service && p.ACR != a.cfg.StepUpACR {
+		// Every person's call needs a passkey login (the IdP sets acr to StepUpACR only after one), on every route, so an IdP flow that lets a
+		// request ask a lower level cannot reach the core. Step-up routes also need the login to be fresh (Authorize).
+		return nil, &Failure{Status: http.StatusUnauthorized, Message: "a passkey login is required",
+			Challenge: fmt.Sprintf(`Bearer realm="qv-core", error="insufficient_user_authentication", error_description="a passkey login is required", acr_values="%s"`, a.cfg.StepUpACR)}
+	}
 	if a.svcCert != nil {
 		hasCert := r.TLS != nil && len(r.TLS.PeerCertificates) > 0
 		if p.Service && !hasCert {
@@ -367,7 +373,7 @@ func (a *Authenticator) Authorize(p *Principal, rule Rule) *Failure {
 // Rule is what one route asks for.
 type Rule struct {
 	Roles     []Role // any one of them; empty means any authenticated caller
-	StepUp    bool   // users need a fresh `auth_time` and the required `acr`; services (no interactive login) are exempt
+	StepUp    bool   // users need a fresh `auth_time` (the required `acr` is checked by Authenticate on every route); services are exempt
 	HumanOnly bool   // refuse service tokens
 }
 

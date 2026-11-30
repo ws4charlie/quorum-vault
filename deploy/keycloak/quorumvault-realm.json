@@ -1790,6 +1790,7 @@
       "clientId": "qv-cli",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
@@ -1837,6 +1838,7 @@
       "clientId": "qv-approval",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
@@ -1881,6 +1883,7 @@
       "clientId": "qv-approve",
       "consentRequired": false,
       "defaultClientScopes": [
+        "acr",
         "profile",
         "basic",
         "qv-roles",
