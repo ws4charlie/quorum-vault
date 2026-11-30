@@ -129,10 +129,11 @@ Y
 }
 # The kubeadm patches of the small profile (strategic merge on the static pods): CPU requests only, the limits are kubeadm's (none).
 #   kind_kubeadm_patches DIR
+KIND_SMALL_CONTROL_PLANE="kube-apiserver:50m kube-controller-manager:20m kube-scheduler:10m etcd:30m"   # component:cpu (up.sh checks the apiserver's)
 kind_kubeadm_patches() {
   local d="$1" p
   mkdir -p "$d"
-  for p in kube-apiserver:50m kube-controller-manager:20m kube-scheduler:10m etcd:30m; do
+  for p in $KIND_SMALL_CONTROL_PLANE; do
     printf 'spec:\n  containers:\n    - name: %s\n      resources: { requests: { cpu: %s } }\n' "${p%%:*}" "${p##*:}" > "$d/${p%%:*}+strategic.yaml"
   done
 }

@@ -346,6 +346,10 @@ func TestKindProfileSystem(t *testing.T) {
 	_ = root
 }
 
+// noPodCharts render no pods, so the profile has nothing to lower in them: a lane script may name their values-kind.yaml directly.
+// (qv-policy lives under deploy/policy, not deploy/helm, and has no pods either.)
+var noPodCharts = map[string]bool{"qv-certs": true}
+
 // Every helm install of a chart with pods names its values-kind file through kind_values, and every raw manifest with pods goes through kind_requests,
 // so a new install line cannot skip the profile.
 func TestKindProfileWiring(t *testing.T) {
@@ -355,7 +359,7 @@ func TestKindProfileWiring(t *testing.T) {
 		m, _ := filepath.Glob(filepath.Join(root, g))
 		scripts = append(scripts, m...)
 	}
-	direct := regexp.MustCompile(`-f +deploy/helm/(qv-business|qv-party|qv-signing-core|qv-attest-broker)/values-kind\.yaml`)
+	direct := regexp.MustCompile(`deploy/helm/([^/ "']+)/values-kind\.yaml`)
 	raw := regexp.MustCompile(`deps/[A-Za-z0-9$@_{}-]+\.yaml|pg_cluster "`)
 	n := 0
 	for _, f := range scripts {
@@ -372,8 +376,11 @@ func TestKindProfileWiring(t *testing.T) {
 			if strings.HasPrefix(code, "#") {
 				continue
 			}
-			if direct.MatchString(code) {
-				t.Errorf("%s:%d names a values-kind.yaml directly (use lib.sh kind_values): %s", rel, i+1, code)
+			for _, m := range direct.FindAllStringSubmatch(code, -1) {
+				if noPodCharts[m[1]] {
+					continue
+				}
+				t.Errorf("%s:%d names %s's values-kind.yaml directly (use lib.sh kind_values): %s", rel, i+1, m[1], code)
 			}
 			if raw.MatchString(code) && strings.Contains(code, "apply") {
 				n++
