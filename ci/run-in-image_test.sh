@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of ci/run-in-image.sh in scratch checkouts: whatever mpc-party/.deps holds on the host (a host build of cb-mpc, a symlink, nothing), the
 # command runs with the image's cb-mpc at mpc-party/.deps, and the host's mpc-party/.deps is exactly as it was afterwards.
-# Needs Docker and the CI image (ci/ensure-image.sh use). Runs in ci/prepush.sh and in the build job of ci.yml.
+# Needs Docker and the CI image (ci/ensure-image.sh use). Runs in the prepush checks and in the build job of ci.yml.
 set -uo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
