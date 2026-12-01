@@ -26,6 +26,7 @@ step "workflow files parse (GitHub skips a broken one silently)" sh -c "cd ci/he
 step "e2e/mpcstack prebuilt keys" go test -count=1 -run 'Prebuilt|Prebuild|GoBuild' ./e2e/mpcstack
 out=".ci-prebuilt"
 step "the CI image" ci/ensure-image.sh use
+step "ci/run-in-image_test.sh (a host build in mpc-party/.deps stays as it is)" ci/run-in-image_test.sh
 step "ci/e2e-prebuild.sh in the CI image (as the build job runs it)" ci/run-in-image.sh ci/e2e-prebuild.sh "$out"
 rm -rf "$out"
 [ "$fail" = 0 ] && echo "prepush: every step passed" || echo "prepush: FAILED (above): do not push"

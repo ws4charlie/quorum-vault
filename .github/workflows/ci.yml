@@ -235,6 +235,9 @@ jobs:
         run: |
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin || echo "no login: pulling anonymously"
           ci/ensure-image.sh use
+      # ci/run-in-image.sh mounts the image's cb-mpc at mpc-party/.deps and leaves the host's (a macOS build, a symlink, nothing) as it was.
+      - name: Tests of run-in-image (the host's mpc-party/.deps)
+        run: ci/run-in-image_test.sh
       # The module and build cache: restored from the newest build of main (keyed on go.sum and the commit), saved only by pushes to main.
       - name: Restore the Go module and build cache
         if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
