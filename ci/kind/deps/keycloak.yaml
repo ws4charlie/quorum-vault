@@ -1,5 +1,16 @@
 # The dev identity provider: Keycloak with the dev realm (deploy/keycloak), https only with a business-authority certificate, issuer https://keycloak.localhost:8443/realms/quorumvault (pods resolve keycloak.localhost through the CoreDNS rewrite of up.sh).
 # Passwords are generated per cluster into the Secret keycloak-env (up.sh); nothing is in the repository.
+# State: start-dev keeps its database (H2, dev-file) in /opt/keycloak/data/h2, which is the PVC keycloak-data (kind's default StorageClass, local-path, so
+# the files live inside the node container and kind-down removes them). The realm, the clients kind-gate makes at runtime (agentgate and its secret), users
+# and passkeys survive a pod or node restart. --import-realm skips a realm that exists: README "Keycloak keeps its state" says how a realm change gets in.
+# Recreate and one replica: two Keycloak pods never open one H2 file.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: keycloak-data, namespace: qv }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
 apiVersion: v1
 kind: Service
 metadata: { name: keycloak, namespace: qv }
@@ -42,6 +53,8 @@ spec:
           volumeMounts:
             - { name: realm, mountPath: /opt/keycloak/data/import/quorumvault-realm.json, subPath: quorumvault-realm.json, readOnly: true }
             - { name: pki, mountPath: /pki, readOnly: true }
+            - { name: data, mountPath: /opt/keycloak/data/h2 }
       volumes:
         - { name: realm, configMap: { name: keycloak-realm } }
         - { name: pki, secret: { secretName: qv-keycloak-tls } }
+        - { name: data, persistentVolumeClaim: { claimName: keycloak-data } }
