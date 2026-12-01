@@ -131,7 +131,7 @@ Keycloak runs `start-dev`, whose database is H2 in files under `/opt/keycloak/da
 | `make kind-down && make kind-up` | the whole cluster |
 | `kubectl --context kind-<name> -n qv delete deployment/keycloak pvc/keycloak-data`, then `make kind-up` (it re-applies the ConfigMap and the manifest; Keycloak starts empty and imports the realm) | only Keycloak's runtime state: run `make kind-gate` (Gate gets a new `client_secret` in `OUT`) and `make kind-console` again |
 
-**Not the local chain.** anvil keeps its chain in memory: after a node restart the mock USDC and Gate's balance on it are gone. With the lane's own chain, run `make kind-gate` again (about 25 s; the same `client_secret`, a new `usdc_address`). With `CHAIN=base-sepolia` the chain is the real one and nothing needs rerunning.
+**Not the local chain.** anvil keeps its chain in memory: after a node restart the mock USDC and Gate's balance on it are gone. With the lane's own chain, run `make kind-gate` again (about 25 s; the same `client_secret`, a new `usdc_address`). With `CHAIN=base-sepolia` Gate pays on the real chain, so nothing of Gate's is on anvil (not tested across a restart in the lane).
 
 `make kind-down` deletes the node container and its `/var` volume, where local-path keeps the files (`/var/local-path-provisioner/pvc-…_qv_keycloak-data`), so no Keycloak data is left for the next cluster of the same name.
 
