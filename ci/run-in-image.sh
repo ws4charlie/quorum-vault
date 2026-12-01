@@ -6,10 +6,12 @@
 #   ci/run-in-image.sh make test-e2e-btc-recovery
 #
 # cb-mpc comes from the image (/opt/qv-ci/mpc-party/.deps). The cgo directives of mpc-party/internal/cbmpc read ${SRCDIR}/../../.deps, so the
-# container needs it at mpc-party/.deps of the checkout. It is mounted there read-only, straight from the image (an image mount), on top of
-# whatever the host has there: a host build (macOS objects), a symlink, or nothing. The host's mpc-party/.deps is never written: the mount
-# exists only in the container. When the host has nothing there, Docker leaves an empty directory as the mount point; it is removed again.
-# A Docker engine without image mounts (API < 1.49) falls back to a symlink, which needs a checkout without a host build in mpc-party/.deps.
+# container needs it at mpc-party/.deps of the checkout. A tmpfs is mounted there, on top of whatever the host has (a host build with macOS
+# objects, a symlink, or nothing), and the entries of the image's cb-mpc are copied into it (69 MB, about 0.1 s) before the command runs:
+# the entries, not the directory, whose times cp cannot set on the tmpfs root. Any Docker version does this (CI's runner has API 1.48).
+# The host's mpc-party/.deps is never written: the tmpfs exists only in the container. When the host has nothing there, Docker leaves an empty
+# directory as the mount point; it is removed again. A symlink to /opt/qv-ci/mpc-party/.deps (what older versions of this script left)
+# already shows the image's cb-mpc in the container, and a tmpfs there would hide the copy's source: it gets no mount.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
@@ -28,17 +30,13 @@ fi
 for v in $(compgen -e | grep -E '^(QV_|DATABASE_URL$|CGO_ENABLED$|CC$|CXX$|COMPOSE_|SOFTHSM2_CONF$)'); do args+=(-e "$v"); done
 
 deps=mpc-party/.deps
-api="$(docker version --format '{{.Server.APIVersion}}' 2>/dev/null || echo 0)"
-if [ "$(printf '%s\n1.49\n' "$api" | sort -V | head -1)" = 1.49 ]; then
-  absent=0; [ -e "$deps" ] || [ -L "$deps" ] || absent=1
-  args+=(--mount "type=image,source=$IMAGE,target=$ROOT/$deps,image-subpath=opt/qv-ci/mpc-party/.deps")
-  # The empty mount point Docker makes for a checkout that has no mpc-party/.deps goes again (rmdir: only while it is an empty directory).
-  [ "$absent" = 0 ] || trap '[ -d "$deps" ] && [ ! -L "$deps" ] && rmdir "$deps" 2>/dev/null; true' EXIT
+src=/opt/qv-ci/mpc-party/.deps
+if [ -L "$deps" ] && [ "$(readlink "$deps")" = "$src" ]; then
   docker "${args[@]}" "$IMAGE" "$@"
   exit
 fi
-if [ -e "$deps" ] && [ ! -L "$deps" ]; then
-  echo "run-in-image: Docker API $api has no image mounts (needs 1.49), and mpc-party/.deps is a host build of cb-mpc; move it away: the image has its own (/opt/qv-ci/mpc-party/.deps)" >&2
-  exit 1
-fi
-exec docker "${args[@]}" "$IMAGE" bash -c 'ln -sfn /opt/qv-ci/mpc-party/.deps mpc-party/.deps && exec "$@"' qv-ci "$@"
+absent=0; [ -e "$deps" ] || [ -L "$deps" ] || absent=1
+# The empty mount point Docker makes for a checkout that has no mpc-party/.deps goes again (rmdir: only while it is an empty directory).
+[ "$absent" = 0 ] || trap '[ -d "$deps" ] && [ ! -L "$deps" ] && rmdir "$deps" 2>/dev/null; true' EXIT
+args+=(--mount "type=tmpfs,target=$ROOT/$deps,tmpfs-mode=1777")
+docker "${args[@]}" "$IMAGE" bash -c 'shopt -s dotglob && cp -a "$0"/* mpc-party/.deps/ && exec "$@"' "$src" "$@"
