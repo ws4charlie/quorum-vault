@@ -117,6 +117,9 @@ func run(log *slog.Logger) error {
 	}
 	// The Gate credential rule is in every decider (gateway.NewDecider); this loop prunes its replay records (docs/gate-credential.md).
 	go gateway.RunGatePruner(ctx, guard, time.Hour, log)
+	// The gateway's own row of the zone status table in the business database (heartbeat, the versions it holds, the effective Gate setting as public data): read-only
+	// information for the console. The role may upsert its own row and nothing else (migration 0043); a failure is logged and never touches a decision.
+	go gateway.RunZoneStatus(ctx, jobs, guard, cfg, "gateway", 15*time.Second, log)
 
 	// The routing of 2-of-3 signatures: the gateway's own health checks of the parties and the operators' signed preferred pair (mpc_route).
 	var router *mpcsigner.Router

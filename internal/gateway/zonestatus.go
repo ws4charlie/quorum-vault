@@ -1,0 +1,143 @@
+package gateway
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"sort"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// Zone status: what a checker (the gateway, a cosigner) tells the business side about itself so the console can show it (migration 0043, table zone_status).
+// It is read-only information. Nothing in the zone or the core decides from it, and it carries no secret: versions, key ids and PUBLIC keys, limits, the names of
+// the operators who signed. The checker reads its own guard database, so what it reports is what it enforces.
+
+// ZoneStatus is one checker's report.
+type ZoneStatus struct {
+	Name           string          `json:"name"` // gateway | cosigner-b | cosigner-c
+	At             time.Time       `json:"at"`   // the heartbeat
+	SettingVersion *int64          `json:"setting_version"`
+	ApproverSeq    *int64          `json:"approver_seq"`
+	KeysetSeq      *int64          `json:"keyset_seq"`
+	GateSetting    json.RawMessage `json:"gate_setting,omitempty"` // PublicGateSetting
+}
+
+// PublicGateKey is a Gate key in the public view.
+type PublicGateKey struct {
+	KID       string `json:"kid"`
+	PublicKey string `json:"public_key"` // base64url
+	NotBefore int64  `json:"not_before"`
+	NotAfter  int64  `json:"not_after"` // 0: no end
+}
+
+// PublicGateLimit is one asset's fast-lane limits, in base units.
+type PublicGateLimit struct {
+	PerPayment string `json:"per_payment"`
+	PerHour    string `json:"per_hour"`
+	PerDay     string `json:"per_day"`
+}
+
+// PublicGateWallet is one Gate-governed wallet in the public view.
+type PublicGateWallet struct {
+	WalletID  string                     `json:"wallet_id"`
+	Partition string                     `json:"partition"`
+	Limits    map[string]PublicGateLimit `json:"limits"` // by the zone's asset symbol
+}
+
+// PublicGateSetting is the effective Gate setting as the console may see it.
+type PublicGateSetting struct {
+	Version       int64              `json:"version"`
+	Audience      string             `json:"audience"`
+	SkewSeconds   int64              `json:"skew_seconds"`
+	MaxTTLSeconds int64              `json:"max_ttl_seconds"`
+	Keys          []PublicGateKey    `json:"keys"`
+	Wallets       []PublicGateWallet `json:"wallets"`
+	Signers       []string           `json:"signers"`
+}
+
+// Public is the setting without anything that is not public.
+func (s *GateSetting) Public() PublicGateSetting {
+	p := PublicGateSetting{Version: s.Version, Audience: s.Audience, SkewSeconds: int64(s.Skew / time.Second), MaxTTLSeconds: int64(s.MaxTTL / time.Second),
+		Keys: []PublicGateKey{}, Wallets: []PublicGateWallet{}, Signers: append([]string{}, s.Signers...)}
+	for _, k := range s.Keys {
+		p.Keys = append(p.Keys, PublicGateKey{KID: k.KID, PublicKey: base64.RawURLEncoding.EncodeToString(k.Public), NotBefore: k.NotBefore, NotAfter: k.NotAfter})
+	}
+	for _, w := range s.Wallets {
+		pw := PublicGateWallet{WalletID: w.WalletID, Partition: w.Partition, Limits: map[string]PublicGateLimit{}}
+		for asset, l := range w.Limits {
+			pw.Limits[asset] = PublicGateLimit{PerPayment: l.PerPayment.String(), PerHour: l.PerHour.String(), PerDay: l.PerDay.String()}
+		}
+		p.Wallets = append(p.Wallets, pw)
+	}
+	sort.Slice(p.Wallets, func(i, j int) bool { return p.Wallets[i].WalletID < p.Wallets[j].WalletID })
+	return p
+}
+
+// ZoneStatus reads the checker's own guard database and reports what it holds in force. A part that cannot be read is null (the heartbeat still says the
+// checker is alive); a Gate setting that cannot be applied (broken) is reported as no setting.
+func (g *Guard) ZoneStatus(ctx context.Context, cfg *Config, name string, now time.Time) ZoneStatus {
+	st := ZoneStatus{Name: name, At: now.UTC()}
+	if gs, err := g.EffectiveGate(ctx, cfg); err == nil {
+		v := gs.Version
+		st.SettingVersion = &v
+		if b, err := json.Marshal(gs.Public()); err == nil {
+			st.GateSetting = b
+		}
+	} else {
+		slog.Warn("zone status: gate setting not readable", "error", err.Error())
+	}
+	if as, err := g.EffectiveApprovers(ctx, cfg); err == nil {
+		v := as.Seq
+		st.ApproverSeq = &v
+	}
+	if ks, err := g.EffectiveKeysets(ctx, cfg); err == nil {
+		v := ks.Seq
+		st.KeysetSeq = &v
+	}
+	return st
+}
+
+// ZoneStatusExec is the pool's Exec, the only thing the writer needs.
+type ZoneStatusExec interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// UpsertZoneStatus writes one report. The statement reads nothing back and does not use EXCLUDED (Postgres would ask for SELECT on every column then): the gateway's database role has INSERT and UPDATE on its own row, and SELECT on the name column only.
+func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) error {
+	_, err := db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (name) DO UPDATE SET heartbeat = $2, setting_version = $3, approver_seq = $4, keyset_seq = $5, gate_setting = $6`,
+		st.Name, st.At, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+	return err
+}
+
+func nullJSON(b json.RawMessage) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return string(b)
+}
+
+// RunZoneStatus reports every interval (at most 30 s) until ctx ends. A failure is logged and the next round tries again; it never touches a signing decision.
+func RunZoneStatus(ctx context.Context, db ZoneStatusExec, g *Guard, cfg *Config, name string, every time.Duration, log *slog.Logger) {
+	if every <= 0 || every > 30*time.Second {
+		every = 15 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err := UpsertZoneStatus(rctx, db, g.ZoneStatus(rctx, cfg, name, time.Now())); err != nil && ctx.Err() == nil {
+			log.Warn("zone status could not be reported; the console shows the zone's last report", "error", fmt.Sprint(err))
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
