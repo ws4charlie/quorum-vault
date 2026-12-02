@@ -91,8 +91,8 @@ if login console-admin-1 "$R1"; then
       || bad "the core did not refuse the console token for its audience: $a $ab (no token: $n $nb)"
     # and Vault's console API takes it: /console/v1/health answers 200 (audience qv-console, org = the core's console.org, role console-admin), not without a token
     con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -o "$d/con.body" -w '%{http_code}' "$@" https://qv-core.qv.svc:8443/console/v1/health; }
-    c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; cn="$(con)"
-    [ "$c" = 200 ] && jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
+    c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null; cj=$?; cn="$(con)"
+    [ "$c" = 200 ] && [ "$cj" = 0 ] && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
       || bad "/console/v1/health: console token $c $cb, no token $cn"
   else bad "code exchange with the verifier: HTTP $st $(jq -c '{error,error_description}' "$d/tok.json" 2>/dev/null)"; fi
 else bad "login of console-admin-1 gave no code (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
