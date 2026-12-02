@@ -212,7 +212,7 @@ func run(log *slog.Logger) error {
 		}
 		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
-			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID)})
+			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID), Wallets: console.WalletsFromConfig(cfg, chainID)})
 		if err != nil {
 			return err
 		}
