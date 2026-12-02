@@ -1,10 +1,6 @@
-# Local kind cluster and CI (the kind lane installs this with the same templates). Only configuration differs from production: one cluster holds every
-# identity (cluster: all), the authorities are CA issuers made at install time, and the operators' identities are made too.
-cluster: all
+# Local kind cluster and CI (the kind lane installs this with the same templates, once per namespace, with --set cluster=<cluster>). Certificates come from
+# OpenBao PKI through cert-manager's Vault issuer, exactly as in production (docs/runbooks/certificates.md): the lane runs OpenBao in the cluster
+# (ci/kind/deps/openbao.yaml) and ci/kind/install.sh passes the server, paths, roles and caBundle of `issuers.vault` and the trust bundles. Only
+# configuration differs from production: env dev (loopback names in the certificates, and OpenBao's roles allow them). Operator identities (admin, agentgate)
+# are not made here: like in production, an operator asks the issuer (install.sh does, for the lane).
 env: dev
-operatorCertificates: true
-issuers:
-  mode: ca
-# The CAs do not exist before the first install: install once, copy each CA certificate out of its Secret, and upgrade with it (README, "kind").
-trust:
-  allowEmpty: true

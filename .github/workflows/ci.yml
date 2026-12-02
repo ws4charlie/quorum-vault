@@ -177,7 +177,7 @@ jobs:
       - name: Install SoftHSM2
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
         run: sudo apt-get update && sudo apt-get install -y softhsm2
-      # one private CA per trust zone, fresh for this job, and the two Postgres servers (TLS, client certificates) that read them
+      # OpenBao with a child CA per trust zone and certificates from it, fresh for this job, and the two Postgres servers (TLS, client certificates) that read them
       - name: Make the TLS certificates and start Postgres
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
         run: |

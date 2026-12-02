@@ -69,12 +69,15 @@ runs:
           qv-go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.sum', 'mpc-party/go.sum') }}-
           qv-go-${{ inputs.go-cache }}-${{ runner.os }}-${{ runner.arch }}-
           qv-go-
-    # One private CA per trust zone and a short-lived certificate for every service, made fresh for this job (nothing is committed). They come before the services
-    # start: the Postgres containers read theirs from data/pki.
-    - name: Make the TLS certificates (scripts/pki.sh)
+    # OpenBao (docker compose), one root and a child CA per trust zone, and a short-lived certificate for every service, made fresh for this job (nothing is
+    # committed): the production certificate path. They come before the services start: the Postgres containers read theirs from data/pki. The script runs on the
+    # host; only the Go build of the simulated TEE attester's CA goes through the CI image.
+    - name: Make the TLS certificates (scripts/pki.sh, OpenBao PKI)
       shell: bash
+      env:
+        QV_PKI_GO_RUNNER: ci/run-in-image.sh
       run: |
-        ci/run-in-image.sh ./scripts/pki.sh
+        ./scripts/pki.sh
         echo "QV_PKI_DIR=$GITHUB_WORKSPACE/data/pki" >> "$GITHUB_ENV"
     - name: Start the services in the background
       shell: bash

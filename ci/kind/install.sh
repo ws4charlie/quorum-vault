@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Phase 2 of `make kind-up`: generated secrets, certificates (qv-certs per namespace), the dependencies, the four charts. Idempotent.
-#   ci/kind/install.sh [secrets|certs|deps|charts|policy|all]
+# Phase 2 of `make kind-up`: generated secrets, OpenBao (the certificate authority), certificates (qv-certs per namespace), the dependencies, the four charts. Idempotent.
+#   ci/kind/install.sh [secrets|pki|certs|deps|charts|policy|all]
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 trace_failures
@@ -12,21 +12,7 @@ rnd() { openssl rand -hex "${1:-16}"; }
 val() { local f="$S/$1"; [ -s "$f" ] || { umask 077; rnd "${2:-16}" > "$f"; }; cat "$f"; }
 
 phase_secrets() {
-  log "secrets: two authorities, passwords, keys (all in $WORK, gitignored)"
-  local z
-  for z in business signing; do
-    if [ ! -s "$S/ca-$z.key" ]; then
-      ( umask 077
-        openssl ecparam -name prime256v1 -genkey -noout -out "$S/ca-$z.key"
-        openssl req -x509 -new -key "$S/ca-$z.key" -subj "/CN=quorumvault-$z-ca" -days 3650 -out "$S/ca-$z.crt" \
-          -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" ) 2>/dev/null
-    fi
-  done
-  # The one authority per zone, copied into every namespace that issues under it (qv-certs issuers.ca.existing). The business authority's key also goes to the signing
-  # namespaces, because the link certificates (gateway-link, cosigner-link-b, cosigner-link-c) are signed by it: development only, the README says so.
-  kcreate_tls() { k -n "$1" create secret tls "$2" --cert="$S/ca-$3.crt" --key="$S/ca-$3.key" --dry-run=client -o yaml | k apply -f - >/dev/null; }
-  kcreate_tls "$NS_BIZ" qv-business-ca business
-  for n in $NS_SIGN $NS_B $NS_C; do kcreate_tls "$n" qv-signing-ca signing; kcreate_tls "$n" qv-business-ca business; done
+  log "secrets: passwords, keys (all in $WORK, gitignored)"
   # passwords and keys of the dependencies
   kn "$NS_BIZ" create secret generic keycloak-env --dry-run=client -o yaml \
     --from-literal=KC_BOOTSTRAP_ADMIN_PASSWORD="$(val kc-admin)" --from-literal=QV_TEST_PASSWORD_ALICE="$(val kc-alice)" --from-literal=QV_TEST_PASSWORD_BOB="$(val kc-bob)" \
@@ -78,14 +64,99 @@ Y
   esac
 }
 
+# OpenBao, the lane's certificate authority (deps/openbao.yaml): the same flow as production and as compose (scripts/lib-openbao.sh): a root made outside it
+# (the lane's work dir: dev only), a child CA per zone made by OpenBao, one role per cluster, and the Kubernetes auth method for cert-manager, one OpenBao role per
+# cluster. The anchor of each zone (its own child CA, never the root) is $S/ca-<zone>.crt; the lane's trust bundles and clients use those files.
+bao_in_cluster() { # bao_in_cluster <function...>: a port-forward to OpenBao for the duration of the call
+  local port pid rc=0
+  port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+  k -n "$NS_PKI" port-forward svc/openbao "$port:8200" >/dev/null 2>&1 & pid=$!
+  for _ in $(seq 40); do (echo > "/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.5; done
+  ( export QV_BAO_NO_COMPOSE=1 QV_BAO_ADDR="https://127.0.0.1:$port" QV_BAO_CACERT="$S/bao-tls.crt" QV_BAO_STATE="$WORK/openbao" QV_PKI_DIR="$WORK/pki-issued" \
+    QV_BAO_EXTRA_DNS="$(extra_dns)"
+    . "$QV_KIND_ROOT/scripts/lib-openbao.sh"
+    "$@" ) || rc=$?
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
+  return "$rc"
+}
+# every DNS name qv-certs adds on top of the catalog's, for the roles of the dev OpenBao (dns_values)
+extra_dns() { local ns; for ns in $ALL_NS; do dns_values "$ns"; sed -n 's/^  [a-z0-9-]*: \[\(.*\)\]$/\1/p' "$WORK/certs-$ns.yaml" | tr -d ' ' | tr ',' '\n'; done | sort -u | tr '\n' ' '; }
+
+# the Kubernetes auth side: a policy per role (sign only), one auth role per cluster bound to the service account of the qv-certs release in its namespace
+kind_k8s_auth() {
+  bao GET sys/auth | jq -e '.data | has("kubernetes/")' >/dev/null 2>&1 || bao POST sys/auth/kubernetes '{"type":"kubernetes"}' >/dev/null
+  bao POST auth/kubernetes/config '{"kubernetes_host":"https://kubernetes.default.svc"}' >/dev/null
+  local r name mount cluster ns sa issuer
+  while IFS= read -r r; do
+    name="$(jq -r .name <<<"$r")"; mount="$(jq -r .mount <<<"$r")"; cluster="$(jq -r '.cluster // ""' <<<"$r")"
+    case "$cluster" in business) ns="$NS_BIZ" ;; signing-core) ns="$NS_SIGN" ;; party-b) ns="$NS_B" ;; party-c) ns="$NS_C" ;; *) continue ;; esac
+    case "$name" in business-cluster) sa=qv-certs-business; issuer=qv-business ;; link-*) sa=qv-certs-link; issuer=qv-business-link ;; *) sa=qv-certs-signing; issuer=qv-signing ;; esac
+    bao PUT "sys/policies/acl/qv-$name" "$(jq -n --arg p "path \"$mount/sign/$name\" { capabilities = [\"update\"] }" '{policy:$p}')" >/dev/null
+    bao POST "auth/kubernetes/role/$name" "$(jq -n --arg sa "$sa" --arg ns "$ns" --arg pol "qv-$name" --arg aud "vault://$ns/$issuer" \
+      '{bound_service_account_names:[$sa],bound_service_account_namespaces:[$ns],token_policies:[$pol],token_ttl:"10m",audience:$aud}')" >/dev/null
+  done < <(jq -c '.roles[]' "$QV_BAO_PLAN")
+}
+# operator identities (admin, agentgate) are not made in clusters (catalog `operator`): an operator asks the issuer, and so does the lane
+kind_operator_secrets() {
+  local e name zone cluster ns secret d
+  while IFS= read -r e; do
+    name="$(jq -r .name <<<"$e")"; zone="$(jq -r .zone <<<"$e")"; secret="$(jq -r .secretName <<<"$e")"
+    for cluster in $(jq -r '.clusters[]' <<<"$e"); do
+      case "$cluster" in business) ns="$NS_BIZ" ;; signing-core) ns="$NS_SIGN" ;; party-b) ns="$NS_B" ;; party-c) ns="$NS_C" ;; *) continue ;; esac
+      d="$(mktemp -d)"
+      issue_entry "$zone" "$name" "$d"
+      kn "$ns" create secret generic "$secret" --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
+      rm -rf "$d"
+    done
+  done < <(jq -c '.entries[] | select(.operator)' "$QV_KIND_ROOT/deploy/helm/qv-certs/catalog.json")
+}
+
+phase_pki() {
+  log "pki: OpenBao in the cluster (root made here, a child CA per zone, Kubernetes auth)"
+  k create namespace "$NS_PKI" --dry-run=client -o yaml | k apply -f - >/dev/null
+  # OpenBao's own https certificate: a self-signed one for its Service names (dev only; the chart's caBundle is this file)
+  if [ ! -s "$S/bao-tls.crt" ]; then
+    ( umask 077
+      openssl ecparam -name prime256v1 -genkey -noout -out "$S/bao-tls.key"
+      openssl req -x509 -sha256 -new -key "$S/bao-tls.key" -subj "/CN=openbao" -days 3650 -out "$S/bao-tls.crt" \
+        -addext "subjectAltName=DNS:openbao,DNS:openbao.$NS_PKI,DNS:openbao.$NS_PKI.svc,DNS:openbao.$NS_PKI.svc.cluster.local,DNS:localhost,IP:127.0.0.1" ) 2>/dev/null
+  fi
+  kn "$NS_PKI" create secret generic openbao-tls --from-file=tls.crt="$S/bao-tls.crt" --from-file=tls.key="$S/bao-tls.key" --dry-run=client -o yaml | k apply -f - >/dev/null
+  kind_requests < "$KDIR/deps/openbao.yaml" | k apply -f - >/dev/null
+  kn "$NS_PKI" rollout status statefulset/openbao --timeout=300s >/dev/null
+  bao_in_cluster pki_setup
+  bao_in_cluster kind_k8s_auth
+  # the sidecar unseals with this after a restart of the pod (dev only)
+  kn "$NS_PKI" create secret generic openbao-unseal --from-literal=key="$(jq -r .unseal_key "$WORK/openbao/init.json")" --dry-run=client -o yaml | k apply -f - >/dev/null
+  # the anchors: each zone's own child CA, what every trust bundle and client of the lane uses
+  cp "$WORK/openbao/anchor-business.pem" "$S/ca-business.crt"; cp "$WORK/openbao/anchor-signing.pem" "$S/ca-signing.crt"
+  bao_in_cluster kind_operator_secrets
+}
+
 phase_certs() {
-  log "certificates: qv-certs in each namespace, all under the same two authorities"
-  local pair ns cluster
+  log "certificates: qv-certs in each namespace, issuing from OpenBao (the production issuer mode)"
+  local pair ns cluster cab vals
+  cab="$(base64 < "$S/bao-tls.crt" | tr -d '\n')"
   for pair in "$NS_BIZ:business" "$NS_SIGN:signing-core" "$NS_B:party-b" "$NS_C:party-c"; do
     ns="${pair%%:*}"; cluster="${pair##*:}"
     dns_values "$ns"
-    hm upgrade --install qv-certs deploy/helm/qv-certs -n "$ns" -f deploy/helm/qv-certs/values-kind.yaml -f "$WORK/certs-$ns.yaml" \
-      --set cluster="$cluster" --set issuers.ca.existing=true --set trust.allowEmpty=false \
+    vals="$WORK/certs-vault-$ns.yaml"
+    if [ "$cluster" = business ]; then
+      cat > "$vals" <<Y
+issuers:
+  vault:
+    business: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/business-cluster, caBundle: "$cab", auth: { role: business-cluster } }
+Y
+    else
+      cat > "$vals" <<Y
+issuers:
+  vault:
+    signing: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-signing/sign/$cluster, caBundle: "$cab", auth: { role: $cluster } }
+    link: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/link-$cluster, caBundle: "$cab", auth: { role: link-$cluster } }
+Y
+    fi
+    hm upgrade --install qv-certs deploy/helm/qv-certs -n "$ns" -f deploy/helm/qv-certs/values-kind.yaml -f "$WORK/certs-$ns.yaml" -f "$vals" \
+      --set cluster="$cluster" --set trust.allowEmpty=false \
       --set-file trust.business="$S/ca-business.crt" --set-file trust.signing="$S/ca-signing.crt" >/dev/null
   done
   for ns in $ALL_NS; do kn "$ns" wait certificate --all --for=condition=Ready --timeout=180s >/dev/null; done
@@ -171,10 +242,11 @@ phase_deps() {
 
 case "$PHASE" in
   secrets) phase_secrets ;;
-  certs)   phase_secrets; phase_certs ;;
-  deps)    phase_secrets; phase_certs; phase_deps ;;
+  pki)     phase_secrets; phase_pki ;;
+  certs)   phase_secrets; phase_pki; phase_certs ;;
+  deps)    phase_secrets; phase_pki; phase_certs; phase_deps ;;
   charts)  "$KDIR/charts.sh" ;;
   policy)  "$KDIR/policy.sh" ;;
-  all)     phase_secrets; phase_certs; phase_deps; "$KDIR/charts.sh"; "$KDIR/policy.sh" ;;
-  *) echo "usage: install.sh [secrets|certs|deps|charts|policy|all]" >&2; exit 2 ;;
+  all)     phase_secrets; phase_pki; phase_certs; phase_deps; "$KDIR/charts.sh"; "$KDIR/policy.sh" ;;
+  *) echo "usage: install.sh [secrets|pki|certs|deps|charts|policy|all]" >&2; exit 2 ;;
 esac

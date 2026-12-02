@@ -1,0 +1,9 @@
+# TEST ONLY: renders every identity at once with CA issuers made by the chart (issuers.mode ca, which the chart still has; no lane uses it any more). Kind and CI
+# issue from OpenBao (values-kind.yaml). Used by certs_test.go to check the catalog, pins, key material and loopback names over one big render.
+cluster: all
+env: dev
+operatorCertificates: true
+issuers:
+  mode: ca
+trust:
+  allowEmpty: true

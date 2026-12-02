@@ -6,7 +6,7 @@
 #     --infra     Temporal and Redpanda (docker compose profile infra)
 #     --bitcoind  bitcoind in regtest on 127.0.0.1:18443 (docker compose profile btc)
 #     --solana    solana-test-validator on 127.0.0.1:18899 (docker compose profile solana; the image is built from ci/solana)
-#     --postgres  the business Postgres on 127.0.0.1:55432 and the signing zone's on 55433, TLS with client certificates only (needs scripts/pki.sh first; QV_PKI_DIR)
+#     --postgres  the business Postgres on 127.0.0.1:55432 and the signing zone's on 55433, TLS with client certificates only (needs scripts/pki.sh first: OpenBao PKI; QV_PKI_DIR)
 #     --keycloak  the dev Keycloak on 127.0.0.1:8180 (docker compose profile identity; the realm in deploy/keycloak)
 # Run from the checkout, on the host (compose reads docker-compose.yml). State is in $QV_INFRA_DIR (default $RUNNER_TEMP/qv-infra).
 set -uo pipefail

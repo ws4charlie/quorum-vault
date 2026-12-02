@@ -178,6 +178,7 @@ dc() { # dc <project> <args...>: docker compose with the ports of that project i
   local project=$1; shift
   case "$project" in
     "$PROJ-shared") COMPOSE_PROJECT_NAME="$project" QV_TEMPORAL_PORT=$T_PORT QV_KAFKA_PORT=$K_PORT QV_KEYCLOAK_PORT=$KC_PORT docker compose "$@" ;;
+    "$PROJ-bao") COMPOSE_PROJECT_NAME="$project" QV_BAO_PORT=$QV_BAO_PORT docker compose "$@" ;;
     *) local n=${project##*-l}
        COMPOSE_PROJECT_NAME="$project" QV_PG_PORT=$(pg_port "$n") QV_SIGNING_DB_PORT=$(sdb_port "$n") QV_ANVIL_PORT=$(anvil_port "$n") QV_BTC_PORT=$(btc_port "$n") QV_SOL_PORT=$(sol_port "$n") docker compose "$@" ;;
   esac
@@ -186,6 +187,7 @@ dc() { # dc <project> <args...>: docker compose with the ports of that project i
 down_all() {
   local i=1 pids="" p
   ( dc "$PROJ-shared" --profile infra --profile identity down -v --remove-orphans >/dev/null 2>&1 ) & pids="$pids $!"
+  ( dc "$PROJ-bao" down -v --remove-orphans >/dev/null 2>&1 ) & pids="$pids $!"
   while [ "$i" -le "$LANES" ]; do
     ( dc "$PROJ-l$i" --profile btc --profile solana down -v --remove-orphans >/dev/null 2>&1 ) & pids="$pids $!"
     i=$((i + 1))
@@ -222,12 +224,15 @@ docker info >/dev/null 2>&1 || die "docker is not running"
 qv_load_pins --so || die "no SoftHSM PINs"
 [ -d mpc-party/.deps ] || die "cb-mpc is not built: run make mpc-build first"
 mkdir -p "$OUT"
-# Fresh certificate authorities (one per trust zone) and short-lived certificates for this run; every group's processes and the Postgres servers use them.
 export QV_PKI_DIR="$OUT/pki"
-./scripts/pki.sh >"$OUT/pki.log" 2>&1 || die "making the TLS certificates failed (see $OUT/pki.log)"
 lane_acquire "$LANES" "e2e-all:$(printf '%s' $selected | tr ' ' ',')" || die "no lane slot"
 check_ports
 started=1
+# Fresh certificates for this run from an OpenBao of its own (project $PROJ-bao, state in $OUT/openbao, removed with the run: scripts/pki.sh); every group's
+# processes and the Postgres servers use them. Started after `started=1`, so an early stop removes it.
+export QV_BAO_PORT=$((BASE + 4)) QV_BAO_STATE="$OUT/openbao"
+export QV_BAO_ADDR="http://127.0.0.1:$QV_BAO_PORT"
+COMPOSE_PROJECT_NAME="$PROJ-bao" ./scripts/pki.sh >"$OUT/pki.log" 2>&1 || die "making the TLS certificates failed (see $OUT/pki.log)"
 say "e2e-all: $ngroups groups on $LANES lanes; logs and results in $OUT"
 [ -n "${SOL_NOTE:-}" ] && say "  ($SOL_NOTE; QV_E2E_SOL_LANES=n sets it, and more validators need more Docker memory)"
 i=1; while [ "$i" -le "$LANES" ]; do say "  lane $i (~${load[$i]}s in CI):${lane_groups[$i]}  [services: ${lane_svc[$i]}]"; i=$((i + 1)); done

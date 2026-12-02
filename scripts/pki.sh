@@ -1,31 +1,38 @@
 #!/usr/bin/env bash
-# Makes the development certificate authorities (one per trust zone) and short-lived certificates for every service, under data/pki
-# (gitignored; override with QV_PKI_DIR). Nothing is committed: like the PINs and the Keycloak passwords, they are made on your machine.
-# CI and scripts/e2e-all.sh call it too, so every run has fresh ones. Run it again at any time to rotate the certificates: services pick the
-# new files up without a restart. An existing CA is kept; delete data/pki to start over.
-#   scripts/pki.sh                 CAs if missing, then all certificates (QV_PKI_LEAF_TTL, default 72h)
-#   scripts/pki.sh renew [-every]  keep issuing until stopped
-# It also makes the test CA of the simulated TEE attester (data/pki/tee).
-# Production does not use this: the operator's PKI provides the files (docs/runbooks/certificates.md).
+# Development and CI certificates from OpenBao PKI, the same path production uses (docs/runbooks/certificates.md). Files land in
+# data/pki/<zone>/<service>/{tls.crt,tls.key,ca.crt} (QV_PKI_DIR moves them); ca.crt is that zone's own child CA, never the root.
+#   scripts/pki.sh                     start OpenBao (docker compose), set up the CAs and roles once, issue every certificate (QV_PKI_LEAF_TTL, default 72h)
+#   scripts/pki.sh setup               only the OpenBao part: initialise, unseal, root, child CAs, anchors, roles (a second run keeps the same CAs)
+#   scripts/pki.sh issue [zone/service ...]   issue again (rotation: services reload the files, no restart); no argument = all
+#   scripts/pki.sh issue-to DIR zone/service  issue one identity into DIR instead (tests)
+#   scripts/pki.sh renew [every]       keep issuing until stopped (default every 24h)
+#   scripts/pki.sh rotate-child ZONE   a new child CA key for the zone, its new anchor beside the old one (a CA roll); then `issue`, then retire-anchors
+#   scripts/pki.sh retire-anchors ZONE the zone's trust file keeps only the newest anchor
+# DEV ONLY: the root CA key and OpenBao's unseal key and root token are in data/openbao (gitignored, QV_BAO_STATE). Delete data/openbao and run
+# `docker compose down -v openbao` to start over. Production never does this: an offline root and auto-unseal (docs/runbooks/certificates.md).
+# It also makes the test CA of the simulated TEE attester (data/pki/tee, QV_PKI_TEE=0 skips it): not a service PKI.
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT"
-export QV_PKI_DIR="${QV_PKI_DIR:-$ROOT/data/pki}"
-mkdir -p "$(dirname "$QV_PKI_DIR")"
-BIN="${QV_PKI_BIN:-$ROOT/bin/qv-pki}"
-if [ ! -x "$BIN" ] || [ -n "$(find cmd/qv-pki internal/pki -newer "$BIN" -name '*.go' 2>/dev/null | head -1)" ]; then
-  go build -o "$BIN" ./cmd/qv-pki
-fi
-if [ "${1:-}" = renew ]; then shift; exec "$BIN" renew "$@"; fi
-"$BIN" init
-"$BIN" issue
-# Test CA of the simulated TEE attester (mock AWS Nitro documents, docs/enclaves.md): root and intermediate under $QV_PKI_DIR/tee. Built only with
-# -tags teesim, so no production binary contains it; production verifies against the vendor's root. QV_PKI_TEE=0 skips it.
-if [ "${QV_PKI_TEE:-1}" != 0 ]; then
-  TEE_BIN="${QV_ATTEST_CA_BIN:-$ROOT/bin/qv-attest-ca}"
-  if [ ! -x "$TEE_BIN" ] || [ -n "$(find mpc-party/internal/attest -newer "$TEE_BIN" -name '*.go' 2>/dev/null | head -1)" ]; then
-    (cd mpc-party && go build -tags teesim -o "$TEE_BIN" ./internal/attest/cmd/qv-attest-ca)
+. "$(dirname "${BASH_SOURCE[0]}")/lib-openbao.sh"
+cmd="${1:-all}"; [ $# -gt 0 ] && shift
+tee_ca() {
+  [ "${QV_PKI_TEE:-1}" != 0 ] || return 0
+  local bin="${QV_ATTEST_CA_BIN:-$QV_ROOT/bin/qv-attest-ca}" run=()
+  # QV_PKI_GO_RUNNER: a wrapper that has Go (ci/run-in-image.sh in CI jobs whose host has none)
+  [ -z "${QV_PKI_GO_RUNNER:-}" ] || run=("$QV_ROOT/$QV_PKI_GO_RUNNER")
+  if [ ! -x "$bin" ] || [ -n "$(find "$QV_ROOT/mpc-party/internal/attest" -newer "$bin" -name '*.go' 2>/dev/null | head -1)" ]; then
+    # built only with -tags teesim, so no production binary contains it; production verifies against the vendor's root
+    (cd "$QV_ROOT/mpc-party" && "${run[@]}" go build -tags teesim -o "$bin" ./internal/attest/cmd/qv-attest-ca)
   fi
-  "$TEE_BIN" -dir "$QV_PKI_DIR/tee"
-fi
-echo "pki: certificates in $QV_PKI_DIR (valid ${QV_PKI_LEAF_TTL:-72h})"
+  "$bin" -dir "$QV_PKI_DIR/tee"
+}
+case "$cmd" in
+  all)    pki_setup; issue_all; tee_ca; echo "pki: certificates in $QV_PKI_DIR (valid ${QV_PKI_LEAF_TTL:-72h}; OpenBao $QV_BAO_ADDR)" ;;
+  setup)  pki_setup ;;
+  issue)  bao_ready; issue_all "$@" ;;
+  issue-to) bao_ready; d="$1"; shift; issue_entry "${1%%/*}" "${1#*/}" "$d" ;;
+  renew)  every="${1:-24h}"; n="${every%[hms]}"; case "${every: -1}" in h) secs=$((n * 3600)) ;; m) secs=$((n * 60)) ;; *) secs=$n ;; esac
+          pki_setup; while :; do issue_all; echo "pki: issued $(date -u +%FT%TZ)"; sleep "$secs"; done ;;
+  rotate-child) bao_ready; new_child "$1"; apply_roles; echo "pki: new $1 child CA; run 'scripts/pki.sh issue' now, then 'retire-anchors $1' when no old certificate is in use" ;;
+  retire-anchors) retire_anchors "$1" ;;
+  *) echo "usage: scripts/pki.sh [all|setup|issue|issue-to|renew|rotate-child|retire-anchors]" >&2; exit 2 ;;
+esac
