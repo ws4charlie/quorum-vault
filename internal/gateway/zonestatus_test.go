@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -56,4 +57,43 @@ func TestZoneStatusReportsWhatTheCheckerHolds(t *testing.T) {
 		t.Errorf("wire form: %s", b)
 	}
 	_ = time.Second
+}
+
+type capturePub struct {
+	topic, key string
+	payload    []byte
+	n          int
+}
+
+func (c *capturePub) PublishStatus(_ context.Context, topic, key string, payload []byte) error {
+	c.topic, c.key, c.payload = topic, key, payload
+	c.n++
+	return nil
+}
+
+// The cosigner's reporter publishes its own report on its own topic, keyed by its name, and refuses any name that is not a cosigner's.
+func TestCosignerStatusIsPublishedOnItsOwnTopic(t *testing.T) {
+	z := newGateZone(t, 84532)
+	z.govern()
+	pub := &capturePub{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunZoneStatusPublisher(ctx, pub, z.cosGuard, z.cfg, "cosigner-b", time.Hour, slog.New(slog.DiscardHandler))
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for pub.n == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	var st ZoneStatus
+	if pub.topic != "qv.zone.status.cosigner-b" || pub.key != "cosigner-b" || json.Unmarshal(pub.payload, &st) != nil || st.Name != "cosigner-b" || st.SettingVersion == nil || *st.SettingVersion != 1 {
+		t.Fatalf("published %q %q %s", pub.topic, pub.key, pub.payload)
+	}
+	for _, bad := range []string{"gateway", "cosigner-d", ""} {
+		if err := RunZoneStatusPublisher(context.Background(), pub, z.cosGuard, z.cfg, bad, time.Second, slog.New(slog.DiscardHandler)); err == nil {
+			t.Errorf("%q accepted as a cosigner name", bad)
+		}
+	}
 }

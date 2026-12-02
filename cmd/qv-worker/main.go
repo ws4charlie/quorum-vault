@@ -30,9 +30,11 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/health"
+	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 	"github.com/ws4charlie/quorum-vault/internal/workermetrics"
 	"github.com/ws4charlie/quorum-vault/internal/workflow"
+	"github.com/ws4charlie/quorum-vault/internal/zonestatus"
 )
 
 func main() {
@@ -54,6 +56,7 @@ func run(log *slog.Logger) error {
 	wdStall := flag.Duration("watchdog-stall", 2*time.Minute, "a loop workflow with no new history for this long is terminated and restarted, a withdrawal or sweep workflow is only reported (ALERT); 0 turns the watchdog off")
 	wdEvery := flag.Duration("watchdog-interval", 15*time.Second, "how often the watchdog looks")
 	walletEvery := flag.Duration("wallet-balances-interval", 45*time.Second, "how often the balances of the hot, Gate and cold addresses are read from the chain into the cache the console's wallet list shows (30-60 s is sensible); 0 turns it off")
+	brokers := flag.String("brokers", os.Getenv("QV_KAFKA_BROKERS"), "Kafka brokers (env QV_KAFKA_BROKERS): the worker reads the cosigners' status topics into the console's zone status; empty turns that off")
 	walletReadTimeout := flag.Duration("wallet-balances-read-timeout", custody.DefaultWalletReadTimeout, "how long one chain read of the wallet balance poll may take before it is given up and the round goes on")
 	stopTimeout := flag.Duration("stop-timeout", workflow.DefaultStopTimeout, "on SIGTERM: how long running activities may finish before they are cut and retried by another worker; the pod's terminationGracePeriodSeconds must be at least this plus 20 s")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
@@ -124,6 +127,18 @@ func run(log *slog.Logger) error {
 	defer pool.Close()
 	held.Use(pool)
 	gateCerts.Use(pool)
+	if *brokers != "" {
+		// The cosigners' status (their own topics, written only by their link principals) into the zone status table, for the console. Read-only information.
+		kopts, err := kafkatls.Options(tsrc)
+		if err != nil {
+			return err
+		}
+		go func() {
+			if err := zonestatus.Run(ctx, pool, strings.Split(*brokers, ","), kopts, log); err != nil {
+				log.Error("zone status reader stopped", "error", err.Error())
+			}
+		}()
+	}
 	go custody.RunGateCertCheck(ctx, pool, 24*time.Hour, log) // an ALERT log line for a Gate client certificate within 30 days of its end, from the stored row
 	probe.Check("database", health.Ping(pool))
 	probe.Check("certificates", health.Certs(tsrc))

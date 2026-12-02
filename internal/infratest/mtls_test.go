@@ -106,6 +106,35 @@ func TestKafkaRefusesWhatItShould(t *testing.T) {
 			}
 		}
 	})
+	t.Run("each cosigner writes its own status topic and no other; the worker reads them", func(t *testing.T) {
+		for who, own := range map[string]string{"cosigner-link-b": "qv.zone.status.cosigner-b", "cosigner-link-c": "qv.zone.status.cosigner-c"} {
+			other := "qv.zone.status.cosigner-c"
+			if own == other {
+				other = "qv.zone.status.cosigner-b"
+			}
+			c := pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka")
+			if err := produce(c, own); err != nil {
+				t.Fatalf("%s could not write its status topic %s: %v", who, own, err)
+			}
+			if err := produce(c, other); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+				t.Fatalf("%s wrote the status topic of the other cosigner (%s): %v", who, other, err)
+			}
+		}
+		gw := pkitest.ClientTLS(pki.ZoneBusiness, "gateway-link", "", "kafka")
+		if err := produce(gw, "qv.zone.status.cosigner-b"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+			t.Fatalf("the gateway's link certificate wrote a cosigner's status topic: %v", err)
+		}
+		wk := pkitest.ClientTLS(pki.ZoneBusiness, "worker", "", "kafka")
+		if err := produce(wk, "qv.zone.status.cosigner-b"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+			t.Fatalf("the worker wrote a status topic: %v", err)
+		}
+		if err := consumeOnce(wk, "qv.zone.status.cosigner-b", "qv-zone-status"); err != nil {
+			t.Fatalf("the worker could not read a status topic: %v", err)
+		}
+		if err := consumeOnce(pkitest.ClientTLS(pki.ZoneBusiness, "archiver", "", "kafka"), "qv.zone.status.cosigner-b", "qv-zone-status"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+			t.Fatalf("the archiver read a status topic: %v", err)
+		}
+	})
 	t.Run("the relay publishes outbox topics; the archiver only reads heads", func(t *testing.T) {
 		topic := fmt.Sprintf("qv.mtls.relay.%d", time.Now().UnixNano())
 		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "relay", "", "kafka"), topic); err != nil {

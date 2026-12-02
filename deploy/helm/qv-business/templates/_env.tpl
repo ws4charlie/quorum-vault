@@ -47,6 +47,7 @@ QV_CORE_METRICS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quot
 {{- define "qv.env.worker" -}}
 DATABASE_URL: {{ include "qv.dsn" (dict "ctx" . "role" "qv_worker" "dir" "/etc/qv/tls") | quote }}
 QV_TEMPORAL_ADDR: {{ .Values.temporal.address | quote }}
+QV_KAFKA_BROKERS: {{ .Values.kafka.brokers | quote }}
 {{- if .Values.custody.autoApprover.enabled }}
 QV_AUTO_APPROVER_KEY_FILE: /etc/qv/approver/{{ .Values.custody.autoApprover.key }}
 {{- end }}

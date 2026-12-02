@@ -15,8 +15,8 @@ CREATE TABLE zone_status (
     gate_setting    jsonb
 );
 
--- The core reads. The gateway may only upsert ITS OWN row (a row-level policy: it cannot write a cosigner's, nor read anything but the name of its own row). The worker writes the
--- cosigners' rows (what they send over their one link out, see docs); it is the only service that does.
+-- The core reads. The gateway may only upsert ITS OWN row (a row-level policy: it cannot write a cosigner's, nor read anything but the name of its own row). The worker
+-- writes the cosigners' rows (what they send on their status topics over their one link out, Kafka) and nothing else: a policy keeps it off the gateway's row.
 GRANT SELECT ON zone_status TO qv_core;
 -- (Postgres needs SELECT on the conflict column for an upsert, and a SELECT policy for the rows it may conflict with: the gateway reads the name of its own row.)
 GRANT INSERT, UPDATE ON zone_status TO qv_gateway;
@@ -26,3 +26,7 @@ CREATE POLICY zone_status_core_read ON zone_status FOR SELECT TO qv_core USING (
 CREATE POLICY zone_status_gateway_read ON zone_status FOR SELECT TO qv_gateway USING (name = 'gateway');
 CREATE POLICY zone_status_gateway_insert ON zone_status FOR INSERT TO qv_gateway WITH CHECK (name = 'gateway');
 CREATE POLICY zone_status_gateway_update ON zone_status FOR UPDATE TO qv_gateway USING (name = 'gateway') WITH CHECK (name = 'gateway');
+GRANT SELECT, INSERT, UPDATE ON zone_status TO qv_worker;
+CREATE POLICY zone_status_worker_read ON zone_status FOR SELECT TO qv_worker USING (name IN ('cosigner-b', 'cosigner-c'));
+CREATE POLICY zone_status_worker_insert ON zone_status FOR INSERT TO qv_worker WITH CHECK (name IN ('cosigner-b', 'cosigner-c'));
+CREATE POLICY zone_status_worker_update ON zone_status FOR UPDATE TO qv_worker USING (name IN ('cosigner-b', 'cosigner-c')) WITH CHECK (name IN ('cosigner-b', 'cosigner-c'));

@@ -437,7 +437,21 @@ func TestZoneStatusGrants(t *testing.T) {
 		t.Errorf("the core sees %d rows (%v), want 2", rows, err)
 	}
 	denied(t, c, "core", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway', now()) ON CONFLICT (name) DO UPDATE SET heartbeat = now()`)
-	for _, s := range []service{worker, relay, archive} {
+	// the worker writes the cosigners' rows (the reader of their Kafka topics), never the gateway's
+	w := as(t, pool, worker)
+	for _, name := range []string{"cosigner-b", "cosigner-c"} {
+		if _, err := w.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ($1, now(), 7) ON CONFLICT (name) DO UPDATE SET heartbeat = EXCLUDED.heartbeat, setting_version = EXCLUDED.setting_version`, name); err != nil {
+			t.Errorf("the worker's upsert of %s: %v", name, err)
+		}
+	}
+	if _, err := w.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ('gateway', now(), 7) ON CONFLICT (name) DO UPDATE SET heartbeat = EXCLUDED.heartbeat`); err == nil {
+		t.Error("the worker wrote the gateway's row")
+	}
+	if tag, err := w.Exec(ctx, `UPDATE zone_status SET setting_version = 99 WHERE name = 'gateway'`); err != nil || tag.RowsAffected() != 0 {
+		t.Errorf("the worker changed the gateway's row: %v %d", err, tag.RowsAffected())
+	}
+	denied(t, w, "worker", `DELETE FROM zone_status`)
+	for _, s := range []service{relay, archive} {
 		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_status`)
 	}
 }

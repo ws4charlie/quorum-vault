@@ -188,8 +188,9 @@ func TestGateWalletLimitsAndUsage(t *testing.T) {
 	wantError(t, g.get(g.h, "/console/v1/gate-settings/"+wallet2, g.consoleToken("v", viewer, nil)), 404, CodeNotFound) // not Gate-governed
 }
 
-// Guard: the core never decides from zone_status. Only the console handlers (and the zone's own writer) name the table: any other source file that
-// does fails this test.
+// Guard: the core never decides from zone_status. Only the console handlers, the zone's own writer and the worker's reader of the cosigners' topics
+// (internal/zonestatus, imported by cmd/qv-worker alone) name the table: any other source file that does fails this test, and so does any other importer
+// of the reader.
 func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 	root := "../.."
 	allowed := map[string]bool{"internal/gateway/zonestatus.go": true}
@@ -210,7 +211,7 @@ func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		rel = filepath.ToSlash(rel)
-		if strings.HasPrefix(rel, "internal/console/") || allowed[rel] {
+		if strings.HasPrefix(rel, "internal/console/") || strings.HasPrefix(rel, "internal/zonestatus/") || allowed[rel] {
 			return nil
 		}
 		b, err := os.ReadFile(p)
@@ -229,6 +230,41 @@ func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(hits) != 0 {
-		t.Errorf("these files name zone_status; only the console handlers and the zone's writer may: %v", hits)
+		t.Errorf("these files name zone_status; only the console handlers, the zone's writer and the worker's reader may: %v", hits)
+	}
+	// the reader package has one importer: the worker's command
+	var importers []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", ".deps", "node_modules", ".claude", "vendor":
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(p, ".go") || strings.HasSuffix(p, "_test.go") {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		rel = filepath.ToSlash(rel)
+		if strings.HasPrefix(rel, "internal/zonestatus/") {
+			return nil
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.ImportsOnly)
+		if err != nil {
+			return nil
+		}
+		for _, im := range f.Imports {
+			if strings.HasSuffix(strings.Trim(im.Path.Value, `"`), "/internal/zonestatus") && rel != "cmd/qv-worker/main.go" {
+				importers = append(importers, rel)
+			}
+		}
+		return nil
+	})
+	if len(importers) != 0 {
+		t.Errorf("only cmd/qv-worker may import the zone status reader: %v", importers)
 	}
 }

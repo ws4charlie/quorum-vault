@@ -141,3 +141,57 @@ func RunZoneStatus(ctx context.Context, db ZoneStatusExec, g *Guard, cfg *Config
 		}
 	}
 }
+
+// ---- the cosigners' channel: Kafka ----
+//
+// A cosigner has no path to the gateway or to the business database; its one link out is the business Kafka (its audit heads, through its link certificate).
+// It reports its status on its OWN topic, ZoneStatusTopic(name), and only its link principal may write there (deploy/redpanda/acl.sh): the topic, not the message,
+// says who wrote it, because a consumer cannot see the producer's principal. The business worker reads the topics and fills zone_status (internal/zonestatus).
+
+// ZoneStatusTopicPrefix is the prefix of the status topics; the checker's name follows.
+const ZoneStatusTopicPrefix = "qv.zone.status."
+
+// ZoneStatusTopic is the topic a checker reports on.
+func ZoneStatusTopic(name string) string { return ZoneStatusTopicPrefix + name }
+
+// CosignerNames are the checkers that report over Kafka.
+var CosignerNames = []string{"cosigner-b", "cosigner-c"}
+
+// StatusPublisher is the part of a Kafka producer the reporter needs.
+type StatusPublisher interface {
+	PublishStatus(ctx context.Context, topic, key string, payload []byte) error
+}
+
+// RunZoneStatusPublisher reports every interval (at most 30 s) until ctx ends: the checker's own report (Guard.ZoneStatus), as JSON, on its topic. A failure is
+// logged and never touches a decision. name must be a cosigner's.
+func RunZoneStatusPublisher(ctx context.Context, pub StatusPublisher, g *Guard, cfg *Config, name string, every time.Duration, log *slog.Logger) error {
+	ok := false
+	for _, n := range CosignerNames {
+		ok = ok || n == name
+	}
+	if !ok {
+		return fmt.Errorf("gateway: zone status: %q is not a cosigner name", name)
+	}
+	if every <= 0 || every > 30*time.Second {
+		every = 15 * time.Second
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		st := g.ZoneStatus(rctx, cfg, name, time.Now())
+		b, err := json.Marshal(st)
+		if err == nil {
+			err = pub.PublishStatus(rctx, ZoneStatusTopic(name), name, b)
+		}
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Warn("zone status could not be published; the console shows the last report", "error", err.Error())
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+		}
+	}
+}

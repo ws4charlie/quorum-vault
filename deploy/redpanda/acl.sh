@@ -13,6 +13,13 @@ for who in gateway-link cosigner-link-b cosigner-link-c; do
   acl --allow-principal "User:$who" --operation write,describe,create --topic qv.audit.heads
   acl --allow-principal "User:$who" --operation idempotent_write --cluster
 done
+# the cosigners report their status (versions, effective Gate setting as public data) on a topic of their own each: a consumer cannot see who produced a message, so the
+# topic is what says who wrote it, and only that cosigner's link principal may write it. The business worker reads them (into the console's zone status) in its own group.
+for b in b c; do
+  acl --allow-principal "User:cosigner-link-$b" --operation write,describe,create --topic "qv.zone.status.cosigner-$b"
+done
+acl --allow-principal User:worker --operation read,describe --topic qv.zone.status. --resource-pattern-type prefixed
+acl --allow-principal User:worker --operation read,describe --group qv-zone-status
 # the archiver reads the heads, in its own consumer group
 acl --allow-principal User:archiver --operation read,describe --topic qv.audit.heads
 acl --allow-principal User:archiver --operation read,describe --group qv-anchor-archiver --resource-pattern-type prefixed
