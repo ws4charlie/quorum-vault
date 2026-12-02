@@ -70,6 +70,11 @@
         "resources": { "$ref": "#/definitions/resources" }
       }
     },
+    "console": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": { "enabled": { "type": "boolean" }, "org": { "type": "string", "pattern": "^([A-Za-z0-9][A-Za-z0-9._:-]{0,127})?$" }, "origins": { "type": "string" } }
+    },
     "migration": { "type": "object", "properties": { "enableLogin": { "type": "boolean" } } },
     "network": { "type": "object", "required": ["enabled"], "properties": { "enabled": { "const": true } } }
   }

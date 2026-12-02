@@ -29,6 +29,13 @@ QV_OIDC_CA_FILE: /etc/qv/oidc/ca.crt
 {{- if .Values.approval.enabled }}
 QV_APPROVAL_ORIGINS: {{ include "qv.approvalOrigin" . | quote }}
 {{- end }}
+{{- if .Values.console.enabled }}
+QV_CONSOLE: "1"
+QV_CONSOLE_ORG: {{ required "console.org is required when console.enabled" .Values.console.org | quote }}
+{{- with .Values.console.origins }}
+QV_CONSOLE_ORIGINS: {{ . | quote }}
+{{- end }}
+{{- end }}
 {{- if .Values.metrics.enabled }}
 QV_METRICS_ALLOW_NON_LOOPBACK: "1"
 QV_CORE_METRICS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}

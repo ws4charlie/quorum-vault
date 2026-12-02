@@ -2,9 +2,9 @@
 # Case: the console login (ci/kind/console.sh, README "Console login"). By HTTP only, no browser:
 #   1. console.sh sets up the client, roles and users; the output files have their modes (dir 0700, users.json 0600)
 #   2. a real authorization code flow with PKCE (S256) for console-admin-1: the login form, the credentials, the redirect with `code`, the exchange with
-#      `code_verifier`; the access and the ID token carry roles ["console-admin"], org, aud allowra-console, and not the core's audience qv-core
+#      `code_verifier`; the access and the ID token carry roles ["console-admin"], org, aud allowra-console and qv-console, and not the core's audience qv-core
 #   3. refused: the exchange without code_verifier, an authorization request without code_challenge, a redirect not in REDIRECTS (another host, and a
-#      longer path of a listed one), a password grant, a wrong password; and the core refuses the console's access token (401, as no token)
+#      longer path of a listed one), a password grant, a wrong password; the core refuses the console's access token on /v2 (401, as no token), and takes it on /console/v1/health (200; 401 without a token)
 #   4. a second run changes nothing (same users.json, "no change"); new REDIRECTS update only the client; a missing users.json resets the passwords and
 #      the new one logs in
 #   5. drift is repaired: an org attribute an admin loosened is admin-only again, a stray direct_grant flow override is removed; then no change
@@ -81,6 +81,9 @@ if login console-admin-1 "$R1"; then
       jq -e --arg org "$ORG" --arg iss "$ISS" '.iss == $iss and .roles == ["console-admin"] and .org == $org and ((.aud | if type=="string" then [.] else . end) | index("allowra-console") != null and index("qv-core") == null)' \
         "$d/$t.json" > /dev/null || bad "$t token claims: $(jq -c '{iss,aud,azp,roles,org}' "$d/$t.json")"
     done
+    # qv-console is in the access token and not in the ID token (an ID token is not a bearer for Vault's console API)
+    jq -e '(.aud | if type=="string" then [.] else . end) | index("qv-console") != null' "$d/at.json" > /dev/null || bad "the access token has no qv-console audience: $(jq -c .aud "$d/at.json")"
+    jq -e '(.aud | if type=="string" then [.] else . end) | index("qv-console") == null' "$d/it.json" > /dev/null || bad "the ID token carries qv-console: $(jq -c .aud "$d/it.json")"
     echo "access token: $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/at.json")"
     echo "id token:     $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/it.json")"
     jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
@@ -89,6 +92,11 @@ if login console-admin-1 "$R1"; then
     a="$(core -H @"$d/auth.h")"; ab="$(tr -d '\n' < "$d/core.body")"; n="$(core)"; nb="$(tr -d '\n' < "$d/core.body")"
     [ "$a" = 401 ] && grep -q 'wrong audience' <<< "$ab" && [ "$n" = 401 ] && echo "core: console token $a $ab; no token $n $nb" \
       || bad "the core did not refuse the console token for its audience: $a $ab (no token: $n $nb)"
+    # and Vault's console API takes it: /console/v1/health answers 200 (audience qv-console, org = the core's console.org, role console-admin), not without a token
+    con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -o "$d/con.body" -w '%{http_code}' "$@" https://qv-core.qv.svc:8443/console/v1/health; }
+    c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null; cj=$?; cn="$(con)"
+    [ "$c" = 200 ] && [ "$cj" = 0 ] && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
+      || bad "/console/v1/health: console token $c $cb, no token $cn"
   else bad "code exchange with the verifier: HTTP $st $(jq -c '{error,error_description}' "$d/tok.json" 2>/dev/null)"; fi
 else bad "login of console-admin-1 gave no code (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 

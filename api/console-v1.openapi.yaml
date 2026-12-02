@@ -1,0 +1,111 @@
+openapi: 3.0.3
+info:
+  title: QuorumVault console API
+  version: 1.0.0
+  description: |
+    Read API of the operator console, served by qv-core under /console/v1. This file is the source of truth: a Go test (internal/console) fails
+    when a route of the core's console rule table is missing here or a path here has no rule.
+
+    Auth: a bearer token of a person (no service token) from the same issuer as /v2, whose `aud` contains `qv-console`, with the `org` claim of
+    this Vault, and a `roles` claim naming console-viewer, console-operator, console-approver or console-admin. No passkey level or step-up is
+    asked. A console token is refused on /v2 and a /v2 token here.
+
+    Errors are flat: {"error": "<code>", "message": "..."}, and a 400 adds "field". Lists are {"<plural>": [...], "next_cursor": string|null},
+    paged with ?limit= (default 50, at most 200) and an opaque ?cursor=; an unknown query parameter is a 400. Amounts are
+    {"asset": CAIP-19, "amount": base-unit decimal string, "decimals": int}, never floats.
+servers:
+  - url: /
+security:
+  - bearer: []
+paths:
+  /console/v1/health:
+    get:
+      operationId: getHealth
+      summary: Health of the core
+      description: |
+        The core's part: the process, its database and workflow engine, the audit chain, and the chain's last reconcile. The reconcile result is
+        cached (a background run), never computed per request; `reconcile_clean` is null while it is unknown (none yet, the last run failed, or the
+        result is older than three intervals). The signing zone, the guards' setting version and the Gate clients are added by later tasks.
+      responses:
+        "200":
+          description: The health of the core.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  responses:
+    Unauthenticated:
+      description: No usable token (missing, expired, wrong audience, a service token, a missing auth_time). Carries WWW-Authenticate.
+      headers:
+        WWW-Authenticate: { schema: { type: string } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: The token's roles do not allow the route (`forbidden`), or its org is missing or not this Vault's (`org_mismatch`).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many requests from this user (reads 60 a minute, writes 10, configurable). Carries Retry-After in seconds.
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Internal:
+      description: Something failed in the core. The cause is in the core's log, never in the body.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+  schemas:
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
+        message: { type: string }
+        field: { type: string, description: The query parameter or body field (400 only). }
+    Health:
+      type: object
+      required: [core, chain]
+      properties:
+        core:
+          type: object
+          required: [up, version, db, workflow, audit_chain]
+          properties:
+            up: { type: boolean, description: The process that answers. }
+            version: { type: string }
+            db: { type: string, enum: [ok, down] }
+            workflow: { type: string, enum: [ok, down, unknown] }
+            audit_chain:
+              nullable: true
+              description: Null when the database could not be read.
+              type: object
+              required: [behind_rows, oldest_s, head_seq, head_hash]
+              properties:
+                behind_rows: { type: integer, description: Audit events in the outbox that the chain has not taken yet. }
+                oldest_s: { type: number, description: Age in seconds of the oldest of them; 0 when none. }
+                head_seq: { type: integer, format: int64 }
+                head_hash: { type: string }
+        chain:
+          type: object
+          required: [id, height, scan_lag_blocks, reconcile_clean, reconcile_at]
+          properties:
+            id: { type: string, description: The chain this core serves (eip155:<id> for an EVM chain). }
+            height: { type: integer, format: int64, nullable: true }
+            scan_lag_blocks: { type: integer, format: int64, nullable: true }
+            reconcile_clean: { type: boolean, nullable: true }
+            reconcile_at: { type: string, format: date-time, nullable: true }

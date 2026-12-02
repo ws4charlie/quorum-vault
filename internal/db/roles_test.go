@@ -212,6 +212,14 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 		if s == worker {
 			denied(t, c, s.role, `SELECT * FROM audit_log`) // only core reads the chain (the verify endpoint)
 		}
+		if s == core {
+			// the console's health reads the chain's lag (0038): three columns of the outbox, never what an event holds
+			allowed(t, c, s.role, `SELECT count(*), min(created_at) FROM outbox WHERE topic = 'qv.audit' AND chained_at IS NULL`)
+			denied(t, c, s.role, `SELECT payload FROM outbox`)
+			denied(t, c, s.role, `SELECT key FROM outbox`)
+		} else {
+			denied(t, c, s.role, `SELECT count(*) FROM outbox WHERE chained_at IS NULL`)
+		}
 		// what it does need
 		allowed(t, c, s.role, `SELECT count(*) FROM schema_migrations`)
 		allowed(t, c, s.role, `SELECT count(*) FROM ledger_entries`)

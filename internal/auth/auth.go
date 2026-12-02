@@ -40,8 +40,20 @@ const (
 	Gate Role = "gate"
 )
 
-// Roles lists every role, for configuration checks.
+// The console roles are read by the console API (/console/v1) from the same `roles` claim, under the names the IdP gives them. They carry no /v2
+// permission: no /v2 route lists one, and the /v2 authenticator does not know their names, so a token's console roles never reach a /v2 rule.
+const (
+	ConsoleViewer   Role = "console-viewer"
+	ConsoleOperator Role = "console-operator"
+	ConsoleApprover Role = "console-approver"
+	ConsoleAdmin    Role = "console-admin"
+)
+
+// Roles lists every role of the /v2 API, for configuration checks.
 var Roles = []Role{Requester, Approver, Operator, Admin, Gate}
+
+// ConsoleRoles are the roles of the console API, in the order of their reach.
+var ConsoleRoles = []Role{ConsoleViewer, ConsoleOperator, ConsoleApprover, ConsoleAdmin}
 
 // PersonRoles are the roles of people: the X-Actor dev principal holds all of them and never Gate, which is a service's only role.
 var PersonRoles = []Role{Requester, Approver, Operator, Admin}
@@ -93,6 +105,21 @@ type Config struct {
 	// ("requester", "approver", "operator", "admin"). A leading "/" (Keycloak group paths) is dropped.
 	RolesClaim string
 	RoleMap    map[string]Role
+	// RoleSet is the closed set of roles this authenticator knows (default Roles; the console API passes ConsoleRoles). A token's role is
+	// kept only if it is in the set, so a /v2 token's roles never include a console role and the other way round.
+	RoleSet []Role
+
+	// RejectAudiences are audiences a token must NOT carry, even when it carries Audience: the /v2 authenticator refuses a token that also names
+	// the console's audience and the console's refuses the core's, so no one token works on both surfaces.
+	RejectAudiences []string
+
+	// NoACR drops the rule that every person's token carries StepUpACR. The console API sets it: it only reads, so it needs a login, not a passkey
+	// (docs/api.md). Step-up routes do not exist there.
+	NoACR bool
+
+	// RefuseIDTokens refuses a token whose `typ` is ID (an OpenID Connect ID token is for the client, never a bearer for an API; Keycloak sets `typ` to
+	// Bearer on access tokens). The console API sets it.
+	RefuseIDTokens bool
 
 	// ServiceClients are the OAuth client ids (`azp`) allowed to call as a service with a client-credentials token. A token of
 	// any other client is a user token and needs `auth_time`.
@@ -127,7 +154,8 @@ type Principal struct {
 	TokenID  string    // jti
 	Session  string    // sid
 	Service  bool
-	Dev      bool // came from the X-Actor dev header: nothing was verified
+	Dev      bool   // came from the X-Actor dev header: nothing was verified
+	Org      string // the token's `org` claim (the console API's tenant check); empty when absent
 	// Cert is the name (spiffe://quorumvault/<zone>/<service>) of the TLS client certificate the caller presented and Authenticate checked
 	// against the allow-list, person or service; empty when none was shown or no certificate is required.
 	Cert string
@@ -254,14 +282,18 @@ func New(cfg Config, env Environment, devActorHeader bool) (*Authenticator, erro
 	for _, c := range cfg.ServiceClients {
 		a.services[c] = true
 	}
+	set := cfg.RoleSet
+	if len(set) == 0 {
+		set = Roles
+	}
 	if len(cfg.RoleMap) == 0 {
-		for _, r := range Roles {
+		for _, r := range set {
 			a.roleMap[string(r)] = r
 		}
 	} else {
 		for k, v := range cfg.RoleMap {
 			ok := false
-			for _, r := range Roles {
+			for _, r := range set {
 				ok = ok || r == v
 			}
 			if !ok {
@@ -318,7 +350,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (*Principal, *Failure) {
 	if err != nil {
 		return nil, &Failure{Status: http.StatusUnauthorized, Message: "invalid token: " + err.Error(), Challenge: `Bearer realm="qv-core", error="invalid_token"`}
 	}
-	if !p.Service && p.ACR != a.cfg.StepUpACR {
+	if !p.Service && !a.cfg.NoACR && p.ACR != a.cfg.StepUpACR {
 		// Every person's call needs a passkey login (the IdP sets acr to StepUpACR only after one), on every route, so an IdP flow that lets a
 		// request ask a lower level cannot reach the core. Step-up routes also need the login to be fresh (Authorize).
 		return nil, &Failure{Status: http.StatusUnauthorized, Message: "a passkey login is required",

@@ -15,6 +15,7 @@ e2e/mpcstack/tee.go	1	mpc-party/*,cmd/*	builds the simulation binaries (also in 
 internal/auditchain/archive_s3_test.go	1	docker-compose.yml	the SeaweedFS image digest
 internal/auditchain/archive_test.go	2	-	"../core" and "../x" are refused sources in the test data, not paths read
 internal/chain/evm/evmtest/evmtest.go	2	internal/chain/evm/testdata/*	the token's bytecode and ABI, next to the package
+internal/console/openapi_test.go	1	api/console-v1.openapi.yaml	the contract file the route table must match
 internal/custody/custody_test.go	1	internal/gateway/config.example.json	the zone's example configuration
 internal/gatecred/gatecred_test.go	1	testdata/gate-credential/*,mpc-party/*	the shared test vectors; it also walks every .go file under mpc-party/ (no file there may name gatecredtest)
 internal/gateway/gate_test.go	1	testdata/gate-credential/*	the shared test vectors
