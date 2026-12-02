@@ -8,6 +8,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
+	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
 
@@ -45,9 +46,14 @@ func TestHealthListsGateClients(t *testing.T) {
 		"spiffe://quorumvault/business/agentgate":  now.Add(30*24*time.Hour + time.Minute),
 		"spiffe://quorumvault/business/agentgate2": now.Add(-time.Hour),
 	} {
-		if _, err := pool.Exec(context.Background(), `INSERT INTO gate_clients (name, cert_not_after, last_call_at) VALUES ($1, $2, $3)`, name, na, now.Add(-5*time.Minute)); err != nil {
+		if _, err := pool.Exec(context.Background(), `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at) VALUES ($1, $2, $3, $4)`, name, na.Add(-90*24*time.Hour), na, now.Add(-5*time.Minute)); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// a client silent for 14 days is not listed (it was renamed or retired)
+	if _, err := pool.Exec(context.Background(), `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at) VALUES ('spiffe://quorumvault/business/old', $1, $2, $3)`,
+		now.Add(-90*24*time.Hour), now.Add(24*time.Hour), now.Add(-custody.GateClientMaxIdle-time.Minute)); err != nil {
+		t.Fatal(err)
 	}
 	_, h := get()
 	if len(h.GateClients) != 2 {

@@ -69,7 +69,7 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if out.Core.DB == "ok" {
-		if rows, err := custody.GateClients(ctx, a.d.Pool); err != nil {
+		if rows, err := custody.GateClients(ctx, a.d.Pool, a.d.Now()); err != nil {
 			a.d.Log.Warn("console health: gate clients", "error", err.Error())
 		} else {
 			now := a.d.Now()
