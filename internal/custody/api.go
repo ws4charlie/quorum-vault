@@ -38,6 +38,7 @@ type API struct {
 	orch  Orchestrator
 	log   *slog.Logger
 	authn *auth.Authenticator
+	gates *GateClientTracker // the Gate clients' certificates, noted off the request's path (gateclients.go)
 }
 
 // NewAPI returns the handler. orch may be nil (tests). A nil authn answers 401 to everything.
@@ -45,7 +46,11 @@ func NewAPI(svc *Service, orch Orchestrator, log *slog.Logger, authn *auth.Authe
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &API{svc: svc, orch: orch, log: log, authn: authn}
+	var gates *GateClientTracker
+	if svc != nil {
+		gates = NewGateClientTracker(svc.Pool, log)
+	}
+	return &API{svc: svc, orch: orch, log: log, authn: authn, gates: gates}
 }
 
 // Handler returns the routed handler.

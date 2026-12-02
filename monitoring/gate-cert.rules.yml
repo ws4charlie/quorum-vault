@@ -1,0 +1,35 @@
+# The client certificate AgentGate calls the signing API with (docs/runbooks/agentgate-client.md). The core notes it on every authenticated Gate call (table gate_clients, migration
+# 0042) and the worker serves, from that row at each scrape:
+#
+#   qv_gate_cert_days_left{client}     days until the certificate ends, fractional, negative once it has ended
+#   qv_gate_cert_metrics_error         1 when the worker could not read the table at a scrape
+#
+# It is a gauge that comes with the series, so the rules read the value as it is (no counter to subtract: the first-event form of monitoring/drain.rules.yml is for counters). The series
+# exists from the first scrape after the first Gate call and stays while the row does, so an idle Gate still alerts; a Gate that has never called has no row and no series.
+# The warning period is 30 days, written in the rule (internal/custody GateCertWarnDays is the same number for the worker's daily ALERT log line). Change both together.
+# Core and worker may both export it one day: max by.
+groups:
+  - name: qv-gate-cert
+    rules:
+      # within 30 days of the end, not ended yet
+      - alert: QVGateCertExpiring
+        expr: max by (client) (qv_gate_cert_days_left) <= 30 and max by (client) (qv_gate_cert_days_left) > 0
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "The client certificate of {{ $labels.client }} (AgentGate) expires in {{ $value | humanize }} days"
+          description: "Issue AgentGate's new certificate before it ends: after that the signing API refuses every call. Runbook: docs/runbooks/agentgate-client.md"
+      - alert: QVGateCertExpired
+        expr: max by (client) (qv_gate_cert_days_left) <= 0
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "The client certificate of {{ $labels.client }} (AgentGate) has expired"
+          description: "The signing API refuses AgentGate's calls. Issue and install the new certificate. Runbook: docs/runbooks/agentgate-client.md"
+      - alert: QVGateCertMetricsError
+        expr: max(qv_gate_cert_metrics_error) == 1
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "The Gate certificate metrics cannot be read from the database"
+          description: "qv-worker could not read gate_clients at its scrapes: the expiry alerts are blind. Check the worker's database connection and the migration state."

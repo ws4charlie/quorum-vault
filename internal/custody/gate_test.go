@@ -39,6 +39,7 @@ type gateEnv struct {
 	*x402Env
 	is    *authtest.Issuer
 	h     http.Handler
+	api   *API
 	certs map[string]*tls.ConnectionState
 }
 
@@ -69,7 +70,8 @@ func gateWorld(t *testing.T) *gateEnv {
 		}
 		certs[svc] = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{src.Leaf()}}
 	}
-	return &gateEnv{x402Env: e, is: is, h: NewAPI(e.s, nil, nil, a).Handler(), certs: certs}
+	api := NewAPI(e.s, nil, nil, a)
+	return &gateEnv{x402Env: e, is: is, h: api.Handler(), api: api, certs: certs}
 }
 
 var gateToken = authtest.Spec{Sub: "agentgate", Client: "qv-svc", Service: true, Roles: []string{"gate"}}

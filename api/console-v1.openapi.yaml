@@ -25,7 +25,9 @@ paths:
       description: |
         The core's part: the process, its database and workflow engine, the audit chain, and the chain's last reconcile. The reconcile result is
         cached (a background run), never computed per request; `reconcile_clean` is null while it is unknown (none yet, the last run failed, or the
-        result is older than three intervals). The signing zone, the guards' setting version and the Gate clients are added by later tasks.
+        result is older than three intervals). `gate_clients` lists the client certificates AgentGate has called with (recorded by the core at most once a minute
+        per client): when each ends and how many whole days are left (negative once it has ended), and the last call; it is empty until a Gate has called.
+        The signing zone and the guards' setting version are added by a later task.
       responses:
         "200":
           description: The health of the core.
@@ -279,8 +281,18 @@ components:
         chained: { type: boolean }
     Health:
       type: object
-      required: [core, chain]
+      required: [core, chain, gate_clients]
       properties:
+        gate_clients:
+          type: array
+          items:
+            type: object
+            required: [client, cert_not_after, days_left, last_call_at]
+            properties:
+              client: { type: string, description: The certificate's name (spiffe://quorumvault/business/agentgate). }
+              cert_not_after: { type: string, format: date-time }
+              days_left: { type: integer, description: Whole days until the certificate ends, rounded down; negative once it has ended. }
+              last_call_at: { type: string, format: date-time }
         core:
           type: object
           required: [up, version, db, workflow, audit_chain]

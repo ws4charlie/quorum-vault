@@ -14,11 +14,19 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 )
 
-// The health answer. V1 is the core's part only; the signing zone, the guards' setting version and the Gate clients come with their own tasks and are
+// The health answer: the core's part and the Gate clients' certificates; the signing zone and the guards' setting version come with their own task and are
 // absent until then (no placeholder values).
 type healthResponse struct {
-	Core  coreHealth  `json:"core"`
-	Chain chainHealth `json:"chain"`
+	Core        coreHealth         `json:"core"`
+	Chain       chainHealth        `json:"chain"`
+	GateClients []gateClientHealth `json:"gate_clients"` // the Gate client certificates the core has seen; empty until a Gate has called
+}
+
+type gateClientHealth struct {
+	Client       string    `json:"client"` // the certificate's name
+	CertNotAfter time.Time `json:"cert_not_after"`
+	DaysLeft     int       `json:"days_left"` // whole days, rounded down; negative once the certificate has ended
+	LastCallAt   time.Time `json:"last_call_at"`
 }
 
 type coreHealth struct {
@@ -47,7 +55,7 @@ type chainHealth struct {
 func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	out := healthResponse{Core: coreHealth{Up: true, Version: a.d.Version, DB: "ok", Workflow: "unknown"}, Chain: chainHealth{ID: a.d.ChainID}}
+	out := healthResponse{Core: coreHealth{Up: true, Version: a.d.Version, DB: "ok", Workflow: "unknown"}, Chain: chainHealth{ID: a.d.ChainID}, GateClients: []gateClientHealth{}}
 	if err := a.d.Pool.Ping(ctx); err != nil {
 		a.d.Log.Warn("console health: database", "error", err.Error())
 		out.Core.DB = "down"
@@ -58,6 +66,16 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 			a.d.Log.Warn("console health: audit chain", "behind_error", errString(berr), "head_error", errString(herr))
 		} else {
 			out.Core.AuditChain = &auditHealth{BehindRows: behind, OldestS: oldest.Seconds(), HeadSeq: int64(head.Seq), HeadHash: head.Hash}
+		}
+	}
+	if out.Core.DB == "ok" {
+		if rows, err := custody.GateClients(ctx, a.d.Pool); err != nil {
+			a.d.Log.Warn("console health: gate clients", "error", err.Error())
+		} else {
+			now := a.d.Now()
+			for _, c := range rows {
+				out.GateClients = append(out.GateClients, gateClientHealth{Client: c.Name, CertNotAfter: c.CertNotAfter.UTC(), DaysLeft: c.DaysLeft(now), LastCallAt: c.LastCallAt.UTC()})
+			}
 		}
 	}
 	if a.d.Workflow != nil {

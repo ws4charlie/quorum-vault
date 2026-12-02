@@ -60,3 +60,7 @@ Rows of `gate_requests` are removed by the worker's x402 pass after the credenti
 ## Revoking AgentGate
 
 Remove `business/agentgate` from the allow-list (`agentgate.enabled: false`) and disable the client in the identity provider; revoke the certificate at the issuer. Either one alone already stops every call. Signatures already returned stay valid until their `validBefore`: their liability is in the books until the worker sees them used or expired.
+
+## AgentGate's certificate runs out
+
+The core notes the client certificate on every authenticated call (table `gate_clients`: its end date and the last call, written at most once a minute and never on the request's path). `GET /console/v1/health` shows it under `gate_clients` with `days_left`. The worker serves `qv_gate_cert_days_left{client}` from that row and logs an `ALERT` line once a day, so an idle Gate still alerts (a Gate that has never called has no row). `QVGateCertExpiring` (ticket) fires at 30 days or fewer, `QVGateCertExpired` (page) at the end; the number 30 is in `monitoring/gate-cert.rules.yml` and `GateCertWarnDays` (`internal/custody/gateclients.go`): change both together. Fix: issue AgentGate's new certificate and install it ([above](#agentgate-onboarding)); the next call updates the row and the alert closes. `QVGateCertMetricsError` means the worker cannot read the table.
