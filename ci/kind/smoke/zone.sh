@@ -29,6 +29,20 @@ wait_for 150 "$UP" && echo "zone: $(jq -c '{up: .signing_zone.up, cosigners: [.s
 curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/gs.json" -w '%{http_code}\n' https://qv-core.qv.svc:8443/console/v1/gate-settings | grep -q '^200$' \
   && jq -e '.version >= 0 and .consistent and (.checkers | length == 3) and (.keys | type == "array")' "$d/gs.json" > /dev/null || bad "/gate-settings is not the setting in force with consistent checkers: $(head -c 400 "$d/gs.json")"
 
+echo "-- the relay (allowed the whole qv. prefix) cannot write a cosigner's status topic: a DENY on qv.zone.status. wins; it still writes an outbox topic"
+RS="$(kn "$NS_BIZ" get deploy qv-business-relay -o json | jq -r '.spec.template.spec.volumes[] | select(.name=="tls") | (.secret.secretName // ([.projected.sources[] | select(.secret) | .secret.name][0]))')"
+if [ -n "$RS" ] && [ "$RS" != null ]; then
+  for f in tls.crt tls.key; do kn "$NS_BIZ" get secret "$RS" -o json | jq -r --arg f "$f" '.data[$f]' | base64 -d | kn "$NS_BIZ" exec -i redpanda-0 -- sh -c "cat > /tmp/relay-$f"; done
+  prod() { echo "zone-smoke" | kn "$NS_BIZ" exec -i redpanda-0 -- rpk -X brokers=redpanda:9092 -X tls.enabled=true -X tls.ca=/admin/ca.crt -X tls.cert=/tmp/relay-tls.crt -X tls.key=/tmp/relay-tls.key topic produce "$1" 2>&1; }
+  for t in qv.zone.status.cosigner-b qv.zone.status.cosigner-c; do
+    out="$(prod "$t")"; echo "relay -> $t: $(printf %s "$out" | tr '\n' ' ' | cut -c1-160)"
+    printf %s "$out" | grep -qi "AUTHORIZATION" || bad "the relay was not refused on $t: $out"
+  done
+  out="$(prod qv.withdrawals)"; echo "relay -> qv.withdrawals: $(printf %s "$out" | tr '\n' ' ' | cut -c1-160)"
+  printf %s "$out" | grep -qi "Produced to partition" || bad "the relay could not write an outbox topic next to the deny: $out"
+  kn "$NS_BIZ" exec redpanda-0 -- rm -f /tmp/relay-tls.crt /tmp/relay-tls.key
+else bad "could not find the relay's TLS secret"; fi
+
 echo "-- party B stops: cosigner-b shows down within 90 s"
 STS="$(kn "$NS_B" get statefulset -o name | head -1)"; REPLICAS="$(kn "$NS_B" get "$STS" -o jsonpath='{.spec.replicas}')"
 [ -n "$STS" ] || { bad "no statefulset in $NS_B"; exit 1; }

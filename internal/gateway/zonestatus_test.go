@@ -97,3 +97,46 @@ func TestCosignerStatusIsPublishedOnItsOwnTopic(t *testing.T) {
 		}
 	}
 }
+
+// The status loops log a persisting fault once and its end once, not every round.
+func TestStatusLoopsLogAChangeOfStateOnce(t *testing.T) {
+	var buf strings.Builder
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	var o onceLog
+	for i := 0; i < 50; i++ {
+		o.note(log, "zone status: a part cannot be read", "gate setting: broken")
+	}
+	o.note(log, "zone status: a part cannot be read", "gate setting: broken")
+	if n := strings.Count(buf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("a persisting fault logged %d times", n)
+	}
+	o.note(log, "zone status: a part cannot be read", "")
+	o.note(log, "zone status: a part cannot be read", "")
+	if n := strings.Count(buf.String(), "recovered"); n != 1 {
+		t.Fatalf("recovery logged %d times", n)
+	}
+	o.note(log, "zone status: a part cannot be read", "keysets: x") // a new fault is a new line
+	if n := strings.Count(buf.String(), "level=WARN"); n != 2 {
+		t.Fatalf("a new fault: %d lines", n)
+	}
+}
+
+// A broken Gate setting is reported as no setting, and the report loop's own read is quiet (no ALERT per round; the deciders' reads still alert).
+func TestZoneStatusOfABrokenSettingIsNullAndQuiet(t *testing.T) {
+	z := newGateZone(t, 84532)
+	z.govern()
+	// a stored, operator-signed version that this build cannot apply (a wallet that is not a hot partition of this zone, applied non-strictly on read-back)
+	bad := z.settingFile()
+	bad.Wallets = []GateWalletFile{{WalletID: z.wallet, Partition: testPartition, Limits: map[string]GateLimitFile{"ETH": {PerPayment: "x", PerHour: "1", PerDay: "1"}}}}
+	z.version++
+	c := z.signed(bad, z.version)
+	body, _ := json.Marshal(c.Setting)
+	sigs, _ := json.Marshal(c.Signatures)
+	if _, err := z.guard.pool.Exec(context.Background(), `INSERT INTO gate_setting_changes (version, setting, signed_at, signatures) VALUES ($1, $2, $3, $4)`, c.Version, body, c.SignedAt, sigs); err != nil {
+		t.Skipf("cannot plant a broken row in this schema: %v", err)
+	}
+	st, note := z.guard.zoneStatus(context.Background(), z.cfg, "gateway", z.clock())
+	if st.SettingVersion != nil || len(st.GateSetting) != 0 || !strings.Contains(note, "gate setting") {
+		t.Fatalf("a broken setting: version %v note %q", st.SettingVersion, note)
+	}
+}

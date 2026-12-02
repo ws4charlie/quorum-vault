@@ -8,6 +8,9 @@ acl() { rpk security acl create "${X[@]}" "$@" >/dev/null; }
 # the relay publishes every outbox topic (qv.*) and creates the ones that do not exist yet
 acl --allow-principal User:relay --operation write,describe,create --topic qv. --resource-pattern-type prefixed
 acl --allow-principal User:relay --operation idempotent_write --cluster
+# ... except the cosigners' status topics: the prefix above covers them, and a DENY wins over any allow. Only the cosigners' own link principals write those (below), so
+# what the console shows as a cosigner's status was written by that cosigner.
+acl --deny-principal User:relay --operation write,create,delete,alter --topic qv.zone.status. --resource-pattern-type prefixed
 # the signing zone's programs publish their audit chain heads, through their business-issued link certificates, and nothing else
 for who in gateway-link cosigner-link-b cosigner-link-c; do
   acl --allow-principal "User:$who" --operation write,describe,create --topic qv.audit.heads

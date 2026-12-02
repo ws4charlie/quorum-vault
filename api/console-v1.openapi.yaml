@@ -107,8 +107,8 @@ paths:
       summary: The Gate setting in force in the signing zone
       description: |
         The effective Gate setting as the zone's checkers report it (table `zone_status`; public data only: keys with kid and public key, clock limits, the
-        operators who signed, the wallets). `version` is the lowest version any checker holds, since a payment is checked by all of them; `consistent` is
-        true only when the gateway and both cosigners report and agree. `checkers` shows each one's version and whether its heartbeat is younger than 60 s.
+        operators who signed, the wallets). `version` is the lowest version any checker that is up (heartbeat younger than 60 s) holds, since a payment is checked by all of them; a stale
+        checker's version is shown but never decides it. `consistent` is true only when the gateway and both cosigners are up and agree. `checkers` shows each one's version and whether its heartbeat is younger than 60 s.
         404 while no checker has reported a setting. Informational: the core decides nothing from it. A history of versions is not offered.
       responses:
         "200":
@@ -121,6 +121,7 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds; the setting in force is not known now. }
   /console/v1/gate-settings/{wallet_id}:
     get:
       operationId: getGateWalletSetting
@@ -143,6 +144,7 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds. }
   /console/v1/wallets:
     get:
       operationId: listWallets

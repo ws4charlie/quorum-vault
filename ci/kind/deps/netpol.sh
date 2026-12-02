@@ -93,7 +93,7 @@ spec:
   podSelector: { matchLabels: { app: redpanda } }
   policyTypes: [Ingress]
   ingress:
-    - from: [{ namespaceSelector: { matchExpressions: [{ key: kubernetes.io/metadata.name, operator: In, values: [qv-party-b, qv-party-c] }] } }]
+    - from: [{ namespaceSelector: { matchExpressions: [{ key: kubernetes.io/metadata.name, operator: In, values: [qv-party-b, qv-party-c] }] }, podSelector: { matchLabels: { app.kubernetes.io/name: qv-party } } }]
       ports: [{ port: 9092, protocol: TCP }]
 Y
 

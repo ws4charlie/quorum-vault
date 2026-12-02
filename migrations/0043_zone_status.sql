@@ -22,6 +22,8 @@ GRANT SELECT ON zone_status TO qv_core;
 GRANT INSERT, UPDATE ON zone_status TO qv_gateway;
 GRANT SELECT (name) ON zone_status TO qv_gateway;
 ALTER TABLE zone_status ENABLE ROW LEVEL SECURITY;
+-- FORCE: the policies bind the table's owner too (a role with BYPASSRLS, a superuser, is the only way around them), so the migration role is not a back door.
+ALTER TABLE zone_status FORCE ROW LEVEL SECURITY;
 CREATE POLICY zone_status_core_read ON zone_status FOR SELECT TO qv_core USING (true);
 CREATE POLICY zone_status_gateway_read ON zone_status FOR SELECT TO qv_gateway USING (name = 'gateway');
 CREATE POLICY zone_status_gateway_insert ON zone_status FOR INSERT TO qv_gateway WITH CHECK (name = 'gateway');

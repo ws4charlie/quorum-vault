@@ -1,56 +1,22 @@
 package console
 
 import (
-	"context"
 	"encoding/json"
 	"math/big"
 	"net/http"
 	"sort"
 	"time"
 
+	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
 
-// The signing zone as the console sees it. Everything here comes from the table zone_status (migration 0043), which the zone's checkers fill about
+// The signing zone as the console sees it. Everything here comes from the zone status table (migration 0043, read through zoneread), which the zone's checkers fill about
 // themselves: the gateway for its own row, the cosigners for theirs. It is information for people; the core makes no decision from it, and no code outside
 // this package reads the table (a test checks that).
 
-// zoneFresh is how young a heartbeat must be for the checker to count as up.
-const zoneFresh = 60 * time.Second
-
 // zoneCheckers are the checkers the console expects, in the order it shows them.
 var zoneCheckers = []string{"gateway", "cosigner-b", "cosigner-c"}
-
-type zoneRow struct {
-	Name     string
-	Beat     time.Time
-	Setting  *int64
-	Approver *int64
-	Keyset   *int64
-	Gate     json.RawMessage
-}
-
-// loadZone reads the reported rows, by checker name.
-func (a *API) loadZone(ctx context.Context) (map[string]zoneRow, error) {
-	rows, err := a.d.Pool.Query(ctx, `SELECT name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting FROM zone_status`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]zoneRow{}
-	for rows.Next() {
-		var r zoneRow
-		var gs []byte
-		if err := rows.Scan(&r.Name, &r.Beat, &r.Setting, &r.Approver, &r.Keyset, &gs); err != nil {
-			return nil, err
-		}
-		r.Gate = gs
-		out[r.Name] = r
-	}
-	return out, rows.Err()
-}
-
-func (r zoneRow) up(now time.Time) bool { return now.Sub(r.Beat) < zoneFresh }
 
 type zoneChecker struct {
 	Name           string     `json:"name"`
@@ -82,8 +48,8 @@ type guardsVersion struct {
 	Consistent bool   `json:"consistent"` // all three report a version and it is the same one
 }
 
-func zoneHealth(rows map[string]zoneRow, now time.Time) (*signingZone, *guardsVersion) {
-	seen := func(r zoneRow, ok bool) *time.Time {
+func zoneHealth(rows map[string]zoneread.Row) (*signingZone, *guardsVersion) {
+	seen := func(r zoneread.Row, ok bool) *time.Time {
 		if !ok {
 			return nil
 		}
@@ -91,30 +57,33 @@ func zoneHealth(rows map[string]zoneRow, now time.Time) (*signingZone, *guardsVe
 		return &t
 	}
 	gw, ok := rows["gateway"]
-	z := &signingZone{Up: ok && gw.up(now), LastSeen: seen(gw, ok), Cosigners: []zoneChecker{}}
+	z := &signingZone{Up: ok && gw.Up(), LastSeen: seen(gw, ok), Cosigners: []zoneChecker{}}
 	z.Gateway = zoneGateway{Up: z.Up, LastSeen: z.LastSeen}
 	if ok {
 		z.Gateway.SettingVersion, z.Gateway.ApproverSeq, z.Gateway.KeysetSeq = gw.Setting, gw.Approver, gw.Keyset
 	}
 	for _, n := range zoneCheckers[1:] {
 		r, ok := rows[n]
-		c := zoneChecker{Name: n, Up: ok && r.up(now), LastSeen: seen(r, ok)}
+		c := zoneChecker{Name: n, Up: ok && r.Up(), LastSeen: seen(r, ok)}
 		if ok {
 			c.SettingVersion = r.Setting
 		}
 		z.Cosigners = append(z.Cosigners, c)
 	}
+	// A stale checker's version is shown, but consistency needs all three alive: an agreement with a checker that may be gone says nothing.
 	g := &guardsVersion{Gateway: z.Gateway.SettingVersion, CosignerB: z.Cosigners[0].SettingVersion, CosignerC: z.Cosigners[1].SettingVersion}
-	g.Consistent = g.Gateway != nil && g.CosignerB != nil && g.CosignerC != nil && *g.Gateway == *g.CosignerB && *g.Gateway == *g.CosignerC
+	g.Consistent = z.Gateway.Up && z.Cosigners[0].Up && z.Cosigners[1].Up &&
+		g.Gateway != nil && g.CosignerB != nil && g.CosignerC != nil && *g.Gateway == *g.CosignerB && *g.Gateway == *g.CosignerC
 	return z, g
 }
 
-// inForce is the Gate setting in force: the lowest version any checker reports (the safe reading: a payment is checked by all of them, so the oldest one
-// decides what is enforced everywhere), with the report that carries it (the gateway's when versions tie). ok is false when nobody reported a setting.
-func inForce(rows map[string]zoneRow) (version int64, from zoneRow, ok bool) {
+// inForce is the Gate setting in force: the lowest version any checker that is up reports (the safe reading: a payment is checked by all of them, so the oldest
+// one decides what is enforced everywhere), with the report that carries it (the gateway's when versions tie). A checker whose heartbeat is stale never decides it.
+// ok is false when no live checker reported a setting.
+func inForce(rows map[string]zoneread.Row) (version int64, from zoneread.Row, ok bool) {
 	for _, n := range zoneCheckers {
 		r, has := rows[n]
-		if !has || r.Setting == nil || len(r.Gate) == 0 {
+		if !has || !r.Up() || r.Setting == nil || len(r.Gate) == 0 {
 			continue
 		}
 		if !ok || *r.Setting < version {
@@ -148,14 +117,14 @@ func (a *API) getGateSettings(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
-	rows, err := a.loadZone(r.Context())
+	rows, err := zoneread.Load(r.Context(), a.d.Pool)
 	if err != nil {
 		a.internal(w, "gate settings", err)
 		return
 	}
 	v, from, ok := inForce(rows)
 	if !ok {
-		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "the signing zone has not reported a gate setting yet"})
+		WriteError(w, noSetting(rows))
 		return
 	}
 	var pub gateway.PublicGateSetting
@@ -163,7 +132,7 @@ func (a *API) getGateSettings(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "gate setting report", err)
 		return
 	}
-	z, g := zoneHealth(rows, a.d.Now())
+	z, g := zoneHealth(rows)
 	out := gateSettingView{Version: v, Consistent: g.Consistent, Audience: pub.Audience, SkewSeconds: pub.SkewSeconds, MaxTTLSeconds: pub.MaxTTLSeconds,
 		Keys: pub.Keys, Signers: pub.Signers, Wallets: []gateSettingWalletItem{}, Checkers: append([]zoneChecker{{Name: "gateway", Up: z.Gateway.Up, LastSeen: z.Gateway.LastSeen, SettingVersion: z.Gateway.SettingVersion}}, z.Cosigners...)}
 	for _, pw := range pub.Wallets {
@@ -199,18 +168,20 @@ func (a *API) getGateWalletSetting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	rows, err := a.loadZone(ctx)
+	rows, err := zoneread.Load(ctx, a.d.Pool)
 	if err != nil {
 		a.internal(w, "gate wallet setting", err)
 		return
 	}
 	v, from, ok := inForce(rows)
+	if !ok {
+		WriteError(w, noSetting(rows))
+		return
+	}
 	var pub gateway.PublicGateSetting
-	if ok {
-		if err := json.Unmarshal(from.Gate, &pub); err != nil {
-			a.internal(w, "gate setting report", err)
-			return
-		}
+	if err := json.Unmarshal(from.Gate, &pub); err != nil {
+		a.internal(w, "gate setting report", err)
+		return
 	}
 	var pw *gateway.PublicGateWallet
 	for i := range pub.Wallets {
@@ -275,4 +246,14 @@ func (a *API) getGateWalletSetting(w http.ResponseWriter, r *http.Request) {
 			UsedHour: money(used[0].String()), UsedDay: money(used[1].String())})
 	}
 	WriteJSON(w, http.StatusOK, out)
+}
+
+// noSetting is the answer when no live checker reports a Gate setting: 404 when nothing was ever reported, 503 when something was but no heartbeat is fresh.
+func noSetting(rows map[string]zoneread.Row) *Error {
+	for _, r := range rows {
+		if len(r.Gate) > 0 {
+			return &Error{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "no checker of the signing zone has reported in the last 60 seconds"}
+		}
+	}
+	return &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "the signing zone has not reported a gate setting yet"}
 }

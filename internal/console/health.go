@@ -11,6 +11,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/auditchain"
+	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 )
 
@@ -20,7 +21,7 @@ type healthResponse struct {
 	Core        coreHealth         `json:"core"`
 	Chain       chainHealth        `json:"chain"`
 	GateClients []gateClientHealth `json:"gate_clients"` // the Gate client certificates the core has seen; empty until a Gate has called
-	// SigningZone and GuardsSettingVersion are what the zone's checkers report about themselves (table zone_status): null when that cannot be read.
+	// SigningZone and GuardsSettingVersion are what the zone's checkers report about themselves (the zone status table): null when that cannot be read.
 	SigningZone          *signingZone   `json:"signing_zone"`
 	GuardsSettingVersion *guardsVersion `json:"guards_setting_version"`
 }
@@ -82,10 +83,10 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if out.Core.DB == "ok" {
-		if rows, err := a.loadZone(ctx); err != nil {
+		if rows, err := zoneread.Load(ctx, a.d.Pool); err != nil {
 			a.d.Log.Warn("console health: zone status", "error", err.Error())
 		} else {
-			out.SigningZone, out.GuardsSettingVersion = zoneHealth(rows, a.d.Now())
+			out.SigningZone, out.GuardsSettingVersion = zoneHealth(rows)
 		}
 	}
 	if a.d.Workflow != nil {

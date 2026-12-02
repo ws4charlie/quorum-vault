@@ -404,9 +404,17 @@ func TestZoneStatusGrants(t *testing.T) {
 	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil {
 		t.Fatalf("the gateway's own row, with the gateway's statement: %v", err)
 	}
-	own.At = now.Add(time.Second)
+	own.At = now.Add(-time.Hour) // the gateway's own clock is not what is stored: the heartbeat is the database's time
 	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil { // the update path of the upsert
 		t.Fatalf("the gateway updating its own row: %v", err)
+	}
+	var forced bool
+	if err := pool.QueryRow(ctx, `SELECT relforcerowsecurity FROM pg_class WHERE relname = 'zone_status'`).Scan(&forced); err != nil || !forced {
+		t.Errorf("zone_status does not force row-level security (%v): the owner would bypass the policies", err)
+	}
+	var age float64
+	if err := pool.QueryRow(ctx, `SELECT extract(epoch FROM now() - heartbeat) FROM zone_status WHERE name = 'gateway'`).Scan(&age); err != nil || age < 0 || age > 10 {
+		t.Errorf("the gateway's heartbeat is %.0f s old (%v): it must be the database's time at the write, not the checker's clock", age, err)
 	}
 	for _, name := range []string{"cosigner-b", "cosigner-c"} {
 		other := own

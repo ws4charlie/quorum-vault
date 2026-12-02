@@ -120,14 +120,20 @@ func TestKafkaRefusesWhatItShould(t *testing.T) {
 				t.Fatalf("%s wrote the status topic of the other cosigner (%s): %v", who, other, err)
 			}
 		}
-		gw := pkitest.ClientTLS(pki.ZoneBusiness, "gateway-link", "", "kafka")
-		if err := produce(gw, "qv.zone.status.cosigner-b"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
-			t.Fatalf("the gateway's link certificate wrote a cosigner's status topic: %v", err)
+		// No other principal may write a cosigner's status topic, the relay included: its allow rule is the whole qv. prefix, and a DENY on the status prefix wins over it.
+		for _, who := range []string{"gateway-link", "worker", "relay", "archiver", "guardian"} {
+			c := pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka")
+			for _, topic := range []string{"qv.zone.status.cosigner-b", "qv.zone.status.cosigner-c", "qv.zone.status.other"} {
+				if err := produce(c, topic); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+					t.Fatalf("%s wrote the status topic %s: %v", who, topic, err)
+				}
+			}
+		}
+		// and the relay still publishes the outbox topics next to the deny
+		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "relay", "", "kafka"), "qv.withdrawals"); err != nil {
+			t.Fatalf("the relay could not publish an outbox topic: %v", err)
 		}
 		wk := pkitest.ClientTLS(pki.ZoneBusiness, "worker", "", "kafka")
-		if err := produce(wk, "qv.zone.status.cosigner-b"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
-			t.Fatalf("the worker wrote a status topic: %v", err)
-		}
 		if err := consumeOnce(wk, "qv.zone.status.cosigner-b", "qv-zone-status"); err != nil {
 			t.Fatalf("the worker could not read a status topic: %v", err)
 		}

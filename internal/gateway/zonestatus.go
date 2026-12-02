@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -80,25 +81,51 @@ func (s *GateSetting) Public() PublicGateSetting {
 // ZoneStatus reads the checker's own guard database and reports what it holds in force. A part that cannot be read is null (the heartbeat still says the
 // checker is alive); a Gate setting that cannot be applied (broken) is reported as no setting.
 func (g *Guard) ZoneStatus(ctx context.Context, cfg *Config, name string, now time.Time) ZoneStatus {
+	st, _ := g.zoneStatus(ctx, cfg, name, now)
+	return st
+}
+
+// zoneStatus is ZoneStatus with a note naming the parts that could not be read ("" when all could): the loops log a change of the note once.
+func (g *Guard) zoneStatus(ctx context.Context, cfg *Config, name string, now time.Time) (ZoneStatus, string) {
 	st := ZoneStatus{Name: name, At: now.UTC()}
-	if gs, err := g.EffectiveGate(ctx, cfg); err == nil {
+	var notes []string
+	if gs, err := g.effectiveGate(ctx, cfg, true); err == nil {
 		v := gs.Version
 		st.SettingVersion = &v
 		if b, err := json.Marshal(gs.Public()); err == nil {
 			st.GateSetting = b
 		}
 	} else {
-		slog.Warn("zone status: gate setting not readable", "error", err.Error())
+		notes = append(notes, "gate setting: "+err.Error())
 	}
 	if as, err := g.EffectiveApprovers(ctx, cfg); err == nil {
 		v := as.Seq
 		st.ApproverSeq = &v
+	} else {
+		notes = append(notes, "approvers: "+err.Error())
 	}
 	if ks, err := g.EffectiveKeysets(ctx, cfg); err == nil {
 		v := ks.Seq
 		st.KeysetSeq = &v
+	} else {
+		notes = append(notes, "keysets: "+err.Error())
 	}
-	return st
+	return st, strings.Join(notes, "; ")
+}
+
+// onceLog logs a message when its text changes, not on every round: the status loops run every few seconds, and a persisting fault is one line, its end another.
+type onceLog struct{ last string }
+
+func (o *onceLog) note(log *slog.Logger, what, text string) {
+	if text == o.last {
+		return
+	}
+	if text != "" {
+		log.Warn(what, "detail", text)
+	} else {
+		log.Info(what + ": recovered")
+	}
+	o.last = text
 }
 
 // ZoneStatusExec is the pool's Exec, the only thing the writer needs.
@@ -108,9 +135,10 @@ type ZoneStatusExec interface {
 
 // UpsertZoneStatus writes one report. The statement reads nothing back and does not use EXCLUDED (Postgres would ask for SELECT on every column then): the gateway's database role has INSERT and UPDATE on its own row, and SELECT on the name column only.
 func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) error {
-	_, err := db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (name) DO UPDATE SET heartbeat = $2, setting_version = $3, approver_seq = $4, keyset_seq = $5, gate_setting = $6`,
-		st.Name, st.At, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+	// The heartbeat is the database's own time (now()), never a clock of the gateway: "up" is decided by one clock, the one the console's read compares with.
+	_, err := db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5)
+		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5`,
+		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
 	return err
 }
 
@@ -128,10 +156,18 @@ func RunZoneStatus(ctx context.Context, db ZoneStatusExec, g *Guard, cfg *Config
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	var parts, send onceLog
 	for {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if err := UpsertZoneStatus(rctx, db, g.ZoneStatus(rctx, cfg, name, time.Now())); err != nil && ctx.Err() == nil {
-			log.Warn("zone status could not be reported; the console shows the zone's last report", "error", fmt.Sprint(err))
+		st, note := g.zoneStatus(rctx, cfg, name, time.Now())
+		parts.note(log, "zone status: a part of the report cannot be read", note)
+		err := UpsertZoneStatus(rctx, db, st)
+		if ctx.Err() == nil {
+			if err != nil {
+				send.note(log, "zone status could not be reported; the console shows the zone's last report", fmt.Sprint(err))
+			} else {
+				send.note(log, "zone status report", "")
+			}
 		}
 		cancel()
 		select {
@@ -177,16 +213,22 @@ func RunZoneStatusPublisher(ctx context.Context, pub StatusPublisher, g *Guard, 
 	}
 	t := time.NewTicker(every)
 	defer t.Stop()
+	var parts, send onceLog
 	for {
 		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		st := g.ZoneStatus(rctx, cfg, name, time.Now())
+		st, note := g.zoneStatus(rctx, cfg, name, time.Now())
+		parts.note(log, "zone status: a part of the report cannot be read", note)
 		b, err := json.Marshal(st)
 		if err == nil {
 			err = pub.PublishStatus(rctx, ZoneStatusTopic(name), name, b)
 		}
 		cancel()
-		if err != nil && ctx.Err() == nil {
-			log.Warn("zone status could not be published; the console shows the last report", "error", err.Error())
+		if ctx.Err() == nil {
+			if err != nil {
+				send.note(log, "zone status could not be published; the console shows the last report", err.Error())
+			} else {
+				send.note(log, "zone status publishing", "")
+			}
 		}
 		select {
 		case <-ctx.Done():
