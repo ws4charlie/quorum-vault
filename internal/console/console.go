@@ -41,7 +41,9 @@ type rule struct {
 // consoleRules is what every route needs. A route without a rule does not start (handle panics), so a new route cannot be open by omission. The
 // route/OpenAPI test also reads it: every key must be a path of api/console-v1.openapi.yaml and the other way round.
 var consoleRules = map[string]rule{
-	"GET /console/v1/health": {Roles: allConsole},
+	"GET /console/v1/health":                     {Roles: allConsole},
+	"GET /console/v1/signatures":                 {Roles: allConsole},
+	"GET /console/v1/signatures/{credential_id}": {Roles: allConsole},
 }
 
 // Config is what an operator sets.
@@ -54,14 +56,15 @@ type Config struct {
 
 // Deps is what the API reads. Only Authn and Pool are required.
 type Deps struct {
-	Authn     *auth.Authenticator // from NewAuthenticator
-	Pool      *pgxpool.Pool
-	Log       *slog.Logger
-	Version   string                                        // the build; empty: read from the binary
-	ChainID   string                                        // the chain this core serves, as the console names it
-	Workflow  func(context.Context) error                   // nil error: the workflow engine answers
-	Reconcile func(context.Context) (custody.Report, error) // run in the background, never per request
-	Now       func() time.Time
+	Authn         *auth.Authenticator // from NewAuthenticator
+	Pool          *pgxpool.Pool
+	Log           *slog.Logger
+	Version       string                                        // the build; empty: read from the binary
+	ChainID       string                                        // the chain this core serves, as the console names it
+	Workflow      func(context.Context) error                   // nil error: the workflow engine answers
+	AssetDecimals func(chain, asset string) (int, bool)         // decimals of a Gate credential's asset ("native" or a token address) on a CAIP-2 chain; nil: unknown
+	Reconcile     func(context.Context) (custody.Report, error) // run in the background, never per request
+	Now           func() time.Time
 }
 
 // API is the /console/v1 handler.
@@ -140,6 +143,8 @@ func NewAuthenticator(base auth.Config, env auth.Environment) (*auth.Authenticat
 func (a *API) Handler() http.Handler {
 	mux := http.NewServeMux()
 	a.handle(mux, "GET /console/v1/health", a.health)
+	a.handle(mux, "GET /console/v1/signatures", a.listSignatures)
+	a.handle(mux, "GET /console/v1/signatures/{credential_id}", a.getSignature)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such route"})
 	})

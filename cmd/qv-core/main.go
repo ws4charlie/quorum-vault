@@ -212,7 +212,7 @@ func run(log *slog.Logger) error {
 		}
 		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
-			Reconcile: svc.Reconcile})
+			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID)})
 		if err != nil {
 			return err
 		}
@@ -286,6 +286,22 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// gateAssetDecimals gives the decimals of a Gate credential's asset ("native" or a lower-case token address) on this core's chain (CAIP-2), for the
+// console's money objects. Another chain or an asset not in the config is unknown.
+func gateAssetDecimals(cfg *custody.Config, chainID string) func(chain, asset string) (int, bool) {
+	return func(chain, asset string) (int, bool) {
+		if chain != chainID || (cfg.Family != "" && cfg.Family != custody.FamilyEVM) {
+			return 0, false
+		}
+		for _, a := range cfg.Assets {
+			if asset == "native" && a.Native() || asset != "native" && strings.EqualFold(a.Address.Hex(), asset) {
+				return a.Decimals, true
+			}
+		}
+		return 0, false
+	}
 }
 
 // v2AuthConfig is the /v2 verifier's configuration. It refuses a token that also names the console's audience, so no one token works on both APIs.

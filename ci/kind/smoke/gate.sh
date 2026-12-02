@@ -15,7 +15,8 @@
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 GNS=agentgate OTHER=qv-gate-other POD=kind-gate-smoke img=nginx:1.27-alpine
 d="$WORK/gate-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
-trap 'wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-gate-out kind-gate-key >/dev/null 2>&1; k delete namespace "$OTHER" --wait=false >/dev/null 2>&1; rm -rf "$d"' EXIT
+PFS=()
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-gate-out kind-gate-key >/dev/null 2>&1; k delete namespace "$OTHER" --wait=false >/dev/null 2>&1; rm -rf "$d"' EXIT
 t0=$SECONDS
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
 KID="kind-smoke-$(date +%s)"
@@ -47,6 +48,23 @@ res="$(pay -amount 10000)"; prc=$?
 echo "payment: $res"
 # kindgatepay fails unless the signature recovers wallet_address; the recovered address is checked here once more against the file the host read
 [ $prc = 0 ] && [ "$(jq -r .recovered <<< "$res" 2>/dev/null | tr A-Z a-z)" = "$(tr A-Z a-z < "$d/out/wallet_address")" ] || bad "the payment from the Gate pod failed"
+
+echo "-- the payment is in the console API (GET /console/v1/signatures) with Gate's key id"
+CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
+if ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console.log" 2>&1; then
+  pf_start "$NS_BIZ" svc/keycloak 8443; PFS+=("$PF_PID"); P_KC="$PF_PORT"
+  pf_start "$NS_BIZ" svc/qv-business-core 8443; PFS+=("$PF_PID"); P_CORE="$PF_PORT"
+  R1="$CR"; . "$(dirname "${BASH_SOURCE[0]}")/console-lib.sh"
+  pwfile console-viewer-1
+  if login console-viewer-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ]; then
+    jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
+    code="$(curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/sigs.json" -w '%{http_code}' \
+      "https://qv-core.qv.svc:8443/console/v1/signatures?wallet_id=$(cat "$d/out/wallet_id")&outcome=signed")"
+    [ "$code" = 200 ] && jq -e --arg kid "$KID" --arg w "$(cat "$d/out/wallet_id")" '.signatures | length >= 1 and (.[0] | .kid == $kid and .wallet_id == $w and .outcome == "signed" and .amount.amount == "10000" and (.amount.asset | test("^eip155:[0-9]+/erc20:0x")) and (.signature_id | length > 0))' "$d/sigs.json" > /dev/null \
+      && echo "console: $(jq -c '.signatures[0] | {signature_id,kid,shard_id,amount,outcome,chained}' "$d/sigs.json")" \
+      || bad "the payment is not in /console/v1/signatures with kid $KID: $code $(head -c 600 "$d/sigs.json")"
+  else bad "could not log in as console-viewer-1 (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
+else cat "$d/console.log"; bad "console.sh failed"; fi
 
 echo "-- refusals"
 r="$(pay -refuse no-cert)" && echo "no client certificate: $r" || bad "a call with Gate's token but without its client certificate was not refused: $r"

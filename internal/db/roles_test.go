@@ -216,6 +216,8 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 			// the console's health reads the chain's lag (0038): three columns of the outbox, never what an event holds
 			allowed(t, c, s.role, `SELECT count(*), min(created_at) FROM outbox WHERE topic = 'qv.audit' AND chained_at IS NULL`)
 			denied(t, c, s.role, `SELECT payload FROM outbox`)
+			allowed(t, c, s.role, `SELECT seq, payload FROM gate_request_pending WHERE false`) // the console's pending signatures: gate.request events only
+			denied(t, c, s.role, `SELECT payload FROM outbox WHERE payload->>'type' = 'gate.request'`)
 			denied(t, c, s.role, `SELECT key FROM outbox`)
 		} else {
 			denied(t, c, s.role, `SELECT count(*) FROM outbox WHERE chained_at IS NULL`)
