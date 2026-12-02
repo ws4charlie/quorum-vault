@@ -576,7 +576,7 @@ func (s *Service) gateFinish(ctx context.Context, log *slog.Logger, cred *gatecr
 		}
 		return auditEvent(ctx, tx, "gate:"+cred.CredentialID, "gate.request", map[string]any{
 			"credential_id": cred.CredentialID, "obligation_id": cred.ObligationID, "policy_version": cred.PolicyVersion,
-			"decision_reason": cred.DecisionReason, "wallet_id": r.WalletID, "kind": r.Kind, "payee": cred.Payee, "amount": cred.Amount,
+			"decision_reason": cred.DecisionReason, "wallet_id": r.WalletID, "kid": cred.KID, "partition": s.gatePartition(r.WalletID), "kind": r.Kind, "payee": cred.Payee, "amount": cred.Amount,
 			"asset": cred.Asset, "chain": cred.Chain, "outcome": st, "code": code, "http_status": status})
 	})
 	if err != nil {
@@ -587,6 +587,14 @@ func (s *Service) gateFinish(ctx context.Context, log *slog.Logger, cred *gatecr
 		return storedStatus, []byte(*stored)
 	}
 	return status, body
+}
+
+// gatePartition is the hot shard a Gate wallet pays from, for the audit event (the console shows it as shard_id); empty if the wallet is not configured.
+func (s *Service) gatePartition(walletID string) string {
+	if s.Cfg.Gate == nil {
+		return ""
+	}
+	return s.Cfg.Gate.Wallets[walletID].Partition
 }
 
 // PruneGateRequests removes the rows whose credential expired more than skew + 1 day ago: no checker can accept the credential any more, and the day

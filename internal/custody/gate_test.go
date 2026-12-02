@@ -393,6 +393,12 @@ func TestGateIdempotency(t *testing.T) {
 	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request'`).Scan(&audits); err != nil || audits != 2 {
 		t.Fatalf("audit events %d %v", audits, err)
 	}
+	// The event names the key that signed the credential and the shard that pays (the console's signature list shows both).
+	var withKid int
+	want := g.s.Cfg.Gate.Wallets[gateWallet].Partition
+	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request' AND payload->>'kid'='test-only-1' AND payload->>'partition'=$1`, want).Scan(&withKid); err != nil || withKid != 2 || want == "" {
+		t.Fatalf("gate.request events with kid and partition %q: %d %v", want, withKid, err)
+	}
 }
 
 // Rows are pruned after expires_at + skew + 1 day, not before.

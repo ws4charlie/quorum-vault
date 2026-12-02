@@ -37,6 +37,68 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/signatures:
+    get:
+      operationId: listSignatures
+      summary: Signatures of the signing API for AgentGate, newest first
+      description: |
+        One item per credential Gate presented to the signing API, signed or refused, read from the audit chain (`gate.request` rows). The first page
+        (no cursor) lists first every event the chainer has not taken yet (`chained` false, no `audit_seq` or `audit_hash`), newest first, then chained
+        rows by chain order, newest first; those pending events do not count toward `limit`, at most 500 are shown, and `pending_truncated` is true when
+        there were more. Later pages hold chained rows only, so an event chained while paging is neither repeated nor lost. `at` is the time of the event
+        (the same before and after it is chained), and `from`/`to` filter on it. The cursor is bound to the filters it was made for: with other filters
+        it is a 400 on `cursor`. Every filter is exact except the ranges. An unknown query parameter is a 400. Rows written before V2 have `kid` and
+        `shard_id` null.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Opaque; the `next_cursor` of the previous page. }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: At or after (RFC 3339). }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: Before (RFC 3339). }
+        - { name: wallet_id, in: query, schema: { type: string, format: uuid } }
+        - { name: kid, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { type: string, enum: [signed, refused] } }
+        - { name: code, in: query, schema: { type: string }, description: The refusal code. }
+        - { name: asset, in: query, schema: { type: string }, description: "CAIP-19, e.g. eip155:84532/erc20:0x... or eip155:84532/slip44:60." }
+        - { name: payee, in: query, schema: { type: string }, description: "0x and 40 lower-case hex digits." }
+        - { name: amount_min, in: query, schema: { type: string }, description: Base units, decimal digits; inclusive. }
+        - { name: amount_max, in: query, schema: { type: string }, description: Base units, decimal digits; inclusive. }
+      responses:
+        "200":
+          description: A page of signatures.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [signatures, next_cursor]
+                properties:
+                  signatures:
+                    type: array
+                    items: { $ref: "#/components/schemas/Signature" }
+                  next_cursor: { type: string, nullable: true }
+                  pending_truncated: { type: boolean, description: Present and true on the first page when more than 500 events were pending. }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/signatures/{credential_id}:
+    get:
+      operationId: getSignature
+      summary: One signature by its credential id
+      parameters:
+        - { name: credential_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The signature.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Signature" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
 components:
   securitySchemes:
     bearer:
@@ -44,6 +106,16 @@ components:
       scheme: bearer
       bearerFormat: JWT
   responses:
+    BadRequest:
+      description: A malformed or unknown query parameter or path value; `field` names it.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: No such object.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     Unauthenticated:
       description: No usable token (missing, expired, wrong audience, a service token, a missing auth_time). Carries WWW-Authenticate.
       headers:
@@ -78,6 +150,32 @@ components:
           enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
+    Money:
+      type: object
+      required: [asset, amount, decimals]
+      properties:
+        asset: { type: string, description: "CAIP-19: eip155:<chain>/slip44:60 for the chain's coin, eip155:<chain>/erc20:0x<address> for a token." }
+        amount: { type: string, description: Base units as a decimal string. }
+        decimals: { type: integer, nullable: true, description: Null when this Vault does not know the asset. }
+    Signature:
+      type: object
+      required: [signature_id, at, wallet_id, shard_id, kid, amount, chain, payee, outcome, code, http_status, decision_reason, audit_seq, audit_hash, chained]
+      properties:
+        signature_id: { type: string, format: uuid, description: The credential id (Gate stores it as vault_credential_id). }
+        at: { type: string, format: date-time }
+        wallet_id: { type: string, format: uuid }
+        shard_id: { type: string, nullable: true, description: The hot shard that paid; null on rows from before it was recorded. }
+        kid: { type: string, nullable: true, description: Gate's signing key id; null on rows from before it was recorded. }
+        amount: { $ref: "#/components/schemas/Money" }
+        chain: { type: string, description: CAIP-2. }
+        payee: { type: string }
+        outcome: { type: string, enum: [signed, refused] }
+        code: { type: string, nullable: true, description: The refusal code; null when signed. }
+        http_status: { type: integer }
+        decision_reason: { type: string }
+        audit_seq: { type: integer, format: int64, nullable: true, description: Null until the chainer has taken the event. }
+        audit_hash: { type: string, nullable: true, description: Hex; null until chained. }
+        chained: { type: boolean }
     Health:
       type: object
       required: [core, chain]

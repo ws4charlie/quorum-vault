@@ -216,6 +216,29 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 			// the console's health reads the chain's lag (0038): three columns of the outbox, never what an event holds
 			allowed(t, c, s.role, `SELECT count(*), min(created_at) FROM outbox WHERE topic = 'qv.audit' AND chained_at IS NULL`)
 			denied(t, c, s.role, `SELECT payload FROM outbox`)
+			// the console's pending signatures: only unchained gate.request events of the audit topic, with real rows to tell
+			if _, err := pool.Exec(context.Background(), `INSERT INTO outbox (id, topic, key, payload, chained_at) VALUES
+				(gen_random_uuid(), 'qv.audit', 'p-open', '{"type":"gate.request"}', NULL),
+				(gen_random_uuid(), 'qv.audit', 'p-done', '{"type":"gate.request"}', now()),
+				(gen_random_uuid(), 'qv.audit', 'p-other', '{"type":"withdrawal.requested"}', NULL),
+				(gen_random_uuid(), 'other.topic', 'p-topic', '{"type":"gate.request"}', NULL)`); err != nil {
+				t.Fatal(err)
+			}
+			var keys []string
+			rows, err := c.Query(context.Background(), `SELECT key FROM gate_request_pending WHERE key LIKE 'p-%' ORDER BY key`)
+			if err != nil {
+				t.Fatalf("core reads the pending view: %v", err)
+			}
+			for rows.Next() {
+				var k string
+				_ = rows.Scan(&k)
+				keys = append(keys, k)
+			}
+			rows.Close()
+			if strings.Join(keys, ",") != "p-open" {
+				t.Errorf("the view shows %v, want only the unchained gate.request event of the audit topic", keys)
+			}
+			denied(t, c, s.role, `SELECT payload FROM outbox WHERE payload->>'type' = 'gate.request'`)
 			denied(t, c, s.role, `SELECT key FROM outbox`)
 		} else {
 			denied(t, c, s.role, `SELECT count(*) FROM outbox WHERE chained_at IS NULL`)
