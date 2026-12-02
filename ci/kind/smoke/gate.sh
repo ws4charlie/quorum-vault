@@ -63,6 +63,25 @@ if ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console
     [ "$code" = 200 ] && jq -e --arg kid "$KID" --arg w "$(cat "$d/out/wallet_id")" '.signatures | length >= 1 and (.[0] | .kid == $kid and .wallet_id == $w and .outcome == "signed" and .amount.amount == "10000" and (.amount.asset | test("^eip155:[0-9]+/erc20:0x")) and (.signature_id | length > 0))' "$d/sigs.json" > /dev/null \
       && echo "console: $(jq -c '.signatures[0] | {signature_id,kid,shard_id,amount,outcome,chained}' "$d/sigs.json")" \
       || bad "the payment is not in /console/v1/signatures with kid $KID: $code $(head -c 600 "$d/sigs.json")"
+    # the Gate wallet is in the wallet list with its balance: the worker polls the chain on a timer (45 s) into a cache, so wait for the first round after the funding
+    uaddr="$(tr A-Z a-z < "$d/out/usdc_address")"; ok=""
+    for _ in $(seq 1 30); do
+      code="$(curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/wallets.json" -w '%{http_code}' \
+        "https://qv-core.qv.svc:8443/console/v1/wallets?use=gate")"
+      if [ "$code" = 200 ] && jq -e --arg w "$(cat "$d/out/wallet_id")" --arg a "$uaddr" '.wallets | any(.gate_wallet_id == $w and .use == "gate" and .status == "active" and .stale == false
+          and any(.balances[]; (.asset | endswith("/erc20:" + $a)) and (.amount | tonumber) > 0 and .decimals == 6 and .as_of_block > 0 and (.polled_at | length > 0)))' "$d/wallets.json" > /dev/null; then ok=1; break; fi
+      sleep 5
+    done
+    # the health answer lists the Gate client certificate the payment was made with, with days left (the core notes it on the call, within a moment)
+    ok=""
+    for _ in $(seq 1 12); do
+      code="$(curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/health.json" -w '%{http_code}' https://qv-core.qv.svc:8443/console/v1/health)"
+      if [ "$code" = 200 ] && jq -e '.gate_clients | any(.client | endswith("/agentgate")) and all(.days_left > 0 and (.cert_not_after | length > 0) and (.last_call_at | length > 0))' "$d/health.json" > /dev/null; then ok=1; break; fi
+      sleep 5
+    done
+    [ -n "$ok" ] && echo "health: $(jq -c .gate_clients "$d/health.json")" || bad "health has no Gate client with days_left > 0: $code $(head -c 600 "$d/health.json")"
+    [ -n "$ok" ] && echo "wallets: $(jq -c '.wallets[0] | {id,use,shard_id,generation,status,gate_wallet_id,balances}' "$d/wallets.json")" \
+      || bad "the Gate wallet is not in /console/v1/wallets with its USDC balance after 150 s: $code $(head -c 800 "$d/wallets.json")"
   else bad "could not log in as console-viewer-1 (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 else cat "$d/console.log"; bad "console.sh failed"; fi
 

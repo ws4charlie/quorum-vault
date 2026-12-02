@@ -25,7 +25,9 @@ paths:
       description: |
         The core's part: the process, its database and workflow engine, the audit chain, and the chain's last reconcile. The reconcile result is
         cached (a background run), never computed per request; `reconcile_clean` is null while it is unknown (none yet, the last run failed, or the
-        result is older than three intervals). The signing zone, the guards' setting version and the Gate clients are added by later tasks.
+        result is older than three intervals). `gate_clients` lists the client certificates AgentGate has called with (recorded by the core at most once a minute
+        per client): when each ends and how many whole days are left (negative once it has ended), and the last call; it is empty until a Gate has called.
+        The signing zone and the guards' setting version are added by a later task.
       responses:
         "200":
           description: The health of the core.
@@ -99,6 +101,59 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/wallets:
+    get:
+      operationId: listWallets
+      summary: The Vault's wallets, with their cached balances
+      description: |
+        One item per hot-shard generation (not candidates) and one per configured cold address, ordered by `id`. `use` is `gate` when the shard pays a
+        Gate-governed wallet (`gate.wallets`), `cold` for a configured cold address, else `withdrawals`. `status` is `active`, `draining` (a draining or
+        compromised generation, or a cold address that is being replaced), `retired`, or `low_balance` (active, and below the optional threshold of the
+        configuration; informational, Gate keeps its own threshold). Balances are read from the chain by the worker every 30-60 s into a cache: a request
+        never reads the chain; `as_of_block` and `polled_at` say how old a balance is, and `stale` is true when the poller looks dead. A wallet with no balance rows yet has an empty `balances`. Only EVM chains
+        show balances in this version. Keyset paging by `id`; the cursor is bound to the filters.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Opaque; the `next_cursor` of the previous page. }
+        - { name: use, in: query, schema: { type: string, enum: [gate, withdrawals, cold] } }
+        - { name: chain, in: query, schema: { type: string }, description: CAIP-2 chain id. }
+        - { name: status, in: query, schema: { type: string, enum: [active, draining, retired, low_balance] } }
+      responses:
+        "200":
+          description: A page of wallets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [wallets, next_cursor]
+                properties:
+                  wallets:
+                    type: array
+                    items: { $ref: "#/components/schemas/Wallet" }
+                  next_cursor: { type: string, nullable: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/wallets/{id}:
+    get:
+      operationId: getWallet
+      summary: One wallet with the generations of its shard and its drain state
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The wallet.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WalletDetail" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
 components:
   securitySchemes:
     bearer:
@@ -150,6 +205,56 @@ components:
           enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
+    WalletBalance:
+      type: object
+      required: [asset, amount, decimals, as_of_block, polled_at]
+      properties:
+        asset: { type: string, description: CAIP-19. }
+        amount: { type: string, description: Base units as a decimal string. }
+        decimals: { type: integer, nullable: true }
+        as_of_block: { type: integer, format: int64, description: The safe head the worker read the balance at. }
+        polled_at: { type: string, format: date-time, description: When the worker read it. }
+    Wallet:
+      type: object
+      required: [id, use, chain, address, shard_id, generation, balances, stale, status, keyset_state, gate_wallet_id, partition_id, org]
+      properties:
+        id: { type: string, description: Opaque, stable. }
+        use: { type: string, enum: [gate, withdrawals, cold] }
+        chain: { type: string, description: CAIP-2. }
+        address: { type: string }
+        shard_id: { type: string, nullable: true, description: The keyset shard (entity/chain/pool/n); null for a cold address. }
+        generation: { type: integer, nullable: true }
+        balances: { type: array, items: { $ref: "#/components/schemas/WalletBalance" } }
+        stale: { type: boolean, description: "True when the wallet's newest balance is older than three poll intervals (the worker's -wallet-balances-interval, the core's -console-wallet-balances-interval) or there is none: the poller may be dead. A stale wallet never shows low_balance. Always false on chains whose balances are not polled." }
+        status: { type: string, enum: [active, draining, retired, low_balance] }
+        keyset_state: { type: string, nullable: true, description: The registry's exact state (candidate generations are not listed); null for a cold address. }
+        gate_wallet_id: { type: string, nullable: true, description: Set when `use` is gate. }
+        partition_id: { type: string, nullable: true, description: The Gate wallet's partition; it is the `shard_id` of its signatures. }
+        org: { type: string }
+    WalletGeneration:
+      type: object
+      required: [generation, address, state, successor, drain]
+      properties:
+        generation: { type: integer }
+        address: { type: string }
+        state: { type: string }
+        successor: { type: integer, nullable: true }
+        drain: { $ref: "#/components/schemas/WalletDrain" }
+    WalletDrain:
+      type: object
+      nullable: true
+      required: [state, reason]
+      properties:
+        state: { type: string, enum: [moving, waiting, drained] }
+        reason: { type: string }
+    WalletDetail:
+      allOf:
+        - { $ref: "#/components/schemas/Wallet" }
+        - type: object
+          required: [generations, drain]
+          properties:
+            generations: { type: array, items: { $ref: "#/components/schemas/WalletGeneration" }, description: Every generation of the shard (empty for a cold address). }
+            drain: { $ref: "#/components/schemas/WalletDrain" }
     Money:
       type: object
       required: [asset, amount, decimals]
@@ -178,8 +283,18 @@ components:
         chained: { type: boolean }
     Health:
       type: object
-      required: [core, chain]
+      required: [core, chain, gate_clients]
       properties:
+        gate_clients:
+          type: array
+          items:
+            type: object
+            required: [client, cert_not_after, days_left, last_call_at]
+            properties:
+              client: { type: string, description: The certificate's name (spiffe://quorumvault/business/agentgate). }
+              cert_not_after: { type: string, format: date-time }
+              days_left: { type: integer, description: Whole days until the certificate ends, rounded down; negative once it has ended. }
+              last_call_at: { type: string, format: date-time }
         core:
           type: object
           required: [up, version, db, workflow, audit_chain]

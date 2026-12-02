@@ -60,3 +60,11 @@ Rows of `gate_requests` are removed by the worker's x402 pass after the credenti
 ## Revoking AgentGate
 
 Remove `business/agentgate` from the allow-list (`agentgate.enabled: false`) and disable the client in the identity provider; revoke the certificate at the issuer. Either one alone already stops every call. Signatures already returned stay valid until their `validBefore`: their liability is in the books until the worker sees them used or expired.
+
+## AgentGate's certificate runs out
+
+The core notes the client certificate on every authenticated call (table `gate_clients`: its start, its end and the last call, written at most once a minute and never on the request's path; a renewed certificate is written at once). `GET /console/v1/health` shows it under `gate_clients` with `days_left`. The worker serves `qv_gate_cert_days_left{client}` and `qv_gate_cert_lifetime_days{client}` from that row and logs an `ALERT` line (once per state change, and at most once a day while it stays), so an idle Gate still alerts. A Gate that has never called has no row.
+
+The warning starts at a third of the certificate's own lifetime before its end, and at most 30 days before it: a one-year certificate warns at 30 days, a 72-hour one at 24 hours. `QVGateCertExpiring` (ticket) is that warning, `QVGateCertExpired` (page) the end. The 30 and the 3 are in `monitoring/gate-cert.rules.yml` and in `GateCertWarnAt` (`internal/custody/gateclients.go`): change both together.
+
+**After a renewal, make one call** (AgentGate's next signing request will do) so the row shows the new certificate; the alert closes then. A client that stops calling (renamed, retired) drops out of health, the metric and the daily check after 14 days (`GateClientMaxIdle`), and so stops alerting. `QVGateCertMetricsError` means the worker cannot read the table. Issue AgentGate's new certificate as in [step 1](#1-issue-the-client-certificate).

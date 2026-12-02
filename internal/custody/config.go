@@ -54,6 +54,28 @@ type File struct {
 	Reconcile  ReconcileFile  `json:"reconcile"`
 	// Gate turns on the signing API for AgentGate (docs/gate-credential.md, gate.go). Absent: the route refuses every request.
 	Gate *GateFile `json:"gate,omitempty"`
+	// WalletAlerts are the optional thresholds of the console's wallet list: a wallet whose balance of the asset is below the amount shows status
+	// low_balance. Informational only (Gate keeps its own threshold for its wallet); nothing in the core decides from it.
+	WalletAlerts []WalletAlertFile `json:"wallet_alerts,omitempty"`
+}
+
+// WalletAlertFile is one threshold: for a hot shard (Shard, e.g. qv-us/evm-kind/omnibus/1) or a configured cold address (Address), the asset (its
+// symbol) and Below, in base units (a canonical decimal above 0). A shard's threshold applies to its active generation only (a draining generation is
+// leaving, a retired one is empty). A cold address is matched case-insensitively and must not be a retiring one. EVM chains only: the other families'
+// balances are not polled.
+type WalletAlertFile struct {
+	Shard   string `json:"shard,omitempty"`
+	Address string `json:"address,omitempty"`
+	Asset   string `json:"asset"`
+	Below   string `json:"below"`
+}
+
+// WalletAlert is a validated WalletAlertFile.
+type WalletAlert struct {
+	Shard   string // a hot shard id; or
+	Address string // a cold address, in the family's form
+	Asset   string
+	Below   *big.Int
 }
 
 // ReconcileFile configures Reconcile.
@@ -262,6 +284,7 @@ type Config struct {
 	ColdLimits      map[string]HotLimits
 	// ColdRetiring is ColdFile.Retiring in the form of the family's addresses (an evm address in hex, a canonical bitcoin address, a base58 Solana address).
 	ColdRetiring     map[string]string
+	WalletAlerts     []WalletAlert // the console's low-balance thresholds (File.WalletAlerts)
 	ColdPlanInterval time.Duration
 	DrainWindow      time.Duration // the not_after of a drain intent, from now
 	DrainRetryAfter  time.Duration // how long a generation is left alone after the zone refused a drain move
@@ -745,6 +768,9 @@ func (f File) Build() (*Config, error) {
 		return nil, err
 	}
 	if err := c.buildRebalance(f.Cold.Rebalance); err != nil {
+		return nil, err
+	}
+	if err := c.buildWalletAlerts(f.WalletAlerts); err != nil {
 		return nil, err
 	}
 	return c, nil
