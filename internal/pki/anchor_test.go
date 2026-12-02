@@ -136,3 +136,17 @@ func TestEachZoneTrustsOnlyItsOwnAnchor(t *testing.T) {
 		}
 	}
 }
+
+// The clients that talk to a zone as people (pkitest.PeopleClient, qv-rekey -core-ca in the e2e tests) read <dir>/<zone>/ca.crt: the zone's whole trust bundle, beside the
+// identities. With OpenBao-made files that file is written by scripts/pki.sh; a missing one made the e2e groups panic.
+func TestZoneTrustBundleIsBesideTheIdentities(t *testing.T) {
+	root := pkitest.Root()
+	for _, zone := range []string{pki.ZoneBusiness, pki.ZoneSigning} {
+		if n := len(certsIn(t, filepath.Join(root, zone, "ca.crt"))); n == 0 {
+			t.Errorf("%s/ca.crt holds no certificate", zone)
+		}
+	}
+	if c := pkitest.PeopleClient(); c == nil {
+		t.Error("no people client")
+	}
+}

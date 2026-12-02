@@ -287,4 +287,8 @@ issue_all() { # issue_all [zone/service ...]
     fi
     issue_entry "$z" "$s" "$QV_PKI_DIR/$z/$s"
   done
+  # <zone>/ca.crt beside the identities: the zone's whole trust bundle (public), for the tests and tools that talk to a zone as a client (pkitest, qv-rekey -core-ca)
+  local zone; for zone in business signing; do
+    [ -s "$QV_BAO_STATE/anchor-$zone.pem" ] && { mkdir -p "$QV_PKI_DIR/$zone"; write_atomic "$QV_PKI_DIR/$zone/ca.crt" 0644 < "$QV_BAO_STATE/anchor-$zone.pem"; }
+  done
 }
