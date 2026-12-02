@@ -1,0 +1,91 @@
+rule_files:
+  - gate-cert.rules.yml
+evaluation_interval: 1m
+tests:
+  # 31 days: nothing; 30 days: the warning opens after its 10 minutes; at the end: the page opens and the warning closes
+  - interval: 1m
+    input_series:
+      - series: 'qv_gate_cert_lifetime_days{client="spiffe://quorumvault/business/agentgate"}'
+        values: '365x50'
+      - series: 'qv_gate_cert_days_left{client="spiffe://quorumvault/business/agentgate"}'
+        values: '31 31 31 31 31 31 31 31 31 31 31 31 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 30 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -1 -1 -1 -1 -1 -1 -1 -1'
+    alert_rule_test:
+      - {eval_time: 10m, alertname: QVGateCertExpiring, exp_alerts: []}
+      - {eval_time: 15m, alertname: QVGateCertExpiring, exp_alerts: []}
+      - eval_time: 25m
+        alertname: QVGateCertExpiring
+        exp_alerts:
+          - exp_labels: {severity: ticket, client: "spiffe://quorumvault/business/agentgate"}
+            exp_annotations:
+              summary: "The client certificate of spiffe://quorumvault/business/agentgate (AgentGate) expires in 30.0 days"
+              description: "Issue AgentGate's new certificate before it ends: after that the signing API refuses every call. Runbook: docs/runbooks/agentgate-client.md"
+      - {eval_time: 25m, alertname: QVGateCertExpired, exp_alerts: []}
+      - {eval_time: 33m, alertname: QVGateCertExpiring, exp_alerts: []}
+      - {eval_time: 33m, alertname: QVGateCertExpired, exp_alerts: []}
+      - eval_time: 38m
+        alertname: QVGateCertExpired
+        exp_alerts:
+          - exp_labels: {severity: page, client: "spiffe://quorumvault/business/agentgate"}
+            exp_annotations:
+              summary: "The client certificate of spiffe://quorumvault/business/agentgate (AgentGate) has expired"
+              description: "The signing API refuses AgentGate's calls. Issue and install the new certificate. Runbook: docs/runbooks/agentgate-client.md"
+  # a series that is already inside the 30 days at its first sample (a new worker pod) fires without any earlier value
+  - interval: 1m
+    input_series:
+      - series: 'qv_gate_cert_lifetime_days{client="a"}'
+        values: '90x30'
+      - series: 'qv_gate_cert_days_left{client="a"}'
+        values: '12.5x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: QVGateCertExpiring
+        exp_alerts:
+          - exp_labels: {severity: ticket, client: a}
+            exp_annotations:
+              summary: "The client certificate of a (AgentGate) expires in 12.5 days"
+              description: "Issue AgentGate's new certificate before it ends: after that the signing API refuses every call. Runbook: docs/runbooks/agentgate-client.md"
+  # far from the end: no alert
+  - interval: 1m
+    input_series:
+      - series: 'qv_gate_cert_lifetime_days{client="a"}'
+        values: '365x30'
+      - series: 'qv_gate_cert_days_left{client="a"}'
+        values: '90x30'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: QVGateCertExpiring, exp_alerts: []}
+      - {eval_time: 20m, alertname: QVGateCertExpired, exp_alerts: []}
+  # the lifetime decides: a 72 h certificate with 2 days left does not warn, with 0.9 days left it does; a 1-year one warns at 30 days and not at 31
+  - interval: 1m
+    input_series:
+      - {series: 'qv_gate_cert_lifetime_days{client="short-a"}', values: '3x30'}
+      - {series: 'qv_gate_cert_days_left{client="short-a"}', values: '2x30'}
+      - {series: 'qv_gate_cert_lifetime_days{client="short-b"}', values: '3x30'}
+      - {series: 'qv_gate_cert_days_left{client="short-b"}', values: '0.9x30'}
+      - {series: 'qv_gate_cert_lifetime_days{client="long-a"}', values: '365x30'}
+      - {series: 'qv_gate_cert_days_left{client="long-a"}', values: '30x30'}
+      - {series: 'qv_gate_cert_lifetime_days{client="long-b"}', values: '365x30'}
+      - {series: 'qv_gate_cert_days_left{client="long-b"}', values: '31x30'}
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: QVGateCertExpiring
+        exp_alerts:
+          - exp_labels: {severity: ticket, client: short-b}
+            exp_annotations:
+              summary: "The client certificate of short-b (AgentGate) expires in 0.9 days"
+              description: "Issue AgentGate's new certificate before it ends: after that the signing API refuses every call. Runbook: docs/runbooks/agentgate-client.md"
+          - exp_labels: {severity: ticket, client: long-a}
+            exp_annotations:
+              summary: "The client certificate of long-a (AgentGate) expires in 30.0 days"
+              description: "Issue AgentGate's new certificate before it ends: after that the signing API refuses every call. Runbook: docs/runbooks/agentgate-client.md"
+  - interval: 1m
+    input_series:
+      - series: 'qv_gate_cert_metrics_error{job="qv-worker"}'
+        values: '1x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: QVGateCertMetricsError
+        exp_alerts:
+          - exp_labels: {severity: ticket}
+            exp_annotations:
+              summary: "The Gate certificate metrics cannot be read from the database"
+              description: "qv-worker could not read gate_clients at its scrapes: the expiry alerts are blind. Check the worker's database connection and the migration state."

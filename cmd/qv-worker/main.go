@@ -98,6 +98,8 @@ func run(log *slog.Logger) error {
 	reg.AddWriter(custody.WriteFeeCapsMetrics)
 	var held custody.SweepHoldMetrics // qv_sweep_held_*: deposits left below the sweep threshold (docs/runbooks/unswept-deposits.md); it reads once the database is open
 	reg.AddWriter(held.Write)
+	var gateCerts custody.GateClientMetrics // qv_gate_cert_days_left{client}: from the stored rows, so an idle Gate still shows (monitoring/gate-cert.rules.yml)
+	reg.AddWriter(gateCerts.Write)
 	walletPoll := custody.NewWalletPollStats() // qv_wallet_balances_poll_age_seconds: how old the last successful wallet balance round is
 	reg.AddWriter(walletPoll.Write)
 	reg.SetReadyFunc(probe.Ready) // qv_worker_ready is what /readyz answers now: the same checks, not a flag set once at start
@@ -121,6 +123,8 @@ func run(log *slog.Logger) error {
 	}
 	defer pool.Close()
 	held.Use(pool)
+	gateCerts.Use(pool)
+	go custody.RunGateCertCheck(ctx, pool, 24*time.Hour, log) // an ALERT log line for a Gate client certificate within 30 days of its end, from the stored row
 	probe.Check("database", health.Ping(pool))
 	probe.Check("certificates", health.Certs(tsrc))
 	if err := db.Check(ctx, pool); err != nil {
