@@ -7,7 +7,8 @@ CREATE INDEX audit_log_gate_request_credential ON audit_log ((payload ->> 'crede
 -- A `gate.request` event is in the outbox until the chainer takes it (seconds). The console shows it with chained=false. qv_core may not read the outbox
 -- (only three bookkeeping columns, 0038), so this view, owned by the migration role and so reading with its rights, hands out exactly those events:
 -- the audit topic, not chained yet, of type gate.request. Nothing else of the outbox is reachable through it.
-CREATE VIEW gate_request_pending AS
+-- security_barrier: a caller's filter (a cast of the amount, say) runs only on rows the view lets through.
+CREATE VIEW gate_request_pending WITH (security_barrier) AS
     SELECT seq, key, payload, created_at
     FROM outbox
     WHERE topic = 'qv.audit' AND chained_at IS NULL AND payload ->> 'type' = 'gate.request';

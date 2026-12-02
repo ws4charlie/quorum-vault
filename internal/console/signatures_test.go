@@ -77,9 +77,11 @@ func addChained(t *testing.T, pool *pgxpool.Pool, e ev, typ string) {
 	var m map[string]any
 	_ = json.Unmarshal([]byte(e.payload(typ)), &m)
 	delete(m, "type")
+	m["occurred_at"] = e.at.UTC().Format(time.RFC3339Nano) // what the chainer adds: the time of the outbox row
 	b, _ := json.Marshal(m)
+	// audit_log.at is the time of the append, a day after the event here, so a list that used it would show
 	if _, err := pool.Exec(context.Background(), `INSERT INTO audit_log (at, actor, type, payload, prev_hash, hash) VALUES ($1, 'system', $2, $3, '\x00', decode(md5($4), 'hex'))`,
-		e.at, typ, string(b), uid(e.n)+typ); err != nil {
+		e.at.Add(24*time.Hour), typ, string(b), uid(e.n)+typ); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -193,7 +195,7 @@ func TestSignatureList(t *testing.T) {
 		"?amount_min=8&amount_max=1499999": "",
 		"?from=" + url.QueryEscape(t0.Add(3*time.Minute).Format(time.RFC3339)): "6,5,4,3",
 		"?to=" + url.QueryEscape(t0.Add(3*time.Minute).Format(time.RFC3339)):   "2,1",
-		"?limit=2": "6,5",
+		"?limit=2": "6,5,4", // pending rows come first and do not count toward the limit
 	} {
 		p, w := g.sigs(t, q)
 		if w.Code != 200 || ids(p) != want {
@@ -231,8 +233,7 @@ func TestSignatureFilterErrors(t *testing.T) {
 	wantError(t, g.get(g.h, "/console/v1/signatures/"+uid(1)+"?x=1", g.consoleToken("v", viewer, nil)), 400, CodeInvalidRequest)
 }
 
-// Guard: the cursor and the filters are stable across inserts: rows added while a client pages (newer ones, and a pending one that gets chained) are never
-// repeated and no older row is skipped.
+// Guard: no signature is dropped or repeated across pages. Pending 10, 9, 8, limit 2, and 8 is chained between the pages: every signature shows once.
 func TestSignatureCursorIsStableAcrossInserts(t *testing.T) {
 	g, pool := sigRig(t)
 	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
@@ -242,30 +243,115 @@ func TestSignatureCursorIsStableAcrossInserts(t *testing.T) {
 	for n := 1; n <= 7; n++ {
 		addChained(t, pool, mk(n), "gate.request")
 	}
-	addPending(t, pool, mk(8))
-	p1, w := g.sigs(t, "?limit=3&kid=k1")
-	if w.Code != 200 || ids(p1) != "8,7,6" || p1.Next == nil {
+	for n := 8; n <= 10; n++ {
+		addPending(t, pool, mk(n))
+	}
+	p1, w := g.sigs(t, "?limit=2&kid=k1")
+	if w.Code != 200 || ids(p1) != "10,9,8,7,6" || p1.Next == nil {
 		t.Fatalf("page 1: %s %s", ids(p1), w.Body)
 	}
-	// while the client pages: a newer event arrives, and the pending one is chained
-	addChained(t, pool, mk(9), "gate.request")
+	// while the client pages: 8 is chained, and a newer event arrives and is chained
 	addChained(t, pool, mk(8), "gate.request")
-	addPending(t, pool, mk(10))
 	if _, err := pool.Exec(context.Background(), `UPDATE outbox SET chained_at = now() WHERE key = $1`, "gate:"+uid(8)); err != nil {
 		t.Fatal(err)
 	}
-	p2, w := g.sigs(t, "?limit=3&kid=k1&cursor="+url.QueryEscape(*p1.Next))
-	if w.Code != 200 || ids(p2) != "5,4,3" || p2.Next == nil {
-		t.Fatalf("page 2: %s %s", ids(p2), w.Body)
+	addChained(t, pool, mk(11), "gate.request")
+	seen := []string{ids(p1)}
+	next := p1.Next
+	for i := 0; next != nil && i < 10; i++ {
+		p, w := g.sigs(t, "?limit=2&kid=k1&cursor="+url.QueryEscape(*next))
+		if w.Code != 200 {
+			t.Fatalf("page: %d %s", w.Code, w.Body)
+		}
+		seen = append(seen, ids(p))
+		next = p.Next
 	}
-	p3, _ := g.sigs(t, "?limit=3&kid=k1&cursor="+url.QueryEscape(*p2.Next))
-	if ids(p3) != "2,1" || p3.Next != nil {
-		t.Fatalf("page 3: %s next %v", ids(p3), p3.Next)
+	if got := strings.Join(seen, ","); got != "10,9,8,7,6,5,4,3,2,1" {
+		t.Fatalf("across the pages: %s, want every one of 10..1 once", got)
 	}
-	// a fresh read now sees the newer ones, in chain order (8 was chained after 9 here, so it has the higher seq)
+	// a fresh read sees the newer one first, and 8 chained, in chain order
 	all, _ := g.sigs(t, "?kid=k1")
-	if ids(all) != "10,8,9,7,6,5,4,3,2,1" {
+	if ids(all) != "9,10,11,8,7,6,5,4,3,2,1" && ids(all) != "10,9,11,8,7,6,5,4,3,2,1" {
+		// 10 and 9 are pending (newest first by outbox seq: 10, 9), then the chain by seq: 11, 8, 7...
 		t.Fatalf("fresh read: %s", ids(all))
+	}
+}
+
+// Guard: a row has the same time before and after it is chained, and from/to answer the same in both states.
+func TestSignatureTimeIsTheEventsNotTheChainers(t *testing.T) {
+	g, pool := sigRig(t)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	e := ev{n: 1, wallet: wallet1, kid: "k1", outcome: "signed", amount: "1", asset: "native", payee: payee1, at: t0}
+	addPending(t, pool, e)
+	q := "?from=" + url.QueryEscape(t0.Add(-time.Minute).Format(time.RFC3339)) + "&to=" + url.QueryEscape(t0.Add(time.Minute).Format(time.RFC3339))
+	before, _ := g.sigs(t, q)
+	if ids(before) != "1" || !before.Signatures[0].At.Equal(t0) {
+		t.Fatalf("pending: %+v", before.Signatures)
+	}
+	addChained(t, pool, e, "gate.request") // the chainer appends a day later by audit_log.at
+	if _, err := pool.Exec(context.Background(), `UPDATE outbox SET chained_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := g.sigs(t, q)
+	if ids(after) != "1" || !after.Signatures[0].At.Equal(t0) || !after.Signatures[0].Chained {
+		t.Fatalf("chained: %+v", after.Signatures)
+	}
+	// a row without occurred_at (written before the chainer added it) falls back to audit_log.at
+	if _, err := pool.Exec(context.Background(), `INSERT INTO audit_log (at, actor, type, payload, prev_hash, hash) VALUES ($1, 'system', 'gate.request', $2, '\x00', '\x02')`,
+		t0.Add(time.Hour), `{"credential_id":"`+uid(2)+`","wallet_id":"`+wallet1+`","amount":"1","asset":"native","chain":"`+chain+`","outcome":"signed"}`); err != nil {
+		t.Fatal(err)
+	}
+	w := g.get(g.h, "/console/v1/signatures/"+uid(2), g.consoleToken("v", viewer, nil))
+	var s Signature
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &s) != nil || !s.At.Equal(t0.Add(time.Hour)) {
+		t.Fatalf("no occurred_at: %d %s", w.Code, w.Body)
+	}
+}
+
+// Guard: a cursor continues only the list it was made for.
+func TestSignatureCursorIsBoundToTheFilters(t *testing.T) {
+	g, pool := sigRig(t)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for n := 1; n <= 3; n++ {
+		addChained(t, pool, ev{n: n, wallet: wallet1, kid: "k1", outcome: "signed", amount: "1", asset: "native", payee: payee1, at: t0.Add(time.Duration(n) * time.Minute)}, "gate.request")
+	}
+	p, _ := g.sigs(t, "?limit=1&kid=k1")
+	if p.Next == nil {
+		t.Fatal("no next cursor")
+	}
+	for _, q := range []string{"?limit=1&kid=k2", "?limit=1", "?limit=1&kid=k1&outcome=signed"} {
+		_, w := g.sigs(t, q+"&cursor="+url.QueryEscape(*p.Next))
+		if e := wantError(t, w, 400, CodeInvalidRequest); e.Field != "cursor" {
+			t.Errorf("%s: field %q", q, e.Field)
+		}
+	}
+	if q, w := g.sigs(t, "?limit=1&kid=k1&cursor="+url.QueryEscape(*p.Next)); w.Code != 200 || ids(q) != "2" { // the limit may change
+		t.Errorf("same filters: %d %s", w.Code, w.Body)
+	}
+}
+
+// Guard: another event type's amount (here a pending one) never makes an amount filter fail; more than the cap of pending events sets pending_truncated.
+func TestSignatureAmountCastAndPendingCap(t *testing.T) {
+	g, pool := sigRig(t)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	addChained(t, pool, ev{n: 1, wallet: wallet1, kid: "k1", outcome: "signed", amount: "5", asset: "native", payee: payee1, at: t0}, "gate.request")
+	addChained(t, pool, ev{n: 2, wallet: wallet1, kid: "k1", outcome: "signed", amount: "not-a-number", asset: "native", payee: payee1, at: t0}, "gate.request")
+	addChained(t, pool, ev{n: 3, wallet: wallet1, amount: "1.5e3"}, "withdrawal.requested")
+	if _, err := pool.Exec(context.Background(), `INSERT INTO outbox (id, topic, key, payload) VALUES (gen_random_uuid(), 'qv.audit', 'x', '{"type":"withdrawal.requested","amount":"abc"}')`); err != nil {
+		t.Fatal(err)
+	}
+	if p, w := g.sigs(t, "?amount_min=1&amount_max=9"); w.Code != 200 || ids(p) != "1" {
+		t.Fatalf("amount filter: %d %s", w.Code, w.Body)
+	}
+	e := ev{n: 4, wallet: wallet1, kid: "k1", outcome: "signed", amount: "1", asset: "native", payee: payee1, at: t0}
+	if _, err := pool.Exec(context.Background(), `INSERT INTO outbox (id, topic, key, payload, created_at) SELECT gen_random_uuid(), 'qv.audit', 'gate:'||i, $1::jsonb, now() FROM generate_series(1, 501) i`, e.payload("gate.request")); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	_, w := g.sigs(t, "?limit=1")
+	_ = json.Unmarshal(w.Body.Bytes(), &raw)
+	if n := len(raw["signatures"].([]any)); w.Code != 200 || raw["pending_truncated"] != true || n != 501 {
+		t.Fatalf("pending cap: %d, %d signatures, truncated %v", w.Code, n, raw["pending_truncated"])
 	}
 }
 

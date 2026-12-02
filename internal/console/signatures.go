@@ -1,12 +1,14 @@
 package console
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -124,7 +126,7 @@ func parseSigFilters(q map[string]string, base int, atCol string) (*sigFilter, *
 			if !reDigits.MatchString(v) {
 				return nil, BadRequest(p.name, p.name+" must be a whole number of base units in digits")
 			}
-			f.add(`(payload->>'amount')::numeric `+p.op+` $?::numeric`, v)
+			f.add(`CASE WHEN payload->>'amount' ~ '^[0-9]{1,78}$' THEN (payload->>'amount')::numeric END `+p.op+` $?::numeric`, v)
 		}
 	}
 	for _, p := range []struct{ name, op, col string }{{"from", ">=", f.at}, {"to", "<", f.at}} {
@@ -139,14 +141,37 @@ func parseSigFilters(q map[string]string, base int, atCol string) (*sigFilter, *
 	return f, nil
 }
 
-// sigCursor is where the last row of a page was. Phase "p": the events not chained yet, newest first by their outbox seq (Pending is the last one
-// shown); phase "c": the chain, newest first by seq (Seq is the last one shown, Max the head of the chain when the first page was read, so a row
-// chained during the paging, which the first pages showed as pending, is not shown twice).
+// The time of a chained row is the one the business wrote (payload.occurred_at, the outbox row's created_at, set by the chainer), not the time the
+// chainer appended it, so a row has the same `at` before and after it is chained. Rows without occurred_at fall back to audit_log.at.
+const (
+	atPending = `created_at`
+	atChain   = `coalesce(CASE WHEN payload->>'occurred_at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$' THEN (payload->>'occurred_at')::timestamptz END, at)`
+	// maxPending caps the pending rows of the first page; the chainer normally holds seconds of events.
+	maxPending = 500
+)
+
+// sigCursor is where the last chained row of a page was: Seq the last one shown, Max the head of the chain when the first page was read (a row chained
+// after that has a higher seq and was in the first page's pending set, so it is shown once), F a hash of the filters it was made for.
 type sigCursor struct {
-	Phase   string `json:"ph"`
-	Pending int64  `json:"p,omitempty"`
-	Seq     int64  `json:"s,omitempty"`
-	Max     int64  `json:"m"`
+	Seq int64  `json:"s"`
+	Max int64  `json:"m"`
+	F   string `json:"f"`
+}
+
+// filterHash is a hash of the normalised filters (the query without limit and cursor), so a cursor only continues the list it came from.
+func filterHash(q map[string]string) string {
+	var keys []string
+	for k := range q {
+		if k != "limit" && k != "cursor" {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		fmt.Fprintf(h, "%d:%s=%d:%s;", len(k), k, len(q[k]), q[k])
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
 func (a *API) listSignatures(w http.ResponseWriter, r *http.Request) {
@@ -160,51 +185,61 @@ func (a *API) listSignatures(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
-	// pending rows first ($1 is the cursor position), then the chain ($1 = seq bound, $2 = head)
-	cur := sigCursor{Phase: "p", Pending: 1 << 62}
+	fh := filterHash(q)
+	var cur sigCursor
 	if page.Cursor != "" {
 		if e := DecodeCursor(page.Cursor, &cur); e != nil {
 			WriteError(w, e)
 			return
 		}
-		if (cur.Phase != "p" && cur.Phase != "c") || cur.Max < 0 || cur.Pending < 0 || cur.Seq < 0 {
-			WriteError(w, BadRequest("cursor", "cursor is not one this API gave"))
+		if cur.Max < 0 || cur.Seq < 0 || cur.F != fh {
+			WriteError(w, BadRequest("cursor", "cursor is not one this API gave for these filters"))
 			return
 		}
 	}
+	pf, e := parseSigFilters(q, 0, atPending)
+	if e != nil {
+		WriteError(w, e)
+		return
+	}
+	cf, e := parseSigFilters(q, 2, atChain)
+	if e != nil {
+		WriteError(w, e)
+		return
+	}
 	ctx := r.Context()
+	out := []Signature{}
+	truncated := false
 	if page.Cursor == "" {
-		if err := a.d.Pool.QueryRow(ctx, `SELECT coalesce(max(seq), 0) FROM audit_log`).Scan(&cur.Max); err != nil {
+		// The first page reads the head of the chain and every pending event in one snapshot: an event that is chained later has a seq above the head, so
+		// the next pages do not repeat it, and it is in this page, so it is not lost.
+		tx, err := a.d.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			a.internal(w, "signatures begin", err)
+			return
+		}
+		defer tx.Rollback(ctx)
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(seq), 0) FROM audit_log`).Scan(&cur.Max); err != nil {
 			a.internal(w, "signatures head", err)
 			return
 		}
-	}
-	out := []Signature{}
-	var last sigCursor
-	more := false
-	if cur.Phase == "p" {
-		f, e := parseSigFilters(q, 1, "created_at")
-		if e != nil {
-			WriteError(w, e)
-			return
-		}
-		rows, err := a.d.Pool.Query(ctx, `SELECT seq, created_at AS at, payload FROM gate_request_pending WHERE seq < $1`+f.sql()+` ORDER BY seq DESC LIMIT `+strconv.Itoa(page.Limit+1),
-			append([]any{cur.Pending}, f.args...)...)
+		cur.Seq, cur.F = cur.Max+1, fh
+		rows, err := tx.Query(ctx, `SELECT `+atPending+` AS at, payload FROM gate_request_pending WHERE true`+pf.sql()+` ORDER BY seq DESC LIMIT `+strconv.Itoa(maxPending+1), pf.args...)
 		if err != nil {
 			a.internal(w, "signatures pending", err)
 			return
 		}
 		for rows.Next() {
-			var seq int64
 			var at time.Time
 			var payload []byte
-			if err := rows.Scan(&seq, &at, &payload); err != nil {
+			if err := rows.Scan(&at, &payload); err != nil {
 				rows.Close()
 				a.internal(w, "signatures pending scan", err)
 				return
 			}
-			if len(out) == page.Limit {
-				more = true
+			if len(out) == maxPending {
+				truncated = true
+				a.d.Log.Warn("signatures: more than the cap of pending events; the first page shows the newest", "cap", maxPending)
 				break
 			}
 			s, err := a.signature(payload, at, nil, nil)
@@ -214,71 +249,69 @@ func (a *API) listSignatures(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			out = append(out, s)
-			last = sigCursor{Phase: "p", Pending: seq, Max: cur.Max}
 		}
 		rows.Close()
 		if rows.Err() != nil {
 			a.internal(w, "signatures pending rows", rows.Err())
 			return
 		}
-		cur.Seq = cur.Max + 1 // the chain phase starts at its head
-	}
-	if !more {
-		f, e := parseSigFilters(q, 2, "at")
-		if e != nil {
-			WriteError(w, e)
+		if err := tx.Commit(ctx); err != nil {
+			a.internal(w, "signatures commit", err)
 			return
 		}
-		want := page.Limit - len(out)
-		if want == 0 {
-			more = true // the page is full of pending rows; the chain follows on the next one
-		} else {
-			rows, err := a.d.Pool.Query(ctx, `SELECT seq, at, hash, payload FROM audit_log WHERE type = 'gate.request' AND seq < $1 AND seq <= $2`+f.sql()+` ORDER BY seq DESC LIMIT `+strconv.Itoa(want+1),
-				append([]any{cur.Seq, cur.Max}, f.args...)...)
-			if err != nil {
-				a.internal(w, "signatures chain", err)
-				return
-			}
-			for rows.Next() {
-				var seq int64
-				var at time.Time
-				var hash, payload []byte
-				if err := rows.Scan(&seq, &at, &hash, &payload); err != nil {
-					rows.Close()
-					a.internal(w, "signatures chain scan", err)
-					return
-				}
-				if len(out) == page.Limit {
-					more = true
-					break
-				}
-				h := hex.EncodeToString(hash)
-				s, err := a.signature(payload, at, &seq, &h)
-				if err != nil {
-					rows.Close()
-					a.internal(w, "signatures chain row", err)
-					return
-				}
-				out = append(out, s)
-				last = sigCursor{Phase: "c", Seq: seq, Max: cur.Max}
-			}
-			rows.Close()
-			if rows.Err() != nil {
-				a.internal(w, "signatures chain rows", rows.Err())
-				return
-			}
-		}
 	}
+	chained := []Signature{}
+	more := false
+	var lastSeq int64
+	rows, err := a.d.Pool.Query(ctx, `SELECT seq, `+atChain+` AS at, hash, payload FROM audit_log WHERE type = 'gate.request' AND seq < $1 AND seq <= $2`+cf.sql()+` ORDER BY seq DESC LIMIT `+strconv.Itoa(page.Limit+1),
+		append([]any{cur.Seq, cur.Max}, cf.args...)...)
+	if err != nil {
+		a.internal(w, "signatures chain", err)
+		return
+	}
+	for rows.Next() {
+		var seq int64
+		var at time.Time
+		var hash, payload []byte
+		if err := rows.Scan(&seq, &at, &hash, &payload); err != nil {
+			rows.Close()
+			a.internal(w, "signatures chain scan", err)
+			return
+		}
+		if len(chained) == page.Limit {
+			more = true
+			break
+		}
+		h := hex.EncodeToString(hash)
+		s, err := a.signature(payload, at, &seq, &h)
+		if err != nil {
+			rows.Close()
+			a.internal(w, "signatures chain row", err)
+			return
+		}
+		chained = append(chained, s)
+		lastSeq = seq
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		a.internal(w, "signatures chain rows", rows.Err())
+		return
+	}
+	out = append(out, chained...)
 	var next *string
 	if more {
-		c, err := EncodeCursor(last)
+		c, err := EncodeCursor(sigCursor{Seq: lastSeq, Max: cur.Max, F: fh})
 		if err != nil {
 			a.internal(w, "signatures cursor", err)
 			return
 		}
 		next = &c
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{"signatures": out, "next_cursor": next})
+	resp := map[string]any{"signatures": out, "next_cursor": next}
+	if truncated {
+		resp["pending_truncated"] = true
+	}
+	WriteJSON(w, http.StatusOK, resp)
 }
 
 func (a *API) getSignature(w http.ResponseWriter, r *http.Request) {
@@ -291,24 +324,26 @@ func (a *API) getSignature(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, BadRequest("credential_id", "credential_id must be a lower-case UUID"))
 		return
 	}
-	var seq int64
+	// One statement, one snapshot: a row that is chained at this moment is in the chain or in the pending view, never in neither.
+	var seq *int64
 	var at time.Time
 	var hash, payload []byte
-	err := a.d.Pool.QueryRow(r.Context(), `SELECT seq, at, hash, payload FROM audit_log WHERE type = 'gate.request' AND payload->>'credential_id' = $1`, id).Scan(&seq, &at, &hash, &payload)
+	err := a.d.Pool.QueryRow(r.Context(), `SELECT seq, at, hash, payload FROM (
+		SELECT seq, `+atChain+` AS at, hash, payload, 0 AS ord FROM audit_log WHERE type = 'gate.request' AND payload->>'credential_id' = $1
+		UNION ALL
+		SELECT NULL::bigint, `+atPending+`, NULL::bytea, payload, 1 FROM gate_request_pending WHERE payload->>'credential_id' = $1) x ORDER BY ord LIMIT 1`, id).Scan(&seq, &at, &hash, &payload)
+	if errors.Is(err, pgx.ErrNoRows) {
+		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no signature with this id"})
+		return
+	}
 	var s Signature
-	switch {
-	case err == nil:
-		h := hex.EncodeToString(hash)
-		s, err = a.signature(payload, at, &seq, &h)
-	case errors.Is(err, pgx.ErrNoRows):
-		err = a.d.Pool.QueryRow(r.Context(), `SELECT created_at, payload FROM gate_request_pending WHERE payload->>'credential_id' = $1`, id).Scan(&at, &payload)
-		if errors.Is(err, pgx.ErrNoRows) {
-			WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no signature with this id"})
-			return
+	if err == nil {
+		var h *string
+		if seq != nil {
+			x := hex.EncodeToString(hash)
+			h = &x
 		}
-		if err == nil {
-			s, err = a.signature(payload, at, nil, nil)
-		}
+		s, err = a.signature(payload, at, seq, h)
 	}
 	if err != nil {
 		a.internal(w, "signature", err)
