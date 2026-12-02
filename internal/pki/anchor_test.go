@@ -54,17 +54,49 @@ func TestEachZoneTrustsOnlyItsOwnAnchor(t *testing.T) {
 		}
 		trust[zone] = got
 	}
-	// the root (development only: made by scripts/pki.sh in the state directory) is in no trust file
+	// the root (development only: made by scripts/pki.sh in the state directory) is in no trust file. With an OpenBao-made directory the root MUST be there to compare
+	// with: a state directory that is missing or has no root fails the test instead of letting it pass without the check (CI sets QV_BAO_STATE).
 	var rootCert *x509.Certificate
-	if state := os.Getenv("QV_BAO_STATE"); state != "" {
-		if _, err := os.Stat(filepath.Join(state, "root.crt")); err == nil {
-			rootCert = certsIn(t, filepath.Join(state, "root.crt"))[0]
+	if _, err := os.Stat(filepath.Join(root, pki.ZoneBusiness, "ca.key")); err != nil { // not the in-memory authorities of unit tests: made by OpenBao
+		state := os.Getenv("QV_BAO_STATE")
+		if state == "" {
+			t.Fatal("the PKI directory is from OpenBao but QV_BAO_STATE is not set: the test cannot compare the trust files with the root")
 		}
+		if _, err := os.Stat(filepath.Join(state, "root.crt")); err != nil {
+			t.Fatalf("QV_BAO_STATE=%s has no root.crt: %v", state, err)
+		}
+		rootCert = certsIn(t, filepath.Join(state, "root.crt"))[0]
 	}
+	// the anchor of a zone, structurally: named for the zone's CA, self-issued, a CA that can sign no further CA (path length 0), and it is the key that signed the
+	// zone's leaves. The root fails all three; so does the other zone's CA.
+	names := map[string][]string{pki.ZoneBusiness: {"QuorumVault business CA", "QuorumVault business zone CA"}, pki.ZoneSigning: {"QuorumVault signing CA", "QuorumVault signing zone CA"}}
 	for zone, cs := range trust {
+		signedLeaf := false
+		for _, e := range pki.Catalog {
+			if e.Zone != zone {
+				continue
+			}
+			leaf := certsIn(t, filepath.Join(pki.Dir(root, zone, e.Service), "tls.crt"))[0]
+			if leaf.CheckSignatureFrom(cs[0]) == nil || (len(cs) > 1 && leaf.CheckSignatureFrom(cs[1]) == nil) {
+				signedLeaf = true
+			}
+		}
+		if !signedLeaf {
+			t.Errorf("zone %s: no leaf of the zone was signed by a key in its trust file", zone)
+		}
 		for _, c := range cs {
 			if !c.IsCA || c.CheckSignatureFrom(c) != nil || c.Subject.String() != c.Issuer.String() {
 				t.Errorf("zone %s trusts %q, which is not a self-issued CA (the anchor)", zone, c.Subject)
+			}
+			if !c.MaxPathLenZero || c.MaxPathLen != 0 {
+				t.Errorf("zone %s trusts %q, which can sign a further CA (path length %d)", zone, c.Subject, c.MaxPathLen)
+			}
+			known := false
+			for _, n := range names[zone] {
+				known = known || c.Subject.CommonName == n
+			}
+			if !known {
+				t.Errorf("zone %s trusts %q, which is not the zone's CA (want one of %v)", zone, c.Subject.CommonName, names[zone])
 			}
 			if rootCert != nil && bytes.Equal(c.RawSubjectPublicKeyInfo, rootCert.RawSubjectPublicKeyInfo) {
 				t.Errorf("zone %s trusts the root CA", zone)

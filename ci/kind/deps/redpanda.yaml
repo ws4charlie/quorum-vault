@@ -54,8 +54,8 @@ spec:
             - { name: data, mountPath: /var/lib/redpanda/data }
             - { name: tmp, mountPath: /tmp }
       volumes:
-        - { name: pki, secret: { secretName: qv-kafka-tls } }
-        - { name: admin, secret: { secretName: qv-admin-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-kafka-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
+        - { name: admin, projected: { sources: [ { secret: { name: qv-admin-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: cfg, configMap: { name: redpanda-cfg, defaultMode: 0555 } }
         - { name: data, emptyDir: {} }
         - { name: tmp, emptyDir: {} }

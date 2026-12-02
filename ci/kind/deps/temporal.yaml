@@ -37,7 +37,7 @@ spec:
           resources: { requests: { cpu: 50m, memory: 64Mi } }
           volumeMounts: [{ name: pki, mountPath: /pki, readOnly: true }, { name: tmp, mountPath: /tmp }]
       volumes:
-        - { name: pki, secret: { secretName: qv-temporal-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-temporal-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: tmp, emptyDir: {} }
 ---
 apiVersion: v1
@@ -103,7 +103,7 @@ spec:
             - { name: tmp, mountPath: /tmp }
             - { name: dyn, mountPath: /etc/temporal/dynamicconfig.yaml, subPath: dynamicconfig.yaml }
       volumes:
-        - { name: pki, secret: { secretName: qv-temporal-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-temporal-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: tmp, emptyDir: {} }
         - { name: dyn, configMap: { name: temporal-dynamicconfig } }
 ---
@@ -136,6 +136,6 @@ spec:
             - { name: cfg, mountPath: /cfg, readOnly: true }
             - { name: nginx, mountPath: /etc/nginx/nginx.conf, subPath: nginx.conf, readOnly: true }
       volumes:
-        - { name: pki, secret: { secretName: qv-temporal-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-temporal-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: cfg, configMap: { name: temporal-gate-cfg } }
         - { name: nginx, configMap: { name: temporal-gate-nginx } }

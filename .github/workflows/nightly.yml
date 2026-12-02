@@ -49,6 +49,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"

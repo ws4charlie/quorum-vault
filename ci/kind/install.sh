@@ -83,10 +83,13 @@ bao_in_cluster() { # bao_in_cluster <function...>: a port-forward to OpenBao for
 # every DNS name qv-certs adds on top of the catalog's, for the roles of the dev OpenBao (dns_values)
 extra_dns() { local ns; for ns in $ALL_NS; do dns_values "$ns"; sed -n 's/^  [a-z0-9-]*: \[\(.*\)\]$/\1/p' "$WORK/certs-$ns.yaml" | tr -d ' ' | tr ',' '\n'; done | sort -u | tr '\n' ' '; }
 
-# the Kubernetes auth side (scripts/lib-openbao.sh): one auth role per cluster, bound to the service account of that namespace's qv-certs release
+# the Kubernetes auth side (scripts/lib-openbao.sh): one auth mount per cluster, one auth role per PKI role of it, bound to the service account of that namespace's qv-certs release
 kind_k8s_auth() {
-  k8s_auth_mount https://kubernetes.default.svc
-  k8s_auth_cluster business "$NS_BIZ"; k8s_auth_cluster signing-core "$NS_SIGN"; k8s_auth_cluster party-b "$NS_B"; k8s_auth_cluster party-c "$NS_C"
+  local pair
+  for pair in "business:$NS_BIZ" "signing-core:$NS_SIGN" "party-b:$NS_B" "party-c:$NS_C"; do
+    k8s_auth_mount "${pair%%:*}" https://kubernetes.default.svc
+    k8s_auth_cluster "${pair%%:*}" "${pair##*:}" with_policies
+  done
 }
 # operator identities (admin, agentgate) are not made in clusters (catalog `operator`): an operator asks the issuer, and so does the lane
 kind_operator_secrets() {
@@ -101,6 +104,15 @@ kind_operator_secrets() {
       rm -rf "$d"
     done
   done < <(jq -c '.entries[] | select(.operator)' "$QV_KIND_ROOT/deploy/helm/qv-certs/catalog.json")
+}
+
+# The trust a SERVER of the lane reads (CloudNativePG, Redpanda, Temporal and its gate, Keycloak, SeaweedFS): the zone's whole bundle (every anchor of the zone, so a
+# CA roll has an overlap), NOT the `ca.crt` cert-manager writes into a certificate Secret, which is the single newest anchor. Kept in step with the anchors by this
+# phase: after `scripts/pki.sh rotate-child`-style rotation run `ci/kind/install.sh pki`, which rewrites these Secrets (and the chart's trust bundles with phase certs).
+lane_trust_secrets() {
+  local ns
+  kn "$NS_BIZ" create secret generic lane-trust-business --from-file=ca.crt="$S/ca-business.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
+  for ns in $NS_SIGN $NS_B $NS_C; do kn "$ns" create secret generic lane-trust-signing --from-file=ca.crt="$S/ca-signing.crt" --dry-run=client -o yaml | k apply -f - >/dev/null; done
 }
 
 phase_pki() {
@@ -122,6 +134,7 @@ phase_pki() {
   kn "$NS_PKI" create secret generic openbao-unseal --from-literal=key="$(jq -r .unseal_key "$WORK/openbao/init.json")" --dry-run=client -o yaml | k apply -f - >/dev/null
   # the anchors: each zone's own child CA, what every trust bundle and client of the lane uses
   cp "$WORK/openbao/anchor-business.pem" "$S/ca-business.crt"; cp "$WORK/openbao/anchor-signing.pem" "$S/ca-signing.crt"
+  lane_trust_secrets
   bao_in_cluster kind_operator_secrets
 }
 
@@ -137,14 +150,14 @@ phase_certs() {
       cat > "$vals" <<Y
 issuers:
   vault:
-    business: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/business-cluster, caBundle: "$cab", auth: { role: business-cluster } }
+    business: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/business-cluster, caBundle: "$cab", auth: { role: business-cluster, mountPath: /v1/auth/k8s-business } }
 Y
     else
       cat > "$vals" <<Y
 issuers:
   vault:
-    signing: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-signing/sign/$cluster, caBundle: "$cab", auth: { role: $cluster } }
-    link: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/link-$cluster, caBundle: "$cab", auth: { role: link-$cluster } }
+    signing: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-signing/sign/$cluster, caBundle: "$cab", auth: { role: $cluster, mountPath: /v1/auth/k8s-$cluster } }
+    link: { server: "https://openbao.$NS_PKI.svc:8200", path: pki-business/sign/link-$cluster, caBundle: "$cab", auth: { role: link-$cluster, mountPath: /v1/auth/k8s-$cluster } }
 Y
     fi
     hm upgrade --install qv-certs deploy/helm/qv-certs -n "$ns" -f deploy/helm/qv-certs/values-kind.yaml -f "$WORK/certs-$ns.yaml" -f "$vals" \
@@ -158,6 +171,7 @@ Y
 # server-certificate-Secret replication-certificate-Secret (the catalog identity postgres-replication, CN streaming_replica, made like the operator ones) ident-file [extra bootstrap SQL]
 pg_cluster() {
   local ns="$1" name="$2" db="$3" owner="$4" srv="$5" issuer="$6" ident="$7" sql="${8:-}"
+  local trust=lane-trust-business; case "$srv" in qv-signing-*) trust=lane-trust-signing ;; esac # the zone bundle, not the single anchor in the Secret cert-manager wrote
   local idents; idents="$(grep -vE '^\s*(#|$)' "$ident" | sed 's/^/        - /')"
   cat <<Y
 apiVersion: postgresql.cnpg.io/v1
@@ -176,8 +190,8 @@ spec:
 $( [ -n "$sql" ] && printf '      postInitSQL:\n        - %s\n' "$sql" )
   certificates:
     serverTLSSecret: $srv
-    serverCASecret: $srv
-    clientCASecret: $srv
+    serverCASecret: $trust
+    clientCASecret: $trust
     replicationTLSSecret: $issuer
   postgresql:
     parameters:

@@ -79,6 +79,7 @@ runs:
       run: |
         ./scripts/pki.sh
         echo "QV_PKI_DIR=$GITHUB_WORKSPACE/data/pki" >> "$GITHUB_ENV"
+        echo "QV_BAO_STATE=$GITHUB_WORKSPACE/data/openbao" >> "$GITHUB_ENV"
     - name: Start the services in the background
       shell: bash
       env:

@@ -34,6 +34,9 @@ const (
 	RoleAgentGate       = "agentgate"
 	RoleAdminBusiness   = "admin-business"
 	RoleAdminSigning    = "admin-signing"
+	// CloudNativePG's replication client certificate (CN streaming_replica) has roles of its own: whoever can sign `admin` must not be able to sign it, nor the reverse
+	RoleReplicationBusiness = "postgres-replication-business"
+	RoleReplicationSigning  = "postgres-replication-signing"
 )
 
 // PinnedTTL is the lifetime of a pinned identity (one year); every other identity lives DefaultTTL by default.
@@ -52,6 +55,7 @@ type PlanRole struct {
 	AllowedURISANs []string `json:"allowedUriSans"`    // exactly the URI SANs of its names
 	AllowedDomains []string `json:"allowedDomains"`    // CNs and DNS names a production certificate may carry
 	DevDomains     []string `json:"devDomains"`        // loopback names, added only in dev, CI and kind
+	AllowIPSans    bool     `json:"allowIpSans"`       // some name of the role carries an IP address in production; otherwise the role refuses IP SANs (dev adds loopback)
 	ServerFlag     bool     `json:"serverFlag"`        // the union of its names' usages: the flag is the role's, not the request's
 	ClientFlag     bool     `json:"clientFlag"`
 	TTL            string   `json:"ttl"`
@@ -82,6 +86,10 @@ type PlanDoc struct {
 
 func roleFor(e Entry, cluster string) string {
 	switch {
+	case e.Service == "postgres-replication" && e.Zone == ZoneBusiness:
+		return RoleReplicationBusiness
+	case e.Service == "postgres-replication":
+		return RoleReplicationSigning
 	case e.Service == "agentgate" && e.Zone == ZoneBusiness:
 		return RoleAgentGate
 	case e.Operator && e.Zone == ZoneBusiness:
@@ -122,6 +130,7 @@ func Plan() PlanDoc {
 		prodIP, devIP := splitLoopback(e.IPs)
 		r.AllowedDomains = appendNew(r.AllowedDomains, append(append([]string{cn}, prodDNS...), prodIP...)...)
 		r.DevDomains = appendNew(r.DevDomains, append(devDNS, devIP...)...)
+		r.AllowIPSans = r.AllowIPSans || len(prodIP) > 0
 		r.ServerFlag = r.ServerFlag || e.Usage&Server != 0
 		r.ClientFlag = r.ClientFlag || e.Usage&Client != 0
 		if e.Pinned {
