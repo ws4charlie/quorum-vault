@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -133,12 +134,31 @@ type ZoneStatusExec interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// UpsertZoneStatus writes one report. The statement reads nothing back and does not use EXCLUDED (Postgres would ask for SELECT on every column then): the gateway's database role has INSERT and UPDATE on its own row, and SELECT on the name column only.
+// UpsertZoneStatus writes one report: an UPDATE of the gateway's own row and, when that changed none, an INSERT. The gateway's database role can neither SELECT the table
+// nor use ON CONFLICT (Postgres asks for SELECT on the conflict column for that): the UPDATE has no WHERE (the row policy limits it to the gateway's row, so it needs no
+// column read) and the INSERT is plain. Two writers of one row (a restart overlapping the old process) can both reach the INSERT: the loser's duplicate-key error
+// is answered by the UPDATE again.
+// The heartbeat is the database's own time (now()), never a clock of the gateway: "up" is decided by one clock, the one the console's read compares with.
 func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) error {
-	// The heartbeat is the database's own time (now()), never a clock of the gateway: "up" is decided by one clock, the one the console's read compares with.
-	_, err := db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5)
-		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5`,
+	if st.Name != "gateway" {
+		// The UPDATE names no row (the policy picks the gateway's), so the name must be the gateway's: any other would be written as the gateway's report.
+		return fmt.Errorf("gateway: zone status: %q is not the gateway's row", st.Name)
+	}
+	update := func() (int64, error) {
+		tag, err := db.Exec(ctx, `UPDATE zone_status SET heartbeat = now(), setting_version = $1, approver_seq = $2, keyset_seq = $3, gate_setting = $4`,
+			st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+		return tag.RowsAffected(), err
+	}
+	n, err := update()
+	if err != nil || n > 0 {
+		return err
+	}
+	_, err = db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5)`,
 		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "23505" {
+		_, err = update()
+	}
 	return err
 }
 

@@ -70,17 +70,6 @@ func TestGatewayRoleIsConfinedToSignJobs(t *testing.T) {
 		if n == "sign_jobs" {
 			continue
 		}
-		if n == "zone_status" {
-			// the gateway's own status row (migration 0043): it may upsert it, which Postgres allows only with SELECT on the conflict column; so it sees the name of its
-			// own row and nothing else (a row policy and a column grant; internal/db TestZoneStatusGrants covers the rest)
-			if _, err := conn.Exec(ctx, `SELECT heartbeat, gate_setting FROM zone_status LIMIT 1`); err == nil {
-				t.Errorf("role can read the other columns of zone_status")
-			}
-			if _, err := conn.Exec(ctx, `SELECT * FROM zone_status LIMIT 1`); err == nil {
-				t.Errorf("role can read * from zone_status")
-			}
-			continue
-		}
 		if _, err := conn.Exec(ctx, `SELECT 1 FROM `+n+` LIMIT 1`); err == nil {
 			t.Errorf("role can read %s", n)
 		}

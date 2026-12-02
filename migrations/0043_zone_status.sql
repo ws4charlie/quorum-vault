@@ -15,17 +15,15 @@ CREATE TABLE zone_status (
     gate_setting    jsonb
 );
 
--- The core reads. The gateway may only upsert ITS OWN row (a row-level policy: it cannot write a cosigner's, nor read anything but the name of its own row). The worker
+-- The core reads. The gateway may only upsert ITS OWN row (a row-level policy: it cannot write a cosigner's, and it reads nothing at all). The worker
 -- writes the cosigners' rows (what they send on their status topics over their one link out, Kafka) and nothing else: a policy keeps it off the gateway's row.
 GRANT SELECT ON zone_status TO qv_core;
--- (Postgres needs SELECT on the conflict column for an upsert, and a SELECT policy for the rows it may conflict with: the gateway reads the name of its own row.)
+-- The gateway reads NOTHING of this table: it writes with an UPDATE that names no column in a WHERE (the policy limits it to its own row) and, when that changed no row, a plain INSERT.
 GRANT INSERT, UPDATE ON zone_status TO qv_gateway;
-GRANT SELECT (name) ON zone_status TO qv_gateway;
 ALTER TABLE zone_status ENABLE ROW LEVEL SECURITY;
 -- FORCE: the policies bind the table's owner too (a role with BYPASSRLS, a superuser, is the only way around them), so the migration role is not a back door.
 ALTER TABLE zone_status FORCE ROW LEVEL SECURITY;
 CREATE POLICY zone_status_core_read ON zone_status FOR SELECT TO qv_core USING (true);
-CREATE POLICY zone_status_gateway_read ON zone_status FOR SELECT TO qv_gateway USING (name = 'gateway');
 CREATE POLICY zone_status_gateway_insert ON zone_status FOR INSERT TO qv_gateway WITH CHECK (name = 'gateway');
 CREATE POLICY zone_status_gateway_update ON zone_status FOR UPDATE TO qv_gateway USING (name = 'gateway') WITH CHECK (name = 'gateway');
 GRANT SELECT, INSERT, UPDATE ON zone_status TO qv_worker;

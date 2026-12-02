@@ -404,7 +404,7 @@ func TestZoneStatusGrants(t *testing.T) {
 	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil {
 		t.Fatalf("the gateway's own row, with the gateway's statement: %v", err)
 	}
-	own.At = now.Add(-time.Hour) // the gateway's own clock is not what is stored: the heartbeat is the database's time
+	own.At = now.Add(-time.Hour)                                      // the gateway's own clock is not what is stored: the heartbeat is the database's time
 	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil { // the update path of the upsert
 		t.Fatalf("the gateway updating its own row: %v", err)
 	}
@@ -422,21 +422,30 @@ func TestZoneStatusGrants(t *testing.T) {
 		if err := gateway_pkg.UpsertZoneStatus(ctx, g, other); err == nil {
 			t.Errorf("the gateway wrote the row of %s", name)
 		}
+		// and the statements themselves, whatever the Go function checks: a cosigner's row by a plain INSERT is refused by the row policy
+		if _, err := g.Exec(ctx, `INSERT INTO zone_status (name, heartbeat) VALUES ($1, now())`, name); err == nil {
+			t.Errorf("a plain INSERT of the row of %s was accepted", name)
+		}
 	}
 	denied(t, g, "gateway", `SELECT * FROM zone_status`)
+	denied(t, g, "gateway", `SELECT name FROM zone_status`)
+	denied(t, g, "gateway", `SELECT 1 FROM zone_status`)
 	denied(t, g, "gateway", `SELECT gate_setting FROM zone_status`)
+	denied(t, g, "gateway", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway', now()) ON CONFLICT (name) DO NOTHING`) // no ON CONFLICT: it would read the name
 	denied(t, g, "gateway", `DELETE FROM zone_status`)
 	denied(t, g, "gateway", `TRUNCATE zone_status`)
 	// a cosigner's row put there by the owner: the gateway cannot change it either
 	if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ('cosigner-b', now(), 1)`); err != nil {
 		t.Fatal(err)
 	}
-	if tag, err := g.Exec(ctx, `UPDATE zone_status SET setting_version = 99 WHERE name = 'cosigner-b'`); err != nil || tag.RowsAffected() != 0 {
-		t.Errorf("the gateway changed the cosigner's row: %v rows %d", err, tag.RowsAffected())
+	// a WHERE that reads the name is refused (no column read at all), and an UPDATE without one reaches only the gateway's own row
+	denied(t, g, "gateway", `UPDATE zone_status SET setting_version = 99 WHERE name = 'cosigner-b'`)
+	if tag, err := g.Exec(ctx, `UPDATE zone_status SET setting_version = 99`); err != nil || tag.RowsAffected() != 1 {
+		t.Errorf("an UPDATE without a WHERE by the gateway: %v rows %d, want its own one row", err, tag.RowsAffected())
 	}
 	var n int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM zone_status WHERE setting_version = 99`).Scan(&n); err != nil || n != 0 {
-		t.Errorf("the cosigner row holds the gateway's value: %d %v", n, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM zone_status WHERE setting_version = 99 AND name <> 'gateway'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("a cosigner row holds the gateway's value: %d %v", n, err)
 	}
 	c := as(t, pool, core)
 	allowed(t, c, "core", `SELECT name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting FROM zone_status`)
