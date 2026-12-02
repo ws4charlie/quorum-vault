@@ -110,7 +110,7 @@ paths:
         Gate-governed wallet (`gate.wallets`), `cold` for a configured cold address, else `withdrawals`. `status` is `active`, `draining` (a draining or
         compromised generation, or a cold address that is being replaced), `retired`, or `low_balance` (active, and below the optional threshold of the
         configuration; informational, Gate keeps its own threshold). Balances are read from the chain by the worker every 30-60 s into a cache: a request
-        never reads the chain, and `as_of_block` says how old a balance is. A wallet with no balance rows yet has an empty `balances`. Only EVM chains
+        never reads the chain; `as_of_block` and `polled_at` say how old a balance is, and `stale` is true when the poller looks dead. A wallet with no balance rows yet has an empty `balances`. Only EVM chains
         show balances in this version. Keyset paging by `id`; the cursor is bound to the filters.
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
@@ -207,15 +207,16 @@ components:
         field: { type: string, description: The query parameter or body field (400 only). }
     WalletBalance:
       type: object
-      required: [asset, amount, decimals, as_of_block]
+      required: [asset, amount, decimals, as_of_block, polled_at]
       properties:
         asset: { type: string, description: CAIP-19. }
         amount: { type: string, description: Base units as a decimal string. }
         decimals: { type: integer, nullable: true }
         as_of_block: { type: integer, format: int64, description: The safe head the worker read the balance at. }
+        polled_at: { type: string, format: date-time, description: When the worker read it. }
     Wallet:
       type: object
-      required: [id, use, chain, address, shard_id, generation, balances, status, keyset_state, gate_wallet_id, partition_id, org]
+      required: [id, use, chain, address, shard_id, generation, balances, stale, status, keyset_state, gate_wallet_id, partition_id, org]
       properties:
         id: { type: string, description: Opaque, stable. }
         use: { type: string, enum: [gate, withdrawals, cold] }
@@ -224,6 +225,7 @@ components:
         shard_id: { type: string, nullable: true, description: The keyset shard (entity/chain/pool/n); null for a cold address. }
         generation: { type: integer, nullable: true }
         balances: { type: array, items: { $ref: "#/components/schemas/WalletBalance" } }
+        stale: { type: boolean, description: "True when the wallet's newest balance is older than three poll intervals (the worker's -wallet-balances-interval, the core's -console-wallet-balances-interval) or there is none: the poller may be dead. A stale wallet never shows low_balance. Always false on chains whose balances are not polled." }
         status: { type: string, enum: [active, draining, retired, low_balance] }
         keyset_state: { type: string, nullable: true, description: The registry's exact state (candidate generations are not listed); null for a cold address. }
         gate_wallet_id: { type: string, nullable: true, description: Set when `use` is gate. }

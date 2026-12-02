@@ -60,7 +60,9 @@ type File struct {
 }
 
 // WalletAlertFile is one threshold: for a hot shard (Shard, e.g. qv-us/evm-kind/omnibus/1) or a configured cold address (Address), the asset (its
-// symbol) and Below, in base units.
+// symbol) and Below, in base units (a canonical decimal above 0). A shard's threshold applies to its active generation only (a draining generation is
+// leaving, a retired one is empty). A cold address is matched case-insensitively and must not be a retiring one. EVM chains only: the other families'
+// balances are not polled.
 type WalletAlertFile struct {
 	Shard   string `json:"shard,omitempty"`
 	Address string `json:"address,omitempty"`
