@@ -28,3 +28,7 @@
 ## AgentGate
 
 有一个调用方是另一个产品的服务：AgentGate，它决定某个 AI 代理能不能付款。它只能请求一件事：为 Gate 管控钱包的一笔付款签名，并且要带上它为这笔付款签发的短期[凭证](gate-credential.md)。它出示自己的证书和令牌，其他任何请求都会被拒绝。核心只检查请求的形态，重复的请求得到第一次的答复；凭证由签名区检查。
+
+## 运营控制台
+
+核心还在 `/console/v1` 下提供一组只读 API，供运营控制台使用，契约见 `api/console-v1.openapi.yaml`。它有自己的登录检查：令牌必须属于真人、受众为 `qv-console`，并带有本 Vault 的组织（一个 Vault 只服务一个组织；组织缺失或不符返回 403 `org_mismatch`）和一个控制台角色（`console-viewer`、`console-operator`、`console-approver` 或 `console-admin`）。它不要求通行密钥，因为只读，也没有任何批准操作的路由。控制台令牌在 `/v2` 无效，`/v2` 令牌在这里也无效。浏览器只能从 `QV_CONSOLE_ORIGINS` 列出的来源调用。错误格式固定（`{"error": "<code>", "message": "..."}`），列表用不透明游标分页，每个用户有频率限制。第一条路由 `GET /console/v1/health` 显示核心、数据库、审计链和最近一次对账。

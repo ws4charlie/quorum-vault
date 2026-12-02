@@ -28,3 +28,7 @@ An approval sent here is only passed along: the [signing zone](signing-zone.md) 
 ## AgentGate
 
 One caller is a service of another product: AgentGate, which decides whether an AI agent may make a payment. It may ask for one thing only, the signature of a payment from a Gate-governed wallet, and it brings a short-lived [credential](gate-credential.md) it issued for exactly that payment. It shows its own certificate and token, and every other request is refused to it. The core checks only the request's form and answers a repeat with the first answer; the signing zone checks the credential.
+
+## The operator console
+
+The core also serves a read API for an operator console under `/console/v1`; its contract is `api/console-v1.openapi.yaml`. It has its own login check: the token must be a person's, made for the audience `qv-console`, and carry the org of this Vault (one Vault serves one org; another or missing org is refused 403 `org_mismatch`) and a console role (`console-viewer`, `console-operator`, `console-approver` or `console-admin`). It needs no passkey, because it only reads, and it has no route that approves anything. A console token does not work on `/v2`, and a `/v2` token does not work here. A browser may call it only from the origins listed in `QV_CONSOLE_ORIGINS`. Errors are flat (`{"error": "<code>", "message": "..."}`), lists are paged with an opaque cursor, and each user has a rate limit. The first route, `GET /console/v1/health`, shows the core, its database, the audit chain and the last reconcile.

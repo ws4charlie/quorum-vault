@@ -30,6 +30,10 @@ relay:
   resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 500m, memory: 256Mi } }
 archiver:
   resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 500m, memory: 256Mi } }
+console:                         # the console's read API, on: `make kind-console ... ORG=tenant-kind-smoke` makes the tokens it checks; the origins are those of the redirects the smoke and README use
+  enabled: true
+  org: tenant-kind-smoke
+  origins: "http://localhost:5173,https://console.kind.test"
 approval:                        # off, like production; `--set approval.enabled=true` turns it on
   replicas: 1
   ingress: { host: approval.localtest.me, tlsSecret: qv-approval-tls }

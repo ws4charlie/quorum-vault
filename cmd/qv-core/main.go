@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
+	"github.com/ws4charlie/quorum-vault/internal/console"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/health"
@@ -60,13 +62,19 @@ func run(log *slog.Logger) error {
 	serviceAllow := flag.String("service-allow", envOr("QV_CORE_SERVICE_ALLOW", "business/guardian,business/worker"), "names (zone/service) of the services that may call with a client-credentials token; each must also present a business-zone client certificate with that name (env QV_CORE_SERVICE_ALLOW)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_CORE_METRICS_LISTEN"), "serve Prometheus metrics (certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9101 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_CORE_METRICS_LISTEN)")
 	healthListen := health.Flag(flag.CommandLine)
+	consoleOn := flag.Bool("console", os.Getenv("QV_CONSOLE") == "1", "serve the operator console's read API, /console/v1 (audience qv-console); needs -console-org (env QV_CONSOLE=1)")
+	consoleOrg := flag.String("console-org", os.Getenv("QV_CONSOLE_ORG"), "the org this Vault serves: the console's tokens must carry this `org` claim (env QV_CONSOLE_ORG)")
+	consoleOrigins := flag.String("console-origins", os.Getenv("QV_CONSOLE_ORIGINS"), "comma separated exact origins (scheme://host[:port], no wildcard) of the console that may call /console/v1 from a browser; off when empty (env QV_CONSOLE_ORIGINS)")
+	consoleReads := flag.Int("console-reads-per-min", envInt("QV_CONSOLE_READS_PER_MIN", console.DefaultLimits.ReadsPerMin), "reads a minute per console user (env QV_CONSOLE_READS_PER_MIN)")
+	consoleWrites := flag.Int("console-writes-per-min", envInt("QV_CONSOLE_WRITES_PER_MIN", console.DefaultLimits.WritesPerMin), "writes a minute per console user (env QV_CONSOLE_WRITES_PER_MIN)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
 	if *cfgPath == "" || *dsn == "" {
 		return errors.New("-config and -dsn (or DATABASE_URL) are required")
 	}
 	acfg := auth.Config{Issuer: *oidcIssuer, Audience: *oidcAud, JWKSURL: *oidcJWKS, RolesClaim: *rolesClaim, StepUpACR: *stepUpACR,
-		StepUpMaxAge: *stepUpAge, MaxSession: *maxSession, ServiceClients: splitList(*svcClients)}
+		StepUpMaxAge: *stepUpAge, MaxSession: *maxSession, ServiceClients: splitList(*svcClients),
+		RejectAudiences: []string{console.Audience}} // a token made for the console is never a /v2 token, even if it also names qv-core
 	if *roleMap != "" {
 		acfg.RoleMap = map[string]auth.Role{}
 		for _, kv := range splitList(*roleMap) {
@@ -95,6 +103,27 @@ func run(log *slog.Logger) error {
 	authn, err := auth.New(acfg, auth.EnvironmentFromEnv(), *devActor)
 	if err != nil {
 		return err
+	}
+	// The console's own authenticator, from the same settings; checked here so a bad console setting stops the start before anything is served.
+	var consoleAuthn *auth.Authenticator
+	var consoleCfg console.Config
+	if *consoleOn {
+		if strings.TrimSpace(*consoleOrg) == "" {
+			return errors.New("-console is on but -console-org (QV_CONSOLE_ORG) is not set: the console needs the org it serves")
+		}
+		if *oidcIssuer == "" {
+			return errors.New("-console needs an OIDC issuer (-oidc-issuer)")
+		}
+		origins, err := console.ParseOrigins(*consoleOrigins, auth.EnvironmentFromEnv() != auth.Production)
+		if err != nil {
+			return fmt.Errorf("-console-origins: %w", err)
+		}
+		if consoleAuthn, err = console.NewAuthenticator(acfg, auth.EnvironmentFromEnv()); err != nil {
+			return fmt.Errorf("console: %w", err)
+		}
+		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: console.Limits{ReadsPerMin: *consoleReads, WritesPerMin: *consoleWrites}}
+	} else if *consoleOrg != "" || *consoleOrigins != "" {
+		return errors.New("-console-org or -console-origins is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
 	}
 	// TLS is required: only an explicit dev switch (QV_ALLOW_PLAINTEXT=1 with QV_ENV=dev) runs without it, and production refuses that.
 	tsrc, err := tlsFor("qv-core", pki.ZoneBusiness, log)
@@ -156,7 +185,26 @@ func run(log *slog.Logger) error {
 	defer tc.Close()
 
 	api := custody.NewAPI(svc, workflow.Orch{C: tc, T: workflow.DefaultTimings(cfg), Queue: *queue}, log, authn)
-	srv := &http.Server{Addr: *addr, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	var handler http.Handler = api.Handler()
+	if *consoleOn {
+		chainID := cfg.Chain
+		if cfg.EVM.ChainID != 0 && (cfg.Family == "" || cfg.Family == custody.FamilyEVM) {
+			chainID = fmt.Sprintf("eip155:%d", cfg.EVM.ChainID)
+		}
+		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID,
+			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
+			Reconcile: svc.Reconcile})
+		if err != nil {
+			return err
+		}
+		go capi.Start(ctx)
+		mux := http.NewServeMux()
+		mux.Handle("/", handler)
+		mux.Handle(console.Prefix, capi.Handler())
+		handler = mux
+		log.Info("console API on", "prefix", console.Prefix, "org", consoleCfg.Org, "origins", consoleCfg.Origins)
+	}
+	srv := &http.Server{Addr: *addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	if tsrc != nil {
 		// People come with a bearer token and no certificate; a caller that does show a certificate must have a valid, allow-listed one, and a
 		// service token is accepted only with one (internal/auth). Humans and services share this one address.
@@ -219,6 +267,15 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+func envInt(k string, def int) int {
+	if v := os.Getenv(k); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
 }
 
 func envOr(k, def string) string {

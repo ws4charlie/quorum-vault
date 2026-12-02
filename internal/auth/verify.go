@@ -33,6 +33,7 @@ type claims struct {
 	Name      string          `json:"preferred_username"`
 	FullName  string          `json:"name"`
 	TokenType string          `json:"typ"`
+	Org       stringOrNone    `json:"org"`
 }
 
 // stringOrNone is a claim that counts only as a JSON string: any other value (an array, a number, an object, null) decodes as missing, so a
@@ -112,6 +113,13 @@ func (a *Authenticator) Verify(ctx context.Context, raw string) (*Principal, err
 	if !okAud {
 		return nil, errors.New("wrong audience")
 	}
+	for _, x := range audiences(c.Audience) {
+		for _, no := range a.cfg.RejectAudiences {
+			if x == no {
+				return nil, fmt.Errorf("wrong audience: the token is also for %q, which this API refuses", no)
+			}
+		}
+	}
 	if c.Exp == nil {
 		return nil, errors.New("no exp")
 	}
@@ -136,7 +144,7 @@ func (a *Authenticator) Verify(ctx context.Context, raw string) (*Principal, err
 		}
 	}
 
-	p := &Principal{Issuer: c.Issuer, Sub: c.Subject, Client: c.AZP, ACR: string(c.ACR), TokenID: c.JTI, Session: c.SID, Name: c.Name}
+	p := &Principal{Issuer: c.Issuer, Sub: c.Subject, Client: c.AZP, ACR: string(c.ACR), TokenID: c.JTI, Session: c.SID, Name: c.Name, Org: string(c.Org)}
 	if p.Client == "" {
 		p.Client = c.ClientID
 	}
