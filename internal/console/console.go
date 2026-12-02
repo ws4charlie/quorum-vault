@@ -50,10 +50,11 @@ var consoleRules = map[string]rule{
 
 // Config is what an operator sets.
 type Config struct {
-	Org            string        // the expected `org` claim; required
-	Origins        []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
-	Limits         Limits        // each at least 1 (DefaultLimits)
-	ReconcileEvery time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
+	Org             string        // the expected `org` claim; required
+	Origins         []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
+	Limits          Limits        // each at least 1 (DefaultLimits)
+	WalletPollEvery time.Duration // the worker's wallet balance poll interval (a wallet is stale after three of them); 0: DefaultWalletPollEvery
+	ReconcileEvery  time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
 }
 
 // Deps is what the API reads. Only Authn and Pool are required.
@@ -107,6 +108,12 @@ func New(cfg Config, d Deps) (*API, error) {
 	}
 	if err := ValidLimits(cfg.Limits); err != nil {
 		return nil, err
+	}
+	if cfg.WalletPollEvery < 0 {
+		return nil, errors.New("console: the wallet poll interval must not be negative")
+	}
+	if cfg.WalletPollEvery == 0 {
+		cfg.WalletPollEvery = DefaultWalletPollEvery
 	}
 	if cfg.ReconcileEvery < 0 {
 		return nil, errors.New("console: the reconcile interval must not be negative (0 turns the background refresh off)")
@@ -218,13 +225,13 @@ func (a *API) authn(r *http.Request) (*auth.Principal, *Error) {
 func validSub(s string) bool { return s != "" && len(s) <= 256 }
 
 // internal logs the cause of a 500 and sends the client nothing of it.
+func (a *API) internal(w http.ResponseWriter, what string, err error) {
+	a.d.Log.Error("console request failed", "what", what, "error", fmt.Sprint(err))
+	WriteError(w, &Error{Status: http.StatusInternalServerError, Code: CodeInternal, Message: "internal error"})
+}
+
 // internalErr logs a failure and returns the 500 to write.
 func (a *API) internalErr(what string, err error) *Error {
 	a.d.Log.Error("console request failed", "what", what, "error", fmt.Sprint(err))
 	return &Error{Status: http.StatusInternalServerError, Code: CodeInternal, Message: "internal error"}
-}
-
-func (a *API) internal(w http.ResponseWriter, what string, err error) {
-	a.d.Log.Error("console request failed", "what", what, "error", fmt.Sprint(err))
-	WriteError(w, &Error{Status: http.StatusInternalServerError, Code: CodeInternal, Message: "internal error"})
 }

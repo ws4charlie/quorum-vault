@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
@@ -16,6 +17,12 @@ import (
 // Wallets are the addresses of this Vault: the hot shards' generations (the ones that pay withdrawals, and the ones of the Gate-governed wallets) and the
 // configured cold addresses. What is listed is the keyset registry (keysets, keyset_drains) and the configuration; the balances come from wallet_balances,
 // which the worker fills from the chain on a timer. A request never reads the chain: this package holds no chain reader (a test checks that).
+
+// DefaultWalletPollEvery is the worker's default wallet balance poll interval (qv-worker -wallet-balances-interval).
+const DefaultWalletPollEvery = 45 * time.Second
+
+// staleAfter is how many poll intervals old the newest balance of a wallet may be.
+const staleAfter = 3
 
 // WalletAsset is one configured asset as the wallet list names it.
 type WalletAsset struct {
@@ -62,10 +69,11 @@ func WalletsFromConfig(cfg *custody.Config, chainID string) WalletsConfig {
 
 // WalletBalance is one asset's cached balance.
 type WalletBalance struct {
-	Asset     string `json:"asset"`
-	Amount    string `json:"amount"`
-	Decimals  *int   `json:"decimals"`
-	AsOfBlock int64  `json:"as_of_block"`
+	Asset     string    `json:"asset"`
+	Amount    string    `json:"amount"`
+	Decimals  *int      `json:"decimals"`
+	AsOfBlock int64     `json:"as_of_block"`
+	PolledAt  time.Time `json:"polled_at"` // when the worker read it
 }
 
 // Wallet is one item of GET /console/v1/wallets.
@@ -77,6 +85,7 @@ type Wallet struct {
 	ShardID      *string         `json:"shard_id"`   // the keyset shard; null for a cold address
 	Generation   *int            `json:"generation"` // null for a cold address
 	Balances     []WalletBalance `json:"balances"`
+	Stale        bool            `json:"stale"`  // the newest balance is older than three poll intervals, or there is none: the balances (and low_balance) cannot be trusted
 	Status       string          `json:"status"` // active | draining | retired | low_balance
 	KeysetState  *string         `json:"keyset_state"`
 	GateWalletID *string         `json:"gate_wallet_id"`
@@ -164,23 +173,25 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 	type bal struct {
 		amount string
 		block  int64
+		at     time.Time
 	}
 	bals := map[string]map[string]bal{}
-	brows, err := a.d.Pool.Query(ctx, `SELECT address, asset, amount::text, as_of_block FROM wallet_balances`)
+	brows, err := a.d.Pool.Query(ctx, `SELECT address, asset, amount::text, as_of_block, polled_at FROM wallet_balances`)
 	if err != nil {
 		return nil, a.internalErr("wallets balances", err)
 	}
 	for brows.Next() {
 		var addr, sym, amt string
 		var blk int64
-		if err := brows.Scan(&addr, &sym, &amt, &blk); err != nil {
+		var at time.Time
+		if err := brows.Scan(&addr, &sym, &amt, &blk, &at); err != nil {
 			brows.Close()
 			return nil, a.internalErr("wallets balances scan", err)
 		}
 		if bals[addr] == nil {
 			bals[addr] = map[string]bal{}
 		}
-		bals[addr][sym] = bal{amt, blk}
+		bals[addr][sym] = bal{amt, blk, at}
 	}
 	brows.Close()
 	if brows.Err() != nil {
@@ -205,13 +216,27 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 		for _, sym := range syms {
 			as, b := a.d.Wallets.Assets[sym], bals[addr][sym]
 			d := as.Decimals
-			out = append(out, WalletBalance{Asset: as.Asset, Amount: b.amount, Decimals: &d, AsOfBlock: b.block})
+			out = append(out, WalletBalance{Asset: as.Asset, Amount: b.amount, Decimals: &d, AsOfBlock: b.block, PolledAt: b.at.UTC()})
 		}
 		return out
 	}
+	// stale: balances are polled (an EVM chain) and the newest row of the address is older than three intervals, or there is none
+	now := a.d.Now()
+	stale := func(addr string) bool {
+		if len(a.d.Wallets.Assets) == 0 {
+			return false
+		}
+		var newest time.Time
+		for sym, b := range bals[addr] {
+			if _, ok := a.d.Wallets.Assets[sym]; ok && b.at.After(newest) {
+				newest = b.at
+			}
+		}
+		return newest.IsZero() || now.Sub(newest) > staleAfter*a.cfg.WalletPollEvery
+	}
 	low := func(addr, shard string) bool {
 		for _, al := range a.d.Wallets.Alerts {
-			if (al.Shard != "" && al.Shard != shard) || (al.Address != "" && al.Address != addr) {
+			if (al.Shard != "" && al.Shard != shard) || (al.Address != "" && !strings.EqualFold(al.Address, addr)) {
 				continue
 			}
 			if b, ok := bals[addr][al.Asset]; ok {
@@ -241,7 +266,8 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 			id, p := g[0], g[1]
 			w.GateWalletID, w.PartitionID = &id, &p
 		}
-		if w.Status == "active" && low(k.address, k.shard) {
+		w.Stale = stale(k.address)
+		if w.Status == "active" && !w.Stale && low(k.address, k.shard) {
 			w.Status = "low_balance"
 		}
 		out = append(out, WalletDetail{Wallet: w, Generations: byShard[k.shard], Drain: k.drain})
@@ -251,7 +277,8 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 		if c.Retiring {
 			w.Status = "draining"
 		}
-		if w.Status == "active" && low(c.Address, "") {
+		w.Stale = stale(c.Address)
+		if w.Status == "active" && !w.Stale && low(c.Address, "") {
 			w.Status = "low_balance"
 		}
 		out = append(out, WalletDetail{Wallet: w, Generations: []WalletGeneration{}})

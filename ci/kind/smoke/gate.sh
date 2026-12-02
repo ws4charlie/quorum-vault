@@ -68,8 +68,8 @@ if ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console
     for _ in $(seq 1 30); do
       code="$(curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/wallets.json" -w '%{http_code}' \
         "https://qv-core.qv.svc:8443/console/v1/wallets?use=gate")"
-      if [ "$code" = 200 ] && jq -e --arg w "$(cat "$d/out/wallet_id")" --arg a "$uaddr" '.wallets | any(.gate_wallet_id == $w and .use == "gate" and .status == "active"
-          and any(.balances[]; (.asset | endswith("/erc20:" + $a)) and (.amount | tonumber) > 0 and .decimals == 6 and .as_of_block > 0))' "$d/wallets.json" > /dev/null; then ok=1; break; fi
+      if [ "$code" = 200 ] && jq -e --arg w "$(cat "$d/out/wallet_id")" --arg a "$uaddr" '.wallets | any(.gate_wallet_id == $w and .use == "gate" and .status == "active" and .stale == false
+          and any(.balances[]; (.asset | endswith("/erc20:" + $a)) and (.amount | tonumber) > 0 and .decimals == 6 and .as_of_block > 0 and (.polled_at | length > 0)))' "$d/wallets.json" > /dev/null; then ok=1; break; fi
       sleep 5
     done
     [ -n "$ok" ] && echo "wallets: $(jq -c '.wallets[0] | {id,use,shard_id,generation,status,gate_wallet_id,balances}' "$d/wallets.json")" \

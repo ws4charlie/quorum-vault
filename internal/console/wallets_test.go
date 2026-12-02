@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -153,6 +154,11 @@ func TestWalletUseAndStatusMapping(t *testing.T) {
 			t.Errorf("%s: use %s status %s keyset %q org %s chain %s, want %v", addr, w.Use, w.Status, ks, w.Org, w.Chain, want)
 		}
 	}
+	for addr, stale := range map[string]bool{"0xa1": true, "0xa5": false, "0xa6": false, "0xa7": false, coldAddr: false, coldOld: true} {
+		if m[addr].Stale != stale {
+			t.Errorf("%s: stale %v, want %v", addr, m[addr].Stale, stale)
+		}
+	}
 	if _, ok := m["0xa9"]; ok {
 		t.Error("a candidate is listed")
 	}
@@ -189,6 +195,9 @@ func TestWalletBalancesAreTheCache(t *testing.T) {
 		w.Balances[1].Asset != chain+"/erc20:"+token1 || w.Balances[1].Amount != "123456" || *w.Balances[1].Decimals != 6 {
 		t.Errorf("balances: %+v", w.Balances)
 	}
+	if w.Balances[0].PolledAt.IsZero() || time.Since(w.Balances[0].PolledAt) > time.Minute || w.Stale {
+		t.Errorf("polled_at %v stale %v", w.Balances[0].PolledAt, w.Stale)
+	}
 	if e := byAddr(p)["0xa2"]; e.Balances == nil || len(e.Balances) != 0 {
 		t.Errorf("no balance rows: %+v", e.Balances)
 	}
@@ -220,6 +229,12 @@ func TestConsoleNeverReadsTheChain(t *testing.T) {
 			t.Fatal(err)
 		}
 		n++
+		for _, im := range af.Imports {
+			path := strings.Trim(im.Path.Value, `"`)
+			if strings.Contains(path, "/internal/chain") || strings.Contains(path, "go-ethereum") || strings.Contains(path, "rpc") || strings.Contains(path, "ethclient") {
+				t.Errorf("%s imports %s: the console reads the balance cache, never a chain client", f, path)
+			}
+		}
 		ast.Inspect(af, func(x ast.Node) bool {
 			if se, ok := x.(*ast.SelectorExpr); ok {
 				switch se.Sel.Name {
@@ -301,4 +316,34 @@ func TestWalletPagingAndErrors(t *testing.T) {
 	}
 	wantError(t, g.get(g.h, "/console/v1/wallets", g.consoleToken("u", []string{"operator"}, nil)), 403, CodeForbidden)
 	wantError(t, g.get(g.h, "/console/v1/wallets", ""), 401, CodeUnauthorized)
+}
+
+// Guard: a dead poller is visible. A wallet whose newest balance is older than three poll intervals, or that has none, is stale and never shows low_balance
+// (it shows active with stale: true); a fresh row shows low_balance.
+func TestWalletStaleness(t *testing.T) {
+	g, pool := walletRig(t)
+	addKeyset(t, pool, shardP+"5", 1, "0xa5", "active") // an alert, a fresh row below it
+	addKeyset(t, pool, shardP+"6", 1, "0xa6", "active") // an alert, a row below it that is old
+	addKeyset(t, pool, shardP+"7", 1, "0xa7", "active") // an alert and no row
+	addKeyset(t, pool, shardP+"1", 1, "0xa1", "active") // no alert, no row
+	addBalance(t, pool, "0xa5", "USDC", "1", 10)
+	addBalance(t, pool, "0xa6", "USDC", "1", 10)
+	// the interval is 45 s: 3 x 45 s = 135 s
+	if _, err := pool.Exec(context.Background(), `UPDATE wallet_balances SET polled_at = now() - interval '140 seconds' WHERE address = '0xa6'`); err != nil {
+		t.Fatal(err)
+	}
+	p, _, _ := g.wallets(t, "")
+	m := byAddr(p)
+	for addr, want := range map[string][2]any{"0xa5": {"low_balance", false}, "0xa6": {"active", true}, "0xa7": {"active", true}, "0xa1": {"active", true}} {
+		if m[addr].Status != want[0] || m[addr].Stale != want[1] {
+			t.Errorf("%s: status %s stale %v, want %v", addr, m[addr].Status, m[addr].Stale, want)
+		}
+	}
+	if _, err := pool.Exec(context.Background(), `UPDATE wallet_balances SET polled_at = now() - interval '130 seconds' WHERE address = '0xa6'`); err != nil {
+		t.Fatal(err)
+	}
+	p, _, _ = g.wallets(t, "")
+	if w := byAddr(p)["0xa6"]; w.Stale || w.Status != "low_balance" {
+		t.Errorf("inside three intervals: %+v", w)
+	}
 }

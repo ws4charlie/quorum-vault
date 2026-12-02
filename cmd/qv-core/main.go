@@ -68,6 +68,7 @@ func run(log *slog.Logger) error {
 	var envErrs []error
 	consoleReads := flag.Int("console-reads-per-min", envInt("QV_CONSOLE_READS_PER_MIN", console.DefaultLimits.ReadsPerMin, &envErrs), "reads a minute per console user (env QV_CONSOLE_READS_PER_MIN)")
 	consoleWrites := flag.Int("console-writes-per-min", envInt("QV_CONSOLE_WRITES_PER_MIN", console.DefaultLimits.WritesPerMin, &envErrs), "writes a minute per console user (env QV_CONSOLE_WRITES_PER_MIN)")
+	consoleWalletEvery := flag.Duration("console-wallet-balances-interval", envDuration("QV_CONSOLE_WALLET_BALANCES_INTERVAL", console.DefaultWalletPollEvery, &envErrs), "how often the worker polls the wallet balances (the worker's -wallet-balances-interval, the same value): the console marks a wallet stale when its newest balance is older than three of these (env QV_CONSOLE_WALLET_BALANCES_INTERVAL)")
 	consoleReconcile := flag.Duration("console-reconcile-interval", envDuration("QV_CONSOLE_RECONCILE_INTERVAL", 5*time.Minute, &envErrs), "how often one core replica runs a reconcile for the console's health answer; 0 turns it off and health shows null (env QV_CONSOLE_RECONCILE_INTERVAL)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
@@ -130,6 +131,9 @@ func run(log *slog.Logger) error {
 		if *consoleReconcile < 0 {
 			return errors.New("-console-reconcile-interval must not be negative (0 turns it off)")
 		}
+		if *consoleWalletEvery < time.Second {
+			return errors.New("-console-wallet-balances-interval must be at least 1s (it is the worker's poll interval)")
+		}
 		if *oidcIssuer == "" {
 			return errors.New("-console needs an OIDC issuer (-oidc-issuer)")
 		}
@@ -140,7 +144,7 @@ func run(log *slog.Logger) error {
 		if consoleAuthn, err = console.NewAuthenticator(acfg, auth.EnvironmentFromEnv()); err != nil {
 			return fmt.Errorf("console: %w", err)
 		}
-		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: limits, ReconcileEvery: *consoleReconcile}
+		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: limits, ReconcileEvery: *consoleReconcile, WalletPollEvery: *consoleWalletEvery}
 	} else if *consoleOrg != "" || *consoleOrigins != "" {
 		return errors.New("-console-org or -console-origins is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
 	}
