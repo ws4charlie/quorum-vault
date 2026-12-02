@@ -44,14 +44,17 @@ var consoleRules = map[string]rule{
 	"GET /console/v1/health":                     {Roles: allConsole},
 	"GET /console/v1/signatures":                 {Roles: allConsole},
 	"GET /console/v1/signatures/{credential_id}": {Roles: allConsole},
+	"GET /console/v1/wallets":                    {Roles: allConsole},
+	"GET /console/v1/wallets/{id}":               {Roles: allConsole},
 }
 
 // Config is what an operator sets.
 type Config struct {
-	Org            string        // the expected `org` claim; required
-	Origins        []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
-	Limits         Limits        // each at least 1 (DefaultLimits)
-	ReconcileEvery time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
+	Org             string        // the expected `org` claim; required
+	Origins         []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
+	Limits          Limits        // each at least 1 (DefaultLimits)
+	WalletPollEvery time.Duration // the worker's wallet balance poll interval (a wallet is stale after three of them); 0: DefaultWalletPollEvery
+	ReconcileEvery  time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
 }
 
 // Deps is what the API reads. Only Authn and Pool are required.
@@ -64,6 +67,7 @@ type Deps struct {
 	Workflow      func(context.Context) error                   // nil error: the workflow engine answers
 	AssetDecimals func(chain, asset string) (int, bool)         // decimals of a Gate credential's asset ("native" or a token address) on a CAIP-2 chain; nil: unknown
 	Reconcile     func(context.Context) (custody.Report, error) // run in the background, never per request
+	Wallets       WalletsConfig                                 // the wallet list's settings (WalletsFromConfig); the balances come from the cache table, never from the chain
 	Now           func() time.Time
 }
 
@@ -105,6 +109,12 @@ func New(cfg Config, d Deps) (*API, error) {
 	if err := ValidLimits(cfg.Limits); err != nil {
 		return nil, err
 	}
+	if cfg.WalletPollEvery < 0 {
+		return nil, errors.New("console: the wallet poll interval must not be negative")
+	}
+	if cfg.WalletPollEvery == 0 {
+		cfg.WalletPollEvery = DefaultWalletPollEvery
+	}
 	if cfg.ReconcileEvery < 0 {
 		return nil, errors.New("console: the reconcile interval must not be negative (0 turns the background refresh off)")
 	}
@@ -145,6 +155,8 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /console/v1/health", a.health)
 	a.handle(mux, "GET /console/v1/signatures", a.listSignatures)
 	a.handle(mux, "GET /console/v1/signatures/{credential_id}", a.getSignature)
+	a.handle(mux, "GET /console/v1/wallets", a.listWallets)
+	a.handle(mux, "GET /console/v1/wallets/{id}", a.getWallet)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such route"})
 	})
@@ -216,4 +228,10 @@ func validSub(s string) bool { return s != "" && len(s) <= 256 }
 func (a *API) internal(w http.ResponseWriter, what string, err error) {
 	a.d.Log.Error("console request failed", "what", what, "error", fmt.Sprint(err))
 	WriteError(w, &Error{Status: http.StatusInternalServerError, Code: CodeInternal, Message: "internal error"})
+}
+
+// internalErr logs a failure and returns the 500 to write.
+func (a *API) internalErr(what string, err error) *Error {
+	a.d.Log.Error("console request failed", "what", what, "error", fmt.Sprint(err))
+	return &Error{Status: http.StatusInternalServerError, Code: CodeInternal, Message: "internal error"}
 }

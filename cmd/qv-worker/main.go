@@ -53,6 +53,8 @@ func run(log *slog.Logger) error {
 		"file with the automated approver's Ed25519 seed (64 hex chars); optional (env QV_AUTO_APPROVER_KEY_FILE)")
 	wdStall := flag.Duration("watchdog-stall", 2*time.Minute, "a loop workflow with no new history for this long is terminated and restarted, a withdrawal or sweep workflow is only reported (ALERT); 0 turns the watchdog off")
 	wdEvery := flag.Duration("watchdog-interval", 15*time.Second, "how often the watchdog looks")
+	walletEvery := flag.Duration("wallet-balances-interval", 45*time.Second, "how often the balances of the hot, Gate and cold addresses are read from the chain into the cache the console's wallet list shows (30-60 s is sensible); 0 turns it off")
+	walletReadTimeout := flag.Duration("wallet-balances-read-timeout", custody.DefaultWalletReadTimeout, "how long one chain read of the wallet balance poll may take before it is given up and the round goes on")
 	stopTimeout := flag.Duration("stop-timeout", workflow.DefaultStopTimeout, "on SIGTERM: how long running activities may finish before they are cut and retried by another worker; the pod's terminationGracePeriodSeconds must be at least this plus 20 s")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
 	tlsFor := pki.Flags(flag.CommandLine, "")
@@ -96,6 +98,8 @@ func run(log *slog.Logger) error {
 	reg.AddWriter(custody.WriteFeeCapsMetrics)
 	var held custody.SweepHoldMetrics // qv_sweep_held_*: deposits left below the sweep threshold (docs/runbooks/unswept-deposits.md); it reads once the database is open
 	reg.AddWriter(held.Write)
+	walletPoll := custody.NewWalletPollStats() // qv_wallet_balances_poll_age_seconds: how old the last successful wallet balance round is
+	reg.AddWriter(walletPoll.Write)
 	reg.SetReadyFunc(probe.Ready) // qv_worker_ready is what /readyz answers now: the same checks, not a flag set once at start
 	if *metricsListen != "" {
 		if err := pki.CheckMetricsAddr(*metricsListen, pki.ZoneBusiness); err != nil {
@@ -163,7 +167,14 @@ func run(log *slog.Logger) error {
 			Interval: *wdEvery, StallAfter: *wdStall, Log: log}
 		go wd.Run(ctx)
 	}
-	go svc.RunX402(ctx, cfg.ScanInterval, log) // x402 authorizations: books the ones the token shows used, releases the ones that expired (no-op without x402 config)
+	if *walletReadTimeout <= 0 {
+		return errors.New("-wallet-balances-read-timeout must be above 0")
+	}
+	if *walletEvery < 0 {
+		return errors.New("-wallet-balances-interval must not be negative (0 turns the poll off)")
+	}
+	go svc.RunWalletBalances(ctx, *walletEvery, *walletReadTimeout, walletPoll, log) // the console's wallet balances (the core reads the cache, never the node)
+	go svc.RunX402(ctx, cfg.ScanInterval, log)                                       // x402 authorizations: books the ones the token shows used, releases the ones that expired (no-op without x402 config)
 	log.Info("qv-worker started", "chain", cfg.Chain, "failpoint", workflow.Armed())
 	probe.SetReady(true)
 	// SIGTERM: not ready at once (the probe, see health.Serve), then the worker stops polling and waits up to -stop-timeout for the activities

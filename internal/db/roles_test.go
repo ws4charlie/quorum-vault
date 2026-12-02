@@ -243,6 +243,18 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 		} else {
 			denied(t, c, s.role, `SELECT count(*) FROM outbox WHERE chained_at IS NULL`)
 		}
+		// the console's wallet balance cache (0041): the worker fills it, the core reads it, nobody else sees it
+		switch s {
+		case worker:
+			allowed(t, c, s.role, `INSERT INTO wallet_balances (address, asset, amount, as_of_block) VALUES ('0xr', 'ETH', 1, 1) ON CONFLICT (address, asset) DO UPDATE SET amount = 2`)
+			allowed(t, c, s.role, `DELETE FROM wallet_balances WHERE address = '0xr'`)
+		case core:
+			allowed(t, c, s.role, `SELECT count(*) FROM wallet_balances`)
+			denied(t, c, s.role, `INSERT INTO wallet_balances (address, asset, amount, as_of_block) VALUES ('0xr', 'ETH', 1, 1)`)
+			denied(t, c, s.role, `UPDATE wallet_balances SET amount = 0`)
+		default:
+			denied(t, c, s.role, `SELECT count(*) FROM wallet_balances`)
+		}
 		// what it does need
 		allowed(t, c, s.role, `SELECT count(*) FROM schema_migrations`)
 		allowed(t, c, s.role, `SELECT count(*) FROM ledger_entries`)
