@@ -99,7 +99,7 @@ func (a *API) handle(mux *http.ServeMux, pattern string, h http.HandlerFunc) {
 			return
 		}
 		if pattern == GateRoute && p.Cert != "" && r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
-			a.gates.Seen(p.Cert, r.TLS.PeerCertificates[0].NotAfter) // returns at once; never fails the request
+			a.gates.Seen(p.Cert, r.TLS.PeerCertificates[0].NotBefore, r.TLS.PeerCertificates[0].NotAfter) // returns at once; never fails the request
 		}
 		ctx := auth.WithPrincipal(WithActor(r.Context(), p.Sub), p)
 		ctx = WithIdentity(ctx, IdentityOf(p))

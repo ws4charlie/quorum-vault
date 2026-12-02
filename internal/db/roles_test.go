@@ -259,11 +259,11 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 		// the Gate clients' certificates (0042): the core notes them, the worker reads them for its metric and daily check
 		switch s {
 		case core:
-			allowed(t, c, s.role, `INSERT INTO gate_clients (name, cert_not_after, last_call_at) VALUES ('r', now(), now()) ON CONFLICT (name) DO UPDATE SET last_call_at = now()`)
+			allowed(t, c, s.role, `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at) VALUES ('r', now(), now(), now()) ON CONFLICT (name) DO UPDATE SET last_call_at = now()`)
 			denied(t, c, s.role, `DELETE FROM gate_clients`)
 		case worker:
 			allowed(t, c, s.role, `SELECT count(*) FROM gate_clients`)
-			denied(t, c, s.role, `INSERT INTO gate_clients (name, cert_not_after, last_call_at) VALUES ('w', now(), now())`)
+			denied(t, c, s.role, `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at) VALUES ('w', now(), now(), now())`)
 		default:
 			denied(t, c, s.role, `SELECT count(*) FROM gate_clients`)
 		}
