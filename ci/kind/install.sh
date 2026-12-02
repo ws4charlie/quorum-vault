@@ -75,6 +75,7 @@ bao_in_cluster() { # bao_in_cluster <function...>: a port-forward to OpenBao for
   ( export QV_BAO_NO_COMPOSE=1 QV_BAO_ADDR="https://127.0.0.1:$port" QV_BAO_CACERT="$S/bao-tls.crt" QV_BAO_STATE="$WORK/openbao" QV_PKI_DIR="$WORK/pki-issued" \
     QV_BAO_EXTRA_DNS="$(extra_dns)"
     . "$QV_KIND_ROOT/scripts/lib-openbao.sh"
+    bao_ready # unseals if needed and loads the token; the call below uses it
     "$@" ) || rc=$?
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null || true
   return "$rc"
@@ -82,19 +83,10 @@ bao_in_cluster() { # bao_in_cluster <function...>: a port-forward to OpenBao for
 # every DNS name qv-certs adds on top of the catalog's, for the roles of the dev OpenBao (dns_values)
 extra_dns() { local ns; for ns in $ALL_NS; do dns_values "$ns"; sed -n 's/^  [a-z0-9-]*: \[\(.*\)\]$/\1/p' "$WORK/certs-$ns.yaml" | tr -d ' ' | tr ',' '\n'; done | sort -u | tr '\n' ' '; }
 
-# the Kubernetes auth side: a policy per role (sign only), one auth role per cluster bound to the service account of the qv-certs release in its namespace
+# the Kubernetes auth side (scripts/lib-openbao.sh): one auth role per cluster, bound to the service account of that namespace's qv-certs release
 kind_k8s_auth() {
-  bao GET sys/auth | jq -e '.data | has("kubernetes/")' >/dev/null 2>&1 || bao POST sys/auth/kubernetes '{"type":"kubernetes"}' >/dev/null
-  bao POST auth/kubernetes/config '{"kubernetes_host":"https://kubernetes.default.svc"}' >/dev/null
-  local r name mount cluster ns sa issuer
-  while IFS= read -r r; do
-    name="$(jq -r .name <<<"$r")"; mount="$(jq -r .mount <<<"$r")"; cluster="$(jq -r '.cluster // ""' <<<"$r")"
-    case "$cluster" in business) ns="$NS_BIZ" ;; signing-core) ns="$NS_SIGN" ;; party-b) ns="$NS_B" ;; party-c) ns="$NS_C" ;; *) continue ;; esac
-    case "$name" in business-cluster) sa=qv-certs-business; issuer=qv-business ;; link-*) sa=qv-certs-link; issuer=qv-business-link ;; *) sa=qv-certs-signing; issuer=qv-signing ;; esac
-    bao PUT "sys/policies/acl/qv-$name" "$(jq -n --arg p "path \"$mount/sign/$name\" { capabilities = [\"update\"] }" '{policy:$p}')" >/dev/null
-    bao POST "auth/kubernetes/role/$name" "$(jq -n --arg sa "$sa" --arg ns "$ns" --arg pol "qv-$name" --arg aud "vault://$ns/$issuer" \
-      '{bound_service_account_names:[$sa],bound_service_account_namespaces:[$ns],token_policies:[$pol],token_ttl:"10m",audience:$aud}')" >/dev/null
-  done < <(jq -c '.roles[]' "$QV_BAO_PLAN")
+  k8s_auth_mount https://kubernetes.default.svc
+  k8s_auth_cluster business "$NS_BIZ"; k8s_auth_cluster signing-core "$NS_SIGN"; k8s_auth_cluster party-b "$NS_B"; k8s_auth_cluster party-c "$NS_C"
 }
 # operator identities (admin, agentgate) are not made in clusters (catalog `operator`): an operator asks the issuer, and so does the lane
 kind_operator_secrets() {
@@ -105,7 +97,7 @@ kind_operator_secrets() {
       case "$cluster" in business) ns="$NS_BIZ" ;; signing-core) ns="$NS_SIGN" ;; party-b) ns="$NS_B" ;; party-c) ns="$NS_C" ;; *) continue ;; esac
       d="$(mktemp -d)"
       issue_entry "$zone" "$name" "$d"
-      kn "$ns" create secret generic "$secret" --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
+      kn "$ns" create secret generic "$secret" --type=kubernetes.io/tls --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
       rm -rf "$d"
     done
   done < <(jq -c '.entries[] | select(.operator)' "$QV_KIND_ROOT/deploy/helm/qv-certs/catalog.json")
@@ -163,20 +155,11 @@ Y
 }
 
 # One CloudNativePG cluster: the same pg_hba/pg_ident files as compose (deploy/postgres/*), TLS 1.3 and client certificates only. Arguments: namespace name database owner
-# server-certificate-Secret issuer ident-file [extra bootstrap SQL]
+# server-certificate-Secret replication-certificate-Secret (the catalog identity postgres-replication, CN streaming_replica, made like the operator ones) ident-file [extra bootstrap SQL]
 pg_cluster() {
   local ns="$1" name="$2" db="$3" owner="$4" srv="$5" issuer="$6" ident="$7" sql="${8:-}"
   local idents; idents="$(grep -vE '^\s*(#|$)' "$ident" | sed 's/^/        - /')"
   cat <<Y
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata: { name: $name-replication, namespace: $ns }
-spec:
-  secretName: $name-replication
-  commonName: streaming_replica
-  usages: [client auth]
-  issuerRef: { name: $issuer, kind: Issuer, group: cert-manager.io }
----
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata: { name: $name, namespace: $ns }
@@ -195,7 +178,7 @@ $( [ -n "$sql" ] && printf '      postInitSQL:\n        - %s\n' "$sql" )
     serverTLSSecret: $srv
     serverCASecret: $srv
     clientCASecret: $srv
-    replicationTLSSecret: $name-replication
+    replicationTLSSecret: $issuer
   postgresql:
     parameters:
       ssl_min_protocol_version: TLSv1.3
@@ -210,12 +193,12 @@ Y
 phase_deps() {
   log "dependencies: Postgres (CloudNativePG), Redpanda, Temporal + gate, Keycloak, SeaweedFS, anvil, bitcoind"
   # databases
-  { pg_cluster "$NS_BIZ" qv-business-db quorumvault qv qv-postgres-tls qv-business deploy/postgres/business.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB"
+  { pg_cluster "$NS_BIZ" qv-business-db quorumvault qv qv-postgres-tls qv-postgres-replication-tls deploy/postgres/business.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB"
     echo ---
-    pg_cluster "$NS_BIZ" qv-temporal-db temporal temporal qv-temporal-db-tls qv-business deploy/postgres/temporal.pg_ident.conf "ALTER ROLE temporal CREATEDB"
+    pg_cluster "$NS_BIZ" qv-temporal-db temporal temporal qv-temporal-db-tls qv-postgres-replication-tls deploy/postgres/temporal.pg_ident.conf "ALTER ROLE temporal CREATEDB"
   } | kind_requests | k apply -f - >/dev/null
   for ns in $NS_SIGN $NS_B $NS_C; do
-    pg_cluster "$ns" qv-guard qv_signing qv qv-signing-signing-db-tls qv-signing deploy/postgres/signing.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB" | kind_requests | k apply -f - >/dev/null
+    pg_cluster "$ns" qv-guard qv_signing qv qv-signing-signing-db-tls qv-signing-postgres-replication-tls deploy/postgres/signing.pg_ident.conf "ALTER ROLE qv CREATEROLE CREATEDB" | kind_requests | k apply -f - >/dev/null
   done
   # the rules the dependency pods need in default-deny namespaces (ci/kind/deps/netpol.sh)
   bash "$KDIR/deps/netpol.sh" "$(docker inspect "$QV_KIND_NAME-control-plane" --format '{{(index .NetworkSettings.Networks "kind").IPAddress}}')" 6443 \

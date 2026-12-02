@@ -39,6 +39,12 @@ bao() {
 # bao_ready: start (compose, unless QV_BAO_NO_COMPOSE=1), initialise once, unseal, set BAO_TOKEN. DEV ONLY: the unseal key and the root token are
 # kept in $QV_BAO_STATE/init.json so a restart unseals by itself.
 bao_ready() {
+  # the dev flow keeps OpenBao's root token on disk and unseals by itself: it works only against an OpenBao on THIS machine (compose, or the kind lane's
+  # port-forward), never one reached over a network. Production has its own steps (scripts/openbao-prod.sh).
+  case "$QV_BAO_ADDR" in
+    http://127.0.0.1:*|https://127.0.0.1:*|http://localhost:*|https://localhost:*|http://\[::1\]:*|https://\[::1\]:*) ;;
+    *) pki_die "refusing $QV_BAO_ADDR: scripts/pki.sh is the development flow (root token and unseal key on disk) and talks to OpenBao on this machine only; production uses scripts/openbao-prod.sh" ;;
+  esac
   if [ "${QV_BAO_NO_COMPOSE:-}" != 1 ]; then (cd "$QV_ROOT" && docker compose up -d --wait openbao >/dev/null) || pki_die "could not start OpenBao (docker compose up openbao)"; fi
   mkdir -p "$QV_BAO_STATE"; chmod 700 "$QV_BAO_STATE"
   local h init sealed i
@@ -85,33 +91,54 @@ pubkey_hash() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER 2
 first_cert() { awk '/-----BEGIN CERTIFICATE-----/{p=1} p{print} /-----END CERTIFICATE-----/{exit}'; }
 
 # ---- the child CA and its anchor, one mount per zone ----
+M="" # the mount of the zone being worked on
 mount_name() { jq -r --arg z "$1" '.roles[] | select(.zone==$z) | .mount' "$QV_BAO_PLAN" | head -1; }
 
-# new_child ZONE: a new child key inside OpenBao, signed by the root, installed as the default issuer; then its anchor. Used for the first CA and for a rotation.
-new_child() {
-  local zone="$1" m cn csr crt
-  m="$(mount_name "$zone")"; cn="QuorumVault $zone CA"
-  root_ca
-  csr="$(bao POST "$m/intermediate/generate/internal" "$(jq -n --arg cn "$cn" '{common_name:$cn,key_type:"ec",key_bits:256}')" | jq -r .data.csr)"
-  crt="$(root_sign "$csr")"
-  # the new issuer becomes the default (set-signed makes it so only for the first one)
-  local id; id="$(bao POST "$m/intermediate/set-signed" "$(jq -n --arg c "$crt" '{certificate:$c}')" | jq -r '(.data.imported_issuers // .data.existing_issuers // [])[0]')"
-  [ -n "$id" ] && [ "$id" != null ] || pki_die "OpenBao did not report the new issuer of $zone"
-  bao POST "$m/config/issuers" "$(jq -n --arg i "$id" '{default:$i}')" >/dev/null
-  make_anchor "$zone" new
+# issuer_cert ID: the PEM certificate of an issuer of the zone's mount (global M must be set)
+issuer_cert() { bao GET "$M/issuer/$1/json" | jq -r .data.certificate | first_cert; }
+fp() { openssl x509 -noout -fingerprint -sha256 | sed 's/^.*=//'; }
+# child_issuer_id ZONE: the issuer whose certificate the ROOT signed (not self-issued): the child CA as the ceremony made it
+child_issuer_id() {
+  local id c
+  M="$(mount_name "$1")"
+  for id in $(bao LIST "$M/issuers" 2>/dev/null | jq -r '(.data.keys // [])[]'); do
+    c="$(issuer_cert "$id")"
+    [ "$(openssl x509 -noout -subject <<<"$c" | sed 's/^subject= *//')" != "$(openssl x509 -noout -issuer <<<"$c" | sed 's/^issuer= *//')" ] && { echo "$id"; return; }
+  done
+  return 1
 }
 
-# make_anchor ZONE [new]: re-issue the default issuer's certificate over its own key, issuer = subject. The trust file of the zone is the anchor; with
-# "new" the previous anchor stays in the file beside it until retire_anchors (a CA roll: both are trusted while the old leaves expire).
+# new_child ZONE: a new child key inside OpenBao, signed by the root, installed; then its anchor. Used for the first CA and for a rotation.
+new_child() {
+  local zone="$1" cn csr crt id
+  M="$(mount_name "$zone")"; cn="QuorumVault $zone CA"
+  root_ca
+  csr="$(bao POST "$M/intermediate/generate/internal" "$(jq -n --arg cn "$cn" '{common_name:$cn,key_type:"ec",key_bits:256}')" | jq -r .data.csr)"
+  crt="$(root_sign "$csr")"
+  id="$(bao POST "$M/intermediate/set-signed" "$(jq -n --arg c "$crt" '{certificate:$c}')" | jq -r '(.data.imported_issuers // .data.existing_issuers // [])[0]')"
+  [ -n "$id" ] && [ "$id" != null ] || pki_die "OpenBao did not report the new issuer of $zone"
+  make_anchor "$zone" "$id" new
+}
+
+# make_anchor ZONE CHILD_ISSUER_ID [new]: the child CA certificate issued again by its own key, issuer = subject (the child signs a CSR for its own key, which is
+# why the root gives it path length 1). The zone's trust file is the anchor; with "new" the previous anchor stays in the file beside it until retire_anchors (a CA
+# roll: both are trusted while the old leaves expire). The anchor is also imported into the mount as the DEFAULT issuer (same key, so the leaves are the same):
+# OpenBao then hands out the anchor as the issuing CA, and cert-manager's ca.crt in every Secret is the anchor, never the root-signed child certificate.
 make_anchor() {
-  local zone="$1" mode="${2:-}" m id cn csr crt anchor keep=""
-  m="$(mount_name "$zone")"; cn="QuorumVault $zone CA"
+  local zone="$1" child="$2" mode="${3:-}" cn csr crt anchor keep="" aid
+  M="$(mount_name "$zone")"; cn="QuorumVault $zone CA"
   anchor="$QV_BAO_STATE/anchor-$zone.pem"
-  id="$(bao GET "$m/config/issuers" | jq -r .data.default)"
-  csr="$(bao POST "$m/intermediate/cross-sign" "$(jq -n --arg cn "$cn" '{common_name:$cn,key_ref:"default"}')" | jq -r .data.csr)"
-  crt="$(bao POST "$m/issuer/$id/sign-intermediate" "$(jq -n --arg c "$csr" --arg cn "$cn" --arg ttl "$((QV_BAO_CA_DAYS * 24))h" '{csr:$c,common_name:$cn,ttl:$ttl,max_path_length:0,use_csr_values:true,format:"pem"}')" | jq -r .data.certificate | first_cert)"
+  csr="$(bao POST "$M/intermediate/cross-sign" "$(jq -n --arg cn "$cn" --arg k "$(bao GET "$M/issuer/$child" | jq -r .data.key_id)" '{common_name:$cn,key_ref:$k}')" | jq -r .data.csr)"
+  crt="$(bao POST "$M/issuer/$child/sign-intermediate" "$(jq -n --arg c "$csr" --arg cn "$cn" --arg ttl "$((QV_BAO_CA_DAYS * 24))h" '{csr:$c,common_name:$cn,ttl:$ttl,max_path_length:0,use_csr_values:true,format:"pem"}')" | jq -r .data.certificate | first_cert)"
   [ "$(openssl x509 -noout -subject <<<"$crt" | sed 's/^subject= *//')" = "$(openssl x509 -noout -issuer <<<"$crt" | sed 's/^issuer= *//')" ] || pki_die "the anchor of $zone is not self-issued"
-  [ "$(pubkey_hash <<<"$crt")" = "$(bao GET "$m/issuer/$id/json" | jq -r .data.certificate | first_cert | pubkey_hash)" ] || pki_die "the anchor of $zone has another key than the child CA"
+  [ "$(pubkey_hash <<<"$crt")" = "$(issuer_cert "$child" | pubkey_hash)" ] || pki_die "the anchor of $zone has another key than the child CA"
+  aid="$(bao POST "$M/issuers/import/cert" "$(jq -n --arg c "$crt" '{pem_bundle:$c}')" | jq -r '(.data.imported_issuers // .data.existing_issuers // [])[0]')"
+  [ -n "$aid" ] && [ "$aid" != null ] || pki_die "OpenBao did not take the anchor of $zone"
+  bao POST "$M/config/issuers" "$(jq -n --arg i "$aid" '{default:$i}')" >/dev/null
+  # the root-signed child certificate leaves OpenBao (a copy stays beside the anchor, public): while it was an issuer next to the anchor (same key) OpenBao
+  # returned both as the CA chain of every leaf, and cert-manager refuses a chain with the same CA twice. The key stays, under the anchor.
+  issuer_cert "$child" > "$QV_BAO_STATE/child-$zone.pem"
+  bao DELETE "$M/issuer/$child" >/dev/null
   [ "$mode" = new ] && [ -s "$anchor" ] && keep="$(cat "$anchor")"
   ( umask 022; printf '%s\n%s\n' "$crt" "$keep" | sed '/^$/d' > "$anchor.tmp" && mv "$anchor.tmp" "$anchor" )
 }
@@ -120,23 +147,25 @@ retire_anchors() { # keep only the newest anchor of the zone
   first_cert < "$anchor" > "$anchor.tmp" && mv "$anchor.tmp" "$anchor"
 }
 
-# anchor_current ZONE: true when the anchor file's newest certificate has the key of the default issuer
+# anchor_current ZONE: true when the anchor file's newest certificate IS the mount's default issuer (so issued leaves name it, and Secrets get it as ca.crt)
 anchor_current() {
-  local zone="$1" m id a="$QV_BAO_STATE/anchor-$1.pem"
+  local zone="$1" a="$QV_BAO_STATE/anchor-$1.pem" id
   [ -s "$a" ] || return 1
-  m="$(mount_name "$zone")"; id="$(bao GET "$m/config/issuers" | jq -r .data.default)"
-  [ "$(first_cert < "$a" | pubkey_hash)" = "$(bao GET "$m/issuer/$id/json" | jq -r .data.certificate | first_cert | pubkey_hash)" ]
+  M="$(mount_name "$zone")"; id="$(bao GET "$M/config/issuers" | jq -r '.data.default // ""')"
+  [ -n "$id" ] && [ "$(first_cert < "$a" | fp)" = "$(issuer_cert "$id" | fp)" ]
 }
 
 setup_zone() {
-  local zone="$1" m
-  m="$(mount_name "$zone")"
-  bao GET sys/mounts | jq -e --arg m "$m/" 'has($m) or (.data|has($m))' >/dev/null 2>&1 || \
-    bao POST "sys/mounts/$m" '{"type":"pki","config":{"max_lease_ttl":"87600h"}}' >/dev/null
-  if ! bao GET "$m/config/issuers" >/dev/null 2>&1 || [ "$(bao GET "$m/config/issuers" | jq -r '.data.default // ""')" = "" ]; then
+  local zone="$1"
+  M="$(mount_name "$zone")"
+  bao GET sys/mounts | jq -e --arg m "$M/" 'has($m) or (.data|has($m))' >/dev/null 2>&1 || \
+    bao POST "sys/mounts/$M" '{"type":"pki","config":{"max_lease_ttl":"87600h"}}' >/dev/null
+  if [ -z "$(bao GET "$M/config/issuers" 2>/dev/null | jq -r '.data.default // ""')" ]; then
     new_child "$zone"
   elif ! anchor_current "$zone"; then
-    make_anchor "$zone"
+    # the anchor is missing or is not the default issuer (an OpenBao from before anchors): rebuild it from the root-signed child, which must still be there
+    local cid; cid="$(child_issuer_id "$zone")" || pki_die "zone $zone has no anchor and no root-signed child CA to make one from: run scripts/pki.sh rotate-child $zone"
+    make_anchor "$zone" "$cid"
   fi
 }
 
@@ -154,6 +183,26 @@ apply_roles() {
         server_flag:.serverFlag, client_flag:.clientFlag, ttl:.ttl, max_ttl:.maxTtl, not_before_duration:"5m", generate_lease:false }' <<<"$r")"
     bao POST "$mount/roles/$name" "$body" >/dev/null
   done
+}
+
+# k8s_auth_mount KUBE_HOST: enable the Kubernetes auth method (cert-manager logs in with it) once
+k8s_auth_mount() {
+  bao GET sys/auth | jq -e '.data | has("kubernetes/")' >/dev/null 2>&1 || bao POST sys/auth/kubernetes '{"type":"kubernetes"}' >/dev/null
+  # OpenBao inside the cluster (kind) needs nothing more; from outside, QV_K8S_CA_FILE (the API server's CA) and QV_K8S_REVIEWER_JWT_FILE (a service account allowed TokenReview)
+  bao POST auth/kubernetes/config "$(jq -n --arg h "${1:-https://kubernetes.default.svc}" --arg ca "$(cat "${QV_K8S_CA_FILE:-/dev/null}")" --arg jwt "$(cat "${QV_K8S_REVIEWER_JWT_FILE:-/dev/null}")" \
+    '{kubernetes_host:$h} + (if $ca != "" then {kubernetes_ca_cert:$ca} else {} end) + (if $jwt != "" then {token_reviewer_jwt:$jwt} else {} end)')" >/dev/null
+}
+# k8s_auth_cluster CLUSTER NAMESPACE: a policy (sign only) and one auth role for each PKI role of the cluster, bound to the service account of the qv-certs release in
+# that namespace (qv-certs-business, qv-certs-signing, qv-certs-link) and to the audience cert-manager asks Kubernetes for (vault://<namespace>/<issuer>)
+k8s_auth_cluster() {
+  local cluster="$1" ns="$2" r name mount sa issuer
+  while IFS= read -r r; do
+    name="$(jq -r .name <<<"$r")"; mount="$(jq -r .mount <<<"$r")"
+    case "$name" in business-cluster) sa=qv-certs-business; issuer=qv-business ;; link-*) sa=qv-certs-link; issuer=qv-business-link ;; *) sa=qv-certs-signing; issuer=qv-signing ;; esac
+    bao PUT "sys/policies/acl/qv-$name" "$(jq -n --arg p "path \"$mount/sign/$name\" { capabilities = [\"update\"] }" '{policy:$p}')" >/dev/null
+    bao POST "auth/kubernetes/role/$name" "$(jq -n --arg sa "$sa" --arg ns "$ns" --arg pol "qv-$name" --arg aud "vault://$ns/$issuer" \
+      '{bound_service_account_names:[$sa],bound_service_account_namespaces:[$ns],token_policies:[$pol],token_ttl:"10m",audience:$aud}')" >/dev/null
+  done < <(jq -c --arg c "$cluster" '.roles[] | select(.cluster==$c)' "$QV_BAO_PLAN")
 }
 
 pki_setup() {

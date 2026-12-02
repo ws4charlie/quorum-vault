@@ -36,7 +36,7 @@ func Root() string {
 				return
 			}
 		}
-		d, err := os.MkdirTemp("", "qv-pki-")
+		d, err := os.MkdirTemp("", "qv-certs-test-")
 		if err != nil {
 			rerr = err
 			return

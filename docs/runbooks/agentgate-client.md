@@ -17,9 +17,9 @@ AgentGate asks the core to sign x402 payments (EIP-3009 authorizations) from Gat
 The business issuer signs it, as it signs the operator certificates; the certificate goes to AgentGate's deployment and nowhere in Vault.
 
 - **Production (Vault or OpenBao PKI).** A role on the business PKI that may sign only `spiffe://quorumvault/business/agentgate` as a URI SAN, client usage, short TTL (72 h like the services), and that AgentGate's own cert-manager or agent renews. Do not reuse the role of the in-cluster services.
-- **Development and the kind lane.** `qv-pki issue` makes it with every other identity (catalog entry `business/agentgate`, an operator identity: `operatorCertificates: true` in `qv-certs` renders it in kind). Files: `data/pki/business/agentgate/{tls.crt,tls.key,ca.crt}`.
+- **Development and the kind lane.** `scripts/pki.sh` makes it with every other identity, from OpenBao's business PKI and its own narrow role `agentgate` (catalog entry `business/agentgate`, an operator identity; the kind lane asks OpenBao for it too and writes the Secret `qv-agentgate-tls`). Files: `data/pki/business/agentgate/{tls.crt,tls.key,ca.crt}`.
 
-Check it: `qv-pki check -cert tls.crt -min 1h`, and that its URI SAN is exactly the name above.
+Check it: `openssl x509 -checkend 3600 -noout -in tls.crt`, and that its URI SAN is exactly the name above.
 
 ## 2. The token
 

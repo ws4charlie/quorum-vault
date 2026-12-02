@@ -2,8 +2,8 @@
 // short-lived certificates whose URI SAN is a SPIFFE-shaped name (spiffe://quorumvault/<zone>/<service>), hot reloading of rotated
 // files, and a per-endpoint allow-list of names that a server checks after the usual "signed by my CA" check.
 //
-// Nothing here holds a key at rest in the repository: cmd/qv-pki makes the authorities and certificates at setup time, into
-// gitignored paths. Production gets its certificates from the operator's own PKI; the files have the same shape (docs/runbooks/certificates.md).
+// Nothing here holds a key at rest in the repository: scripts/pki.sh makes the certificates at setup time (from OpenBao PKI), into
+// gitignored paths. Production gets them from its own OpenBao PKI; the files have the same shape (docs/runbooks/certificates.md).
 package pki
 
 import (

@@ -31,6 +31,7 @@ type catEntry struct {
 	Name       string   `json:"name"`
 	Zone       string   `json:"zone"`
 	URI        string   `json:"uri"`
+	CN         string   `json:"cn"`
 	Clusters   []string `json:"clusters"`
 	Pinned     bool     `json:"pinned"`
 	Operator   bool     `json:"operator"`
@@ -172,8 +173,8 @@ func checkCatalog(objs []Obj, cat []catEntry, cluster string, operators bool) []
 			bad = append(bad, fmt.Sprintf("%s: %s is not in the catalog", o.Metadata.Name, s.URIs[0]))
 		case s.SecretName != e.SecretName:
 			bad = append(bad, fmt.Sprintf("%s: secret %s, catalog says %s", e.Name, s.SecretName, e.SecretName))
-		case s.CN != e.Name:
-			bad = append(bad, fmt.Sprintf("%s: commonName %s must be the service name", e.Name, s.CN))
+		case s.CN != e.CN:
+			bad = append(bad, fmt.Sprintf("%s: commonName %s, catalog says %s", e.Name, s.CN, e.CN))
 		}
 	}
 	for _, e := range cat {
@@ -741,7 +742,7 @@ func TestCertsLoopbackNamesOnlyInDev(t *testing.T) {
 func TestCertsKindIssuesFromOpenBao(t *testing.T) {
 	vault := func(zone, path, role string) []string {
 		p := "issuers.vault." + zone
-		return []string{"--set", p + ".server=https://openbao.qv-pki.svc:8200", "--set", p + ".path=" + path, "--set", p + ".auth.role=" + role}
+		return []string{"--set", p + ".server=https://openbao.qv-openbao.svc:8200", "--set", p + ".path=" + path, "--set", p + ".auth.role=" + role}
 	}
 	cases := map[string][]string{
 		"business":     vault("business", "pki-business/sign/business-cluster", "business-cluster"),

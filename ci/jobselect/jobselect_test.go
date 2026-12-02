@@ -501,6 +501,8 @@ func TestMappingOfThisRepository(t *testing.T) {
 		{path: "Makefile", all: true},
 		{path: "docker-compose.yml", all: true},
 		{path: "scripts/pki.sh", all: true},
+		{path: "scripts/lib-openbao.sh", all: true},
+		{path: "deploy/openbao/dev.hcl", all: true},
 		{path: "migrations/001_init.sql", all: true},
 		{path: "mpc-party/cbmpc.pin", all: true},
 		{path: "deploy/postgres/x.conf", all: true},

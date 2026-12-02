@@ -5,7 +5,7 @@
 # Zones never mix: a final stage copies only its own zone's binaries out of the build stages.
 #   business   qv-core qv-worker qv-relay qv-anchor-archiver qv-migrate qv-approval-web qv-tools-business (qv-guardian qv-sol-nonces)
 #   signing    qv-gateway qv-cosigner mpc-party qv-attest-broker qv-tools-signing (qv-route qv-fee-caps qv-approvers qv-btc-xpub qv-keysets qv-party-admin qv-migrate)
-#   not images qv-cold (offline), qv-pki (development CA, scripts/pki.sh)
+#   not images qv-cold (offline)
 #
 # Production images contain no test-only code (no -tags devauth: no insecure sealer, no dev authorizer, no failpoints), no SoftHSM, and no secret,
 # key, PIN, certificate or .env value in any layer (the repository is public; deploy/images/check-secrets.sh enforces it). The `-dev` targets add

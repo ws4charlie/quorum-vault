@@ -5,7 +5,7 @@
 # one role per cluster (the chart's issuers.vault values).
 apiVersion: v1
 kind: ConfigMap
-metadata: { name: openbao-config, namespace: qv-pki }
+metadata: { name: openbao-config, namespace: qv-openbao }
 data:
   config.hcl: |
     storage "file" { path = "/openbao/file" }
@@ -16,29 +16,29 @@ data:
     }
     ui            = false
     disable_mlock = true
-    api_addr      = "https://openbao.qv-pki.svc:8200"
+    api_addr      = "https://openbao.qv-openbao.svc:8200"
 ---
 apiVersion: v1
 kind: ServiceAccount
-metadata: { name: openbao, namespace: qv-pki }
+metadata: { name: openbao, namespace: qv-openbao }
 ---
 # the Kubernetes auth method asks the API server whether a service account token is real (TokenReview)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
-metadata: { name: qv-pki-openbao-auth-delegator }
+metadata: { name: qv-openbao-openbao-auth-delegator }
 roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:auth-delegator" }
-subjects: [{ kind: ServiceAccount, name: openbao, namespace: qv-pki }]
+subjects: [{ kind: ServiceAccount, name: openbao, namespace: qv-openbao }]
 ---
 apiVersion: v1
 kind: Service
-metadata: { name: openbao, namespace: qv-pki }
+metadata: { name: openbao, namespace: qv-openbao }
 spec:
   selector: { app: openbao }
   ports: [{ name: https, port: 8200, targetPort: 8200 }]
 ---
 apiVersion: apps/v1
 kind: StatefulSet
-metadata: { name: openbao, namespace: qv-pki }
+metadata: { name: openbao, namespace: qv-openbao }
 spec:
   serviceName: openbao
   replicas: 1

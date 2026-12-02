@@ -228,15 +228,15 @@ export QV_PKI_DIR="$OUT/pki"
 lane_acquire "$LANES" "e2e-all:$(printf '%s' $selected | tr ' ' ',')" || die "no lane slot"
 check_ports
 started=1
+say "e2e-all: $ngroups groups on $LANES lanes; logs and results in $OUT"
+[ -n "${SOL_NOTE:-}" ] && say "  ($SOL_NOTE; QV_E2E_SOL_LANES=n sets it, and more validators need more Docker memory)"
+i=1; while [ "$i" -le "$LANES" ]; do say "  lane $i (~${load[$i]}s in CI):${lane_groups[$i]}  [services: ${lane_svc[$i]}]"; i=$((i + 1)); done
+[ "${QV_E2E_PLAN_ONLY:-0}" = 1 ] && exit 0 # print the lanes and stop (cleanup has nothing to stop: nothing was started)
 # Fresh certificates for this run from an OpenBao of its own (project $PROJ-bao, state in $OUT/openbao, removed with the run: scripts/pki.sh); every group's
 # processes and the Postgres servers use them. Started after `started=1`, so an early stop removes it.
 export QV_BAO_PORT=$((BASE + 4)) QV_BAO_STATE="$OUT/openbao"
 export QV_BAO_ADDR="http://127.0.0.1:$QV_BAO_PORT"
 COMPOSE_PROJECT_NAME="$PROJ-bao" ./scripts/pki.sh >"$OUT/pki.log" 2>&1 || die "making the TLS certificates failed (see $OUT/pki.log)"
-say "e2e-all: $ngroups groups on $LANES lanes; logs and results in $OUT"
-[ -n "${SOL_NOTE:-}" ] && say "  ($SOL_NOTE; QV_E2E_SOL_LANES=n sets it, and more validators need more Docker memory)"
-i=1; while [ "$i" -le "$LANES" ]; do say "  lane $i (~${load[$i]}s in CI):${lane_groups[$i]}  [services: ${lane_svc[$i]}]"; i=$((i + 1)); done
-[ "${QV_E2E_PLAN_ONLY:-0}" = 1 ] && exit 0 # print the lanes and stop (cleanup has nothing to stop: nothing was started)
 
 # ---- start: clean slate, then shared services and every lane at the same time ----
 t0=$SECONDS

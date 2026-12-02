@@ -106,7 +106,7 @@ The automated tests (`internal/ctap`, `internal/approvecli`, `e2e/custody/yubike
 
 ### Manual test with a real YubiKey (not yet run)
 
-Needs: a YubiKey 5 with firmware 5.7.4 (or write what you have), `ykman` 5.x, the libfido2 tools, a built `qv-approve`, the dev stack (`docker compose up`, `scripts/pki.sh`) with Keycloak (`make keycloak-up`) and the zone config with operators, a requester login and a second approver (an Ed25519 key). Record firmware, serial and every result in the table and put the table in the pull request.
+Needs: a YubiKey 5 with firmware 5.7.4 (or write what you have), `ykman` 5.x, the libfido2 tools, a built `qv-approve`, the dev stack (`docker compose up`, `scripts/pki.sh`, which starts OpenBao) with Keycloak (`make keycloak-up`) and the zone config with operators, a requester login and a second approver (an Ed25519 key). Record firmware, serial and every result in the table and put the table in the pull request.
 
 | # | Step | You should see | Result |
 |---|---|---|---|

@@ -10,7 +10,7 @@ The list of identities is **generated from the catalog** (`internal/pki/catalog.
 | `signing-core` | gateway, party A, the guard database, the pinned links of A, `gateway-link` | `qv-signing`, `qv-business-link` |
 | `party-b`, `party-c` | party and cosigner, the guard database, the cosigner socket, `cosigner-link-<role>` | `qv-signing`, `qv-business-link` |
 | `broker` | the attestation broker's server certificate | `qv-signing` |
-| `all` | everything (kind and CI only; needs `issuers.mode: ca`) | `qv-business`, `qv-signing` |
+| `all` | everything (chart tests only; needs `issuers.mode: ca`) | `qv-business`, `qv-signing` |
 
 ## Secret names (the contract with the other charts)
 
@@ -31,23 +31,26 @@ Mount the ConfigMap `qv-trust-<zone>-<hash>` (key `ca.crt`; label `quorumvault.i
 
 ## Issuers
 
-- **Production (`issuers.mode: vault`)**: one cert-manager `Issuer` per zone, talking to Vault or OpenBao PKI with the cluster's own login (cert-manager asks Kubernetes for a token of a dedicated service account, which the chart makes with the minimal Role). **No CA key is in any cluster**, no Secret is rendered, no AppRole or token is in values. The chart refuses `http://` Vault addresses and empty settings.
-- **kind and CI (`issuers.mode: ca`, needs `env: dev` or `test`)**: a self-signed bootstrap, then a CA certificate per zone made by cert-manager when the chart is installed (key in a Secret of that cluster), then a CA issuer per zone. Nothing is in the repository.
-- **Link certificates** (`gateway-link` in signing-core, `cosigner-link-b` in party-b, `cosigner-link-c` in party-c) are signed by the **business** authority for a workload in a signing cluster. They use a second issuer, `qv-business-link`, that points at a Vault role which can sign only that cluster's link names. In `ca` mode, outside kind's single cluster, it points at the business CA Secret named by `issuers.ca.linkSecretName` (development only: the business CA key would be in that cluster).
+- **Vault mode (`issuers.mode: vault`, the default: production, kind and CI)**: one cert-manager `Issuer` per zone, talking to OpenBao (or Vault) PKI with the cluster's own login (cert-manager asks Kubernetes for a token of a dedicated service account, which the chart makes with the minimal Role). **No CA key is in any cluster**, no Secret is rendered, no AppRole or token is in values. The chart refuses `http://` addresses and empty settings. kind and CI run OpenBao inside the kind cluster (`ci/kind/deps/openbao.yaml`; `ci/kind/install.sh` sets the `issuers.vault` values and the trust bundles) and use the same roles as production, with one Kubernetes-auth role per cluster. The root CA is never in OpenBao.
+- **CA mode (`issuers.mode: ca`, needs `env: dev` or `test`)**: kept in the chart only for chart tests (`ci/helm/certs-all-ca.yaml`); no lane uses it. A self-signed bootstrap, then a CA certificate per zone made by cert-manager (key in a Secret of that cluster).
+- **Link certificates** (`gateway-link` in signing-core, `cosigner-link-b` in party-b, `cosigner-link-c` in party-c) are signed by the **business** authority for a workload in a signing cluster. They use a second issuer, `qv-business-link`, that points at a Vault role which can sign only that cluster's link names. In `ca` mode it points at the business CA Secret named by `issuers.ca.linkSecretName` (chart tests only: the business CA key would be in that cluster).
 
 `env` is the same value as in `qv-party` and `qv-signing-core`: empty is production, and the chart then refuses `issuers.mode: ca`. `values-kind.yaml` sets `env: dev`. The catalog's loopback names (`localhost`, `127.0.0.1`, `::1`; `devDnsNames` and `devIpAddresses` in `catalog.json`) are in a certificate only with `env: dev` or `test`, so a production Vault role is never asked for them.
 
 ### Vault roles (one per cluster and zone)
 
-The restriction is Vault's, not the chart's: a cluster's cert-manager can ask for only what its role lets it sign. Make the roles with `allow_any_name=false`, `enforce_hostnames=false`, `allow_ip_sans=true`, `server_flag`/`client_flag` as the catalog says, `key_type=ec`, `key_bits=256`, `max_ttl` at least the pinned lifetime for the roles that sign pinned names (8760h), and a Kubernetes-auth role bound to the service account and namespace of this release.
+The restriction is OpenBao's, not the chart's: a cluster's cert-manager can ask for only what its role lets it sign. The roles are generated from `internal/pki/catalog.go` (`go generate ./internal/pki` writes `deploy/openbao/pki-plan.json`; a Go test fails when they differ) and applied by `scripts/pki.sh` (development, CI, kind) or `scripts/openbao-prod.sh roles` (production). Each role has `allow_any_name=false`, `enforce_hostnames=false`, `allow_ip_sans=true`, `key_type=ec`, `key_bits=256`, `allowed_uri_sans` exactly its names, `server_flag`/`client_flag` the union of its names' usages (a role's flag is the role's, not the request's), `ttl` 72h and `max_ttl` 720h, or 8760h for a role that signs pinned names. Each cluster has a Kubernetes-auth role bound to the service account and namespace of its release, whose policy allows `update` on `<mount>/sign/<role>` only.
 
-| Role (cluster) | `allowed_uri_sans` | `allowed_domains` for CN and DNS |
-|---|---|---|
-| `business-cluster` (business) | `spiffe://quorumvault/business/<name>` for the business names | those names and the DNS names of the servers |
-| `signing-core` (signing PKI) | `spiffe://quorumvault/signing/{gateway,gateway-party,mpc-party-a,attest-caller-a,signing-db,admin}` | the same CNs |
-| `party-b`, `party-c` (signing PKI) | ``.../signing/{cosigner-<role>,cosigner-socket,mpc-party-<role>,attest-caller-<role>,signing-db,admin}` | the same CNs |
-| `broker` (signing PKI) | `.../signing/attest-broker` | `attest-broker` |
-| `link-signing-core`, `link-party-b`, `link-party-c` (business PKI) | `spiffe://quorumvault/business/gateway-link` (signing-core), `.../business/cosigner-link-b` (party-b), `.../business/cosigner-link-c` (party-c) | `gateway-link` (signing-core); `cosigner-link-b` (party-b); `cosigner-link-c` (party-c): only that cluster's own name |
+| Role (cluster) | Mount | `allowed_uri_sans` | `allowed_domains` for CN and DNS |
+|---|---|---|---|
+| `business-cluster` (business) | `pki-business` | `spiffe://quorumvault/business/<name>` for the business names, **not** the operator names | those names and the DNS names of the servers |
+| `signing-core` | `pki-signing` | `spiffe://quorumvault/signing/{gateway,gateway-party,mpc-party-a,attest-caller-a,signing-db}` | the same CNs |
+| `party-b`, `party-c` | `pki-signing` | `.../signing/{cosigner-<role>,cosigner-socket,mpc-party-<role>,attest-caller-<role>,signing-db}` | the same CNs |
+| `broker` | `pki-signing` | `.../signing/attest-broker` | `attest-broker` |
+| `link-signing-core`, `link-party-b`, `link-party-c` | `pki-business` | `spiffe://quorumvault/business/gateway-link` (signing-core), `.../business/cosigner-link-b` (party-b), `.../business/cosigner-link-c` (party-c) | `gateway-link`; `cosigner-link-b`; `cosigner-link-c`: only that cluster's own name |
+| `admin-business`, `admin-signing`, `agentgate` (no cluster) | `pki-business`, `pki-signing`, `pki-business` | `.../business/admin`, `.../signing/admin`, `.../business/agentgate` | `admin`, `admin`, `agentgate` |
+
+The last row is for people and tools (AgentGate's client certificate has its own narrow role, client use only): no cluster's cert-manager can ask for an owner-level name. In development, CI and kind the roles also allow the loopback names and the extra DNS names of the lane (`QV_BAO_DEV=1`); production roles never do.
 
 Because the CN is part of what Postgres and Kafka read, a role that can sign `core` as a CN must never be given to a signing cluster: keep the link roles on their own names.
 
@@ -57,18 +60,11 @@ Peers pin these by public key, so a renewal must keep the key: their Certificate
 
 ## Operator identities
 
-`admin` (both zones) is for people and tools. It is not rendered in production (`operatorCertificates: false`): an owner-level client certificate must not sit in a Secret in a cluster. Operators get it from the issuer when they need it. kind renders it.
+`admin` (both zones) is for people and tools. It is not rendered in production (`operatorCertificates: false`): an owner-level client certificate must not sit in a Secret in a cluster. Operators get it from the issuer when they need it (the `admin-*` roles). kind does not render it either: the lane asks OpenBao for it and writes the Secret.
 
-## kind: two steps
+## kind
 
-The CA does not exist before the first install, so the trust bundle cannot be in the first render:
-
-```bash
-helm install qv-certs deploy/helm/qv-certs -n qv -f deploy/helm/qv-certs/values-kind.yaml
-kubectl -n qv get secret qv-business-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/business-ca.pem
-kubectl -n qv get secret qv-signing-ca  -o jsonpath='{.data.tls\.crt}' | base64 -d > /tmp/signing-ca.pem
-helm upgrade qv-certs deploy/helm/qv-certs -n qv -f deploy/helm/qv-certs/values-kind.yaml --set-file trust.business=/tmp/business-ca.pem --set-file trust.signing=/tmp/signing-ca.pem
-```
+`ci/kind/install.sh` (phase `pki`) starts OpenBao in the cluster, makes the root outside it, the child CAs and anchors inside, the roles and the Kubernetes auth roles; then it installs this chart once per namespace with `values-kind.yaml`, the `issuers.vault` values for that cluster, and `--set-file trust.business=<anchor> --set-file trust.signing=<anchor>`. Nothing is two-step: the trust bundles exist before the first install.
 
 ## Checks
 
@@ -76,4 +72,4 @@ helm upgrade qv-certs deploy/helm/qv-certs -n qv -f deploy/helm/qv-certs/values-
 
 ## Not in this chart
 
-Per-namespace approval of who may request which name (cert-manager `approver-policy`, not researched), alerts (already in `monitoring/tls-cert.rules.yml`), the Vault side (mounts, roles, policies), and the services' own certificate flags (D3, D6, D7).
+Per-namespace approval of who may request which name (cert-manager `approver-policy`, not researched), alerts (already in `monitoring/tls-cert.rules.yml`), the OpenBao side beyond the roles in `deploy/openbao` and `docs/runbooks/certificates.md`, and the services' own certificate flags (D3, D6, D7).
