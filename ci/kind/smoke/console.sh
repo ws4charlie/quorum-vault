@@ -78,9 +78,12 @@ if login console-admin-1 "$R1"; then
   if [ "$st" = 200 ]; then
     jq -r .access_token "$d/tok.json" | claims > "$d/at.json"; jq -r .id_token "$d/tok.json" | claims > "$d/it.json"
     for t in at it; do
-      jq -e --arg org "$ORG" --arg iss "$ISS" '.iss == $iss and .roles == ["console-admin"] and .org == $org and ((.aud | if type=="string" then [.] else . end) | index("allowra-console") != null and index("qv-console") != null and index("qv-core") == null)' \
+      jq -e --arg org "$ORG" --arg iss "$ISS" '.iss == $iss and .roles == ["console-admin"] and .org == $org and ((.aud | if type=="string" then [.] else . end) | index("allowra-console") != null and index("qv-core") == null)' \
         "$d/$t.json" > /dev/null || bad "$t token claims: $(jq -c '{iss,aud,azp,roles,org}' "$d/$t.json")"
     done
+    # qv-console is in the access token and not in the ID token (an ID token is not a bearer for Vault's console API)
+    jq -e '(.aud | if type=="string" then [.] else . end) | index("qv-console") != null' "$d/at.json" > /dev/null || bad "the access token has no qv-console audience: $(jq -c .aud "$d/at.json")"
+    jq -e '(.aud | if type=="string" then [.] else . end) | index("qv-console") == null' "$d/it.json" > /dev/null || bad "the ID token carries qv-console: $(jq -c .aud "$d/it.json")"
     echo "access token: $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/at.json")"
     echo "id token:     $(jq -c '{iss,aud,azp,typ,roles,org,preferred_username}' "$d/it.json")"
     jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"

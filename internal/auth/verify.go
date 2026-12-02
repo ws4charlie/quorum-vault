@@ -135,6 +135,9 @@ func (a *Authenticator) Verify(ctx context.Context, raw string) (*Principal, err
 	if c.Subject == "" {
 		return nil, errors.New("no sub")
 	}
+	if a.cfg.RefuseIDTokens && strings.EqualFold(strings.TrimSpace(c.TokenType), "ID") {
+		return nil, errors.New("an ID token is not an access token")
+	}
 
 	if a.env == Production {
 		for _, id := range []string{c.AZP, c.ClientID} {

@@ -164,10 +164,26 @@ func (s *Service) finishReconcile(ctx context.Context, rep *Report) {
 		s.ledgerInvariants(ctx, rep)
 	}
 	rep.Clean = len(rep.Failures()) == 0 && rep.SkippedChainChecks == 0
+	if quietReconcile(ctx) {
+		return // the caller reports a change of state itself (the console's background run)
+	}
 	for _, f := range rep.Failures() {
 		slog.Error("ALERT: the books and the chain disagree", "chain", c.Chain, "check", f.Name, "subject", f.Subject, "ledger", f.Ledger, "on_chain", f.Chain, "height", rep.Height, "chain_height", rep.ChainHeight, "detail", f.Detail)
 	}
 }
+
+type quietKey struct{}
+
+// WithoutAlerts makes Reconcile run without logging the ALERT line for each difference: a caller that runs it on a timer reports a change of state
+// instead of every run.
+func WithoutAlerts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, quietKey{}, true)
+}
+
+// WithoutAlertsSet reports whether ctx came from WithoutAlerts (for tests of a caller).
+func WithoutAlertsSet(ctx context.Context) bool { return quietReconcile(ctx) }
+
+func quietReconcile(ctx context.Context) bool { v, _ := ctx.Value(quietKey{}).(bool); return v }
 
 // btcClearing is what a clearing account must hold on Bitcoin: a sweep is booked at broadcast (sweep -> dep) and a move to cold too (tocold -> hot), and
 // both are undone or finished at settlement, so the sweep account holds minus the sweeps in broadcast and the to-cold account minus the moves in

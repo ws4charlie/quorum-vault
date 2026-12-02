@@ -32,6 +32,8 @@ func ParseOrigins(list string, allowLoopbackHTTP bool) ([]string, error) {
 	return out, nil
 }
 
+var methodAllowed = map[string]bool{http.MethodGet: true, http.MethodPost: true, http.MethodDelete: true}
+
 const (
 	corsMethods = "GET, POST, DELETE"
 	corsHeaders = "Authorization, Content-Type, Idempotency-Key"
@@ -53,7 +55,7 @@ func cors(origins []string, next http.Handler) http.Handler {
 			return
 		}
 		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-			if !allowed[origin] || !strings.Contains(", "+corsMethods+",", ", "+r.Header.Get("Access-Control-Request-Method")+",") || !headersAllowed(r.Header.Get("Access-Control-Request-Headers")) {
+			if !allowed[origin] || !methodAllowed[r.Header.Get("Access-Control-Request-Method")] || !headersAllowed(r.Header.Get("Access-Control-Request-Headers")) {
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}

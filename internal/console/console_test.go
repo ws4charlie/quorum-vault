@@ -50,7 +50,7 @@ func newRig(t *testing.T, mut func(*Config)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Org: tOrg, Origins: []string{"https://console.example"}}
+	cfg := Config{Org: tOrg, Origins: []string{"https://console.example"}, Limits: DefaultLimits}
 	if mut != nil {
 		mut(&cfg)
 	}
@@ -140,6 +140,17 @@ func TestCrossAudienceIsRefusedBothWays(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer "+v2)
 	if _, fail := coreAuth.Authenticate(r); fail != nil {
 		t.Fatalf("the /v2 token is not a good /v2 token: %v", fail)
+	}
+}
+
+// Guard: an ID token (typ ID) with a good audience is not a bearer for the API.
+func TestIDTokenIsRefused(t *testing.T) {
+	g := newRig(t, nil)
+	id := g.consoleToken("u-1", viewer, func(s *authtest.Spec) { s.Claims["typ"] = "ID" })
+	wantError(t, g.get(g.h, "/console/v1/health", id), 401, CodeUnauthorized)
+	acc := g.consoleToken("u-1", viewer, func(s *authtest.Spec) { s.Claims["typ"] = "Bearer" })
+	if w := g.get(g.h, "/console/v1/health", acc); w.Code != 200 {
+		t.Errorf("an access token (typ Bearer): %d %s", w.Code, w.Body)
 	}
 }
 
@@ -362,11 +373,19 @@ func TestNewRefusesWhatItCannotServe(t *testing.T) {
 	is := authtest.New(tIss, tAud)
 	cauth, _ := NewAuthenticator(is.Config(), auth.Test)
 	for _, org := range []string{"", " ", "a b", "-x", strings.Repeat("a", 129)} {
-		if _, err := New(Config{Org: org}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
+		if _, err := New(Config{Org: org, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
 			t.Errorf("org %q accepted", org)
 		}
 	}
-	if _, err := New(Config{Org: tOrg}, Deps{Pool: deadPool(t)}); err == nil {
+	if _, err := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Pool: deadPool(t)}); err == nil {
 		t.Error("no authenticator accepted")
+	}
+	for _, l := range []Limits{{}, {ReadsPerMin: 0, WritesPerMin: 5}, {ReadsPerMin: 5, WritesPerMin: 0}, {ReadsPerMin: -1, WritesPerMin: 5}, {ReadsPerMin: 5, WritesPerMin: -1}} {
+		if _, err := New(Config{Org: tOrg, Limits: l}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
+			t.Errorf("limits %+v accepted: there is no zero-means-default or off", l)
+		}
+	}
+	if _, err := New(Config{Org: tOrg, Limits: DefaultLimits, ReconcileEvery: -time.Second}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
+		t.Error("a negative reconcile interval was accepted")
 	}
 }

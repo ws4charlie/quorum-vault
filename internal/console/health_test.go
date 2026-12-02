@@ -1,9 +1,11 @@
 package console
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -38,7 +40,7 @@ func TestHealthReadsTheChainAndTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wfErr atomic.Value
-	a, err := New(Config{Org: tOrg}, Deps{Authn: cauth, Pool: pool, ChainID: "eip155:31337", Version: "v-test",
+	a, err := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, ChainID: "eip155:31337", Version: "v-test",
 		Workflow: func(context.Context) error {
 			if e, _ := wfErr.Load().(error); e != nil {
 				return e
@@ -72,36 +74,116 @@ func TestHealthReadsTheChainAndTheDatabase(t *testing.T) {
 	}
 }
 
-// The reconcile result is cached: a request never runs Reconcile, a failed run is unknown (never an old green), and an old result is unknown.
-func TestReconcileCache(t *testing.T) {
+// The shared reconcile result (console_reconcile): a request never runs Reconcile; a failed run is unknown (never an old green); an old result is unknown;
+// with the refresh off health shows null.
+func TestReconcileResultIsSharedAndExpires(t *testing.T) {
+	pool := dbtest.New(t)
 	now := time.Unix(2_000_000, 0)
-	c := &reconcileCache{now: func() time.Time { return now }, every: time.Minute}
-	if _, _, ok := c.get(); ok {
+	c := &reconcileCache{pool: pool, now: func() time.Time { return now }, every: time.Minute, log: slog.New(slog.DiscardHandler)}
+	ctx := context.Background()
+	if _, ok := c.get(ctx); ok {
 		t.Fatal("a result before any run")
 	}
-	c.set(custody.Report{Clean: true, Height: 10, ScanLag: 2}, true)
-	if r, at, ok := c.get(); !ok || !r.Clean || r.Height != 10 || r.ScanLag != 2 || !at.Equal(now) {
-		t.Fatalf("%+v %v %v", r, at, ok)
+	ran, err := c.refresh(ctx, "eip155:1", func(context.Context) (custody.Report, error) {
+		return custody.Report{Clean: true, Height: 10, ScanLag: 2}, nil
+	})
+	if !ran || err != nil {
+		t.Fatal(ran, err)
+	}
+	if sn, ok := c.get(ctx); !ok || !sn.Report.Clean || sn.Report.Height != 10 || sn.Report.ScanLag != 2 || !sn.At.Equal(now) {
+		t.Fatalf("%+v %v", sn, ok)
+	}
+	off := &reconcileCache{pool: pool, now: c.now, every: 0, log: c.log}
+	if _, ok := off.get(ctx); ok {
+		t.Fatal("the refresh is off and health still shows a result")
 	}
 	now = now.Add(3*time.Minute + time.Second)
-	if _, _, ok := c.get(); ok {
+	if _, ok := c.get(ctx); ok {
 		t.Fatal("a green older than three intervals still counts")
 	}
-	c.set(custody.Report{Clean: true}, false)
-	if _, _, ok := c.get(); ok {
+	now = now.Add(time.Second)
+	if _, err := c.refresh(ctx, "eip155:1", func(context.Context) (custody.Report, error) { return custody.Report{}, errors.New("rpc down") }); err == nil {
+		t.Fatal("a failed run reported no error")
+	}
+	if _, ok := c.get(ctx); ok {
 		t.Fatal("a failed run left a result")
 	}
 }
 
-func TestReconcileRunsInTheBackgroundOnly(t *testing.T) {
-	var calls atomic.Int32
-	g := newRig(t, func(c *Config) { c.ReconcileEvery = time.Hour })
-	g.api.d.Reconcile = func(context.Context) (custody.Report, error) {
-		calls.Add(1)
-		return custody.Report{Clean: false, Height: 7, ScanLag: 1}, nil
+// Guard: only one replica refreshes. A second one that finds the lock taken skips the run and does not call Reconcile.
+func TestOnlyOneRefresherHoldsTheLock(t *testing.T) {
+	pool := dbtest.New(t)
+	mk := func() *reconcileCache {
+		return &reconcileCache{pool: pool, now: time.Now, every: time.Minute, log: slog.New(slog.DiscardHandler)}
 	}
-	for i := 0; i < 3; i++ { // requests before the first run, and after it, never call Reconcile
-		if h := healthOf(t, g); i == 0 && h.Chain.ReconcileClean != nil {
+	a, b := mk(), mk()
+	started, release := make(chan struct{}), make(chan struct{})
+	done := make(chan bool)
+	go func() {
+		ran, _ := a.refresh(context.Background(), "c", func(context.Context) (custody.Report, error) {
+			close(started)
+			<-release
+			return custody.Report{Clean: true}, nil
+		})
+		done <- ran
+	}()
+	<-started
+	var calls atomic.Int32
+	ran, err := b.refresh(context.Background(), "c", func(context.Context) (custody.Report, error) { calls.Add(1); return custody.Report{}, nil })
+	if ran || err != nil || calls.Load() != 0 {
+		t.Fatalf("the second refresher ran=%v err=%v calls=%d while the first holds the lock", ran, err, calls.Load())
+	}
+	close(release)
+	if !<-done {
+		t.Fatal("the first refresher did not run")
+	}
+	ran, _ = b.refresh(context.Background(), "c", func(context.Context) (custody.Report, error) { calls.Add(1); return custody.Report{Clean: true}, nil })
+	if !ran || calls.Load() != 1 {
+		t.Fatalf("after the first finished the lock was not free: ran=%v calls=%d", ran, calls.Load())
+	}
+}
+
+// Guard: the ALERT is logged on a change of state to not clean, not on every run.
+func TestAlertOnAChangeOfStateOnly(t *testing.T) {
+	pool := dbtest.New(t)
+	var buf bytes.Buffer
+	c := &reconcileCache{pool: pool, now: time.Now, every: time.Minute, log: slog.New(slog.NewTextHandler(&buf, nil))}
+	bad := custody.Report{Chain: "c", Checks: []custody.Check{{Name: "hot_balance", OK: false}}}
+	good := custody.Report{Chain: "c", Clean: true}
+	runs := []custody.Report{bad, bad, bad, good, bad, bad}
+	wantAlerts := []int{1, 1, 1, 1, 2, 2}
+	for i, r := range runs {
+		r := r
+		if _, err := c.refresh(context.Background(), "c", func(ctx context.Context) (custody.Report, error) {
+			if !custody.WithoutAlertsSet(ctx) {
+				t.Error("Reconcile was not asked to stay quiet")
+			}
+			return r, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(buf.String(), "ALERT: the books and the chain disagree"); n != wantAlerts[i] {
+			t.Fatalf("after run %d: %d alerts, want %d\n%s", i+1, n, wantAlerts[i], buf.String())
+		}
+	}
+}
+
+func TestReconcileRunsInTheBackgroundOnly(t *testing.T) {
+	pool := dbtest.New(t)
+	is := authtest.New(tIss, tAud)
+	cauth, _ := NewAuthenticator(is.Config(), auth.Test)
+	var calls atomic.Int32
+	a, err := New(Config{Org: tOrg, Limits: DefaultLimits, ReconcileEvery: time.Hour}, Deps{Authn: cauth, Pool: pool, ChainID: "c",
+		Reconcile: func(context.Context) (custody.Report, error) {
+			calls.Add(1)
+			return custody.Report{Clean: false, Height: 7, ScanLag: 1}, nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := &rig{is: is, api: a, h: a.Handler()}
+	for i := 0; i < 3; i++ {
+		if h := healthOf(t, g); h.Chain.ReconcileClean != nil {
 			t.Fatalf("clean before any run: %+v", h.Chain)
 		}
 	}
@@ -110,11 +192,8 @@ func TestReconcileRunsInTheBackgroundOnly(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go g.api.Start(ctx)
+	go a.Start(ctx)
 	deadline := time.Now().Add(5 * time.Second)
-	for calls.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
 	var h healthResponse
 	for time.Now().Before(deadline) {
 		if h = healthOf(t, g); h.Chain.ReconcileClean != nil {
@@ -131,7 +210,24 @@ func TestReconcileRunsInTheBackgroundOnly(t *testing.T) {
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("Reconcile ran %d times (one background run, none per request)", n)
 	}
-	if strings.Contains(g.get(g.h, "/console/v1/health", g.consoleToken("x", viewer, nil)).Body.String(), "signing_zone") {
-		t.Error("the answer has a signing_zone field before V5 provides one")
+}
+
+// ReconcileEvery 0: no background run at all.
+func TestReconcileOffRunsNothing(t *testing.T) {
+	pool := dbtest.New(t)
+	is := authtest.New(tIss, tAud)
+	cauth, _ := NewAuthenticator(is.Config(), auth.Test)
+	var calls atomic.Int32
+	a, _ := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, Reconcile: func(context.Context) (custody.Report, error) { calls.Add(1); return custody.Report{Clean: true}, nil }})
+	done := make(chan struct{})
+	go func() { a.Start(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not return with the refresh off")
+	}
+	g := &rig{is: is, api: a, h: a.Handler()}
+	if h := healthOf(t, g); calls.Load() != 0 || h.Chain.ReconcileClean != nil {
+		t.Fatalf("calls %d, %+v", calls.Load(), h.Chain)
 	}
 }

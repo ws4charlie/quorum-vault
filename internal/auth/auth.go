@@ -117,6 +117,10 @@ type Config struct {
 	// (docs/api.md). Step-up routes do not exist there.
 	NoACR bool
 
+	// RefuseIDTokens refuses a token whose `typ` is ID (an OpenID Connect ID token is for the client, never a bearer for an API; Keycloak sets `typ` to
+	// Bearer on access tokens). The console API sets it.
+	RefuseIDTokens bool
+
 	// ServiceClients are the OAuth client ids (`azp`) allowed to call as a service with a client-credentials token. A token of
 	// any other client is a user token and needs `auth_time`.
 	ServiceClients []string

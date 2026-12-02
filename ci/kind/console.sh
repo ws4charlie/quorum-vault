@@ -13,7 +13,7 @@
 #   - the public client `allowra-console`: standard flow only, PKCE S256 required, redirect URIs exactly --redirects, web origins their origins, no
 #     direct access grants, implicit flow, service account or device flow; the password login flow `qv-test-browser` (the realm's default browser flow asks
 #     for a username and, at AAL3, a passkey; the dev users have passwords); only the four console roles in its scope; its own mappers: `roles` (realm
-#     roles, flat), `org` (the user attribute) and the audiences `allowra-console` and `qv-console` (Vault's /console/v1), in the access and the ID token. Not the realm's qv-roles or
+#     roles, flat), `org` (the user attribute) and the audience `allowra-console` (access and ID token) and `qv-console` (Vault's /console/v1, access token only), in the access and the ID token. Not the realm's qv-roles or
 #     qv-core-audience scopes: its tokens carry no `qv-core` audience, so the core refuses them
 #   - users console-admin-1, console-operator-1, console-approver-1, console-viewer-1: each only its role (not the realm's default roles), org = --org, no
 #     required action. Passwords: 32 random characters, made on the first run, read back from OUT/users.json on later runs; a user that exists while
@@ -177,8 +177,8 @@ mapper() { # name type config-json
 { mapper roles oidc-usermodel-realm-role-mapper '{"claim.name":"roles","multivalued":"true","jsonType.label":"String"}'
   mapper org oidc-usermodel-attribute-mapper '{"claim.name":"org","user.attribute":"org","multivalued":"false","aggregate.attrs":"false","jsonType.label":"String"}'
   mapper audience oidc-audience-mapper "{\"included.client.audience\":\"$CLIENT\",\"userinfo.token.claim\":\"false\"}"
-  # Vault's console API (/console/v1) takes an `aud` that contains qv-console (a custom audience string, not a client id); the core's own qv-core is never added
-  mapper audience-vault oidc-audience-mapper '{"included.custom.audience":"qv-console","userinfo.token.claim":"false"}'
+  # Vault's console API (/console/v1) takes an `aud` that contains qv-console (a custom audience string, not a client id); the core's own qv-core is never added, and it is in the access token only: an ID token is not a bearer for the API (the console authenticator also refuses typ ID)
+  mapper audience-vault oidc-audience-mapper '{"included.custom.audience":"qv-console","id.token.claim":"false","userinfo.token.claim":"false"}'
 } | jq -s . > "$T/mappers.json"
 kc "$R/clients/$CID/protocol-mappers/models" > "$T/have-mappers.json"
 for n in roles org audience audience-vault; do

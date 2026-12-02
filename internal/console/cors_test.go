@@ -49,6 +49,11 @@ func preflight(h http.Handler, origin, method, headers string) *httptest.Respons
 func TestCORS(t *testing.T) {
 	g := newRig(t, nil)
 	const ok = "https://console.example"
+	for _, m := range []string{"POST, DELETE", "GET, POST", "GE", "ET", "GET,POST", "get", " GET", "DELETE, GET"} { // matched exactly, never as a substring of the list
+		if w := preflight(g.h, ok, m, ""); w.Code != 403 || w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Errorf("request method %q: %d %v", m, w.Code, w.Header())
+		}
+	}
 	w := preflight(g.h, ok, "GET", "authorization, content-type, idempotency-key")
 	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != ok || w.Header().Get("Access-Control-Allow-Methods") != "GET, POST, DELETE" ||
 		w.Header().Get("Access-Control-Allow-Headers") != "Authorization, Content-Type, Idempotency-Key" {

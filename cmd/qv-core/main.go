@@ -65,16 +65,22 @@ func run(log *slog.Logger) error {
 	consoleOn := flag.Bool("console", os.Getenv("QV_CONSOLE") == "1", "serve the operator console's read API, /console/v1 (audience qv-console); needs -console-org (env QV_CONSOLE=1)")
 	consoleOrg := flag.String("console-org", os.Getenv("QV_CONSOLE_ORG"), "the org this Vault serves: the console's tokens must carry this `org` claim (env QV_CONSOLE_ORG)")
 	consoleOrigins := flag.String("console-origins", os.Getenv("QV_CONSOLE_ORIGINS"), "comma separated exact origins (scheme://host[:port], no wildcard) of the console that may call /console/v1 from a browser; off when empty (env QV_CONSOLE_ORIGINS)")
-	consoleReads := flag.Int("console-reads-per-min", envInt("QV_CONSOLE_READS_PER_MIN", console.DefaultLimits.ReadsPerMin), "reads a minute per console user (env QV_CONSOLE_READS_PER_MIN)")
-	consoleWrites := flag.Int("console-writes-per-min", envInt("QV_CONSOLE_WRITES_PER_MIN", console.DefaultLimits.WritesPerMin), "writes a minute per console user (env QV_CONSOLE_WRITES_PER_MIN)")
+	var envErrs []error
+	consoleReads := flag.Int("console-reads-per-min", envInt("QV_CONSOLE_READS_PER_MIN", console.DefaultLimits.ReadsPerMin, &envErrs), "reads a minute per console user (env QV_CONSOLE_READS_PER_MIN)")
+	consoleWrites := flag.Int("console-writes-per-min", envInt("QV_CONSOLE_WRITES_PER_MIN", console.DefaultLimits.WritesPerMin, &envErrs), "writes a minute per console user (env QV_CONSOLE_WRITES_PER_MIN)")
+	consoleReconcile := flag.Duration("console-reconcile-interval", envDuration("QV_CONSOLE_RECONCILE_INTERVAL", 5*time.Minute, &envErrs), "how often one core replica runs a reconcile for the console's health answer; 0 turns it off and health shows null (env QV_CONSOLE_RECONCILE_INTERVAL)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
 	if *cfgPath == "" || *dsn == "" {
 		return errors.New("-config and -dsn (or DATABASE_URL) are required")
 	}
-	acfg := auth.Config{Issuer: *oidcIssuer, Audience: *oidcAud, JWKSURL: *oidcJWKS, RolesClaim: *rolesClaim, StepUpACR: *stepUpACR,
-		StepUpMaxAge: *stepUpAge, MaxSession: *maxSession, ServiceClients: splitList(*svcClients),
-		RejectAudiences: []string{console.Audience}} // a token made for the console is never a /v2 token, even if it also names qv-core
+	if err := errors.Join(envErrs...); err != nil {
+		return err
+	}
+	if *oidcAud == console.Audience {
+		return fmt.Errorf("-oidc-audience is %q, the console's audience: the two APIs must not share one", console.Audience)
+	}
+	acfg := v2AuthConfig(*oidcIssuer, *oidcAud, *oidcJWKS, *rolesClaim, *stepUpACR, *stepUpAge, *maxSession, splitList(*svcClients))
 	if *roleMap != "" {
 		acfg.RoleMap = map[string]auth.Role{}
 		for _, kv := range splitList(*roleMap) {
@@ -111,6 +117,19 @@ func run(log *slog.Logger) error {
 		if strings.TrimSpace(*consoleOrg) == "" {
 			return errors.New("-console is on but -console-org (QV_CONSOLE_ORG) is not set: the console needs the org it serves")
 		}
+		if err := console.ValidOrg(strings.TrimSpace(*consoleOrg)); err != nil {
+			return fmt.Errorf("-console-org: %w", err)
+		}
+		limits := console.Limits{ReadsPerMin: *consoleReads, WritesPerMin: *consoleWrites}
+		if *consoleReads < 1 {
+			return fmt.Errorf("-console-reads-per-min (QV_CONSOLE_READS_PER_MIN) must be at least 1, got %d", *consoleReads)
+		}
+		if *consoleWrites < 1 {
+			return fmt.Errorf("-console-writes-per-min (QV_CONSOLE_WRITES_PER_MIN) must be at least 1, got %d", *consoleWrites)
+		}
+		if *consoleReconcile < 0 {
+			return errors.New("-console-reconcile-interval must not be negative (0 turns it off)")
+		}
 		if *oidcIssuer == "" {
 			return errors.New("-console needs an OIDC issuer (-oidc-issuer)")
 		}
@@ -121,7 +140,7 @@ func run(log *slog.Logger) error {
 		if consoleAuthn, err = console.NewAuthenticator(acfg, auth.EnvironmentFromEnv()); err != nil {
 			return fmt.Errorf("console: %w", err)
 		}
-		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: console.Limits{ReadsPerMin: *consoleReads, WritesPerMin: *consoleWrites}}
+		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: limits, ReconcileEvery: *consoleReconcile}
 	} else if *consoleOrg != "" || *consoleOrigins != "" {
 		return errors.New("-console-org or -console-origins is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
 	}
@@ -269,13 +288,38 @@ func splitList(s string) []string {
 	return out
 }
 
-func envInt(k string, def int) int {
-	if v := os.Getenv(k); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
-		}
+// v2AuthConfig is the /v2 verifier's configuration. It refuses a token that also names the console's audience, so no one token works on both APIs.
+func v2AuthConfig(issuer, aud, jwks, rolesClaim, stepUpACR string, stepUpAge, maxSession time.Duration, serviceClients []string) auth.Config {
+	return auth.Config{Issuer: issuer, Audience: aud, JWKSURL: jwks, RolesClaim: rolesClaim, StepUpACR: stepUpACR,
+		StepUpMaxAge: stepUpAge, MaxSession: maxSession, ServiceClients: serviceClients,
+		RejectAudiences: []string{console.Audience}}
+}
+
+// envInt reads an integer from the environment; a value that is not one is an error (collected into errs), never ignored.
+func envInt(k string, def int, errs *[]error) int {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
 	}
-	return def
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s=%q is not a whole number", k, v))
+		return def
+	}
+	return n
+}
+
+func envDuration(k string, def time.Duration, errs *[]error) time.Duration {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(v))
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s=%q is not a duration (e.g. 5m, or 0)", k, v))
+		return def
+	}
+	return d
 }
 
 func envOr(k, def string) string {

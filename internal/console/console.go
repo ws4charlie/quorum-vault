@@ -48,8 +48,8 @@ var consoleRules = map[string]rule{
 type Config struct {
 	Org            string        // the expected `org` claim; required
 	Origins        []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
-	Limits         Limits        // zero: DefaultLimits
-	ReconcileEvery time.Duration // how often the cached reconcile result is refreshed (default 5 min)
+	Limits         Limits        // each at least 1 (DefaultLimits)
+	ReconcileEvery time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
 }
 
 // Deps is what the API reads. Only Authn and Pool are required.
@@ -75,19 +75,38 @@ type API struct {
 
 var orgRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
+// ValidOrg checks the org setting: 1-128 of [A-Za-z0-9._:-], starting with a letter or digit. qv-core runs it at the top of start-up.
+func ValidOrg(org string) error {
+	if !orgRe.MatchString(org) {
+		return errors.New("console: the org (console.org / -console-org) is required: 1-128 of [A-Za-z0-9._:-], starting with a letter or digit")
+	}
+	return nil
+}
+
+// ValidLimits checks the rate limits: each must be at least 1.
+func ValidLimits(l Limits) error {
+	if l.ReadsPerMin < 1 {
+		return fmt.Errorf("console: reads per minute must be at least 1, got %d", l.ReadsPerMin)
+	}
+	if l.WritesPerMin < 1 {
+		return fmt.Errorf("console: writes per minute must be at least 1, got %d", l.WritesPerMin)
+	}
+	return nil
+}
+
 // New checks the configuration. The console needs an org: without one every token would be refused or, worse, none checked, so start-up fails.
 func New(cfg Config, d Deps) (*API, error) {
-	if !orgRe.MatchString(cfg.Org) {
-		return nil, errors.New("console: the org (console.org / -console-org) is required: 1-128 of [A-Za-z0-9._:-], starting with a letter or digit")
+	if err := ValidOrg(cfg.Org); err != nil {
+		return nil, err
+	}
+	if err := ValidLimits(cfg.Limits); err != nil {
+		return nil, err
+	}
+	if cfg.ReconcileEvery < 0 {
+		return nil, errors.New("console: the reconcile interval must not be negative (0 turns the background refresh off)")
 	}
 	if d.Authn == nil || d.Pool == nil {
 		return nil, errors.New("console: an authenticator and a database are required")
-	}
-	if cfg.Limits == (Limits{}) {
-		cfg.Limits = DefaultLimits
-	}
-	if cfg.ReconcileEvery <= 0 {
-		cfg.ReconcileEvery = 5 * time.Minute
 	}
 	if d.Log == nil {
 		d.Log = slog.New(slog.DiscardHandler)
@@ -98,7 +117,7 @@ func New(cfg Config, d Deps) (*API, error) {
 	if d.Version == "" {
 		d.Version = buildVersion()
 	}
-	a := &API{cfg: cfg, d: d, rules: maps.Clone(consoleRules), lim: newLimiter(d.Now), recs: &reconcileCache{now: d.Now, every: cfg.ReconcileEvery}}
+	a := &API{cfg: cfg, d: d, rules: maps.Clone(consoleRules), lim: newLimiter(d.Now), recs: &reconcileCache{pool: d.Pool, now: d.Now, every: cfg.ReconcileEvery, log: d.Log}}
 	return a, nil
 }
 
@@ -113,6 +132,7 @@ func NewAuthenticator(base auth.Config, env auth.Environment) (*auth.Authenticat
 	c.RoleMap = nil
 	c.ServiceClients = nil
 	c.NoACR = true
+	c.RefuseIDTokens = true
 	return auth.New(c, env, false)
 }
 
@@ -128,10 +148,10 @@ func (a *API) Handler() http.Handler {
 
 // Start runs the background work (the reconcile cache) until ctx ends.
 func (a *API) Start(ctx context.Context) {
-	if a.d.Reconcile == nil {
+	if a.d.Reconcile == nil || a.cfg.ReconcileEvery == 0 {
 		return
 	}
-	a.recs.run(ctx, a.d.Reconcile, a.d.Log)
+	a.recs.run(ctx, a.d.ChainID, a.d.Reconcile)
 }
 
 // handle registers a route behind its rule. In order: the caller is authenticated (a person's bearer token with the console audience), the token's

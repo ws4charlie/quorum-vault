@@ -14,7 +14,7 @@ type Limits struct {
 	WritesPerMin int
 }
 
-// DefaultLimits are 60 reads and 10 writes a minute.
+// DefaultLimits are 60 reads and 10 writes a minute. A limit below 1 is refused at start (ValidLimits): there is no "off".
 var DefaultLimits = Limits{ReadsPerMin: 60, WritesPerMin: 10}
 
 // limiter is a token bucket per (caller, class): it holds up to a minute's worth of calls and refills evenly. State is in memory and per process: with
@@ -35,9 +35,6 @@ func newLimiter(now func() time.Time) *limiter { return &limiter{now: now, b: ma
 
 // take spends one token of sub's bucket in class (perMin tokens a minute). When there is none it reports how long until there is.
 func (l *limiter) take(sub string, write bool, perMin int) (ok bool, retry time.Duration) {
-	if perMin <= 0 {
-		return true, 0
-	}
 	key := sub + "\x00r"
 	if write {
 		key = sub + "\x00w"
