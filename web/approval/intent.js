@@ -69,3 +69,50 @@ export function sentence(i, decimals) {
   return "Send " + amountText(i.amount, i.asset, decimals) + " to " + i.to + " on " + i.chain + ", paid from the pool " + i.partition +
     ". Requested by " + i.requested_by + ". Valid until " + until + ".";
 }
+
+// ---- change requests ----
+// A change request's statement (internal/change): "qv-change-v1\n", then seven fields in this order, each a 4-byte big-endian length and the bytes:
+// id, org, kind, requested_by, created_at (decimal Unix seconds), expires_at (decimal Unix seconds), payload (compact JSON, keys sorted). The page reads the
+// fields from these bytes and never from the JSON the core sends beside them.
+const CHANGE_DOMAIN = "qv-change-v1\n";
+const CHANGE_FIELDS = ["id", "org", "kind", "requested_by", "created_at", "expires_at", "payload"];
+
+export function fromBase64(s) {
+  if (typeof s !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(s)) throw new Error("not base64");
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+// parseChange returns the fields, or throws when the bytes are not exactly one v1 change statement.
+export function parseChange(bytes) {
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const dom = new TextEncoder().encode(CHANGE_DOMAIN);
+  if (bytes.length < dom.length || !dom.every((c, i) => bytes[i] === c)) throw new Error("not a change of this version");
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = dom.length;
+  const out = {};
+  for (const name of CHANGE_FIELDS) {
+    if (at + 4 > bytes.length) throw new Error("the change is cut short");
+    const n = view.getUint32(at);
+    at += 4;
+    if (at + n > bytes.length) throw new Error("the change is cut short");
+    out[name] = dec.decode(bytes.subarray(at, at + n));
+    at += n;
+  }
+  if (at !== bytes.length) throw new Error("the change has extra bytes");
+  if (!/^[0-9]+$/.test(out.created_at) || !/^[0-9]+$/.test(out.expires_at)) throw new Error("the change has a time that is not a number");
+  try { out.payloadValue = JSON.parse(out.payload); } catch { throw new Error("the change's payload is not JSON"); }
+  return out;
+}
+
+// checkedChange decides whether the core's answer may be trusted: the hash must be SHA-256 of the canonical bytes, the bytes must be a change request, and it must
+// be the one that was asked for. Anything else throws, and the page shows nothing to approve.
+export async function checkedChange(answer, wantedID) {
+  const canonical = fromBase64(answer.canonical);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", canonical));
+  if (toHex(hash) !== String(answer.hash).toLowerCase()) {
+    throw new Error("The hash the core sent is not the hash of the change it sent. Nothing was signed.");
+  }
+  const change = parseChange(canonical);
+  if (change.id !== wantedID) throw new Error("The core answered with another change (" + change.id + "). Nothing was signed.");
+  return { change, hash, canonical };
+}

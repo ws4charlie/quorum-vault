@@ -11,14 +11,15 @@ import (
 // The stable error codes of /console/v1. A body is flat: {"error": "<code>", "message": "..."}, and a 400 adds "field". A client branches on the
 // code; the message is for people and may change.
 const (
-	CodeInvalidRequest = "invalid_request" // 400; "field" names the query parameter or body field
-	CodeUnauthorized   = "unauthenticated" // 401, with WWW-Authenticate
-	CodeForbidden      = "forbidden"       // 403: the token's roles do not allow the route
-	CodeOrgMismatch    = "org_mismatch"    // 403: the token's org is missing or is not this Vault's org
-	CodeNotFound       = "not_found"       // 404
-	CodeRateLimited    = "rate_limited"    // 429, with Retry-After
-	CodeInternal       = "internal"        // 500
-	CodeUnavailable    = "unavailable"     // 503
+	CodeInvalidRequest      = "invalid_request"      // 400; "field" names the query parameter or body field
+	CodeUnauthorized        = "unauthenticated"      // 401, with WWW-Authenticate
+	CodeForbidden           = "forbidden"            // 403: the token's roles do not allow the route
+	CodeOrgMismatch         = "org_mismatch"         // 403: the token's org is missing or is not this Vault's org
+	CodeNotFound            = "not_found"            // 404
+	CodeIdempotencyConflict = "idempotency_conflict" // 409: the Idempotency-Key was used with another request
+	CodeRateLimited         = "rate_limited"         // 429, with Retry-After
+	CodeInternal            = "internal"             // 500
+	CodeUnavailable         = "unavailable"          // 503
 )
 
 // Error is a refusal in the console's shape.

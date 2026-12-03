@@ -21,6 +21,12 @@ func TestConsoleStartRefusals(t *testing.T) {
 		want string
 	}{
 		"on, no org":                     {[]string{"-console"}, nil, "-console-org"},
+		"on, no approval page origin":    {[]string{"-console", "-console-org", "o1"}, nil, "approval-page-origin"},
+		"approval origin with a path":    {[]string{"-console", "-console-org", "o1", "-approval-page-origin", "https://approve.example/x"}, nil, "approval-page-origin"},
+		"approval origin wildcard":       {[]string{"-console", "-console-org", "o1", "-approval-page-origin", "https://*.example"}, nil, "approval-page-origin"},
+		"approval origin http in prod":   {[]string{"-console", "-console-org", "o1", "-approval-page-origin", "http://localhost:8090"}, nil, "approval-page-origin"},
+		"approval origin while off":      {[]string{"-approval-page-origin", "https://approve.example"}, nil, "-console is off"},
+		"change ttl below a minute":      {[]string{"-console", "-console-org", "o1", "-change-ttl", "30s"}, nil, "-change-ttl"},
 		"on, no org (env)":               {nil, []string{"QV_CONSOLE=1"}, "QV_CONSOLE_ORG"},
 		"on, blank org":                  {[]string{"-console", "-console-org", "  "}, nil, "-console-org"},
 		"wildcard origin":                {[]string{"-console", "-console-org", "o1", "-console-origins", "*"}, nil, "no wildcard"},

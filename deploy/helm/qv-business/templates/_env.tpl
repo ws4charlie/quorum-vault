@@ -35,6 +35,10 @@ QV_CONSOLE_ORG: {{ required "console.org is required when console.enabled" .Valu
 {{- with .Values.console.origins }}
 QV_CONSOLE_ORIGINS: {{ . | quote }}
 {{- end }}
+QV_APPROVAL_PAGE_ORIGIN: {{ include "qv.approvalPageOrigin" . | quote }}
+{{- with .Values.console.changeTTL }}
+QV_CHANGE_TTL: {{ . | quote }}
+{{- end }}
 {{- end }}
 {{- if .Values.metrics.enabled }}
 QV_METRICS_ALLOW_NON_LOOPBACK: "1"
@@ -104,6 +108,11 @@ QV_APPROVAL_DIR: /srv/approval
 QV_OIDC_ISSUER: {{ .Values.oidc.issuer | quote }}
 QV_APPROVAL_CLIENT_ID: {{ .Values.approval.clientId | quote }}
 QV_APPROVAL_API: {{ printf "https://%s" .Values.ingress.public.host | quote }}
+{{- with .Values.console.origins }}
+{{- if $.Values.console.enabled }}
+QV_APPROVAL_RETURN_ORIGINS: {{ . | quote }}
+{{- end }}
+{{- end }}
 {{- with .Values.approval.assetDecimals }}
 QV_APPROVAL_ASSET_DECIMALS: {{ . | quote }}
 {{- end }}

@@ -24,6 +24,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
+	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
 
 // Audience is the audience a console token must carry.
@@ -50,6 +51,9 @@ var consoleRules = map[string]rule{
 	"GET /console/v1/gate-settings/{wallet_id}":      {Roles: allConsole},
 	"GET /console/v1/wallets":                        {Roles: allConsole},
 	"GET /console/v1/wallets/{id}":                   {Roles: allConsole},
+	"POST /console/v1/changes":                       {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
+	"GET /console/v1/approvals":                      {Roles: allConsole},
+	"GET /console/v1/approvals/{kind}/{id}":          {Roles: allConsole},
 	"POST /console/v1/flows":                         {Roles: flowWriters},
 	"GET /console/v1/flows":                          {Roles: allConsole},
 	"GET /console/v1/flows/{id}":                     {Roles: allConsole},
@@ -60,7 +64,9 @@ var consoleRules = map[string]rule{
 // Config is what an operator sets.
 type Config struct {
 	Org             string        // the expected `org` claim; required
-	Origins         []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all
+	Origins         []string      // exact browser origins of the console (ParseOrigins); none: no CORS header at all; also the only origins a return URL may have
+	ApprovalOrigin  string        // the approval page's origin (scheme://host[:port], weborigin.Check): where approval_url points; required
+	Dev             bool          // QV_ENV is dev or test: http on loopback is allowed for return URLs and the approval origin
 	Limits          Limits        // each at least 1 (DefaultLimits)
 	WalletPollEvery time.Duration // the worker's wallet balance poll interval (a wallet is stale after three of them); 0: DefaultWalletPollEvery
 	ReconcileEvery  time.Duration // how often the shared reconcile result is refreshed by one replica; 0: no background refresh (health shows null)
@@ -78,6 +84,7 @@ type Deps struct {
 	Reconcile     func(context.Context) (custody.Report, error) // run in the background, never per request
 	Env           auth.Environment                              // the environment: only dev and test have the noop flow kind; empty is taken as production
 	Flows         *flow.Registry                                // the kinds of flow this core accepts; nil: flow.NewRegistry(Env)
+	Service       *custody.Service                              // change requests (create, approvals needed) and the withdrawals' approval rules; nil: POST /changes answers 503
 	Wallets       WalletsConfig                                 // the wallet list's settings (WalletsFromConfig); the balances come from the cache table, never from the chain
 	Now           func() time.Time
 }
@@ -119,6 +126,9 @@ func New(cfg Config, d Deps) (*API, error) {
 	}
 	if err := ValidLimits(cfg.Limits); err != nil {
 		return nil, err
+	}
+	if err := weborigin.Check(cfg.ApprovalOrigin, cfg.Dev); err != nil {
+		return nil, fmt.Errorf("console: the approval page origin (-approval-page-origin / QV_APPROVAL_PAGE_ORIGIN) is required, an exact origin: %w", err)
 	}
 	if cfg.WalletPollEvery < 0 {
 		return nil, errors.New("console: the wallet poll interval must not be negative")
@@ -178,6 +188,9 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /console/v1/flows/{id}", a.getFlow)
 	a.handle(mux, "POST /console/v1/flows/{id}/steps/{name}/retry", a.retryFlowStep)
 	a.handle(mux, "POST /console/v1/flows/{id}/cancel", a.cancelFlow)
+	a.handle(mux, "POST /console/v1/changes", a.createChange)
+	a.handle(mux, "GET /console/v1/approvals", a.listApprovals)
+	a.handle(mux, "GET /console/v1/approvals/{kind}/{id}", a.getApproval)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such route"})
 	})

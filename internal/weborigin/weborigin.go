@@ -23,6 +23,9 @@ func Check(origin string, allowHTTPLoopback bool) error {
 			return fmt.Errorf("origin %q: the host must be ASCII; write an international name in its punycode (xn--) form, as the browser sends it", origin)
 		}
 	}
+	if strings.Contains(origin, "*") {
+		return fmt.Errorf("origin %q: no wildcard", origin)
+	}
 	if strings.Contains(origin, "%") {
 		return fmt.Errorf("origin %q: no percent-encoding; write the host as the browser sends it", origin)
 	}
@@ -74,4 +77,47 @@ func canonical(u *url.URL) (string, error) {
 		host += ":" + port
 	}
 	return scheme + "://" + host, nil
+}
+
+// CheckReturn decides whether a return URL (where the approval page sends the person back to) may be used. Its origin must EQUAL, byte for byte after the
+// browser's own normalisation (lower-case scheme and host, no default port), one of the allowed origins, each of which already passed Check. That is an
+// exact match of scheme, host and port, never a prefix or a suffix, so https://console.example.com.evil and https://console.example.com@evil.example do not
+// pass for https://console.example.com. Also refused: userinfo, a fragment (the page adds its own), a non-ASCII or control character, a backslash (some
+// parsers read it as a slash), and anything but https (http only on exactly localhost, 127.0.0.1 or [::1], and only when allowHTTPLoopback).
+// The same rule is written in JavaScript in web/approval/return.js; the two are tested against the same cases.
+func CheckReturn(raw string, allowed []string, allowHTTPLoopback bool) error {
+	if raw == "" || len(raw) > 2048 {
+		return fmt.Errorf("return URL must be 1 to 2048 characters")
+	}
+	for _, r := range raw {
+		if r > 0x7e || r < 0x21 || r == '\\' {
+			return fmt.Errorf("return URL has a character that is not allowed (space, control, non-ASCII or backslash)")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("return URL must be an absolute https URL")
+	}
+	if u.User != nil {
+		return fmt.Errorf("return URL must not carry userinfo")
+	}
+	if u.Fragment != "" || strings.Contains(raw, "#") {
+		return fmt.Errorf("return URL must not have a fragment")
+	}
+	if strings.HasSuffix(u.Hostname(), ".") {
+		return fmt.Errorf("return URL: the host must not end in a dot (a browser keeps it, so it is another origin)")
+	}
+	origin, perr := canonical(u)
+	if perr != nil {
+		return fmt.Errorf("return URL: %v", perr)
+	}
+	if err := Check(origin, allowHTTPLoopback); err != nil {
+		return fmt.Errorf("return URL: %v", err)
+	}
+	for _, a := range allowed {
+		if a == origin {
+			return nil
+		}
+	}
+	return fmt.Errorf("return URL origin %q is not one of the console origins", origin)
 }

@@ -28,7 +28,7 @@ func zoneRig(t *testing.T, now func() time.Time) (*rig, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{Org: tOrg, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Now: now,
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Now: now,
 		Wallets: WalletsConfig{Assets: map[string]WalletAsset{"USDC": {Asset: chain + "/erc20:" + token1, Decimals: 6}}}})
 	if err != nil {
 		t.Fatal(err)

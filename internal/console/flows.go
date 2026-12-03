@@ -19,10 +19,9 @@ import (
 
 // Codes of the flow routes (409 unless said).
 const (
-	CodeIdempotencyConflict = "idempotency_conflict" // the Idempotency-Key was used with another body
-	CodeStepNotFailed       = "step_not_failed"      // only a failed step is retried
-	CodeFlowFinished        = "flow_finished"        // the flow has succeeded: nothing to cancel
-	CodeFlowIrreversible    = "flow_irreversible"    // an irreversible step has started: the flow cannot be cancelled any more
+	CodeStepNotFailed    = "step_not_failed"   // only a failed step is retried
+	CodeFlowFinished     = "flow_finished"     // the flow has succeeded: nothing to cancel
+	CodeFlowIrreversible = "flow_irreversible" // an irreversible step has started: the flow cannot be cancelled any more
 )
 
 var (

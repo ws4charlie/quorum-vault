@@ -19,7 +19,6 @@ import (
 )
 
 var (
-	operator = []string{"console-operator"}
 	admin    = []string{"console-admin"}
 	approver = []string{"console-approver"}
 )
@@ -57,7 +56,7 @@ func newFlowRig(t *testing.T, env auth.Environment) *flowRig {
 			t.Fatal(err)
 		}
 	}
-	a, err := New(Config{Org: tOrg, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 100000}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Env: env, Flows: fr.reg})
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 100000}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Env: env, Flows: fr.reg})
 	if err != nil {
 		t.Fatal(err)
 	}

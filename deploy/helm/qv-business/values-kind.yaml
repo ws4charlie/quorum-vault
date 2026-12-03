@@ -35,6 +35,7 @@ console:                         # the console's read API, on: `make kind-consol
   enabled: true
   org: tenant-kind-smoke
   origins: "http://localhost:5173,https://console.kind.test"
+  approvalOrigin: "https://approval.localtest.me"   # the approval page is off in kind; its links point at where a developer runs it
 approval:                        # off, like production; `--set approval.enabled=true` turns it on
   replicas: 1
   ingress: { host: approval.localtest.me, tlsSecret: qv-approval-tls }

@@ -44,7 +44,7 @@ func TestPageIsServedUnderAStrictPolicy(t *testing.T) {
 
 func TestPageFilesHaveNoInlineScriptOrOutsideSource(t *testing.T) {
 	// The files the server serves (web/approval): no inline script, no handler attribute, nothing loaded from another site.
-	for _, name := range []string{"index.html", "app.js", "intent.js", "style.css"} {
+	for _, name := range []string{"index.html", "app.js", "intent.js", "return.js", "style.css"} {
 		b, err := os.ReadFile(filepath.Join("..", "..", "web", "approval", name))
 		if err != nil {
 			t.Fatal(err)

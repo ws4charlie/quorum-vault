@@ -22,6 +22,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
 
 func envOr(k, d string) string {
@@ -47,6 +50,9 @@ type pageConfig struct {
 	// MaxLoginAge is how old (seconds) a sign-in may be before the page asks for a fresh one before it asks for a key touch. The core's own limit is
 	// the judge; this only avoids a touch that would be wasted.
 	MaxLoginAge int `json:"max_login_age"`
+	// ReturnOrigins are the exact origins the page may send a person back to after an approval (the console's). The page checks a ?return= link against this list
+	// again, whatever the core did when it made the link. Empty: the page never navigates away.
+	ReturnOrigins []string `json:"return_origins"`
 }
 
 func run(args []string) error {
@@ -58,18 +64,24 @@ func run(args []string) error {
 	api := fs.String("api", os.Getenv("QV_APPROVAL_API"), "origin of the core's API the page calls, e.g. https://core.example (env QV_APPROVAL_API)")
 	decimals := fs.String("asset-decimals", os.Getenv("QV_APPROVAL_ASSET_DECIMALS"), "ASSET=decimals pairs the page uses to show amounts, e.g. ETH=18,USDT=6 (display only; the amount is always shown in base units too) (env QV_APPROVAL_ASSET_DECIMALS)")
 	maxAge := fs.Duration("max-login-age", 4*time.Minute, "ask for a fresh sign-in before an approval when the last one is older than this; keep it under the core's -oidc-stepup-max-age")
+	returnOrigins := fs.String("return-origins", os.Getenv("QV_APPROVAL_RETURN_ORIGINS"), "comma separated exact origins (scheme://host[:port], no wildcard; https, or http on loopback when QV_ENV is dev or test) the page may send a person back to after an approval: the console's origins, the same list as the core's -console-origins; with none the page never navigates away (env QV_APPROVAL_RETURN_ORIGINS)")
 	cert := fs.String("tls-cert", "", "serve https with this certificate (PEM); otherwise plain http, for a TLS-terminating proxy or http://localhost")
 	key := fs.String("tls-key", "", "private key of -tls-cert")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg := pageConfig{Issuer: strings.TrimRight(*issuer, "/"), ClientID: *clientID, API: strings.TrimRight(*api, "/"), MaxLoginAge: int(maxAge.Seconds())}
+	cfg := pageConfig{ReturnOrigins: []string{}, Issuer: strings.TrimRight(*issuer, "/"), ClientID: *clientID, API: strings.TrimRight(*api, "/"), MaxLoginAge: int(maxAge.Seconds())}
 	for _, f := range []struct{ name, v string }{{"-issuer", cfg.Issuer}, {"-api", cfg.API}} {
 		u, err := url.Parse(f.v)
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 			return fmt.Errorf("%s: want an http(s) URL, got %q", f.name, f.v)
 		}
 	}
+	ro, err := parseReturnOrigins(*returnOrigins, auth.EnvironmentFromEnv() != auth.Production)
+	if err != nil {
+		return fmt.Errorf("-return-origins: %w", err)
+	}
+	cfg.ReturnOrigins = ro
 	if (*cert == "") != (*key == "") {
 		return errors.New("-tls-cert and -tls-key go together")
 	}
@@ -98,7 +110,6 @@ func run(args []string) error {
 		_ = srv.Shutdown(sctx)
 	}()
 	log.Info("qv-approval-web listening", "addr", *listen, "issuer", cfg.Issuer, "api", cfg.API, "tls", *cert != "")
-	var err error
 	if *cert != "" {
 		err = srv.ListenAndServeTLS(*cert, *key)
 	} else {
@@ -108,6 +119,26 @@ func run(args []string) error {
 		return err
 	}
 	return nil
+}
+
+// parseReturnOrigins checks the list: each entry exactly an origin as a browser writes it (internal/weborigin), no wildcard. One bad entry is an error, so a
+// mistake stops the start instead of widening or dropping the list. The result is never nil (the page reads an array).
+func parseReturnOrigins(list string, allowLoopbackHTTP bool) ([]string, error) {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, o := range strings.Split(list, ",") {
+		if o = strings.TrimSpace(o); o == "" {
+			continue
+		}
+		if err := weborigin.Check(o, allowLoopbackHTTP); err != nil {
+			return nil, err
+		}
+		if !seen[o] {
+			seen[o] = true
+			out = append(out, o)
+		}
+	}
+	return out, nil
 }
 
 // origin is scheme://host[:port] of a URL, for the policy.
