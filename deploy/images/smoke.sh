@@ -65,7 +65,7 @@ absent qv-attest-broker qv-attest-broker 'attest: mock attester has no CA' 'mock
 absent qv-worker qv-worker 'QV_FAILPOINT' 'failpoints'
 # the approval page's files are in the image (the server is useless without them); output is captured, no `grep -q` on a pipe
 cid="$(docker create "${QV_IMAGE_PREFIX}qv-approval-web:${QV_IMAGE_TAG}")"
-for f in index.html app.js intent.js style.css; do
+for f in index.html app.js intent.js return.js style.css; do
   set +e; docker cp "$cid:/srv/approval/$f" - >/dev/null 2>&1; rc=$?; set -e
   if [ "$rc" = 0 ]; then echo "ok   qv-approval-web has /srv/approval/$f"; else echo "FAIL qv-approval-web lacks /srv/approval/$f"; fail=1; fi
 done

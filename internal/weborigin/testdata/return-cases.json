@@ -1,0 +1,34 @@
+{
+  "allowed": ["https://console.example.com", "http://localhost:5173"],
+  "ok": [
+    "https://console.example.com/",
+    "https://console.example.com/changes?x=1",
+    "https://console.example.com:443/a",
+    "https://CONSOLE.example.com/a",
+    "http://localhost:5173/cb"
+  ],
+  "bad": [
+    "https://console.example.com.evil",
+    "https://console.example.com.evil/x",
+    "https://evil.console.example.com/",
+    "https://console.example.com@evil.example/",
+    "https://evil.example@console.example.com/",
+    "https://user:pw@console.example.com/",
+    "https://console.example.com:8443/",
+    "http://console.example.com/",
+    "https://console.example.com\\@evil.example/",
+    "https://console.example.com/#x",
+    "https://console.example.com/ x",
+    "//console.example.com/",
+    "/relative",
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "https://console.example.com%2eevil/",
+    "https://cönsole.example.com/",
+    "http://localhost:5174/",
+    "http://localhost.evil:5173/",
+    "https://localhost:5173/",
+    "",
+    "console.example.com"
+  ]
+}

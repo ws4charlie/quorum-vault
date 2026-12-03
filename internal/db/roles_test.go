@@ -267,6 +267,25 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 		default:
 			denied(t, c, s.role, `SELECT count(*) FROM gate_clients`)
 		}
+		// change requests (0044): only the core creates, reads and moves them; nobody deletes one; the signed bytes never change
+		switch s {
+		case core:
+			allowed(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+				VALUES ('00000000-0000-0000-0000-00000000c0de', 'o', 'noop', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k', '\x02')`)
+			allowed(t, c, s.role, `SELECT count(*) FROM change_requests`)
+			allowed(t, c, s.role, `UPDATE change_requests SET status = 'approved', approvals = '[]', updated_at = now() WHERE id = '00000000-0000-0000-0000-00000000c0de'`)
+			denied(t, c, s.role, `DELETE FROM change_requests`)
+			denied(t, c, s.role, `TRUNCATE change_requests`)
+			for _, col := range []string{`payload = '{"x":1}'`, `canonical = '\x03'`, `hash = decode(repeat('01', 32), 'hex')`, `requested_by = 'me'`, `expires_at = now() + interval '9 days'`, `kind = 'other'`, `org = 'p'`} {
+				if _, err := c.Exec(context.Background(), `UPDATE change_requests SET `+col+` WHERE id = '00000000-0000-0000-0000-00000000c0de'`); err == nil || !strings.Contains(err.Error(), "only status, approvals and updated_at may change") {
+					t.Errorf("%s: UPDATE change_requests SET %s: err = %v, want the immutability trigger to refuse", s.role, col, err)
+				}
+			}
+		default:
+			denied(t, c, s.role, `SELECT count(*) FROM change_requests`)
+			denied(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+				VALUES (gen_random_uuid(), 'o', 'noop', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k2', '\x02')`)
+		}
 		// what it does need
 		allowed(t, c, s.role, `SELECT count(*) FROM schema_migrations`)
 		allowed(t, c, s.role, `SELECT count(*) FROM ledger_entries`)

@@ -1,0 +1,353 @@
+package custody
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/signjob"
+)
+
+// Change requests (migration 0044, internal/change): a proposal that other people approve with the same approval machinery as withdrawals. V6 stores the
+// proposal and the approvals; nothing applies a change yet.
+//
+// What the core checks and what it does not. As for withdrawals, the core cannot verify an approval: approver keys live only in the signing zone, so the
+// core checks the shape of an assertion, refuses the requester (ErrSelfApproval), refuses a late or settled change, and counts distinct approvers. The signing zone
+// (the applier, from V9 on) verifies every approval over the change's hash against its own approver registry and refuses a requester again, because the requester
+// is inside the signed bytes. "approved" here therefore means "enough approvals were recorded", never "verified".
+
+var (
+	// ErrChangeExpired is returned when a change is approved or rejected after its expiry.
+	ErrChangeExpired = errors.New("custody: the change request has expired")
+	// ErrChangeNotPending is returned for a change that is no longer awaiting approval.
+	ErrChangeNotPending = errors.New("custody: the change request is no longer awaiting approval")
+)
+
+// Change statuses as stored (change_requests.status). "expired" is also derived at read time (Change.EffectiveStatus).
+const (
+	ChangePending   = "pending"
+	ChangeApproved  = "approved"
+	ChangeApplied   = "applied"
+	ChangeRejected  = "rejected"
+	ChangeExpired   = "expired"
+	ChangeCancelled = "cancelled"
+)
+
+// DefaultChangeTTL is how long a change may be approved when no TTL is set.
+const DefaultChangeTTL = 24 * time.Hour
+
+// ChangeSettings is what the core is told about change requests.
+type ChangeSettings struct {
+	Org        string        // the org of this Vault (console.org): every change carries it
+	Production bool          // the registry refuses dev-only kinds (noop)
+	TTL        time.Duration // how long a change can be approved; whole seconds, at least one minute; 0: DefaultChangeTTL
+}
+
+// ChangeApproval is one approval of a change. Scheme is "ed25519" or "webauthn". The assertion is stored for the zone and never shown by the console.
+type ChangeApproval struct {
+	Actor     string                     `json:"actor"`
+	At        time.Time                  `json:"at"`
+	Scheme    string                     `json:"scheme"`
+	Signature []byte                     `json:"signature,omitempty"`
+	WebAuthn  *signjob.WebAuthnAssertion `json:"webauthn,omitempty"`
+}
+
+// Change is a row of change_requests.
+type Change struct {
+	ID          string
+	Org         string
+	Kind        string
+	Payload     json.RawMessage
+	Canonical   []byte
+	Hash        [32]byte
+	RequestedBy string
+	Status      string // as stored
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	Approvals   []ChangeApproval
+}
+
+// EffectiveStatus is the status as the world sees it: a pending change at or past its expiry is "expired", whatever the row says (nothing needs to sweep).
+func (c Change) EffectiveStatus(now time.Time) string {
+	if c.Status == ChangePending && !now.Before(c.ExpiresAt) {
+		return ChangeExpired
+	}
+	return c.Status
+}
+
+const changeCols = `id::text, org, kind, payload, canonical, hash, requested_by, status, created_at, expires_at, approvals`
+
+func scanChange(row pgx.Row) (Change, error) {
+	var c Change
+	var h, ap []byte
+	var p []byte
+	if err := row.Scan(&c.ID, &c.Org, &c.Kind, &p, &c.Canonical, &h, &c.RequestedBy, &c.Status, &c.CreatedAt, &c.ExpiresAt, &ap); err != nil {
+		return c, err
+	}
+	c.Payload = json.RawMessage(p)
+	c.CreatedAt, c.ExpiresAt = c.CreatedAt.UTC(), c.ExpiresAt.UTC()
+	if len(h) != 32 {
+		return c, errors.New("custody: change hash is not 32 bytes")
+	}
+	copy(c.Hash[:], h)
+	if err := json.Unmarshal(ap, &c.Approvals); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+func (s *Service) changeTTL() time.Duration {
+	if s.ChangeCfg.TTL >= time.Minute {
+		return s.ChangeCfg.TTL.Truncate(time.Second)
+	}
+	return DefaultChangeTTL
+}
+
+// ChangeRegistry is the kinds this Vault allows.
+func (s *Service) ChangeRegistry() change.Registry { return change.NewRegistry(s.ChangeCfg.Production) }
+
+// ChangeApprovalsRequired is the quorum of a change: the strictest approval rule a withdrawal can face, that is the largest `approvals` of any tier of any
+// asset in the configuration (Config.Required is per asset and amount; a change has neither). Two when no tier is configured.
+func (s *Service) ChangeApprovalsRequired() int {
+	n := 0
+	if s != nil && s.Cfg != nil {
+		for _, tiers := range s.Cfg.Tiers {
+			for _, t := range tiers {
+				n = max(n, t.Approvals)
+			}
+		}
+	}
+	if n < 1 {
+		return 2
+	}
+	return n
+}
+
+// ChangeRequest is a proposal.
+type ChangeRequest struct {
+	Kind           string
+	Payload        []byte // JSON
+	RequestedBy    string // the token's sub
+	IdempotencyKey string
+}
+
+// InvalidChange is a refusal of a proposal that names the field at fault ("kind" or "payload"). It unwraps to ErrInvalid.
+type InvalidChange struct{ Field, Msg string }
+
+func (e *InvalidChange) Error() string { return "custody: invalid request: " + e.Field + ": " + e.Msg }
+func (e *InvalidChange) Unwrap() error { return ErrInvalid }
+
+// CreateChange stores a proposal. The same requester and key with the same kind and payload return the stored change (created false); another body under the same
+// key is ErrIdempotencyConflict. The change, its canonical bytes and its audit event are written in one transaction.
+func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bool, error) {
+	if r.IdempotencyKey == "" || len(r.IdempotencyKey) > 128 {
+		return Change{}, false, &InvalidChange{"Idempotency-Key", "an Idempotency-Key of 1 to 128 characters is required"}
+	}
+	if s.ChangeCfg.Org == "" {
+		return Change{}, false, errors.New("custody: change requests have no org configured")
+	}
+	if _, err := s.ChangeRegistry().Lookup(r.Kind); err != nil {
+		return Change{}, false, &InvalidChange{"kind", err.Error()}
+	}
+	if _, err := s.ChangeRegistry().Validate(r.Kind, r.Payload); err != nil {
+		return Change{}, false, &InvalidChange{"payload", err.Error()}
+	}
+	pj, err := change.CanonicalJSON(r.Payload)
+	if err != nil {
+		return Change{}, false, &InvalidChange{"payload", err.Error()}
+	}
+	rh := sha256.Sum256(append([]byte(r.Kind+"\x00"), pj...))
+	var out Change
+	created := false
+	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		created = false
+		now := s.Now().UTC().Truncate(time.Second)
+		h := change.Header{ID: uuid.NewString(), Org: s.ChangeCfg.Org, Kind: r.Kind, RequestedBy: r.RequestedBy, CreatedAt: now, ExpiresAt: now.Add(s.changeTTL())}
+		canon, err := change.Canonical(h, pj)
+		if err != nil {
+			return err
+		}
+		hash := change.Hash(canon)
+		tag, err := tx.Exec(ctx, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+			VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (requested_by, idempotency_key) DO NOTHING`,
+			h.ID, h.Org, h.Kind, string(pj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, r.IdempotencyKey, rh[:])
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 { // the key was used before: the same request again, or another
+			var prev []byte
+			if err := tx.QueryRow(ctx, `SELECT request_hash FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, r.RequestedBy, r.IdempotencyKey).Scan(&prev); err != nil {
+				return err
+			}
+			if !bytes.Equal(prev, rh[:]) {
+				return ErrIdempotencyConflict
+			}
+			out, err = scanChange(tx.QueryRow(ctx, `SELECT `+changeCols+` FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, r.RequestedBy, r.IdempotencyKey))
+			return err
+		}
+		created = true
+		out, err = scanChange(tx.QueryRow(ctx, `SELECT `+changeCols+` FROM change_requests WHERE id=$1`, h.ID))
+		if err != nil {
+			return err
+		}
+		return auditEvent(ctx, tx, h.ID, "change.requested", map[string]any{"actor": r.RequestedBy, "change": h.ID, "kind": r.Kind, "org": h.Org,
+			"hash": hex.EncodeToString(hash[:]), "expires_at": h.ExpiresAt.Unix()})
+	})
+	return out, created && err == nil, err
+}
+
+// GetChange reads one change. An id that is not a UUID is not found.
+func (s *Service) GetChange(ctx context.Context, id string) (Change, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return Change{}, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	c, err := scanChange(s.Pool.QueryRow(ctx, `SELECT `+changeCols+` FROM change_requests WHERE id=$1`, id))
+	if isNoRows(err) {
+		return c, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	return c, err
+}
+
+// AddChangeApproval records an approval of a change (an Ed25519 signature or a WebAuthn assertion over its hash; the shape only, see above). Order of refusals:
+// the requester (ErrSelfApproval), a change past its expiry (ErrChangeExpired; the row is marked expired and the audit event written), a repeat by the same
+// approver (nothing changes, the count stays), a settled change (ErrChangeNotPending). At the quorum the status becomes approved. It returns the change as stored.
+func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApproval) (Change, error) {
+	if !ValidID(ap.Actor) {
+		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
+	}
+	switch {
+	case ap.WebAuthn != nil && len(ap.Signature) == 0:
+		if err := checkAssertionShape(*ap.WebAuthn); err != nil {
+			return Change{}, err
+		}
+		ap.Scheme = "webauthn"
+	case ap.WebAuthn == nil && len(ap.Signature) == ed25519.SignatureSize:
+		ap.Scheme = "ed25519"
+	default:
+		return Change{}, fmt.Errorf("%w: give exactly one of an Ed25519 signature of %d bytes or a WebAuthn assertion", ErrInvalid, ed25519.SignatureSize)
+	}
+	var out Change
+	var late bool
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		late = false
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		out = c
+		if ap.Actor == c.RequestedBy {
+			return ErrSelfApproval
+		}
+		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
+			out = c
+			return err
+		}
+		for _, a := range c.Approvals {
+			if a.Actor == ap.Actor {
+				return nil // a repeat counts once
+			}
+		}
+		if c.Status != ChangePending {
+			return ErrChangeNotPending
+		}
+		ap.At = s.Now().UTC().Truncate(time.Second)
+		c.Approvals = append(c.Approvals, ap)
+		if len(c.Approvals) >= s.ChangeApprovalsRequired() {
+			c.Status = ChangeApproved
+		}
+		b, err := json.Marshal(c.Approvals)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET approvals=$2::jsonb, status=$3, updated_at=now() WHERE id=$1`, id, string(b), c.Status); err != nil {
+			return err
+		}
+		out = c
+		if err := auditEvent(ctx, tx, id, "change.approval", map[string]any{"actor": ap.Actor, "change": id, "scheme": ap.Scheme, "approvals": len(c.Approvals)}); err != nil {
+			return err
+		}
+		if c.Status == ChangeApproved {
+			return auditEvent(ctx, tx, id, "change.approved", map[string]any{"actor": ap.Actor, "change": id, "approvals": len(c.Approvals), "hash": hex.EncodeToString(c.Hash[:])})
+		}
+		return nil
+	})
+	if err == nil && late {
+		return out, ErrChangeExpired
+	}
+	return out, err
+}
+
+// RejectChange records that actor rejected a pending change, and why. The change moves to rejected for good.
+func (s *Service) RejectChange(ctx context.Context, id, actor, reason string) (Change, error) {
+	if !ValidID(actor) {
+		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
+	}
+	if len(reason) > 512 {
+		return Change{}, fmt.Errorf("%w: reason is longer than 512 characters", ErrInvalid)
+	}
+	var out Change
+	var late bool
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		late = false
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		out = c
+		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
+			out = c
+			return err
+		}
+		if c.Status != ChangePending {
+			return ErrChangeNotPending
+		}
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='rejected', updated_at=now() WHERE id=$1`, id); err != nil {
+			return err
+		}
+		c.Status = ChangeRejected
+		out = c
+		return auditEvent(ctx, tx, id, "change.rejected", map[string]any{"actor": actor, "change": id, "reason": reason})
+	})
+	if err == nil && late {
+		return out, ErrChangeExpired
+	}
+	return out, err
+}
+
+func (s *Service) lockChange(ctx context.Context, tx pgx.Tx, id string) (Change, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return Change{}, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	c, err := scanChange(tx.QueryRow(ctx, `SELECT `+changeCols+` FROM change_requests WHERE id=$1 FOR UPDATE`, id))
+	if isNoRows(err) {
+		return c, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	return c, err
+}
+
+// expireIfLate marks a pending change that is past its expiry as expired, with its audit event, in the caller's transaction, and says so.
+func (s *Service) expireIfLate(ctx context.Context, tx pgx.Tx, c *Change) (bool, error) {
+	if c.EffectiveStatus(s.Now()) != ChangeExpired {
+		return false, nil
+	}
+	if c.Status == ChangePending {
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='expired', updated_at=now() WHERE id=$1 AND status='pending'`, c.ID); err != nil {
+			return false, err
+		}
+		c.Status = ChangeExpired
+		if err := auditEvent(ctx, tx, c.ID, "change.expired", map[string]any{"actor": "system", "change": c.ID}); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}

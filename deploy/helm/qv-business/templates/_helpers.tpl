@@ -46,6 +46,18 @@ postgres://{{ .role }}@{{ $d.host }}:{{ $d.port }}/{{ $d.name }}?sslmode={{ $d.s
 https://{{ $h }}
 {{- end -}}
 
+{{/* Where the console's approval_url points: the approval page's origin. The page's own Ingress host when approval.enabled, else console.approvalOrigin (a page run somewhere
+     else, e.g. a developer's). The console needs one of them, so the chart refuses to render without. */}}
+{{- define "qv.approvalPageOrigin" -}}
+{{- if .Values.console.approvalOrigin -}}
+{{- .Values.console.approvalOrigin -}}
+{{- else if .Values.approval.enabled -}}
+{{- include "qv.approvalOrigin" . -}}
+{{- else -}}
+{{- fail "console.enabled needs the approval page's origin: set approval.enabled=true (its ingress host is used) or console.approvalOrigin" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "qv.podSecurityContext" -}}
 runAsNonRoot: true
 runAsUser: {{ .Values.runAsUser }}

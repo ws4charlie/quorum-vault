@@ -2,7 +2,6 @@ package custody
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -94,6 +93,9 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /v2/keysets/retirements", a.retireKeyset)
 	a.handle(mux, "POST /v2/keysets/compromises", a.compromiseKeyset)
 	a.handle(mux, "POST /v2/gate/signatures", a.gateSign)
+	a.handle(mux, "GET /v2/changes/{id}/intent", a.changeIntent)
+	a.handle(mux, "POST /v2/changes/{id}/approvals", a.changeApprove)
+	a.handle(mux, "POST /v2/changes/{id}/rejections", a.changeReject)
 	return approvalCORS(mux)
 }
 
@@ -263,16 +265,7 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body struct {
-		Actor     string `json:"actor"`
-		Signature string `json:"signature"` // hex Ed25519 signature over the intent hash
-		WebAuthn  *struct {
-			CredentialID      string `json:"credential_id"`      // base64url
-			AuthenticatorData string `json:"authenticator_data"` // base64url
-			ClientDataJSON    string `json:"client_data_json"`   // base64url
-			Signature         string `json:"signature"`          // base64url
-		} `json:"webauthn"`
-	}
+	var body approvalBody
 	if err := decode(r, &body); err != nil {
 		a.fail(w, err)
 		return
@@ -297,16 +290,9 @@ func (a *API) approve(w http.ResponseWriter, r *http.Request) {
 		n, err = a.svc.AddApproval(r.Context(), id, actor, sig)
 	} else {
 		var as signjob.WebAuthnAssertion
-		for _, f := range []struct {
-			name string
-			in   string
-			out  *[]byte
-		}{{"credential_id", body.WebAuthn.CredentialID, &as.CredentialID}, {"authenticator_data", body.WebAuthn.AuthenticatorData, &as.AuthenticatorData},
-			{"client_data_json", body.WebAuthn.ClientDataJSON, &as.ClientDataJSON}, {"signature", body.WebAuthn.Signature, &as.Signature}} {
-			if *f.out, err = base64.RawURLEncoding.DecodeString(f.in); err != nil {
-				a.fail(w, fmt.Errorf("%w: webauthn.%s is not unpadded base64url", ErrInvalid, f.name))
-				return
-			}
+		if as, err = body.WebAuthn.assertion(); err != nil {
+			a.fail(w, err)
+			return
 		}
 		n, err = a.svc.AddWebAuthnApproval(r.Context(), id, actor, as)
 	}

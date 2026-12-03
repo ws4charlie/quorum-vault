@@ -28,6 +28,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
+	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 	"github.com/ws4charlie/quorum-vault/internal/workflow"
 )
 
@@ -70,6 +71,8 @@ func run(log *slog.Logger) error {
 	consoleWrites := flag.Int("console-writes-per-min", envInt("QV_CONSOLE_WRITES_PER_MIN", console.DefaultLimits.WritesPerMin, &envErrs), "writes a minute per console user (env QV_CONSOLE_WRITES_PER_MIN)")
 	consoleWalletEvery := flag.Duration("console-wallet-balances-interval", envDuration("QV_CONSOLE_WALLET_BALANCES_INTERVAL", console.DefaultWalletPollEvery, &envErrs), "how often the worker polls the wallet balances (the worker's -wallet-balances-interval, the same value): the console marks a wallet stale when its newest balance is older than three of these (env QV_CONSOLE_WALLET_BALANCES_INTERVAL)")
 	consoleReconcile := flag.Duration("console-reconcile-interval", envDuration("QV_CONSOLE_RECONCILE_INTERVAL", 5*time.Minute, &envErrs), "how often one core replica runs a reconcile for the console's health answer; 0 turns it off and health shows null (env QV_CONSOLE_RECONCILE_INTERVAL)")
+	approvalPageOrigin := flag.String("approval-page-origin", os.Getenv("QV_APPROVAL_PAGE_ORIGIN"), "the exact origin (scheme://host[:port]) of the approval page: where the console's approval_url points; required when -console is on (env QV_APPROVAL_PAGE_ORIGIN)")
+	changeTTL := flag.Duration("change-ttl", envDuration("QV_CHANGE_TTL", custody.DefaultChangeTTL, &envErrs), "how long a change request can be approved before it expires, at least 1m (env QV_CHANGE_TTL)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
 	if *cfgPath == "" || *dsn == "" {
@@ -144,9 +147,16 @@ func run(log *slog.Logger) error {
 		if consoleAuthn, err = console.NewAuthenticator(acfg, auth.EnvironmentFromEnv()); err != nil {
 			return fmt.Errorf("console: %w", err)
 		}
-		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, Limits: limits, ReconcileEvery: *consoleReconcile, WalletPollEvery: *consoleWalletEvery}
-	} else if *consoleOrg != "" || *consoleOrigins != "" {
-		return errors.New("-console-org or -console-origins is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
+		if *changeTTL < time.Minute {
+			return errors.New("-change-ttl (QV_CHANGE_TTL) must be at least 1m")
+		}
+		if err := weborigin.Check(strings.TrimSpace(*approvalPageOrigin), auth.EnvironmentFromEnv() != auth.Production); err != nil {
+			return fmt.Errorf("-approval-page-origin (QV_APPROVAL_PAGE_ORIGIN) is required when -console is on, an exact origin of the approval page: %w", err)
+		}
+		consoleCfg = console.Config{Org: strings.TrimSpace(*consoleOrg), Origins: origins, ApprovalOrigin: strings.TrimSpace(*approvalPageOrigin), Dev: auth.EnvironmentFromEnv() != auth.Production,
+			Limits: limits, ReconcileEvery: *consoleReconcile, WalletPollEvery: *consoleWalletEvery}
+	} else if *consoleOrg != "" || *consoleOrigins != "" || *approvalPageOrigin != "" {
+		return errors.New("-console-org, -console-origins or -approval-page-origin is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
 	}
 	// TLS is required: only an explicit dev switch (QV_ALLOW_PLAINTEXT=1 with QV_ENV=dev) runs without it, and production refuses that.
 	tsrc, err := tlsFor("qv-core", pki.ZoneBusiness, log)
@@ -194,6 +204,7 @@ func run(log *slog.Logger) error {
 	}
 	defer backend.Close()
 	svc := custody.New(pool, cfg, backend.Adapter, backend.Reader)
+	svc.ChangeCfg = custody.ChangeSettings{Org: consoleCfg.Org, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL}
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
 	}
@@ -214,7 +225,7 @@ func run(log *slog.Logger) error {
 		if cfg.EVM.ChainID != 0 && (cfg.Family == "" || cfg.Family == custody.FamilyEVM) {
 			chainID = fmt.Sprintf("eip155:%d", cfg.EVM.ChainID)
 		}
-		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID,
+		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Service: svc,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
 			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID), Wallets: console.WalletsFromConfig(cfg, chainID)})
 		if err != nil {

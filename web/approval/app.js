@@ -3,7 +3,8 @@
 //
 // What this page can and cannot promise: it checks that the core's hash is the hash of the canonical intent it shows you, which protects against a
 // lying core. It cannot protect against a replaced page, which could show one thing and sign another. See docs/limits.md.
-import { checkedIntent, sentence, toHex } from "./intent.js";
+import { checkedChange, checkedIntent, sentence, toHex } from "./intent.js";
+import { checkReturn, hashRoute, returnTo } from "./return.js";
 
 const app = document.getElementById("app");
 let cfg;
@@ -102,12 +103,29 @@ function home() {
   );
 }
 
-async function withdrawal(id) {
-  if (!token) return show(h("h2", {}, "Withdrawal " + id), h("p", {}, "Sign in to see this withdrawal."), signInButton("#/withdrawals/" + encodeURIComponent(id), "Sign in"));
+// A return link is only text until checked: the console's ?return= in the hash is used only when its origin equals one of cfg.return_origins.
+// back says where to go (null: nowhere) and here is this page's own hash with the return link kept, so a sign-in round trip does not lose it.
+function backTo(q) {
+  const raw = q.get("return");
+  if (raw === null) return { raw: null, url: null, refused: false };
+  const url = checkReturn(raw, cfg.return_origins || []);
+  return { raw, url, refused: url === null };
+}
+const here = (path, back) => "#" + path + (back.raw ? "?return=" + encodeURIComponent(back.raw) : "");
+const refusedNote = (back) => (back.refused ? note("The link to go back to is not one this page trusts, so it will not be used.") : "");
+function goBack(back, what, id, result) {
+  return back.url ? h("p", {}, h("a", { id: "back", href: returnTo(back.url, what, id, result) }, "Back to the console")) : "";
+}
+function leave(back, what, id, result) {
+  if (back.url) setTimeout(() => location.assign(returnTo(back.url, what, id, result)), 1500);
+}
+
+async function withdrawal(id, back) {
+  if (!token) return show(h("h2", {}, "Withdrawal " + id), h("p", {}, "Sign in to see this withdrawal."), signInButton(here("/withdrawals/" + encodeURIComponent(id), back), "Sign in"));
   show(h("h2", {}, "Withdrawal " + id), note("Loading the intent…"));
   const r = await core("GET", "/v2/withdrawals/" + encodeURIComponent(id) + "/intent");
-  if (needsLogin(r)) return login("#/withdrawals/" + encodeURIComponent(id), true);
-  if (r.status !== 200) return show(h("h2", {}, "Withdrawal " + id), fail("The core answered " + r.status + ": " + (r.data.error || "")));
+  if (needsLogin(r)) return login(here("/withdrawals/" + encodeURIComponent(id), back), true);
+  if (r.status !== 200) return show(h("h2", {}, "Withdrawal " + id), fail("The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "withdrawal", id, "error"));
   let checked;
   try {
     checked = await checkedIntent(r.data, id);
@@ -116,7 +134,7 @@ async function withdrawal(id) {
   }
   const { intent, hash } = checked;
   const result = h("div", { id: "result", "aria-live": "polite" });
-  const button = h("button", { id: "approve", onclick: () => approve(id, hash, button, result) }, "Approve with my security key");
+  const button = h("button", { id: "approve", onclick: () => approve(id, hash, button, result, back) }, "Approve with my security key");
   const mine = intent.requested_by === signedInAs();
   show(
     h("h2", {}, "Withdrawal " + id),
@@ -133,14 +151,15 @@ async function withdrawal(id) {
     note("The page computed this hash from the intent shown here, and it matches the core's."),
     mine ? fail("You requested this withdrawal. You cannot approve it.") : button,
     result,
+    refusedNote(back),
   );
 }
 
-async function approve(id, hash, button, result) {
+async function approve(id, hash, button, result, back) {
   const say = (...n) => result.replaceChildren(...n);
   button.disabled = true;
   try {
-    if (loginAge() > cfg.max_login_age) return login("#/withdrawals/" + encodeURIComponent(id), true); // a fresh sign-in first, so the key touch is not wasted
+    if (loginAge() > cfg.max_login_age) return login(here("/withdrawals/" + encodeURIComponent(id), back), true); // a fresh sign-in first, so the key touch is not wasted
     say(note("Touch your security key…"));
     const cred = await navigator.credentials.get({ publicKey: { challenge: hash, rpId: location.hostname, userVerification: "required", timeout: 60000 } });
     const a = cred.response;
@@ -148,16 +167,17 @@ async function approve(id, hash, button, result) {
       actor: signedInAs(),
       webauthn: { credential_id: b64u(cred.rawId), authenticator_data: b64u(a.authenticatorData), client_data_json: b64u(a.clientDataJSON), signature: b64u(a.signature) },
     });
-    if (needsStepUp(r)) return login("#/withdrawals/" + encodeURIComponent(id), true);
+    if (needsStepUp(r)) return login(here("/withdrawals/" + encodeURIComponent(id), back), true);
     if (r.status !== 200) {
-      say(h("p", { id: "outcome", class: "bad" }, "Not approved. The core answered " + r.status + ": " + (r.data.error || "")));
+      say(h("p", { id: "outcome", class: "bad" }, "Not approved. The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "withdrawal", id, "error"));
       if (r.status === 401) button.disabled = false;
       return;
     }
-    say(h("p", { id: "outcome", class: "ok" }, "Approval accepted by the core."), h("p", { id: "status" }, "Status: " + (r.data.status || "")));
+    say(h("p", { id: "outcome", class: "ok" }, "Approval accepted by the core."), h("p", { id: "status" }, "Status: " + (r.data.status || "")), goBack(back, "withdrawal", id, "approved"));
     follow(id, result);
+    leave(back, "withdrawal", id, "approved");
   } catch (e) {
-    say(h("p", { id: "outcome", class: "bad" }, "Not approved: " + (e.name === "NotAllowedError" ? "the key was not used (cancelled or timed out)." : e.message)));
+    say(h("p", { id: "outcome", class: "bad" }, "Not approved: " + (e.name === "NotAllowedError" ? "the key was not used (cancelled or timed out)." : e.message)), goBack(back, "withdrawal", id, "error"));
     button.disabled = false;
   }
 }
@@ -171,6 +191,94 @@ async function follow(id, result) {
     if (r.status !== 200) return;
     line.textContent = "Status: " + r.data.status + (r.data.failure_reason ? " (" + r.data.failure_reason + ")" : "");
     if (["confirmed", "failed", "voided", "rejected", "cancelled"].includes(r.data.status)) return;
+  }
+}
+
+// ---- change requests ----
+async function changeRequest(id, back) {
+  const title = h("h2", {}, "Change request " + id);
+  if (!token) return show(title, h("p", {}, "Sign in to see this change request."), signInButton(here("/changes/" + encodeURIComponent(id), back), "Sign in"));
+  show(title, note("Loading the change request…"));
+  const r = await core("GET", "/v2/changes/" + encodeURIComponent(id) + "/intent");
+  if (needsLogin(r)) return login(here("/changes/" + encodeURIComponent(id), back), true);
+  if (r.status !== 200) return show(title, fail("The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "change", id, "error"));
+  let checked;
+  try {
+    checked = await checkedChange(r.data, id);
+  } catch (e) {
+    return show(title, fail("REFUSED. " + e.message), goBack(back, "change", id, "error")); // no button: there is nothing to approve
+  }
+  const { change, hash, canonical } = checked;
+  const result = h("div", { id: "result", "aria-live": "polite" });
+  const when = (s) => new Date(Number(s) * 1000).toISOString().replace("T", " ").replace(/\.\d+Z$/, " UTC");
+  const payload = Object.entries(change.payloadValue).map(([k, v]) => [h("dt", {}, k), h("dd", {}, typeof v === "string" ? v : JSON.stringify(v))]);
+  const mine = change.requested_by === signedInAs();
+  const open = r.data.status === "pending";
+  const approveButton = h("button", { id: "approve", onclick: () => approveChange(id, hash, approveButton, rejectButton, result, back) }, "Approve with my security key");
+  const rejectButton = h("button", { id: "reject", class: "secondary", onclick: () => rejectChange(id, approveButton, rejectButton, result, back) }, "Reject");
+  show(
+    title,
+    h("p", { class: "sentence", id: "sentence" }, "A change of kind " + change.kind + " for " + change.org + ", requested by " + change.requested_by + ", valid until " + when(change.expires_at) + "."),
+    h("p", { id: "summary" }, "The core describes it as: ", r.data.summary && r.data.summary.text ? r.data.summary.text : "(no summary)"),
+    h("dl", {},
+      h("dt", {}, "Kind"), h("dd", {}, change.kind),
+      h("dt", {}, "Organisation"), h("dd", {}, change.org),
+      h("dt", {}, "Requested by"), h("dd", {}, change.requested_by),
+      h("dt", {}, "Requested at"), h("dd", {}, when(change.created_at)),
+      h("dt", {}, "Valid until"), h("dd", {}, when(change.expires_at)),
+      payload,
+      h("dt", {}, "Hash you sign"), h("dd", {}, h("code", { id: "hash" }, toHex(hash))),
+      h("dt", {}, "Approvals"), h("dd", {}, String((r.data.approvals || []).length) + " of " + String(r.data.approvals_required ?? "?"))),
+    h("details", {}, h("summary", {}, "The exact bytes you sign (hex)"), h("pre", { id: "canonical" }, toHex(canonical))),
+    note("The page computed this hash from the bytes shown here, read every field above from them, and it matches the core's."),
+    mine ? fail("You requested this change. You cannot approve it.") : open ? h("p", {}, approveButton, " ", rejectButton) : fail("This change is " + r.data.status + ": it cannot be approved now."),
+    result,
+    refusedNote(back),
+    open ? "" : goBack(back, "change", id, "error"),
+  );
+}
+
+async function approveChange(id, hash, button, other, result, back) {
+  const say = (...n) => result.replaceChildren(...n);
+  button.disabled = other.disabled = true;
+  try {
+    if (loginAge() > cfg.max_login_age) return login(here("/changes/" + encodeURIComponent(id), back), true);
+    say(note("Touch your security key…"));
+    const cred = await navigator.credentials.get({ publicKey: { challenge: hash, rpId: location.hostname, userVerification: "required", timeout: 60000 } });
+    const a = cred.response;
+    const r = await core("POST", "/v2/changes/" + encodeURIComponent(id) + "/approvals", {
+      actor: signedInAs(),
+      webauthn: { credential_id: b64u(cred.rawId), authenticator_data: b64u(a.authenticatorData), client_data_json: b64u(a.clientDataJSON), signature: b64u(a.signature) },
+    });
+    if (needsStepUp(r)) return login(here("/changes/" + encodeURIComponent(id), back), true);
+    if (r.status !== 200) {
+      say(h("p", { id: "outcome", class: "bad" }, "Not approved. The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "change", id, "error"));
+      if (r.status === 401) button.disabled = other.disabled = false;
+      return;
+    }
+    say(h("p", { id: "outcome", class: "ok" }, "Approval accepted by the core."), h("p", { id: "status" }, "Status: " + (r.data.status || "") + ", approvals " + r.data.approvals + " of " + r.data.approvals_required), goBack(back, "change", id, "approved"));
+    leave(back, "change", id, "approved");
+  } catch (e) {
+    say(h("p", { id: "outcome", class: "bad" }, "Not approved: " + (e.name === "NotAllowedError" ? "the key was not used (cancelled or timed out)." : e.message)), goBack(back, "change", id, "error"));
+    button.disabled = other.disabled = false;
+  }
+}
+
+async function rejectChange(id, approveButton, button, result, back) {
+  const say = (...n) => result.replaceChildren(...n);
+  approveButton.disabled = button.disabled = true;
+  try {
+    const r = await core("POST", "/v2/changes/" + encodeURIComponent(id) + "/rejections", { reason: "" });
+    if (needsLogin(r)) return login(here("/changes/" + encodeURIComponent(id), back), true);
+    if (r.status !== 200) {
+      say(h("p", { id: "outcome", class: "bad" }, "Not rejected. The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "change", id, "error"));
+      return;
+    }
+    say(h("p", { id: "outcome", class: "ok" }, "Rejected."), goBack(back, "change", id, "rejected"));
+    leave(back, "change", id, "rejected");
+  } catch (e) {
+    say(h("p", { id: "outcome", class: "bad" }, "Not rejected: " + e.message), goBack(back, "change", id, "error"));
+    approveButton.disabled = button.disabled = false;
   }
 }
 
@@ -217,8 +325,11 @@ async function create(out, go) {
 
 // ---- start ----
 function route() {
-  const m = location.hash.match(/^#\/withdrawals\/([^/]+)$/);
-  const run = m ? () => withdrawal(decodeURIComponent(m[1])) : location.hash === "#/enrol" ? enrol : home;
+  const [path, query] = hashRoute(location.hash);
+  const w = path.match(/^\/withdrawals\/([^/]+)$/);
+  const c = path.match(/^\/changes\/([^/]+)$/);
+  const back = backTo(query);
+  const run = w ? () => withdrawal(decodeURIComponent(w[1]), back) : c ? () => changeRequest(decodeURIComponent(c[1]), back) : path === "/enrol" ? enrol : home;
   document.getElementById("who").textContent = token ? "Signed in as " + signedInAs() : "Not signed in";
   Promise.resolve(run()).catch((e) => show(fail(String(e.message || e))));
 }

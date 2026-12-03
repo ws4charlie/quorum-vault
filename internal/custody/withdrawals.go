@@ -336,18 +336,26 @@ func (s *Service) AddWebAuthnApproval(ctx context.Context, id, actor string, as 
 	if !ValidID(actor) {
 		return 0, fmt.Errorf("%w: need an actor", ErrInvalid)
 	}
+	if err := checkAssertionShape(as); err != nil {
+		return 0, err
+	}
+	return s.addApproval(ctx, id, signjob.Approval{Actor: actor, WebAuthn: &as})
+}
+
+// checkAssertionShape is the core's whole check of a WebAuthn assertion: sizes, and that the client data is a JSON object.
+func checkAssertionShape(as signjob.WebAuthnAssertion) error {
 	var cd map[string]any
 	switch {
 	case len(as.CredentialID) == 0 || len(as.CredentialID) > maxCredentialID:
-		return 0, fmt.Errorf("%w: credential_id must be 1..%d bytes", ErrInvalid, maxCredentialID)
+		return fmt.Errorf("%w: credential_id must be 1..%d bytes", ErrInvalid, maxCredentialID)
 	case len(as.AuthenticatorData) < minAuthenticator || len(as.AuthenticatorData) > maxAuthenticator:
-		return 0, fmt.Errorf("%w: authenticator_data must be %d..%d bytes", ErrInvalid, minAuthenticator, maxAuthenticator)
+		return fmt.Errorf("%w: authenticator_data must be %d..%d bytes", ErrInvalid, minAuthenticator, maxAuthenticator)
 	case len(as.ClientDataJSON) == 0 || len(as.ClientDataJSON) > maxClientDataJSON || json.Unmarshal(as.ClientDataJSON, &cd) != nil || cd == nil:
-		return 0, fmt.Errorf("%w: client_data_json must be a JSON object of at most %d bytes", ErrInvalid, maxClientDataJSON)
+		return fmt.Errorf("%w: client_data_json must be a JSON object of at most %d bytes", ErrInvalid, maxClientDataJSON)
 	case len(as.Signature) == 0 || len(as.Signature) > maxAssertionSig:
-		return 0, fmt.Errorf("%w: signature must be 1..%d bytes", ErrInvalid, maxAssertionSig)
+		return fmt.Errorf("%w: signature must be 1..%d bytes", ErrInvalid, maxAssertionSig)
 	}
-	return s.addApproval(ctx, id, signjob.Approval{Actor: actor, WebAuthn: &as})
+	return nil
 }
 
 func (s *Service) addApproval(ctx context.Context, id string, ap signjob.Approval) (int, error) {
