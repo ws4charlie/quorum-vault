@@ -30,6 +30,17 @@ type Metrics struct {
 	pool atomic.Pointer[pgxpool.Pool]
 	mu   sync.Mutex
 	h    map[stepKey]*hist
+	unk  map[string]int64
+}
+
+// Unknown counts a flow found of a kind this worker does not run.
+func (m *Metrics) Unknown(kind string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.unk == nil {
+		m.unk = map[string]int64{}
+	}
+	m.unk[kind]++
 }
 
 // Use gives the metrics their database.
@@ -118,6 +129,10 @@ func (m *Metrics) Write(w io.Writer) {
 		}
 		fmt.Fprintf(w, "qv_flow_step_duration_seconds_bucket{kind=%q,step=%q,le=\"+Inf\"} %d\nqv_flow_step_duration_seconds_sum{kind=%q,step=%q} %g\nqv_flow_step_duration_seconds_count{kind=%q,step=%q} %d\n",
 			k.kind, k.step, h.n, k.kind, k.step, h.sum, k.kind, k.step, h.n)
+	}
+	fmt.Fprint(w, "# HELP qv_flow_unknown_kind_total Flows this worker found of a kind it does not run and left alone (an older worker during a rollout).\n# TYPE qv_flow_unknown_kind_total counter\n")
+	for k, n := range m.unk {
+		fmt.Fprintf(w, "qv_flow_unknown_kind_total{kind=%q} %d\n", k, n)
 	}
 	fmt.Fprint(w, "# HELP qv_flow_step_failures_total Steps of console flows that failed in this worker.\n# TYPE qv_flow_step_failures_total counter\n")
 	for _, k := range keys {

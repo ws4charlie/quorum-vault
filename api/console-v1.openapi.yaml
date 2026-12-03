@@ -305,7 +305,7 @@ paths:
       summary: Cancel a flow
       description: |
         A running, waiting or failed flow is cancelled and its unfinished steps become `skipped`. It is refused with 409 `flow_irreversible` once an
-        irreversible step (one whose effect cannot be undone) has started (is running, done or failed), and a succeeded flow with 409 `flow_finished`.
+        irreversible step (one whose effect cannot be undone) has started (it is no longer pending: running, waiting, done or failed), and a succeeded flow with 409 `flow_finished`.
         Cancelling a flow that is already cancelled returns it unchanged. Roles: console-operator, console-admin.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }

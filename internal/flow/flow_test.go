@@ -674,3 +674,129 @@ func (s *stringsBuilder) Write(p []byte) (int, error) { s.b = append(s.b, p...);
 func (s *stringsBuilder) String() string              { return string(s.b) }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// Guard: an irreversible step that does its effect and then waits has started (the engine marks it running before its first look), so cancel is refused.
+func TestCancelRefusedWhileAnIrreversibleStepWaits(t *testing.T) {
+	r := newRig(t)
+	effects := atomic.Int32{}
+	r.reg.Register(flowtest.Kind("ceremony", flowtest.Step{Name: "dkg", Irreversible: true, Fn: func(context.Context, *flow.In) (json.RawMessage, error) {
+		effects.Add(1) // the irreversible effect, then it waits for its result to show
+		return nil, flow.ErrNotYet
+	}}, flowtest.Step{Name: "after"}))
+	f := r.create(t, "ceremony", "k", "alice", `{}`)
+	e := r.engine(nil)
+	until(t, r, e, f.ID, flow.FlowWaiting)
+	if g, _ := flow.Get(context.Background(), r.pool, org, f.ID); stepStatuses(g)["dkg"] != flow.StepWaiting {
+		t.Fatalf("%v", stepStatuses(g))
+	}
+	if _, err := flow.Cancel(context.Background(), r.pool, org, f.ID, "bob"); !errors.Is(err, flow.ErrIrreversible) {
+		t.Fatalf("cancel while the irreversible step waits: %v, want ErrIrreversible", err)
+	}
+	if g, _ := flow.Get(context.Background(), r.pool, org, f.ID); g.Status != flow.FlowWaiting {
+		t.Errorf("the refused cancel changed the flow to %s", g.Status)
+	}
+	if effects.Load() < 1 {
+		t.Error("the effect did not run")
+	}
+}
+
+// A worker that does not run a flow's kind leaves it alone: not failed, not changed, looked at again later, counted.
+func TestUnknownKindIsLeftAlone(t *testing.T) {
+	r := newRig(t)
+	r.reg.Register(flowtest.Kind("newer", flowtest.Step{Name: "a"}))
+	f := r.create(t, "newer", "k", "alice", `{}`)
+	var seen atomic.Int32
+	old := &flow.Engine{Pool: r.pool, Reg: flow.NewRegistry(auth.Test), Unknown: func(string) { seen.Add(1) }}
+	did, err := old.Once(context.Background())
+	if err != nil || !did {
+		t.Fatalf("%v %v", did, err)
+	}
+	g, _ := flow.Get(context.Background(), r.pool, org, f.ID)
+	if g.Status != flow.FlowRunning || g.Steps[0].Status != flow.StepPending || seen.Load() != 1 {
+		t.Errorf("flow %s step %s seen %d", g.Status, g.Steps[0].Status, seen.Load())
+	}
+	if did, _ := old.Once(context.Background()); did {
+		t.Error("the old worker looked again at once (no back-off)")
+	}
+	// a worker that has the kind takes it when the delay is over
+	if _, err := r.pool.Exec(context.Background(), `UPDATE flows SET next_run_at = now()`); err != nil {
+		t.Fatal(err)
+	}
+	until(t, r, r.engine(nil), f.ID, flow.FlowSucceeded)
+	if n := r.audit(t, f.ID)["console.flow.failed"]; n != 0 {
+		t.Errorf("a failed event for an unknown kind: %d", n)
+	}
+}
+
+// A stopping worker finishes its step (inside the grace) and gives its leases back, so another worker takes the flow at once; a step that is still running
+// when the grace ends is cancelled and its flow is given back as well.
+func TestStopGivesLeasesBack(t *testing.T) {
+	r := newRig(t)
+	started := make(chan struct{}, 1)
+	r.reg.Register(flowtest.Kind("slowstep", flowtest.Step{Name: "a", Fn: func(ctx context.Context, _ *flow.In) (json.RawMessage, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(300 * time.Millisecond):
+			return json.RawMessage(`{}`), nil
+		}
+	}}, flowtest.Step{Name: "b"}))
+	stop := func(name string, grace time.Duration, wantStepDone bool) {
+		f := r.create(t, "slowstep", name, "alice", `{}`)
+		a := r.engine(func(e *flow.Engine) { e.ID, e.Lease, e.StopGrace = "a-"+name, time.Minute, grace })
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { a.Run(ctx); close(done) }()
+		<-started
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Run did not return")
+		}
+		g, _ := flow.Get(context.Background(), r.pool, org, f.ID)
+		if got := stepStatuses(g)["a"] == flow.StepDone; got != wantStepDone {
+			t.Errorf("%s: step a done = %v, want %v (%v)", name, got, wantStepDone, stepStatuses(g))
+		}
+		var owner *string
+		if err := r.pool.QueryRow(context.Background(), `SELECT lease_owner FROM flows WHERE id = $1`, f.ID).Scan(&owner); err != nil || owner != nil {
+			t.Errorf("%s: the lease is still held by %v (%v)", name, owner, err)
+		}
+		// another worker takes the flow at once (the first's lease was a minute)
+		b := r.engine(func(e *flow.Engine) { e.ID = "b-" + name })
+		if did, err := b.Once(context.Background()); err != nil || !did {
+			t.Errorf("%s: the other worker found nothing to take: %v %v", name, did, err)
+		}
+	}
+	stop("grace", 5*time.Second, true)
+	stop("abort", 50*time.Millisecond, false)
+}
+
+// Waiting steps are looked at less and less often, up to a cap.
+func TestWaitBackoff(t *testing.T) {
+	e := &flow.Engine{WaitPoll: 2 * time.Second, MaxWaitPoll: time.Minute}
+	for waited, want := range map[time.Duration]time.Duration{0: 2 * time.Second, 3 * time.Second: 2 * time.Second, 20 * time.Second: 10 * time.Second, time.Hour: time.Minute} {
+		if got := e.NextLook(waited); got != want {
+			t.Errorf("waited %v: next look in %v, want %v", waited, got, want)
+		}
+	}
+}
+
+// A step is given the database's clock, the one that stamped its start.
+func TestStepSeesTheDatabaseClock(t *testing.T) {
+	r := newRig(t)
+	var skew atomic.Int64
+	r.reg.Register(flowtest.Kind("clock", flowtest.Step{Name: "a", Fn: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+		var dbnow time.Time
+		if err := in.Q.QueryRow(ctx, `SELECT now()`).Scan(&dbnow); err != nil {
+			return nil, err
+		}
+		skew.Store(int64(dbnow.Sub(in.Now)))
+		return nil, nil
+	}}))
+	until(t, r, r.engine(nil), r.create(t, "clock", "k", "alice", `{}`).ID, flow.FlowSucceeded)
+	if d := time.Duration(skew.Load()); d < 0 || d > 2*time.Second {
+		t.Errorf("In.Now is %v off the database's now()", d)
+	}
+}

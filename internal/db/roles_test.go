@@ -498,7 +498,8 @@ func TestFlowGrants(t *testing.T) {
 	allowed(t, w, "worker", `SELECT * FROM flows`)
 	allowed(t, w, "worker", `SELECT * FROM flow_steps`)
 	allowed(t, w, "worker", `UPDATE flows SET lease_owner = 'w', lease_until = now(), status = 'waiting', current_step = 'b', next_run_at = now(), updated_at = now()`)
-	allowed(t, w, "worker", `UPDATE flow_steps SET status = 'done', attempt = 2, started_at = now(), finished_at = now(), result = '{}', error_code = NULL, error_msg = NULL`)
+	allowed(t, w, "worker", `UPDATE flow_steps SET status = 'running', attempt = 2, started_at = now()`)
+	allowed(t, w, "worker", `UPDATE flow_steps SET status = 'done', finished_at = now(), result = '{}', error_code = NULL, error_msg = NULL`)
 	for _, q := range []string{
 		`INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES (gen_random_uuid(), 'o', 'noop', '{}', 'u', 'k2', '\x00')`,
 		`INSERT INTO flow_steps (flow_id, seq, name) VALUES ('` + id + `', 3, 'c')`,
@@ -525,5 +526,83 @@ func TestFlowGrants(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, `UPDATE flows SET status = 'bogus'`); err == nil {
 		t.Error("a bogus flow status was accepted")
+	}
+}
+
+// The state machine of flows and flow_steps (0045): the database refuses a move the role may not make, even though the role may write the column. SQLSTATE
+// 23514 is the trigger's refusal.
+func TestFlowStateMachine(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	c, w := as(t, pool, core), as(t, pool, worker)
+	const id = "11111111-1111-4111-8111-111111111111"
+	reset := func() { // a fresh flow with one step (the owner can delete; nobody else can)
+		t.Helper()
+		if _, err := pool.Exec(ctx, `DELETE FROM flow_steps; DELETE FROM flows; INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES ('`+id+`', 'o', 'noop', '{}', 'u', 'k', '\x00'); INSERT INTO flow_steps (flow_id, seq, name) VALUES ('`+id+`', 1, 'a')`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	col := func(table string) string {
+		if table == "flow_steps" {
+			return "flow_id"
+		}
+		return "id"
+	}
+	set := func(table, status string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `UPDATE `+table+` SET status = '`+status+`' WHERE `+col(table)+` = $1`, id); err != nil {
+			t.Fatalf("set %s %s: %v", table, status, err)
+		}
+	}
+	try := func(conn *pgx.Conn, who, table, from, to string, ok bool) {
+		t.Helper()
+		reset()
+		set(table, from)
+		_, err := conn.Exec(ctx, `UPDATE `+table+` SET status = '`+to+`' WHERE `+col(table)+` = $1`, id)
+		var pe *pgconn.PgError
+		switch {
+		case ok && err != nil:
+			t.Errorf("%s: %s %s -> %s refused: %v", who, table, from, to, err)
+		case !ok && !(errors.As(err, &pe) && pe.Code == "23514"):
+			t.Errorf("%s: %s %s -> %s: err = %v, want a refusal by the state machine", who, table, from, to, err)
+		}
+	}
+	flowMoves := map[string][]string{"running": {"waiting", "succeeded", "failed", "cancelled"}, "waiting": {"running", "failed", "cancelled", "succeeded"}, "failed": {"running", "cancelled", "waiting", "succeeded"}}
+	okCore := map[string]bool{"failed>running": true, "running>cancelled": true, "waiting>cancelled": true, "failed>cancelled": true}
+	okWorker := map[string]bool{"running>waiting": true, "running>succeeded": true, "running>failed": true, "waiting>running": true, "waiting>failed": true}
+	for from, tos := range flowMoves {
+		for _, to := range tos {
+			try(c, "core", "flows", from, to, okCore[from+">"+to])
+			try(w, "worker", "flows", from, to, okWorker[from+">"+to])
+		}
+	}
+	stepMoves := map[string][]string{"pending": {"running", "waiting", "done", "failed", "skipped"}, "running": {"pending", "waiting", "done", "failed", "skipped"},
+		"waiting": {"pending", "running", "done", "failed", "skipped"}, "failed": {"pending", "running", "waiting", "done", "skipped"}, "done": {"pending", "running", "failed", "skipped"}}
+	okCoreS := map[string]bool{"failed>pending": true, "failed>skipped": true, "pending>skipped": true, "running>skipped": true, "waiting>skipped": true}
+	okWorkerS := map[string]bool{"pending>running": true, "running>waiting": true, "running>done": true, "running>failed": true, "waiting>done": true, "waiting>failed": true}
+	for from, tos := range stepMoves {
+		for _, to := range tos {
+			try(c, "core", "flow_steps", from, to, okCoreS[from+">"+to])
+			try(w, "worker", "flow_steps", from, to, okWorkerS[from+">"+to])
+		}
+	}
+	// a final flow and its steps do not move for anyone, the owner included
+	for _, final := range []string{"succeeded", "cancelled"} {
+		reset()
+		set("flow_steps", "running")
+		set("flows", final)
+		for who, conn := range map[string]*pgx.Conn{"core": c, "worker": w} {
+			for _, q := range []string{`UPDATE flows SET updated_at = now()`, `UPDATE flows SET status = 'running'`, `UPDATE flow_steps SET status = 'skipped'`, `UPDATE flow_steps SET attempt = 5`} {
+				if _, err := conn.Exec(ctx, q); err == nil {
+					t.Errorf("%s: %q on a %s flow was accepted", who, q, final)
+				}
+			}
+		}
+		if _, err := pool.Exec(ctx, `UPDATE flow_steps SET status = 'done'`); err == nil {
+			t.Errorf("the owner moved a step of a %s flow", final)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE flows SET status = 'failed'`); err == nil {
+			t.Errorf("the owner moved a %s flow", final)
+		}
 	}
 }

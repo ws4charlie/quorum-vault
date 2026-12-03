@@ -32,6 +32,8 @@ CREATE TABLE flows (
 );
 -- the console's list: one org, newest first, paged on (created_at, id)
 CREATE INDEX flows_org_created ON flows (org, created_at DESC, id DESC);
+-- the worker's metrics count
+CREATE INDEX flows_kind_status ON flows (kind, status);
 -- the worker's pick
 CREATE INDEX flows_runnable ON flows (next_run_at) WHERE status IN ('running', 'waiting');
 
@@ -51,15 +53,53 @@ CREATE TABLE flow_steps (
     UNIQUE (flow_id, name)
 );
 
--- A finished flow does not move again (the grants already keep every service off the other columns).
-CREATE FUNCTION flows_final() RETURNS trigger LANGUAGE plpgsql AS $$
+-- The state machine, held by the database whatever a service's code does. Who may move what (current_user is the service's role; the owner, which runs
+-- migrations and tests, is held only to "a finished flow does not move"):
+--   flows:      core   failed -> running (a retry), running | waiting | failed -> cancelled
+--               worker running -> waiting | succeeded | failed, waiting -> running | failed (and no change of status: leases, the next look)
+--   flow_steps: core   failed -> pending (a retry), pending | running | waiting | failed -> skipped (a cancel)
+--               worker pending -> running, running -> running | waiting | done | failed, waiting -> done | failed (and no change of status)
+-- succeeded and cancelled flows are final, and so are all their steps: nothing updates them any more.
+CREATE FUNCTION flows_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    IF OLD.status IN ('succeeded', 'cancelled') AND NEW.status IS DISTINCT FROM OLD.status THEN
+    IF NEW.status = OLD.status THEN
+        IF OLD.status IN ('succeeded', 'cancelled') THEN
+            RAISE EXCEPTION 'flow % is % and cannot change', OLD.id, OLD.status USING ERRCODE = '23514';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF OLD.status IN ('succeeded', 'cancelled') THEN
         RAISE EXCEPTION 'flow % is % and cannot change', OLD.id, OLD.status USING ERRCODE = '23514';
+    END IF;
+    IF current_user = 'qv_core' AND NOT ((OLD.status = 'failed' AND NEW.status = 'running') OR (OLD.status IN ('running', 'waiting', 'failed') AND NEW.status = 'cancelled')) THEN
+        RAISE EXCEPTION 'the core may not move flow % from % to %', OLD.id, OLD.status, NEW.status USING ERRCODE = '23514';
+    END IF;
+    IF current_user = 'qv_worker' AND NOT ((OLD.status = 'running' AND NEW.status IN ('waiting', 'succeeded', 'failed')) OR (OLD.status = 'waiting' AND NEW.status IN ('running', 'failed'))) THEN
+        RAISE EXCEPTION 'the worker may not move flow % from % to %', OLD.id, OLD.status, NEW.status USING ERRCODE = '23514';
     END IF;
     RETURN NEW;
 END $$;
-CREATE TRIGGER flows_final BEFORE UPDATE ON flows FOR EACH ROW EXECUTE FUNCTION flows_final();
+CREATE TRIGGER flows_guard BEFORE UPDATE ON flows FOR EACH ROW EXECUTE FUNCTION flows_guard();
+
+CREATE FUNCTION flow_steps_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE parent text;
+BEGIN
+    SELECT status INTO parent FROM flows WHERE id = OLD.flow_id;
+    IF parent IN ('succeeded', 'cancelled') THEN
+        RAISE EXCEPTION 'flow % is % and its steps cannot change', OLD.flow_id, parent USING ERRCODE = '23514';
+    END IF;
+    IF NEW.status = OLD.status THEN
+        RETURN NEW;
+    END IF;
+    IF current_user = 'qv_core' AND NOT ((OLD.status = 'failed' AND NEW.status IN ('pending', 'skipped')) OR (OLD.status IN ('pending', 'running', 'waiting') AND NEW.status = 'skipped')) THEN
+        RAISE EXCEPTION 'the core may not move step %/% from % to %', OLD.flow_id, OLD.name, OLD.status, NEW.status USING ERRCODE = '23514';
+    END IF;
+    IF current_user = 'qv_worker' AND NOT ((OLD.status = 'pending' AND NEW.status = 'running') OR (OLD.status = 'running' AND NEW.status IN ('waiting', 'done', 'failed')) OR (OLD.status = 'waiting' AND NEW.status IN ('done', 'failed'))) THEN
+        RAISE EXCEPTION 'the worker may not move step %/% from % to %', OLD.flow_id, OLD.name, OLD.status, NEW.status USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER flow_steps_guard BEFORE UPDATE ON flow_steps FOR EACH ROW EXECUTE FUNCTION flow_steps_guard();
 
 -- The core creates a flow with its steps, and retries or cancels it (status and the step columns an operator's action changes); it never writes the
 -- scheduling columns. The worker runs it: it changes status, the current step, the scheduling columns and the step's outcome, and creates nothing.

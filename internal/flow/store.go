@@ -290,7 +290,7 @@ func Retry(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, st
 }
 
 // Cancel stops a flow that is running, waiting or failed: its unfinished steps become skipped. It is refused (ErrIrreversible) once an irreversible step
-// has started (running, done or failed: what it did may not be undone) and a succeeded flow is ErrFinished. A flow that is already cancelled is returned as
+// has started (any status but pending: the engine marks a step running before its first look, so a step that does its effect and then waits has started) and a succeeded flow is ErrFinished. A flow that is already cancelled is returned as
 // it is.
 func Cancel(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, actor string) (*Flow, error) {
 	tx, err := pool.Begin(ctx)
@@ -310,7 +310,7 @@ func Cancel(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, a
 		return nil, ErrFinished
 	}
 	var started string
-	err = tx.QueryRow(ctx, `SELECT name FROM flow_steps WHERE flow_id = $1 AND irreversible AND status IN ('running', 'done', 'failed') ORDER BY seq LIMIT 1`, id).Scan(&started)
+	err = tx.QueryRow(ctx, `SELECT name FROM flow_steps WHERE flow_id = $1 AND irreversible AND status <> 'pending' ORDER BY seq LIMIT 1`, id).Scan(&started)
 	if err == nil {
 		return nil, ErrIrreversible
 	}

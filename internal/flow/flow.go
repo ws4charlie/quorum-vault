@@ -78,7 +78,11 @@ type In struct {
 	Q           Querier                    // read-only use: the engine, not the step, writes the flow's rows
 }
 
-// Func runs one step. It must be idempotent: after a crash the engine runs it again, and a step that reaches outside the database (a ceremony, an IdP call)
+// Func runs one step. The rule for every step of every kind: it is idempotent, and it honours ctx (it stops when ctx ends: the step's time limit, or a worker
+// that is stopping past its grace). A step can run twice, because a worker can lose its lease (it was slow, partitioned or killed) while the step's effect on
+// the outside (a ceremony, an IdP call, a transfer) is already done, and the next worker runs the step again: the effect must be keyed by (In.FlowID, In.Step)
+// so the second run finds the first one's result. There is no lease heartbeat: a step must finish inside the engine's StepTimeout (four fifths of the lease);
+// a step that may take longer is two steps, the second waiting (ErrNotYet) for the first's result in the database. It must be idempotent: after a crash the engine runs it again, and a step that reaches outside the database (a ceremony, an IdP call)
 // keys that effect by (In.FlowID, In.Step) so a second run finds the first one's result. It returns the result to store (JSON, no secret), ErrNotYet to
 // wait, or an error to fail.
 type Func func(ctx context.Context, in *In) (json.RawMessage, error)

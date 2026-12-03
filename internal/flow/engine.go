@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +19,12 @@ const (
 	DefaultLease    = 5 * time.Minute
 	DefaultPoll     = time.Second
 	DefaultWaitPoll = 2 * time.Second
+	// DefaultMaxWaitPoll caps how seldom a long-waiting step is looked at: a step looked at every WaitPoll when it starts waiting is looked at about every
+	// half of its age after that, up to this.
+	DefaultMaxWaitPoll = time.Minute
+	DefaultClaimers    = 4
+	// UnknownKindBackoff is how long a flow whose kind this worker does not run is left alone (another worker, of a newer version, may run it).
+	UnknownKindBackoff = 30 * time.Second
 )
 
 // Hook points of Engine.Hook (tests only; nil in production).
@@ -38,14 +45,20 @@ type Engine struct {
 	Reg         *Registry
 	Log         *slog.Logger
 	Metrics     *Metrics
-	ID          string        // names the worker in the lease; empty: a random one
-	Lease       time.Duration // how long a worker may hold a flow; 0: DefaultLease. It must outlast StepTimeout
-	StepTimeout time.Duration // a step's own limit; 0: four fifths of Lease
-	Poll        time.Duration // how often an idle engine looks for work; 0: DefaultPoll
-	WaitPoll    time.Duration // how often a waiting step is looked at again; 0: DefaultWaitPoll
+	ID          string            // names the worker in the lease; empty: a random one
+	Lease       time.Duration     // how long a worker may hold a flow; 0: DefaultLease. It must outlast StepTimeout
+	StepTimeout time.Duration     // a step's own limit; 0: four fifths of Lease
+	Poll        time.Duration     // how often an idle engine looks for work; 0: DefaultPoll
+	WaitPoll    time.Duration     // how often a step that has just started to wait is looked at again; 0: DefaultWaitPoll
+	MaxWaitPoll time.Duration     // the longest between two looks at a waiting step; 0: DefaultMaxWaitPoll
+	Claimers    int               // flows worked on at once by this worker; 0: DefaultClaimers
+	StopGrace   time.Duration     // after Run's context ends, how long running steps may take to finish before their context is cancelled; 0: none
+	Unknown     func(kind string) // called when a flow of a kind this worker does not run is found (metrics); may be nil
 	// Hook, when set, is called at the HookX points; an error it returns ends the call at once with that error and without letting go of the flow, as a
 	// crash of the worker would. Tests use it to kill the worker between steps.
 	Hook func(point string, flowID uuid.UUID, step string) error
+
+	unknownSeen sync.Map // kinds already logged as not run by this worker
 }
 
 func (e *Engine) init() {
@@ -67,30 +80,68 @@ func (e *Engine) init() {
 	if e.WaitPoll <= 0 {
 		e.WaitPoll = DefaultWaitPoll
 	}
+	if e.MaxWaitPoll < e.WaitPoll {
+		e.MaxWaitPoll = max(DefaultMaxWaitPoll, e.WaitPoll)
+	}
+	if e.Claimers <= 0 {
+		e.Claimers = DefaultClaimers
+	}
 }
 
-// Run works until ctx ends.
+// Run works, Claimers flows at a time, until ctx ends. It then lets the steps that run finish (up to StopGrace; after that their context is
+// cancelled and they are dropped, to be run again by another worker), gives back every lease this worker still holds, and returns. Steps run on a context
+// that ctx's end does not cancel, so a stop does not turn a healthy step into a failed one.
 func (e *Engine) Run(ctx context.Context) {
 	e.init()
-	for ctx.Err() == nil {
-		for {
-			did, err := e.Once(ctx)
-			if err != nil {
-				if ctx.Err() == nil {
-					e.Log.Error("flow engine", "error", err.Error())
+	work, abort := context.WithCancel(context.WithoutCancel(ctx))
+	defer abort()
+	var wg sync.WaitGroup
+	for i := 0; i < e.Claimers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				for ctx.Err() == nil {
+					did, err := e.once(work, ctx)
+					if err != nil {
+						if ctx.Err() == nil {
+							e.Log.Error("flow engine", "error", err.Error())
+						}
+						break
+					}
+					if !did {
+						break
+					}
 				}
-				break
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(e.Poll):
+				}
 			}
-			if !did {
-				break
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(e.Poll):
-		}
+		}()
 	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	<-ctx.Done()
+	select {
+	case <-done:
+	case <-time.After(e.StopGrace):
+		abort()
+		<-done
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := e.ReleaseAll(rctx); err != nil {
+		e.Log.Warn("flow engine: leases not given back; they run out", "error", err.Error())
+	}
+}
+
+// ReleaseAll gives back every lease this worker holds, so another worker takes those flows at once instead of when the leases run out.
+func (e *Engine) ReleaseAll(ctx context.Context) error {
+	e.init()
+	_, err := e.Pool.Exec(ctx, `UPDATE flows SET lease_owner = NULL, lease_until = NULL, updated_at = now() WHERE lease_owner = $1 AND status IN ('running', 'waiting')`, e.ID)
+	return err
 }
 
 type claimed struct {
@@ -98,6 +149,7 @@ type claimed struct {
 	org, kind, requestedBy string
 	params                 json.RawMessage
 	status                 string
+	now                    time.Time // the database's clock at the claim: every time a step sees comes from it
 }
 
 type stepState struct {
@@ -110,20 +162,23 @@ type stepState struct {
 }
 
 // Once advances one flow by one step if any is due, and reports whether it found one.
-func (e *Engine) Once(ctx context.Context) (bool, error) {
+func (e *Engine) Once(ctx context.Context) (bool, error) { return e.once(ctx, ctx) }
+
+// once is Once with the claim under ctx and the step under work (Run's context, which its stop does not cancel).
+func (e *Engine) once(work, ctx context.Context) (bool, error) {
 	e.init()
 	var c claimed
 	err := e.Pool.QueryRow(ctx, `UPDATE flows SET lease_owner = $1, lease_until = now() + make_interval(secs => $2), updated_at = now()
 		WHERE id = (SELECT id FROM flows WHERE status IN ('running', 'waiting') AND next_run_at <= now() AND (lease_until IS NULL OR lease_until < now())
 		            ORDER BY next_run_at, created_at LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING id, org, kind, params, requested_by, status`, e.ID, e.Lease.Seconds()).Scan(&c.id, &c.org, &c.kind, &c.params, &c.requestedBy, &c.status)
+		RETURNING id, org, kind, params, requested_by, status, now()`, e.ID, e.Lease.Seconds()).Scan(&c.id, &c.org, &c.kind, &c.params, &c.requestedBy, &c.status, &c.now)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return true, e.advance(ctx, &c)
+	return true, e.advance(work, &c)
 }
 
 func (e *Engine) hook(point string, id uuid.UUID, step string) error {
@@ -179,7 +234,15 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		}
 	}
 	if fn == nil {
-		return e.commit(ctx, c, &s, s.status == StepWaiting, outcome{failed: &StepError{Code: "unknown_kind", Message: fmt.Sprintf("this worker does not run %q steps of kind %q", s.name, c.kind)}})
+		// Not this worker's kind (an older worker during a rollout, or a kind removed): the flow is not failed, which would be wrong for a flow another worker
+		// can run. It is let go and looked at again later; logged once per kind, counted every time.
+		if _, seen := e.unknownSeen.LoadOrStore(c.kind, true); !seen {
+			e.Log.Warn("flow of a kind this worker does not run is left alone", "kind", c.kind, "flow", c.id.String(), "step", s.name)
+		}
+		if e.Unknown != nil {
+			e.Unknown(c.kind)
+		}
+		return e.release(ctx, c, UnknownKindBackoff)
 	}
 	attempt, startedAt := s.attempt, time.Time{}
 	if s.startedAt != nil {
@@ -194,9 +257,13 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 			return nil
 		}
 	}
+	now := c.now // the database's clock at the claim, or at the step's start when that came later (both are database time)
+	if startedAt.After(now) {
+		now = startedAt
+	}
 	began := time.Now()
 	res, runErr := e.run(ctx, fn, &In{FlowID: c.id, Org: c.org, Kind: c.kind, RequestedBy: c.requestedBy, Params: c.params, Step: s.name, Attempt: attempt,
-		StartedAt: startedAt, Now: time.Now(), Results: results, Q: e.Pool})
+		StartedAt: startedAt, Now: now, Results: results, Q: e.Pool})
 	if err := e.hook(HookEffectDone, c.id, s.name); err != nil {
 		return err
 	}
@@ -219,6 +286,9 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		}
 	}
 	o.took = time.Since(began)
+	if o.notYet && !startedAt.IsZero() {
+		o.waited = c.now.Sub(startedAt)
+	}
 	if err := e.commit(ctx, c, &s, s.status == StepWaiting, o); err != nil {
 		return err
 	}
@@ -235,6 +305,18 @@ func (e *Engine) run(ctx context.Context, fn Func, in *In) (res json.RawMessage,
 		}
 	}()
 	return fn(ctx, in)
+}
+
+// nextLook is when a waiting step is looked at again: WaitPoll at first, then about half the time it has waited, at most MaxWaitPoll. A step that is woken
+// is done, and the next one starts again at WaitPoll.
+func (e *Engine) nextLook(waited time.Duration) time.Duration {
+	return min(max(waited/2, e.WaitPoll), e.MaxWaitPoll)
+}
+
+// release lets go of a flow without changing it, to be looked at again after delay.
+func (e *Engine) release(ctx context.Context, c *claimed, delay time.Duration) error {
+	_, err := e.Pool.Exec(ctx, `UPDATE flows SET lease_owner = NULL, lease_until = NULL, next_run_at = now() + make_interval(secs => $3), updated_at = now() WHERE id = $1 AND lease_owner = $2`, c.id, e.ID, delay.Seconds())
+	return err
 }
 
 // holds locks the flow and says whether this worker still holds it (not cancelled, not taken over).
@@ -276,6 +358,7 @@ type outcome struct {
 	notYet   bool            // the step waits
 	failed   *StepError      // the step failed
 	flowDone bool            // no step was left: the flow succeeds
+	waited   time.Duration   // how long the step has waited (for the next look)
 	took     time.Duration
 }
 
@@ -334,7 +417,7 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 		if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'waiting' WHERE flow_id = $1 AND name = $2 AND status IN ('running', 'waiting')`, c.id, stepName); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE flows SET status = 'waiting', next_run_at = now() + make_interval(secs => $2), `+release+` WHERE id = $1`, c.id, e.WaitPoll.Seconds()); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE flows SET status = 'waiting', next_run_at = now() + make_interval(secs => $2), `+release+` WHERE id = $1`, c.id, e.nextLook(o.waited).Seconds()); err != nil {
 			return err
 		}
 		if !wasWaiting { // one event when the step starts to wait, not one per look
