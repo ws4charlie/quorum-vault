@@ -10,9 +10,8 @@ fails when catalog.json (generated from the Go rule) disagrees:
 {{/* The catalog entries this release makes, as a JSON list: the entries naming .Values.cluster (all of them for `all`), without operator identities unless asked. */}}
 {{- define "qv-certs.selected" -}}
 {{- $c := .Values.cluster -}}
-{{- if not $c -}}{{ fail "cluster is required: business, signing-core, party-b, party-c or broker (all: kind only)" }}{{- end -}}
-{{- if and (eq .Values.issuers.mode "ca") (not (has .Values.env (list "dev" "test"))) -}}{{ fail "issuers.mode ca (a CA whose key sits in a cluster Secret) is for kind and CI only: it needs env dev or test, and production (env empty) uses mode vault" }}{{- end -}}
-{{- if and (eq $c "all") (ne .Values.issuers.mode "ca") -}}{{ fail "cluster: all puts every zone in one cluster and is for kind and CI only: it needs issuers.mode: ca" }}{{- end -}}
+{{- if not $c -}}{{ fail "cluster is required: business, signing-core, party-b, party-c or broker (all: chart tests only)" }}{{- end -}}
+{{- if and (eq $c "all") (not (has .Values.env (list "dev" "test"))) -}}{{ fail "cluster: all puts every zone in one cluster and is for chart tests, kind and CI only: it needs env dev or test" }}{{- end -}}
 {{- $cat := .Files.Get "catalog.json" | fromJson -}}
 {{- $out := list -}}
 {{- range $e := $cat.entries -}}

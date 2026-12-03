@@ -56,5 +56,5 @@ spec:
             - { name: data, mountPath: /opt/keycloak/data/h2 }
       volumes:
         - { name: realm, configMap: { name: keycloak-realm } }
-        - { name: pki, secret: { secretName: qv-keycloak-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-keycloak-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: data, persistentVolumeClaim: { claimName: keycloak-data } }

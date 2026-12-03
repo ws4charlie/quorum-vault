@@ -5,8 +5,7 @@
 # (catalog.json, generated from internal/pki/catalog.go). Required: there is no default, so a release cannot silently take the wrong zone.
 cluster: ""
 
-# Empty is production (the rule of the qv-party and qv-signing-core charts); dev or test only on kind and CI. issuers.mode ca is refused in production, and
-# the loopback names of the catalog (localhost, 127.0.0.1, ::1) are in the certificates only with dev or test: a production name is never a loopback name.
+# Empty is production (the rule of the qv-party and qv-signing-core charts); dev or test only on kind and CI. The loopback names of the catalog (localhost, 127.0.0.1, ::1) are in the certificates only with dev or test: a production name is never a loopback name.
 env: ""
 
 # Identities of people and tools (catalog `operator`: admin). Off in production: an owner-level client certificate must not sit in a cluster Secret.
@@ -23,7 +22,6 @@ renewBefore: { default: 24h, pinned: 1080h } # pinned: renew 45 days ahead, so t
 extraDNSNames: {}
 
 issuers:
-  mode: vault                 # vault (production) | ca (kind and CI only, env dev or test: the CA key lives in a cluster Secret made at install time)
   # One Issuer per zone this cluster holds identities of (cert-manager Issuer, in the release namespace). The Vault PKI mount is one per zone and the Vault role
   # is one per cluster: its allowed_uri_sans and allowed_domains list only that cluster's names (README, "Vault roles"). `path` is <mount>/sign/<role>.
   vault:
@@ -45,13 +43,6 @@ issuers:
       caBundle: ""
       namespace: ""
       auth: { mountPath: /v1/auth/kubernetes, role: "", serviceAccountName: qv-certs-link }
-  # kind and CI (mode: ca). The authorities are made by cert-manager when the release is installed, never kept in the repository.
-  ca:
-    duration: 87600h
-    # false: this release makes the authority (bootstrap issuer + CA Certificate), the single-namespace kind install. true: the Secret `qv-<zone>-ca` already exists in
-    # this namespace (made once, outside the chart, and copied into every namespace of the kind cluster), so every namespace issues under the SAME authority. Never in production.
-    existing: false
-    linkSecretName: qv-business-ca  # a signing cluster in mode ca needs the business CA Secret to issue its link certificates: development only
   # cert-manager's own service account, which asks Kubernetes for a token of the Vault service account (needed for auth through `serviceAccountName`)
   certManager: { serviceAccount: cert-manager, namespace: cert-manager }
 

@@ -2,7 +2,7 @@
 # pod's service account token, requested by cert-manager).
 issuers:
   vault:
-    business: { server: "https://vault.example.invalid:8200", path: "pki-business/sign/business-cluster", auth: { role: qv-business } }
-    signing:  { server: "https://vault.example.invalid:8200", path: "pki-signing/sign/signing-cluster", auth: { role: qv-signing } }
-    link:     { server: "https://vault.example.invalid:8200", path: "pki-business/sign/link-signing-cluster", auth: { role: qv-link } }
+    business: { server: "https://vault.example.invalid:8200", path: "pki-business/sign/business-cluster", auth: { role: business-cluster } }
+    signing:  { server: "https://vault.example.invalid:8200", path: "pki-signing/sign/signing-core", auth: { role: signing-core } }
+    link:     { server: "https://vault.example.invalid:8200", path: "pki-business/sign/link-signing-core", auth: { role: link-signing-core } }
 trust: { allowEmpty: true }

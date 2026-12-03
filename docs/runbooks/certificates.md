@@ -1,12 +1,20 @@
 # Service certificates: rotating, renewing, and what production must supply
 
-Every service reaches its peers with a certificate from its zone's private CA. Certificates are short-lived (hours to days) and each service re-reads its files on a timer, so renewal is "put new files in place".
+Every service reaches its peers with a certificate from its zone's private CA. All certificates come from OpenBao PKI, in development, CI, kind and production alike. Certificates are short-lived (hours to days) and each service re-reads its files on a timer, so renewal is "put new files in place".
 
 ## Names and zones
 
 - Name: a URI SAN `spiffe://quorumvault/<zone>/<service>`, plus DNS names (and IPs) for the host-name check on server certificates.
 - Zones: `business` (core, worker, relay, archiver, guardian, and the stores they use) and `signing` (gateway, cosigner, parties and their guard databases). One CA each; a service trusts only its own zone's CA. A link that crosses zones is explicit: the business CA issues a `*-link` visitor certificate to the signing-zone program (see `internal/pki/catalog.go`).
 - A server keeps an allow-list of names per endpoint. For qv-core: `-service-allow` (default `business/guardian,business/worker`); services calling with a client-credentials token must show one of them. People send a bearer token and no certificate.
+
+## The CAs: an offline root, two child CAs, one anchor per zone
+
+- **Root.** One root CA that only signs the two child CAs. It is never inside OpenBao: in production it is made offline (a ceremony, key in an HSM or on an offline machine); in development, CI and kind a script makes it with `openssl` (key in `data/openbao`, gitignored). Nothing else is ever signed by it.
+- **Child CAs.** `pki-business` and `pki-signing` are OpenBao PKI mounts. OpenBao makes each child key and CSR (`intermediate/generate/internal`), the root signs the CSR, `intermediate/set-signed` installs it. The child keys never leave OpenBao.
+- **Each zone trusts only its own child CA, never the root.** If a service trusted the root, business and signing certificates would both chain to it and the zones would trust each other.
+- **The anchor.** The trust file (`ca.crt`) of a zone holds that zone's *anchor*: its child CA certificate issued again by its own key (same key, same name, issuer = name). It exists because Postgres (OpenSSL, libpq) will not accept a CA certificate as a trust anchor unless it is self-signed, and Postgres has no partial-chain switch. Go accepts either form. The anchor is made by OpenBao in the same step as the child CA (`intermediate/cross-sign` for the CSR, `sign-intermediate` by the child itself), so it can never name another key. The root signs the child with path length 1 so that the child can sign this one extra CA certificate; the anchor itself has path length 0, and no role can issue a CA certificate.
+- **Rotating a child CA** makes a new child key and a new anchor in one step (the anchor ends exactly when its child ends, never later) and keeps the old anchor in the trust file beside the new one until the old leaves are gone (see "Rolling a CA"). The anchor file is written before the root-signed child leaves OpenBao, so a crash in between leaves both and the next run finishes it. OpenBao also takes the anchor as the mount's default issuer: every certificate it signs names the anchor as its CA. A test (`TestEachZoneTrustsOnlyItsOwnAnchor`) checks every trust file: only that zone's anchors, no root, no other zone's CA, and a certificate of the other zone fails, in Go and at both Postgres servers.
 
 ## What a service needs
 
@@ -23,23 +31,54 @@ A service refuses to start on an expired or not-yet-valid certificate, on one it
 ## Development
 
 ```bash
-scripts/pki.sh                 # make the CAs if missing, then every certificate (QV_PKI_LEAF_TTL, default 72h)
-scripts/pki.sh renew -every 24h  # keep issuing until stopped
+make setup                     # OpenBao, the root and both child CAs, every certificate, the databases, ...
+scripts/pki.sh                 # only the certificates: OpenBao (docker compose) is started and set up if needed (QV_PKI_LEAF_TTL, default 72h)
+scripts/pki.sh renew 24h       # keep issuing until stopped
 ```
 
-Files land in `data/pki/<zone>/<service>/{tls.crt,tls.key,ca.crt}` (`QV_PKI_DIR` moves them). Running the script again rotates: files are replaced atomically, services pick them up within their reload interval. Delete `data/pki` to start over (every service then needs its files and a restart, since the CAs changed).
+OpenBao runs in server mode with file storage on the named volume `openbao-data`, so a restart of Docker or the machine keeps the CAs, and the script unseals it again. (Dev mode keeps everything in memory and is not used.) A second run of `scripts/pki.sh` keeps the same CAs and issues new certificates. Files land in `data/pki/<zone>/<service>/{tls.crt,tls.key,ca.crt}` (`QV_PKI_DIR` moves them); services pick up rotated files within their reload interval.
 
-## Production: what the operator supplies
+**Development only:** the root CA key, the OpenBao unseal key and its root token are files in `data/openbao` (gitignored; `QV_BAO_STATE` moves it) so that the script can unseal and sign by itself. The script refuses an OpenBao that is not on this machine. To start over: `docker compose down -v openbao` and delete `data/openbao` (every service then needs new files and a restart, since the CAs changed). If one of the two is missing the script stops and says so; it never makes a second CA silently.
 
-- A CA per zone, from the organisation's own PKI, with its key in an HSM or equivalent. QuorumVault never holds a CA key.
-- Certificates for every service in `internal/pki/catalog.go`, with the URI SAN and the DNS names the clients dial, valid for days at most, renewed by an agent (Vault PKI, cert-manager, step-ca or similar) that rewrites the three files in place. Write the key before the certificate and replace files atomically (rename); a service that reloads a half-written pair keeps the old one and tries again.
-- Renew at about one third of the lifetime left. The alert `QVTLSCertExpiringSoon` fires under 4 hours.
+Pinned identities (see below) keep their key when issued again: the script keeps the private key, makes a CSR and asks for `sign/<role>`; OpenBao's `issue` endpoint always makes a new key, so it is used for every other name. A test (`TestRenewingAPinnedIdentityKeepsItsPin`) renews every pinned name and compares the pin.
+
+Dev, CI and kind keep ONE OpenBao for both zones: it holds nothing of value, and two instances there would only double the containers. Production does not (below). Roles, per cluster and zone, are made from `internal/pki/catalog.go` (`go generate ./internal/pki` writes `deploy/openbao/pki-plan.json`; a test fails when they differ) and applied by the script. CI runs the same script: every job that needs certificates starts OpenBao, makes the CAs and issues the certificates fresh.
+
+## Production: OpenBao PKI, one instance per zone
+
+Production runs the same flow as development, without its shortcuts, and **one OpenBao per zone**: a business instance (mount `pki-business`) and a signing instance (mount `pki-signing`), each with its own nodes, its own KMS seal key, its own audit sink and its own operator tokens. They never share a seal, a Raft barrier or a token.
+
+| | Development, CI, kind | Production |
+|---|---|---|
+| Instances | one OpenBao holds both mounts (nobody's money depends on it, and a second container buys nothing there) | one per zone, never shared |
+| Nodes | one | 3 or 5 per instance, Raft storage, regular snapshots (`deploy/openbao/prod/server.hcl`, a template per zone) |
+| Unseal | script, key in a gitignored file | auto-unseal with a cloud KMS or an HSM, a key per instance (AWS KMS fits `deploy/cloud/aws`); the key never touches disk |
+| Root token | used by the setup script | revoked after setup; people and cert-manager use least-privilege auth |
+| Root CA | `openssl` script, key in a gitignored file | offline ceremony, key in an HSM; OpenBao holds only the child CAs |
+| Audit log | off | on from the first start (the `audit` stanza), every request recorded; the script refuses an instance without it |
+| OpenBao API | plain HTTP on localhost | TLS only |
+
+**Blast radius.** The compromise of the business instance (its operators, its seal key, its nodes) lets an attacker mint business certificates and nothing in the signing zone, and the reverse. Two instances cost two sets of nodes, and that is what keeps the zones separate in the one place both would otherwise meet. A role is scoped per cluster by design (the table in `deploy/helm/qv-certs/README.md`): a cluster's login can sign that cluster's names and nothing else; the roles of a cluster are in the instance of the zone they sign for (a signing cluster's `link-*` role is in the business instance, its other roles in the signing instance).
+
+The dev scripts refuse anything else than an OpenBao on the same machine (the address is checked with an anchored pattern: `http://127.0.0.1:1@evil.example/` is refused), and the `qv-certs` chart refuses an `http://` Vault address (there is no CA mode: the chart holds no CA key in any cluster). `scripts/openbao-prod.sh ZONE ADDR <step>` is the production flow: every command names the zone and that zone's address, touches only that zone's mount, roles and auth, and needs `BAO_TOKEN` of the policy for the step (`deploy/openbao/prod/policies`: `ceremony-<zone>`, `roles-<zone>`, `auth-<zone>`; none grants sudo, and none can write `sys/policies`; the cluster policies are made with the `policies` step and loaded in the ceremony).
+
+1. **Nodes and audit.** Start the nodes of a zone with its copy of `server.hcl` (Raft, KMS seal, TLS 1.3, the `audit` stanza). Initialise once; keep the recovery shares with the people who hold them. Nothing below runs on an instance without an audit device. Keep the audit logs off the nodes, for at least as long as the longest certificate lifetime plus your audit period (a pinned identity lives a year), and alert when the sink stops.
+2. **Root ceremony** (offline, with the HSM): make the root CA key and certificate. The root only ever signs the two child CSRs.
+3. **Child CA, per zone.** `scripts/openbao-prod.sh business ADDR csr` prints a CSR for a key that OpenBao made and keeps. Carry it to the root and sign it as a CA with path length 1, `keyUsage` certSign and cRLSign, for a few years. `QV_PROD_OUT=<dir> scripts/openbao-prod.sh business ADDR install child.pem` installs it and writes `<dir>/anchor-business.pem`. The child is made path length 1 because OpenBao must be able to sign the one extra CA certificate that is the anchor (below).
+4. **Anchor.** The anchor is the zone's trust bundle: publish `anchor-<zone>.pem` as the `trust.<zone>` value of the `qv-certs` release and to every consumer outside the clusters (Postgres `ssl_ca_file`, Kafka, Temporal, S3 clients). The root certificate is not published to any consumer. A child CA is not finished without its anchor: `install` does both.
+5. **Roles and tidy.** `scripts/openbao-prod.sh <zone> ADDR roles` makes this zone's roles with `allow_any_name=false`, only that role's names, no IP SANs (no catalog name needs one in production) and auto-tidy of expired certificates. Operators, AgentGate and CloudNativePG's replication identity have roles of their own.
+6. **Cluster login.** In the ceremony: `auth-mount CLUSTER KUBE_HOST` (one Kubernetes auth mount per cluster, `auth/k8s-<cluster>`, which needs sudo) and the policy files loaded. Then, per cluster: `k8s-auth CLUSTER NAMESPACE` writes its auth roles (no default policy, tokens of 10 minutes, at most 30). The chart's `issuers.vault.<zone>.auth.mountPath` is `/v1/auth/k8s-<cluster>`. cert-manager logs in with its Kubernetes service account token and may only `sign` on its own roles; no token, AppRole secret or CA key is in any cluster. After all of this, **revoke the initial root token**.
+7. **Renewal.** cert-manager asks at one third of the lifetime left. The alert `QVTLSCertExpiringSoon` fires under 4 hours. Outside Kubernetes an agent (OpenBao Agent, a timer) rewrites the three files in place: key first, then the certificate, replaced by rename.
+
+**Who can mint a trust anchor.** The anchor is made with `intermediate/cross-sign`, `issuer/<id>/sign-intermediate` and `issuers/import/cert` on the zone's mount. Whoever may call those can create a new self-issued CA under the zone's key; it signs nothing the key could not already sign, but it is a new trust anchor that a consumer would accept if someone put it in a bundle. Those endpoints are in the `ceremony-<zone>` policy and in no other; keep that policy for the ceremony only. The child CA cannot carry a name constraint that ties it to the zone: X.509 URI constraints match the host part (`quorumvault`), not the path (`/<zone>/`), so the zone split stays in the roles and in the separate trust files.
+
+**Servers read the bundle.** cert-manager writes the single newest anchor into a certificate Secret's `ca.crt`. During a CA roll that is not enough: a server that trusts only the newest anchor refuses a peer that still holds an old-anchor certificate (`scripts/pki-roll_test.sh` shows it, and shows that the bundle works both ways). Every consumer therefore reads the zone's whole trust bundle (the `trust.<zone>` value, the ConfigMap `qv-trust-<zone>-<hash>`), never `ca.crt` of a certificate Secret; the kind lane gives its servers the Secret `lane-trust-<zone>` made from the anchors the same way. A server that reads its trust file only at start needs a restart after a roll (kind: Keycloak, SeaweedFS); the others reload it (Postgres, Redpanda, the gate, Temporal).
 
 ## On Kubernetes
 
 Chart `deploy/helm/qv-certs` (README there) makes the certificates; nothing else does.
 
-- **Who issues.** cert-manager, from a Vault or OpenBao PKI, one issuer per zone. The CA keys stay in Vault; no cluster holds one, and a signing cluster's Vault role can sign only that cluster's names. A cluster's workload gets a link certificate (`gateway-link`, `cosigner-link-b`, `cosigner-link-c`) through a second issuer on the business PKI whose role signs those names and no others. kind and CI make a throwaway CA at install time instead.
+- **Who issues.** cert-manager, from OpenBao PKI, one issuer per zone. The CA keys stay in OpenBao; no cluster holds one, and a signing cluster's role can sign only that cluster's names. A cluster's workload gets a link certificate (`gateway-link`, `cosigner-link-b`, `cosigner-link-c`) through a second issuer on the business PKI whose role signs those names and no others. kind and CI do the same: OpenBao runs inside the kind cluster (a volume, the same root and child CA flow, one Kubernetes-auth role per cluster). Operator identities (`admin`, `agentgate`) are not made by cert-manager: the lane asks OpenBao for them, as an operator does.
 - **Which names.** The list is generated from `internal/pki/catalog.go` (`go generate ./internal/pki`); a test fails when the chart and the catalog differ. Each catalog entry says which cluster holds it; the Secret is `qv-<name>-tls` (business) or `qv-signing-<name>-tls` (signing). Operator identities (`admin`) are not made in clusters; an operator asks the issuer.
 - **Renewal.** cert-manager renews at one third of the lifetime left (72 h certificates, renewed 24 h ahead) with a new key each time. Services re-read the files every minute from the mounted Secret (a volume, never `subPath`), so nothing restarts. Trust comes from the ConfigMap `qv-trust-<zone>-<hash>` (immutable; the name carries a content hash), not from cert-manager's `ca.crt`; it changes only when an operator changes it (a CA roll: add the new CA to the bundle (a new ConfigMap name: point the services at it), wait, reissue, remove the old one).
 - **Pinned identities** (`mpc-party-a|b|c`, `gateway-party`, `cosigner-socket`, `attest-broker`, `attest-caller-a|b|c`) live one year, are renewed 45 days ahead, and keep their key (`rotationPolicy: Never`), so a renewal changes no pin. To change a pinned key on purpose (yearly, or a suspected leak): delete the Secret of that Certificate in its cluster; cert-manager makes a new key; print the new pin (see "Printing a pin") and follow the key-rotation steps there, adding the new pin on every peer before the presenting side restarts. On a leak, remove the old pin at once.
@@ -77,7 +116,7 @@ Per cosigner (role `b` or `c`):
 4. **Remove the old name** after both cosigners run on the new names: delete the old `cosigner-link` ACL rule, the old map line, the membership and the old **role** `qv_cosigner_guard` (never the database of that name), and the old Secrets.
 5. **Test the refusal.** Keep a copy of the old certificate files before step 4 and try them after: Postgres and Kafka must refuse them. Also try C's new certificate at B's database: refused.
 
-The compose files and the e2e stacks need no step: they take the files from `qv-pki`, which issues the new names.
+The compose files and the e2e stacks need no step: they take the files from `scripts/pki.sh`, which issues the new names.
 
 ## Postgres
 
@@ -137,14 +176,14 @@ A test checks this command against the code's value. Do not use `openssl x509 -f
 ## Checking and alerts
 
 - Each service exports `qv_tls_cert_seconds_to_expiry{name,zone,kind="leaf"|"ca"}` and `qv_tls_cert_reload_failures_total` (qv-core: `-metrics-listen`, loopback only). Rules: `monitoring/tls-cert.rules.yml`.
-- `qv-pki check -cert <file> -min 1h` exits non-zero when a certificate is about to run out.
+- `openssl x509 -checkend 3600 -noout -in <file>` exits non-zero when a certificate runs out within the hour.
 - `QVTLSCertReloadFailing`: new files are on disk but unusable (half-written pair, wrong CA or zone, already expired). The service logs the reason and keeps the old certificate until it expires.
 
 ## Rolling a CA
 
-1. Make the new CA and add its certificate to the CA bundle of every service in the zone (the bundle may hold both); wait for the reload interval.
-2. Issue new leaf certificates from the new CA and replace the files.
-3. When no certificate of the old CA is in use, remove it from the bundles.
+1. Make the new child CA and its anchor in one step (development: `scripts/pki.sh rotate-child <zone>`; production: steps 3 and 4 above). The trust file now holds both anchors of the zone; wait for the reload interval.
+2. Issue new leaf certificates from the new CA and replace the files (`scripts/pki.sh issue`).
+3. When no certificate of the old CA is in use, remove its anchor from the bundles and delete the old issuer (`scripts/pki.sh retire-anchors <zone>`; production: `QV_PROD_OUT=<dir> scripts/openbao-prod.sh <zone> ADDR retire`).
 
 ## Clock skew
 

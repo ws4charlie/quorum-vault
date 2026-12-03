@@ -16,7 +16,10 @@ for c in business signing-core party-b party-c broker; do
   helm template qv-certs "$chart" --namespace qv -f "$chart/values.yaml" -f ci/helm/certs-ci-values.yaml --set cluster="$c" > "$out/$c.yaml"
   validate "$out/$c.yaml"
 done
-echo "== kind values: lint, template, kubeconform"
-helm lint "$chart" -f "$chart/values-kind.yaml" --strict
-helm template qv-certs "$chart" --namespace qv -f "$chart/values-kind.yaml" > "$out/kind.yaml"
-validate "$out/kind.yaml"
+# kind: the lane installs values-kind.yaml once per namespace with the cluster and the issuers.vault values of ci/kind/install.sh (placeholders here)
+for c in business signing-core party-b party-c; do
+  echo "== $c (kind values): lint, template, kubeconform"
+  helm lint "$chart" -f "$chart/values-kind.yaml" -f ci/helm/certs-ci-values.yaml --set cluster="$c" --strict
+  helm template qv-certs "$chart" --namespace qv -f "$chart/values-kind.yaml" -f ci/helm/certs-ci-values.yaml --set cluster="$c" > "$out/kind-$c.yaml"
+  validate "$out/kind-$c.yaml"
+done

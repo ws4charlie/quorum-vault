@@ -1,14 +1,17 @@
 // Package pkitest gives tests the certificates the services now need. If QV_PKI_DIR names a directory made by scripts/pki.sh (the e2e lanes and CI
-// do this), that one is used; otherwise a fresh pair of authorities and certificates is made once per test process in a temporary directory.
-// Either way nothing is committed.
+// do this: certificates from OpenBao PKI, the production path), that one is used, and a rotation asks OpenBao again (scripts/pki.sh issue-to);
+// otherwise a fresh pair of in-memory authorities and certificates is made once per test process in a temporary directory, so unit tests need no
+// container. Either way nothing is committed.
 package pkitest
 
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -33,7 +36,7 @@ func Root() string {
 				return
 			}
 		}
-		d, err := os.MkdirTemp("", "qv-pki-")
+		d, err := os.MkdirTemp("", "qv-certs-test-")
 		if err != nil {
 			rerr = err
 			return
@@ -47,6 +50,36 @@ func Root() string {
 		panic(fmt.Sprintf("pkitest: %v", rerr))
 	}
 	return root
+}
+
+// external reports whether the shared directory came from OpenBao (scripts/pki.sh): it holds no CA key, so a new certificate is asked of OpenBao.
+func external() bool {
+	_, err := os.Stat(filepath.Join(Root(), pki.ZoneBusiness, "ca.key"))
+	return err != nil
+}
+
+// issueExternal runs `scripts/pki.sh issue-to dir zone/service`: the same script and roles as the setup, so a rotation under test is a real one.
+func issueExternal(t testing.TB, dir, zone, service string) {
+	t.Helper()
+	root, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			break
+		}
+		if p := filepath.Dir(root); p != root {
+			root = p
+			continue
+		}
+		t.Fatal("pkitest: no go.mod above the test directory")
+	}
+	cmd := exec.Command(filepath.Join(root, "scripts", "pki.sh"), "issue-to", dir, zone+"/"+service)
+	cmd.Env = append(os.Environ(), "QV_BAO_NO_COMPOSE=1", "QV_PKI_DIR="+Root())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("pkitest: scripts/pki.sh issue-to %s/%s: %v\n%s", zone, service, err, out)
+	}
 }
 
 // Files are the three TLS flags' values of a service.
@@ -152,6 +185,13 @@ func CopyIdentity(t testing.TB, zone, service string) (src *pki.Source, rotate f
 		t.Fatal(err)
 	}
 	rotate = func() {
+		if external() {
+			issueExternal(t, dir, zone, service)
+			if err := src.Reload(); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 		ca, err := pki.LoadCA(Root(), zone)
 		if err != nil {
 			t.Fatal(err)
@@ -205,6 +245,10 @@ func ClientTLS(zone, service, serverName string, serverAllow ...string) *tls.Con
 // CA, with the catalog's names. Running services that follow their files pick it up; this is the rotation under test.
 func Reissue(t testing.TB, zone, service string) {
 	t.Helper()
+	if external() {
+		issueExternal(t, pki.Dir(Root(), zone, service), zone, service)
+		return
+	}
 	ca, err := pki.LoadCA(Root(), zone)
 	if err != nil {
 		t.Fatal(err)
@@ -241,4 +285,40 @@ func AdminTLS(serverName string, serverAllow ...string) *tls.Config {
 		allow = append(allow, pki.ID(pki.ZoneBusiness, n))
 	}
 	return adminSrc.ClientConfig(serverName, allow)
+}
+
+// Renewed copies the files of (zone, service) into a temporary directory, asks the issuer for a renewal there (the same script and roles as the setup:
+// scripts/pki.sh issue-to) and returns the certificate before and after. It reports false when the shared directory is not from OpenBao (unit tests
+// with in-memory authorities have no issuer to renew from).
+func Renewed(t testing.TB, zone, service string) (before, after *x509.Certificate, ok bool) {
+	t.Helper()
+	if !external() {
+		return nil, nil, false
+	}
+	dir := t.TempDir()
+	srcDir := pki.Dir(Root(), zone, service)
+	for _, f := range []string{"tls.crt", "tls.key", "ca.crt"} {
+		b, err := os.ReadFile(filepath.Join(srcDir, f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, f), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() *x509.Certificate {
+		b, err := os.ReadFile(filepath.Join(dir, "tls.crt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		blk, _ := pem.Decode(b)
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	before = read()
+	issueExternal(t, dir, zone, service)
+	return before, read(), true
 }

@@ -22,6 +22,7 @@ internal/gateway/gate_test.go	1	testdata/gate-credential/*	the shared test vecto
 internal/hsm/hsmtest/hsmtest.go	4	-	RepoRoot: the generated .env (not tracked)
 internal/mpcsigner/mpcsigner_test.go	2	*.go,go.mod	go list -deps -test of the whole root module, and go.mod
 internal/pki/catalog_chart_test.go	2	deploy/helm/qv-certs/*,deploy/postgres/*	the chart's certificate catalog, the business pg_ident.conf
+internal/pki/openbao_test.go	1	deploy/openbao/pki-plan.json	the OpenBao roles generated from the catalog
 internal/pki/services_test.go	2	cmd/*	reads every service's main.go and builds qv-relay
 loadtest/gen/gen_test.go	1	loadtest/scenarios/*	checks every scenario file
 monitoring/metrics_test.go	1	*.go	walks every .go file of the repository (the metric names the rules use must be emitted somewhere)

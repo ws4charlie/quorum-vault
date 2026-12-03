@@ -53,7 +53,7 @@ The core API wants a bearer token. For development, start Keycloak with `make ke
 
 ## Certificates
 
-Services and both Postgres servers talk over TLS with client certificates only (no passwords). `make setup` runs `scripts/pki.sh`, which makes one private CA per trust zone (business, signing) and a short-lived certificate for every service under `data/pki` (gitignored; nothing is committed). Run `make pki` again to rotate: running services reload the new files, no restart. `make test-e2e-all` and every CI job make fresh ones, and tests without `QV_PKI_DIR` make their own. Plain http is only for a dev machine that sets `QV_ALLOW_PLAINTEXT=1` with `QV_ENV=dev`; production refuses it. What a deployment must provide is in [docs/runbooks/certificates.md](docs/runbooks/certificates.md).
+Services and both Postgres servers talk over TLS with client certificates only (no passwords). `make setup` runs `scripts/pki.sh`, which starts OpenBao (Docker, data on a named volume), makes a root and one child CA per trust zone (business, signing) and issues a short-lived certificate for every service under `data/pki` (gitignored; nothing is committed; the root key and OpenBao's unseal key are in `data/openbao`, development only). Run `make pki` again to rotate: running services reload the new files, no restart. `make test-e2e-all` and every CI job make fresh ones from an OpenBao of their own, and unit tests without `QV_PKI_DIR` make in-memory ones. Plain http is only for a dev machine that sets `QV_ALLOW_PLAINTEXT=1` with `QV_ENV=dev`; production refuses it. What a deployment must provide is in [docs/runbooks/certificates.md](docs/runbooks/certificates.md).
 
 ## Configuration
 

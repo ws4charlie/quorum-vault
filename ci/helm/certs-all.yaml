@@ -1,0 +1,11 @@
+# TEST ONLY: renders every identity at once (cluster all) with the vault placeholders of certs-ci-values.yaml. Used by certs_test.go to check the catalog, pins,
+# key material and loopback names over one big render. Kind and CI install one cluster at a time (values-kind.yaml).
+cluster: all
+env: dev
+operatorCertificates: true
+issuers:
+  vault:
+    business: { server: "https://vault.example.invalid:8200", path: "pki-business/sign/business-cluster", auth: { role: business-cluster } }
+    signing:  { server: "https://vault.example.invalid:8200", path: "pki-signing/sign/signing-core", auth: { role: signing-core } }
+trust:
+  allowEmpty: true

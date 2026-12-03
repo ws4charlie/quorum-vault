@@ -136,6 +136,7 @@ jobs:
     env:
       CGO_ENABLED: "1"
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -177,13 +178,17 @@ jobs:
       - name: Install SoftHSM2
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
         run: sudo apt-get update && sudo apt-get install -y softhsm2
-      # one private CA per trust zone, fresh for this job, and the two Postgres servers (TLS, client certificates) that read them
+      # OpenBao with a child CA per trust zone and certificates from it, fresh for this job, and the two Postgres servers (TLS, client certificates) that read them
       - name: Make the TLS certificates and start Postgres
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
         run: |
           scripts/pki.sh
           ci/infra.sh start --postgres
           ci/infra.sh wait
+      # the production flow and a CA roll on a throwaway OpenBao (own container, own port): mixed old and new anchors, retire, policy files
+      - name: The CA roll and the production flow (scripts/pki-roll_test.sh)
+        if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
+        run: scripts/pki-roll_test.sh
       - name: Set up tokens
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
         run: |
@@ -385,6 +390,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
     steps:
@@ -420,6 +426,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -464,6 +471,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -508,6 +516,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -553,6 +562,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -598,6 +608,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -642,6 +653,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -685,6 +697,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -730,6 +743,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -774,6 +788,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -820,6 +835,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -862,6 +878,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -908,6 +925,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"
@@ -960,6 +978,7 @@ jobs:
       CC: clang-20
       CXX: clang++-20
       QV_PKI_DIR: ${{ github.workspace }}/data/pki
+      QV_BAO_STATE: ${{ github.workspace }}/data/openbao
       DATABASE_URL: postgres://qv@localhost:55432/quorumvault?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/business/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/business/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/business/admin/tls.key
       QV_SIGNING_DB_URL: postgres://qv@localhost:55433/qv_signing?sslmode=verify-full&sslrootcert=${{ github.workspace }}/data/pki/signing/admin/ca.crt&sslcert=${{ github.workspace }}/data/pki/signing/admin/tls.crt&sslkey=${{ github.workspace }}/data/pki/signing/admin/tls.key
       QV_REQUIRE_DB: "1"

@@ -1,0 +1,101 @@
+# OpenBao, the certificate authority of the lane: the same PKI production uses (docs/runbooks/certificates.md). One node, file storage on a volume, https with
+# a certificate the lane makes (Secret openbao-tls, install.sh phase_pki), manual unseal. DEV ONLY: a sidecar unseals it with the key in the Secret
+# openbao-unseal, so a restart of the pod keeps the CAs and issues again. The root CA is NOT in here (it is made outside, in the lane's work dir, like
+# production's offline root); only the two child CAs and their keys are, and the child keys never leave it. Cert-manager logs in with the Kubernetes auth method,
+# one role per cluster (the chart's issuers.vault values).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: openbao-config, namespace: qv-openbao }
+data:
+  config.hcl: |
+    storage "file" { path = "/openbao/file" }
+    listener "tcp" {
+      address       = "0.0.0.0:8200"
+      tls_cert_file = "/tls/tls.crt"
+      tls_key_file  = "/tls/tls.key"
+    }
+    ui            = false
+    disable_mlock = true
+    api_addr      = "https://openbao.qv-openbao.svc:8200"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: openbao, namespace: qv-openbao }
+---
+# the Kubernetes auth method asks the API server whether a service account token is real (TokenReview)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: qv-openbao-openbao-auth-delegator }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:auth-delegator" }
+subjects: [{ kind: ServiceAccount, name: openbao, namespace: qv-openbao }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: openbao, namespace: qv-openbao }
+spec:
+  selector: { app: openbao }
+  ports: [{ name: https, port: 8200, targetPort: 8200 }]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: openbao, namespace: qv-openbao }
+spec:
+  serviceName: openbao
+  replicas: 1
+  selector: { matchLabels: { app: openbao } }
+  template:
+    metadata: { labels: { app: openbao } }
+    spec:
+      serviceAccountName: openbao
+      containers:
+        - name: openbao
+          image: ghcr.io/openbao/openbao:2.4.4
+          imagePullPolicy: IfNotPresent
+          args: ["server", "-config=/cfg/config.hcl"]
+          ports: [{ containerPort: 8200 }]
+          readinessProbe:
+            # ready when it answers, sealed or not: the lane initialises and unseals it
+            exec: { command: ["/bin/sh", "-c", "wget -q -O /dev/null --no-check-certificate 'https://127.0.0.1:8200/v1/sys/health?standbyok=true&sealedcode=200&uninitcode=200'"] }
+            periodSeconds: 3
+            failureThreshold: 40
+          resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 384Mi } }
+          volumeMounts:
+            - { name: data, mountPath: /openbao/file }
+            - { name: cfg, mountPath: /cfg, readOnly: true }
+            - { name: tls, mountPath: /tls, readOnly: true }
+        - name: unseal
+          image: ghcr.io/openbao/openbao:2.4.4
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          env:
+            - { name: BAO_ADDR, value: "https://127.0.0.1:8200" }
+            - { name: BAO_SKIP_VERIFY, value: "true" } # the loopback of the same pod
+          args:
+            - |
+              # DEV ONLY: unseal whenever the server is sealed (bao status exits 2) and the key is there
+              while sleep 5; do
+                [ -s /unseal/key ] || continue
+                bao status >/dev/null 2>&1; [ $? -eq 2 ] && bao operator unseal "$(cat /unseal/key)" >/dev/null 2>&1
+              done
+          resources: { requests: { cpu: 10m, memory: 16Mi }, limits: { memory: 64Mi } }
+          volumeMounts:
+            - { name: unseal, mountPath: /unseal, readOnly: true }
+      volumes:
+        - { name: cfg, configMap: { name: openbao-config } }
+        - { name: tls, secret: { secretName: openbao-tls } }
+        - { name: unseal, secret: { secretName: openbao-unseal, optional: true } }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 256Mi } } }
+---
+# Only cert-manager may reach OpenBao over the network (the lane's installer uses a port-forward, which this policy does not touch). Before the lane initialises it
+# an uninitialised OpenBao would hand its root token to whoever calls sys/init first; this keeps every other pod of the cluster away from it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: openbao-ingress, namespace: qv-openbao }
+spec:
+  podSelector: { matchLabels: { app: openbao } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: cert-manager } } }]
+      ports: [{ port: 8200 }]

@@ -96,6 +96,9 @@ var Catalog = []Entry{
 	// else. It runs outside Vault, so like an operator's certificate it is never made in a Vault cluster: the business issuer issues it to AgentGate's
 	// deployment (docs/runbooks/agentgate-client.md). The kind and CI lane makes it with the operator certificates.
 	{Zone: ZoneBusiness, Service: "agentgate", Usage: Client, Operator: true, Clusters: biz},
+	// CloudNativePG (the kind lane, and any cluster that runs it) wants a client certificate with the common name streaming_replica, signed by the client CA it is
+	// given, for replication between instances. Like an operator identity it is not made by cert-manager in a cluster: the issuer's operator role signs it.
+	{Zone: ZoneBusiness, Service: "postgres-replication", CN: "streaming_replica", Usage: Client, Operator: true, Clusters: biz},
 	{Zone: ZoneBusiness, Service: "postgres", DNS: append([]string{"postgres"}, localNames...), IPs: localIPs, Usage: Server, Clusters: biz},
 	{Zone: ZoneBusiness, Service: "temporal-db", DNS: append([]string{"temporal-db"}, localNames...), IPs: localIPs, Usage: Server, Clusters: biz},
 	{Zone: ZoneBusiness, Service: "kafka", DNS: append([]string{"redpanda"}, localNames...), IPs: localIPs, Usage: Server, Clusters: biz},
@@ -112,6 +115,7 @@ var Catalog = []Entry{
 	{Zone: ZoneSigning, Service: "cosigner-c", Usage: Client, Clusters: []string{ClusterPartyC}},                                                       // the cosigner next to party C
 	{Zone: ZoneSigning, Service: "signing-db", DNS: append([]string{"signing-db"}, localNames...), IPs: localIPs, Usage: Server, Clusters: allSigning}, // the Postgres of the guard databases: one per signing cluster
 	{Zone: ZoneSigning, Service: "admin", Usage: Client, Operator: true, Clusters: allSigning},
+	{Zone: ZoneSigning, Service: "postgres-replication", CN: "streaming_replica", Usage: Client, Operator: true, Clusters: allSigning}, // see the business one
 	// the MPC parties: peers pin each other's public key (docs/mpc.md), so no CA vouches for these identities and a renewal must keep the key (Pinned).
 	// A party presents its certificate on the peer port, on the caller port and, in parties B and C, to its cosigner.
 	{Zone: ZoneSigning, Service: "mpc-party-a", DNS: []string{"mpc-party-a", "localhost"}, IPs: localIPs, Usage: Server | Client, Pinned: true, Clusters: signingCore},

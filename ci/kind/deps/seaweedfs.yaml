@@ -40,5 +40,5 @@ spec:
             - { name: tmp, mountPath: /tmp }
       volumes:
         - { name: data, emptyDir: {} }
-        - { name: pki, secret: { secretName: qv-seaweedfs-tls } }
+        - { name: pki, projected: { sources: [ { secret: { name: qv-seaweedfs-tls, items: [ { key: tls.crt, path: tls.crt }, { key: tls.key, path: tls.key } ] } }, { secret: { name: lane-trust-business, items: [ { key: ca.crt, path: ca.crt } ] } } ] } }
         - { name: tmp, emptyDir: {} }

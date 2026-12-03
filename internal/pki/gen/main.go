@@ -15,8 +15,13 @@ import (
 
 func main() {
 	out := flag.String("o", "", "write here instead of standard output")
+	plan := flag.Bool("plan", false, "write the OpenBao PKI plan (roles and entries) instead of the chart catalog")
 	flag.Parse()
-	b, err := pki.ChartCatalogJSON()
+	gen := pki.ChartCatalogJSON
+	if *plan {
+		gen = pki.PlanJSON
+	}
+	b, err := gen()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gen:", err)
 		os.Exit(1)

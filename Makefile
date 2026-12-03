@@ -28,7 +28,8 @@ export QV_SIGNING_DB_URL
 
 setup: softhsm pki db-up chain-up
 
-# One private CA per trust zone and short-lived certificates for every service, into data/pki (gitignored). Run again to rotate; services reload.
+# OpenBao (docker compose, data on a volume), a root and one child CA per trust zone, and short-lived certificates for every service from it, into data/pki
+# (gitignored; the root key and OpenBao's unseal key are in data/openbao, development only). Run again to rotate; services reload. docs/runbooks/certificates.md
 pki:
 	./scripts/pki.sh
 

@@ -69,7 +69,7 @@ func TestCatalogEntriesAreWellFormed(t *testing.T) {
 // Zone and cluster must agree: a business-zone name outside the business cluster is a link (named -link, issued by the business authority), and the
 // business cluster holds no signing-zone name. Names in more than one cluster are only the ones listed below; cosigners B and C each have a name of their own.
 func TestClustersFollowTheZones(t *testing.T) {
-	shared := map[string]bool{"cosigner-socket": true, "signing-db": true, "admin": true}
+	shared := map[string]bool{"cosigner-socket": true, "signing-db": true, "admin": true, "postgres-replication": true}
 	for _, e := range pki.Catalog {
 		id := pki.ID(e.Zone, e.Service)
 		for _, c := range e.Clusters {

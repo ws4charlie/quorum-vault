@@ -32,7 +32,7 @@ done
 
 echo "-- an expired certificate refuses start"
 d="$(mktemp -d)"; chmod 700 "$d"
-go run ./ci/kind/tools/kindcert expired -ca-crt "$S/ca-business.crt" -ca-key "$S/ca-business.key" -out "$d" || bad "could not make the certificate"
+go run ./ci/kind/tools/kindcert expired -out "$d" || bad "could not make the certificate"
 kn "$NS_BIZ" create secret generic qv-core-tls-expired --from-file=tls.crt="$d/tls.crt" --from-file=tls.key="$d/tls.key" --from-file=ca.crt="$d/ca.crt" >/dev/null; rm -rf "$d"
 kn "$NS_BIZ" get deploy qv-business-core -o json | jq --arg n qv-core-tls-expired \
   '{apiVersion:"v1",kind:"Pod",metadata:{name:"qv-core-expired",namespace:"qv",labels:.spec.template.metadata.labels},spec:(.spec.template.spec|.restartPolicy="Never"|walk(if type=="string" and .=="qv-core-tls" then $n else . end))}' | k apply -f - >/dev/null || bad "could not start the pod"
