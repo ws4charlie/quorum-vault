@@ -27,7 +27,7 @@ paths:
         cached (a background run), never computed per request; `reconcile_clean` is null while it is unknown (none yet, the last run failed, or the
         result is older than three intervals). `gate_clients` lists the client certificates AgentGate has called with (recorded by the core at most once a minute
         per client): when each ends and how many whole days are left (negative once it has ended), and the last call; it is empty until a Gate has called.
-        The signing zone and the guards' setting version are added by a later task.
+        `signing_zone` and `guards_setting_version` come from what the signing zone's checkers report about themselves.
       responses:
         "200":
           description: The health of the core.
@@ -101,6 +101,50 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/gate-settings:
+    get:
+      operationId: getGateSettings
+      summary: The Gate setting in force in the signing zone
+      description: |
+        The effective Gate setting as the zone's checkers report it (table `zone_status`; public data only: keys with kid and public key, clock limits, the
+        operators who signed, the wallets). `version` is the lowest version any checker that is up (heartbeat younger than 60 s) holds, since a payment is checked by all of them; a stale
+        checker's version is shown but never decides it. `consistent` is true only when the gateway and both cosigners are up and agree. `checkers` shows each one's version and whether its heartbeat is younger than 60 s.
+        404 while no checker has reported a setting. Informational: the core decides nothing from it. A history of versions is not offered.
+      responses:
+        "200":
+          description: The setting in force.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GateSetting" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds; the setting in force is not known now. }
+  /console/v1/gate-settings/{wallet_id}:
+    get:
+      operationId: getGateWalletSetting
+      summary: One Gate-governed wallet's limits and usage
+      description: |
+        The wallet's partition and, per asset, the fast-lane limits of the setting in force, with what was signed for it in the last hour and the last 24
+        hours (from the core's own `gate.request` rows, pending events included). Amounts are money objects; `asset` is CAIP-19 when this Vault knows the
+        asset and the zone's symbol otherwise.
+      parameters:
+        - { name: wallet_id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The wallet's setting.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GateWalletSetting" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds. }
   /console/v1/wallets:
     get:
       operationId: listWallets
@@ -205,6 +249,62 @@ components:
           enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
+    ZoneChecker:
+      type: object
+      required: [name, up, last_seen, gate_setting_version]
+      properties:
+        name: { type: string, enum: [cosigner-b, cosigner-c, gateway] }
+        up: { type: boolean, description: Its heartbeat is younger than 60 seconds. }
+        last_seen: { type: string, format: date-time, nullable: true, description: Null when it has never reported. }
+        gate_setting_version: { type: integer, format: int64, nullable: true }
+    GateSetting:
+      type: object
+      required: [version, consistent, audience, skew_seconds, max_ttl_seconds, keys, signers, wallets, checkers]
+      properties:
+        version: { type: integer, format: int64, description: The lowest version any reporting checker holds. }
+        consistent: { type: boolean }
+        audience: { type: string }
+        skew_seconds: { type: integer, format: int64 }
+        max_ttl_seconds: { type: integer, format: int64 }
+        keys:
+          type: array
+          items:
+            type: object
+            required: [kid, public_key, not_before, not_after]
+            properties:
+              kid: { type: string }
+              public_key: { type: string, description: Ed25519, base64url without padding. }
+              not_before: { type: integer, format: int64, description: Unix seconds. }
+              not_after: { type: integer, format: int64, description: Unix seconds; 0 means no end. }
+        signers: { type: array, items: { type: string }, description: The operators who signed the version. }
+        wallets:
+          type: array
+          items:
+            type: object
+            required: [wallet_id, partition]
+            properties:
+              wallet_id: { type: string, format: uuid }
+              partition: { type: string }
+        checkers: { type: array, items: { $ref: "#/components/schemas/ZoneChecker" } }
+    GateWalletSetting:
+      type: object
+      required: [wallet_id, partition, version, limits]
+      properties:
+        wallet_id: { type: string, format: uuid }
+        partition: { type: string }
+        version: { type: integer, format: int64 }
+        limits:
+          type: array
+          items:
+            type: object
+            required: [symbol, per_payment, per_hour, per_day, used_hour, used_day]
+            properties:
+              symbol: { type: string }
+              per_payment: { $ref: "#/components/schemas/Money" }
+              per_hour: { $ref: "#/components/schemas/Money" }
+              per_day: { $ref: "#/components/schemas/Money" }
+              used_hour: { $ref: "#/components/schemas/Money" }
+              used_day: { $ref: "#/components/schemas/Money" }
     WalletBalance:
       type: object
       required: [asset, amount, decimals, as_of_block, polled_at]
@@ -283,8 +383,35 @@ components:
         chained: { type: boolean }
     Health:
       type: object
-      required: [core, chain, gate_clients]
+      required: [core, chain, gate_clients, signing_zone, guards_setting_version]
       properties:
+        signing_zone:
+          nullable: true
+          description: What the zone's checkers report about themselves (table `zone_status`); null when it cannot be read. `up` means the gateway's heartbeat is younger than 60 s.
+          type: object
+          required: [up, last_seen, gateway, cosigners]
+          properties:
+            up: { type: boolean }
+            last_seen: { type: string, format: date-time, nullable: true }
+            gateway:
+              type: object
+              required: [up, last_seen, gate_setting_version, approver_seq, keyset_seq]
+              properties:
+                up: { type: boolean }
+                last_seen: { type: string, format: date-time, nullable: true }
+                gate_setting_version: { type: integer, format: int64, nullable: true }
+                approver_seq: { type: integer, format: int64, nullable: true }
+                keyset_seq: { type: integer, format: int64, nullable: true }
+            cosigners: { type: array, items: { $ref: "#/components/schemas/ZoneChecker" } }
+        guards_setting_version:
+          nullable: true
+          type: object
+          required: [gateway, cosigner-b, cosigner-c, consistent]
+          properties:
+            gateway: { type: integer, format: int64, nullable: true }
+            cosigner-b: { type: integer, format: int64, nullable: true }
+            cosigner-c: { type: integer, format: int64, nullable: true }
+            consistent: { type: boolean, description: All three report a Gate setting version and it is the same one. }
         gate_clients:
           type: array
           items:

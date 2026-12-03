@@ -31,7 +31,7 @@ spec:
 {{- /* 3. Egress of each component: only the dependencies it uses. */}}
 {{- $egress := dict
     "core"     (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port)) (dict "peers" $n.temporal.peers "ports" (list $n.temporal.port)) (dict "peers" $n.idp.peers "ports" $n.idp.ports) (dict "peers" $n.chain.peers "ports" $n.chain.ports))
-    "worker"   (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port)) (dict "peers" $n.temporal.peers "ports" (list $n.temporal.port)) (dict "peers" $n.chain.peers "ports" $n.chain.ports))
+    "worker"   (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port)) (dict "peers" $n.temporal.peers "ports" (list $n.temporal.port)) (dict "peers" $n.chain.peers "ports" $n.chain.ports) (dict "peers" $n.kafka.peers "ports" (list $n.kafka.port)))
     "relay"    (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port)) (dict "peers" $n.kafka.peers "ports" (list $n.kafka.port)))
     "archiver" (list (dict "peers" $n.kafka.peers "ports" (list $n.kafka.port)) (dict "peers" $n.archive.peers "ports" $n.archive.ports))
     "migrate"  (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port))) }}

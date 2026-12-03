@@ -44,6 +44,8 @@ var consoleRules = map[string]rule{
 	"GET /console/v1/health":                     {Roles: allConsole},
 	"GET /console/v1/signatures":                 {Roles: allConsole},
 	"GET /console/v1/signatures/{credential_id}": {Roles: allConsole},
+	"GET /console/v1/gate-settings":              {Roles: allConsole},
+	"GET /console/v1/gate-settings/{wallet_id}":  {Roles: allConsole},
 	"GET /console/v1/wallets":                    {Roles: allConsole},
 	"GET /console/v1/wallets/{id}":               {Roles: allConsole},
 }
@@ -155,6 +157,8 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /console/v1/health", a.health)
 	a.handle(mux, "GET /console/v1/signatures", a.listSignatures)
 	a.handle(mux, "GET /console/v1/signatures/{credential_id}", a.getSignature)
+	a.handle(mux, "GET /console/v1/gate-settings", a.getGateSettings)
+	a.handle(mux, "GET /console/v1/gate-settings/{wallet_id}", a.getGateWalletSetting)
 	a.handle(mux, "GET /console/v1/wallets", a.listWallets)
 	a.handle(mux, "GET /console/v1/wallets/{id}", a.getWallet)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {

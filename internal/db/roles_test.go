@@ -13,6 +13,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
+	gateway_pkg "github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 	"github.com/ws4charlie/quorum-vault/internal/pki/pkitest"
 )
@@ -389,4 +390,85 @@ func tables(t *testing.T, pool *pgxpool.Pool) []string {
 		out = append(out, n)
 	}
 	return out
+}
+
+// zone_status (0043): the gateway upserts its OWN row with the very statement the gateway runs, and cannot write a cosigner's row, read a row, delete,
+// or touch another table; the core reads; the worker and the others do not see it.
+func TestZoneStatusGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	g := as(t, pool, gateway)
+	now := time.Now()
+	v := int64(3)
+	own := gateway_pkg.ZoneStatus{Name: "gateway", At: now, SettingVersion: &v, ApproverSeq: &v, KeysetSeq: &v, GateSetting: []byte(`{"version":3}`)}
+	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil {
+		t.Fatalf("the gateway's own row, with the gateway's statement: %v", err)
+	}
+	own.At = now.Add(-time.Hour)                                      // the gateway's own clock is not what is stored: the heartbeat is the database's time
+	if err := gateway_pkg.UpsertZoneStatus(ctx, g, own); err != nil { // the update path of the upsert
+		t.Fatalf("the gateway updating its own row: %v", err)
+	}
+	var forced bool
+	if err := pool.QueryRow(ctx, `SELECT relforcerowsecurity FROM pg_class WHERE relname = 'zone_status'`).Scan(&forced); err != nil || !forced {
+		t.Errorf("zone_status does not force row-level security (%v): the owner would bypass the policies", err)
+	}
+	var age float64
+	if err := pool.QueryRow(ctx, `SELECT extract(epoch FROM now() - heartbeat) FROM zone_status WHERE name = 'gateway'`).Scan(&age); err != nil || age < 0 || age > 10 {
+		t.Errorf("the gateway's heartbeat is %.0f s old (%v): it must be the database's time at the write, not the checker's clock", age, err)
+	}
+	for _, name := range []string{"cosigner-b", "cosigner-c"} {
+		other := own
+		other.Name = name
+		if err := gateway_pkg.UpsertZoneStatus(ctx, g, other); err == nil {
+			t.Errorf("the gateway wrote the row of %s", name)
+		}
+		// and the statements themselves, whatever the Go function checks: a cosigner's row by a plain INSERT is refused by the row policy
+		if _, err := g.Exec(ctx, `INSERT INTO zone_status (name, heartbeat) VALUES ($1, now())`, name); err == nil {
+			t.Errorf("a plain INSERT of the row of %s was accepted", name)
+		}
+	}
+	denied(t, g, "gateway", `SELECT * FROM zone_status`)
+	denied(t, g, "gateway", `SELECT name FROM zone_status`)
+	denied(t, g, "gateway", `SELECT 1 FROM zone_status`)
+	denied(t, g, "gateway", `SELECT gate_setting FROM zone_status`)
+	denied(t, g, "gateway", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway', now()) ON CONFLICT (name) DO NOTHING`) // no ON CONFLICT: it would read the name
+	denied(t, g, "gateway", `DELETE FROM zone_status`)
+	denied(t, g, "gateway", `TRUNCATE zone_status`)
+	// a cosigner's row put there by the owner: the gateway cannot change it either
+	if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ('cosigner-b', now(), 1)`); err != nil {
+		t.Fatal(err)
+	}
+	// a WHERE that reads the name is refused (no column read at all), and an UPDATE without one reaches only the gateway's own row
+	denied(t, g, "gateway", `UPDATE zone_status SET setting_version = 99 WHERE name = 'cosigner-b'`)
+	if tag, err := g.Exec(ctx, `UPDATE zone_status SET setting_version = 99`); err != nil || tag.RowsAffected() != 1 {
+		t.Errorf("an UPDATE without a WHERE by the gateway: %v rows %d, want its own one row", err, tag.RowsAffected())
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM zone_status WHERE setting_version = 99 AND name <> 'gateway'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("a cosigner row holds the gateway's value: %d %v", n, err)
+	}
+	c := as(t, pool, core)
+	allowed(t, c, "core", `SELECT name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting FROM zone_status`)
+	var rows int
+	if err := c.QueryRow(ctx, `SELECT count(*) FROM zone_status`).Scan(&rows); err != nil || rows != 2 {
+		t.Errorf("the core sees %d rows (%v), want 2", rows, err)
+	}
+	denied(t, c, "core", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway', now()) ON CONFLICT (name) DO UPDATE SET heartbeat = now()`)
+	// the worker writes the cosigners' rows (the reader of their Kafka topics), never the gateway's
+	w := as(t, pool, worker)
+	for _, name := range []string{"cosigner-b", "cosigner-c"} {
+		if _, err := w.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ($1, now(), 7) ON CONFLICT (name) DO UPDATE SET heartbeat = EXCLUDED.heartbeat, setting_version = EXCLUDED.setting_version`, name); err != nil {
+			t.Errorf("the worker's upsert of %s: %v", name, err)
+		}
+	}
+	if _, err := w.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ('gateway', now(), 7) ON CONFLICT (name) DO UPDATE SET heartbeat = EXCLUDED.heartbeat`); err == nil {
+		t.Error("the worker wrote the gateway's row")
+	}
+	if tag, err := w.Exec(ctx, `UPDATE zone_status SET setting_version = 99 WHERE name = 'gateway'`); err != nil || tag.RowsAffected() != 0 {
+		t.Errorf("the worker changed the gateway's row: %v %d", err, tag.RowsAffected())
+	}
+	denied(t, w, "worker", `DELETE FROM zone_status`)
+	for _, s := range []service{relay, archive} {
+		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_status`)
+	}
 }

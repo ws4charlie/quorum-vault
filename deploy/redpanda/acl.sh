@@ -8,11 +8,21 @@ acl() { rpk security acl create "${X[@]}" "$@" >/dev/null; }
 # the relay publishes every outbox topic (qv.*) and creates the ones that do not exist yet
 acl --allow-principal User:relay --operation write,describe,create --topic qv. --resource-pattern-type prefixed
 acl --allow-principal User:relay --operation idempotent_write --cluster
+# ... except the cosigners' status topics: the prefix above covers them, and a DENY wins over any allow. Only the cosigners' own link principals write those (below), so
+# what the console shows as a cosigner's status was written by that cosigner.
+acl --deny-principal User:relay --operation write,create,delete,alter --topic qv.zone.status. --resource-pattern-type prefixed
 # the signing zone's programs publish their audit chain heads, through their business-issued link certificates, and nothing else
 for who in gateway-link cosigner-link-b cosigner-link-c; do
   acl --allow-principal "User:$who" --operation write,describe,create --topic qv.audit.heads
   acl --allow-principal "User:$who" --operation idempotent_write --cluster
 done
+# the cosigners report their status (versions, effective Gate setting as public data) on a topic of their own each: a consumer cannot see who produced a message, so the
+# topic is what says who wrote it, and only that cosigner's link principal may write it. The business worker reads them (into the console's zone status) in its own group.
+for b in b c; do
+  acl --allow-principal "User:cosigner-link-$b" --operation write,describe,create --topic "qv.zone.status.cosigner-$b"
+done
+acl --allow-principal User:worker --operation read,describe --topic qv.zone.status. --resource-pattern-type prefixed
+acl --allow-principal User:worker --operation read,describe --group qv-zone-status
 # the archiver reads the heads, in its own consumer group
 acl --allow-principal User:archiver --operation read,describe --topic qv.audit.heads
 acl --allow-principal User:archiver --operation read,describe --group qv-anchor-archiver --resource-pattern-type prefixed
