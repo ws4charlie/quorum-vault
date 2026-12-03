@@ -71,6 +71,18 @@ if login console-admin-1 "$R1"; then
     c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null; cj=$?; cn="$(con)"
     [ "$c" = 200 ] && [ "$cj" = 0 ] && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
       || bad "/console/v1/health: console token $c $cb, no token $cn"
+    # a flow: a noop flow made with the console token reaches succeeded in the worker (kind's core and worker run QV_ENV=dev, so noop exists); the same key and body returns the same flow
+    fkey="smoke-flow-$(date +%s)-$$" # unique per run: a rerun on the same cluster must create again (201), not find the last run's flow
+    fl() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
+    fl -o "$d/flow.body" -w '%{http_code}' -H "Idempotency-Key: $fkey" -H 'Content-Type: application/json' -d '{"kind":"noop"}' https://qv-core.qv.svc:8443/console/v1/flows > "$d/flow.code"
+    fid="$(jq -r '.id // empty' "$d/flow.body")"; fcode="$(cat "$d/flow.code")"
+    fl -o "$d/flow2.body" -w '%{http_code}' -H "Idempotency-Key: $fkey" -H 'Content-Type: application/json' -d '{"kind":"noop"}' https://qv-core.qv.svc:8443/console/v1/flows > "$d/flow2.code"
+    fst=""; for _ in $(seq 1 60); do
+      [ -n "$fid" ] || break
+      fst="$(fl https://qv-core.qv.svc:8443/console/v1/flows/"$fid" | jq -r '.status // empty')"; [ "$fst" = succeeded ] && break; sleep 2
+    done
+    [ "$fcode" = 201 ] && [ -n "$fid" ] && [ "$(cat "$d/flow2.code")" = 200 ] && [ "$(jq -r .id "$d/flow2.body")" = "$fid" ] && [ "$fst" = succeeded ] && echo "console API: noop flow $fid created (201), repeated (200, same id), $fst" \
+      || bad "noop flow: create $fcode $(tr -d '\n' < "$d/flow.body"), repeat $(cat "$d/flow2.code"), status '$fst'"
     # change requests (V6): console-admin proposes a noop change (the kind lane is dev), the approvals queue lists it with a link to the approval page and the
     # return URL, a return URL of another origin is refused (400, field return), and the console token is no page token: /v2/changes/{id}/intent refuses its audience.
     # A self-approval needs the page's own token (client qv-approval, aal3 by passkey), which has no login without a browser: the core's refusal is tested in

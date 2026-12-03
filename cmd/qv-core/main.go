@@ -225,7 +225,7 @@ func run(log *slog.Logger) error {
 		if cfg.EVM.ChainID != 0 && (cfg.Family == "" || cfg.Family == custody.FamilyEVM) {
 			chainID = fmt.Sprintf("eip155:%d", cfg.EVM.ChainID)
 		}
-		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Service: svc,
+		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Env: auth.EnvironmentFromEnv(), Service: svc,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
 			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID), Wallets: console.WalletsFromConfig(cfg, chainID)})
 		if err != nil {

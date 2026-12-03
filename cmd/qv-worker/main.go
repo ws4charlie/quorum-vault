@@ -26,9 +26,11 @@ import (
 	"go.temporal.io/sdk/client"
 	sdklog "go.temporal.io/sdk/log"
 
+	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db"
+	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
@@ -59,6 +61,10 @@ func run(log *slog.Logger) error {
 	brokers := flag.String("brokers", os.Getenv("QV_KAFKA_BROKERS"), "Kafka brokers (env QV_KAFKA_BROKERS): the worker reads the cosigners' status topics into the console's zone status; empty turns that off")
 	walletReadTimeout := flag.Duration("wallet-balances-read-timeout", custody.DefaultWalletReadTimeout, "how long one chain read of the wallet balance poll may take before it is given up and the round goes on")
 	stopTimeout := flag.Duration("stop-timeout", workflow.DefaultStopTimeout, "on SIGTERM: how long running activities may finish before they are cut and retried by another worker; the pod's terminationGracePeriodSeconds must be at least this plus 20 s")
+	flowPoll := flag.Duration("flow-poll", flow.DefaultPoll, "how often the flow engine (the console's flows) looks for a flow that is due")
+	flowWaitPoll := flag.Duration("flow-wait-poll", flow.DefaultWaitPoll, "how often a step that has just started to wait is looked at again (the wait between looks then grows to a minute)")
+	flowClaimers := flag.Int("flow-claimers", flow.DefaultClaimers, "how many flows this worker runs at once")
+	flowLease := flag.Duration("flow-lease", flow.DefaultLease, "how long a worker may hold a flow before another takes it over (a step is limited to four fifths of it)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
 	tlsFor := pki.Flags(flag.CommandLine, "")
 	healthListen := health.Flag(flag.CommandLine)
@@ -103,6 +109,8 @@ func run(log *slog.Logger) error {
 	reg.AddWriter(held.Write)
 	var gateCerts custody.GateClientMetrics // qv_gate_cert_days_left{client}: from the stored rows, so an idle Gate still shows (monitoring/gate-cert.rules.yml)
 	reg.AddWriter(gateCerts.Write)
+	var flowMetrics flow.Metrics // qv_flows{kind,status}, qv_flow_step_duration_seconds, qv_flow_step_failures_total
+	reg.AddWriter(flowMetrics.Write)
 	walletPoll := custody.NewWalletPollStats() // qv_wallet_balances_poll_age_seconds: how old the last successful wallet balance round is
 	reg.AddWriter(walletPoll.Write)
 	reg.SetReadyFunc(probe.Ready) // qv_worker_ready is what /readyz answers now: the same checks, not a flag set once at start
@@ -126,6 +134,7 @@ func run(log *slog.Logger) error {
 	}
 	defer pool.Close()
 	held.Use(pool)
+	flowMetrics.Use(pool)
 	gateCerts.Use(pool)
 	if *brokers != "" {
 		// The cosigners' status (their own topics, written only by their link principals) into the zone status table, for the console. Read-only information.
@@ -192,6 +201,14 @@ func run(log *slog.Logger) error {
 	if *walletEvery < 0 {
 		return errors.New("-wallet-balances-interval must not be negative (0 turns the poll off)")
 	}
+	if *flowPoll <= 0 || *flowWaitPoll <= 0 || *flowLease <= 0 || *flowClaimers < 1 {
+		return errors.New("-flow-poll, -flow-wait-poll and -flow-lease must be above 0 and -flow-claimers at least 1")
+	}
+	// The console's flows: each step is committed with its audit event in one transaction, and a flow resumes from its rows after any crash (internal/flow).
+	fe := &flow.Engine{Pool: pool, Reg: flow.NewRegistry(auth.EnvironmentFromEnv()), Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
+		StopGrace: *stopTimeout, Unknown: flowMetrics.Unknown}
+	flowDone := make(chan struct{})
+	go func() { fe.Run(ctx); close(flowDone) }() // on a stop it lets its steps finish (up to -stop-timeout) and gives its leases back
 	go svc.RunWalletBalances(ctx, *walletEvery, *walletReadTimeout, walletPoll, log) // the console's wallet balances (the core reads the cache, never the node)
 	go svc.RunX402(ctx, cfg.ScanInterval, log)                                       // x402 authorizations: books the ones the token shows used, releases the ones that expired (no-op without x402 config)
 	log.Info("qv-worker started", "chain", cfg.Chain, "failpoint", workflow.Armed())
@@ -205,7 +222,7 @@ func run(log *slog.Logger) error {
 	again := make(chan os.Signal, 1)
 	signal.Notify(again, syscall.SIGINT, syscall.SIGTERM)
 	done := make(chan struct{})
-	go func() { stopWorker(); close(done) }()
+	go func() { stopWorker(); <-flowDone; close(done) }()
 	select {
 	case <-done:
 		log.Info("qv-worker stopped: running activities finished or were handed back")

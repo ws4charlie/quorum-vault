@@ -40,7 +40,8 @@ func opts(digest bool) PolicyOptions {
 // kindCoreEnv is the one policy finding kind tolerates: QV_ENV=dev in qv-core's ConfigMap (core.env: dev), because the kind smoke logs in with
 // the dev realm's test clients and a production core refuses them (internal/auth E2EClients). As qv-party and the broker tolerate their
 // QV_ENV=dev in kind. Production values never set it (TestCoreEnvOnlyOutsideProduction).
-var kindCoreEnv = regexp.MustCompile(`^ConfigMap/qv-core-env-[0-9a-f]+\[QV_ENV\]: a development switch is set$`)
+// qv-worker's QV_ENV=dev is tolerated the same way (worker.env: dev): the worker runs the test flow kind noop only in dev or test.
+var kindCoreEnv = regexp.MustCompile(`^ConfigMap/qv-(core|worker)-env-[0-9a-f]+\[QV_ENV\]: a development switch is set$`)
 
 // policyFindings is CheckPolicy and CheckMigration on a render of valuesFile, less the kind exception kindCoreEnv.
 func policyFindings(objs []Obj, valuesFile string, requireDigest, enableLogin bool) []string {
@@ -65,7 +66,7 @@ func TestPolicyPasses(t *testing.T) {
 	}
 }
 
-// core.env: production renders no QV_ENV anywhere and refuses core.env with digests; kind renders QV_ENV=dev in qv-core's ConfigMap only;
+// core.env and worker.env: production renders no QV_ENV anywhere and refuses them with digests; kind renders QV_ENV=dev in qv-core's and qv-worker's ConfigMaps only;
 // the kind exception covers that one finding and nothing else.
 func TestCoreEnvOnlyOutsideProduction(t *testing.T) {
 	prod, err := Render("values.yaml")
@@ -83,20 +84,29 @@ func TestCoreEnvOnlyOutsideProduction(t *testing.T) {
 	if _, err := Render("values-kind.yaml", "--set", "core.env=staging"); err == nil {
 		t.Error("core.env=staging rendered")
 	}
+	// the worker follows the same rule: dev or test only, never in production values (digests), never another value
+	for _, v := range []string{"dev", "test"} {
+		if _, err := Render("values.yaml", "--set", "worker.env="+v); err == nil || !strings.Contains(err.Error(), "worker.env") {
+			t.Errorf("production values with worker.env=%s rendered: %v", v, err)
+		}
+	}
+	if _, err := Render("values-kind.yaml", "--set", "worker.env=staging"); err == nil || !strings.Contains(err.Error(), "worker.env") {
+		t.Errorf("worker.env=staging rendered: %v", err)
+	}
 	var found []string
 	for _, o := range render(t, "values-kind.yaml") {
 		if o.Kind == "ConfigMap" && o.Data["QV_ENV"] != nil {
 			found = append(found, o.Metadata.Name)
-			if !strings.HasPrefix(o.Metadata.Name, "qv-core-env-") || o.Data["QV_ENV"] != "dev" {
-				t.Errorf("kind: QV_ENV=%v in %s (only qv-core's ConfigMap may set it, to dev)", o.Data["QV_ENV"], o.Metadata.Name)
+			if !(strings.HasPrefix(o.Metadata.Name, "qv-core-env-") || strings.HasPrefix(o.Metadata.Name, "qv-worker-env-")) || o.Data["QV_ENV"] != "dev" {
+				t.Errorf("kind: QV_ENV=%v in %s (only qv-core's and qv-worker's ConfigMaps may set it, to dev)", o.Data["QV_ENV"], o.Metadata.Name)
 			}
 		}
 	}
-	if len(found) != 1 {
-		t.Errorf("kind: want QV_ENV in exactly qv-core's ConfigMap, got %v", found)
+	if len(found) != 2 {
+		t.Errorf("kind: want QV_ENV in exactly qv-core's and qv-worker's ConfigMaps, got %v", found)
 	}
 	for _, m := range []string{
-		"ConfigMap/qv-worker-env-0123abcd[QV_ENV]: a development switch is set",
+		"ConfigMap/qv-relay-env-0123abcd[QV_ENV]: a development switch is set",
 		"ConfigMap/qv-core-env-0123abcd[QV_ALLOW_PLAINTEXT]: a development switch is set",
 		"Deployment/qv-core/qv-core: development switch QV_ENV",
 	} {

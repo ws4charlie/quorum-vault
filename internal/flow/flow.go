@@ -1,0 +1,163 @@
+// Package flow is the flow engine of the operator console: a flow is a resumable, ordered list of steps (a "kind" says which) that the worker runs and
+// the console reads (POST/GET /console/v1/flows). The database row is the record; the engine keeps nothing else, so a crash, a restart or a second worker
+// loses and repeats nothing that matters.
+//
+// Engine choice: a polling worker on the business database, not Temporal. A flow moves on data in tables (an approval quorum, a balance seen, a timer), a
+// waiting step is a function that reads that data, and every step ends in one transaction that holds its row, its audit event and the next state; that
+// is all a flow needs, and it is testable against the database alone (a crash is a lease that runs out), where a Temporal workflow would add a second
+// source of truth that the console would still have to mirror into rows it can list.
+//
+// Flow statuses: running | waiting | succeeded | failed | cancelled. Step statuses: pending | running | waiting | done | failed | skipped.
+// Moves: running -> waiting | succeeded | failed | cancelled; waiting -> running | failed | cancelled; failed -> running (retry of a failed step) | cancelled.
+// succeeded and cancelled are final (a database trigger holds that).
+package flow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/auth"
+)
+
+// Flow statuses.
+const (
+	FlowRunning   = "running"
+	FlowWaiting   = "waiting"
+	FlowSucceeded = "succeeded"
+	FlowFailed    = "failed"
+	FlowCancelled = "cancelled"
+)
+
+// Step statuses.
+const (
+	StepPending = "pending"
+	StepRunning = "running"
+	StepWaiting = "waiting"
+	StepDone    = "done"
+	StepFailed  = "failed"
+	StepSkipped = "skipped"
+)
+
+// ErrNotYet is what a step returns while the data it waits for is not there yet. The step becomes (or stays) waiting and the engine calls it again a few
+// seconds later; it must have no effect while it returns this. This is the engine's "wake on condition": a step that waits for an approval quorum, a
+// balance or a posted CSR reads that from the database through In.Q and returns ErrNotYet until it is true.
+var ErrNotYet = errors.New("flow: the condition is not met yet")
+
+// StepError is a failure of a step with a stable code and a message fit for the console. Any other error a step returns is logged and shown as code
+// "internal".
+type StepError struct{ Code, Message string }
+
+func (e *StepError) Error() string { return e.Code + ": " + e.Message }
+
+// Querier is what a step may read with (a pool or a transaction).
+type Querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// In is what a step is given.
+type In struct {
+	FlowID      uuid.UUID
+	Org         string
+	Kind        string
+	RequestedBy string
+	Params      json.RawMessage
+	Step        string
+	Attempt     int       // 1 for the first run; counts runs of the step, not calls while it waits
+	StartedAt   time.Time // when the step first started (kept while it waits: a timer counts from here)
+	Now         time.Time
+	Results     map[string]json.RawMessage // the stored results of the steps already done, by name
+	Q           Querier                    // read-only use: the engine, not the step, writes the flow's rows
+}
+
+// Func runs one step. The rule for every step of every kind: it is idempotent, and it honours ctx (it stops when ctx ends: the step's time limit, or a worker
+// that is stopping past its grace). A step can run twice, because a worker can lose its lease (it was slow, partitioned or killed) while the step's effect on
+// the outside (a ceremony, an IdP call, a transfer) is already done, and the next worker runs the step again: the effect must be keyed by (In.FlowID, In.Step)
+// so the second run finds the first one's result. There is no lease heartbeat: a step must finish inside the engine's StepTimeout (four fifths of the lease);
+// a step that may take longer is two steps, the second waiting (ErrNotYet) for the first's result in the database. It must be idempotent: after a crash the engine runs it again, and a step that reaches outside the database (a ceremony, an IdP call)
+// keys that effect by (In.FlowID, In.Step) so a second run finds the first one's result. It returns the result to store (JSON, no secret), ErrNotYet to
+// wait, or an error to fail.
+type Func func(ctx context.Context, in *In) (json.RawMessage, error)
+
+// Step is one step of a kind.
+type Step struct {
+	Name         string
+	Irreversible bool // once it has started, the flow can no longer be cancelled
+	Run          Func
+}
+
+// ParamError says which field of the params is wrong.
+type ParamError struct{ Field, Message string }
+
+func (e *ParamError) Error() string { return e.Field + ": " + e.Message }
+
+// Kind is a kind of flow: how its params are checked and its ordered steps.
+type Kind struct {
+	Name string
+	// Validate checks the params and returns them in canonical form (what is stored, and what the idempotency check compares); a *ParamError names the field.
+	Validate func(params json.RawMessage) (json.RawMessage, error)
+	Steps    []Step
+}
+
+var reName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
+// Registry is the kinds a process runs.
+type Registry struct{ kinds map[string]*Kind }
+
+// NewRegistry has the kinds every environment runs (none yet) and, in dev and test only, the test kind noop. Later kinds are added here.
+func NewRegistry(env auth.Environment) *Registry {
+	r := &Registry{kinds: map[string]*Kind{}}
+	if env == auth.Dev || env == auth.Test {
+		r.mustRegister(noopKind())
+	}
+	return r
+}
+
+func (r *Registry) mustRegister(k Kind) {
+	if err := r.Register(k); err != nil {
+		panic(err)
+	}
+}
+
+// Register adds a kind. A kind needs a name, a validator and at least one step; names (kind, step) are lowercase words; a step name is used once.
+func (r *Registry) Register(k Kind) error {
+	if !reName.MatchString(k.Name) {
+		return fmt.Errorf("flow: kind name %q is not a lowercase word", k.Name)
+	}
+	if _, dup := r.kinds[k.Name]; dup {
+		return fmt.Errorf("flow: kind %q is registered twice", k.Name)
+	}
+	if k.Validate == nil || len(k.Steps) == 0 {
+		return fmt.Errorf("flow: kind %q needs a validator and at least one step", k.Name)
+	}
+	seen := map[string]bool{}
+	for _, s := range k.Steps {
+		if !reName.MatchString(s.Name) || s.Run == nil || seen[s.Name] {
+			return fmt.Errorf("flow: kind %q has a bad or repeated step %q", k.Name, s.Name)
+		}
+		seen[s.Name] = true
+	}
+	r.kinds[k.Name] = &k
+	return nil
+}
+
+// Get returns a kind.
+func (r *Registry) Get(name string) (*Kind, bool) { k, ok := r.kinds[name]; return k, ok }
+
+// Names lists the kinds, sorted.
+func (r *Registry) Names() []string {
+	var out []string
+	for n := range r.kinds {
+		out = append(out, n)
+	}
+	sort.Strings(out)
+	return out
+}
