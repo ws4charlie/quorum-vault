@@ -444,7 +444,7 @@ func (c *Config) gateWalletFits(w GateWallet) error {
 func (c *Config) foldGate(rows []GateChange) *GateSetting {
 	s := c.StaticGate()
 	for _, r := range rows {
-		ops, err := c.Operators.verifyMsg(GateChangeMessage(r), r.Signatures)
+		ops, err := c.Operators.verifyMsg(StreamGate, r.Version, GateChangeMessage(r), r.Signatures)
 		if err != nil || r.Version <= s.Version {
 			s.Ignored++
 			continue
@@ -525,7 +525,7 @@ func (g *Guard) ApplyGateChange(ctx context.Context, cfg *Config, c GateChange, 
 	if cfg.Operators == nil {
 		return refuse(errors.New("the zone's config has no operators section: the gate setting cannot be signed"))
 	}
-	operators, err := cfg.Operators.verifyMsg(GateChangeMessage(c), c.Signatures)
+	operators, err := cfg.Operators.verifyMsg(StreamGate, c.Version, GateChangeMessage(c), c.Signatures)
 	if err != nil {
 		return refuse(err)
 	}

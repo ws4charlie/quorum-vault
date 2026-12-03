@@ -520,14 +520,16 @@ func (f File) build() (*Config, error) {
 	keys := map[string]string{}
 	enabled := 0
 	for name, a := range f.Approvers {
-		ap, kid, err := a.build(name)
+		ap, _, err := a.build(name)
 		if err != nil {
 			return nil, err
 		}
-		if other, dup := keys[kid]; dup {
-			return nil, fmt.Errorf("gateway: config: approvers %q and %q share one public key or credential", other, name)
+		for _, id := range approverIDs(ap) {
+			if other, dup := keys[id]; dup {
+				return nil, fmt.Errorf("gateway: config: approvers %q and %q share one public key or credential", other, name)
+			}
+			keys[id] = name
 		}
-		keys[kid] = name
 		c.Approvers[name] = ap
 		if a.Enabled {
 			enabled++
@@ -859,6 +861,11 @@ func (a ApproverFile) build(name string) (Approver, string, error) {
 	if name == "" {
 		return Approver{}, "", errors.New("gateway: config: empty approver name")
 	}
+	if a.Identity != "" {
+		if err := ValidIdentity(a.Identity); err != nil {
+			return Approver{}, "", fmt.Errorf("gateway: config: approver %q: %w", name, err)
+		}
+	}
 	ap := Approver{Enabled: a.Enabled, Identity: cmp.Or(a.Identity, name)}
 	switch a.Scheme {
 	case "", "ed25519":
@@ -867,14 +874,14 @@ func (a ApproverFile) build(name string) (Approver, string, error) {
 			return Approver{}, "", fmt.Errorf("gateway: config: approver %q: public_key must be %d hex bytes", name, ed25519.PublicKeySize)
 		}
 		ap.Key = ed25519.PublicKey(raw)
-		return ap, string(raw), nil
+		return ap, pubKeyID(webauthn.EdDSA, raw), nil
 	case "webauthn":
 		wk, err := a.webauthnKey()
 		if err != nil {
 			return Approver{}, "", fmt.Errorf("gateway: config: approver %q: %w", name, err)
 		}
 		ap.WebAuthn = wk
-		return ap, string(append([]byte("webauthn:"), wk.CredentialID...)), nil
+		return ap, passkeyIDs(wk)[1], nil
 	}
 	return Approver{}, "", fmt.Errorf("gateway: config: approver %q: scheme %q is neither ed25519 nor webauthn", name, a.Scheme)
 }

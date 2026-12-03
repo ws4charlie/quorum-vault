@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/webauthn"
 	"github.com/ws4charlie/quorum-vault/internal/webauthn/webauthntest"
@@ -173,10 +174,10 @@ func TestOperatorConfigRules(t *testing.T) {
 	}{
 		"a passkey without identity":      {nil, map[string]OperatorFile{"a": edFile(pub, ""), "b": noID}, "identity"},
 		"two entries of one identity":     {nil, map[string]OperatorFile{"a": edFile(pub, "bob"), "b": passkeyFile(es, "bob")}, "identity"},
-		"an entry named like an identity": {nil, map[string]OperatorFile{"bob": edFile(pub, ""), "b": passkeyFile(es, "bob")}, "named like"},
+		"an entry named like an identity": {nil, map[string]OperatorFile{"bob": edFile(pub, ""), "b": passkeyFile(es, "bob")}, "share the identity"},
 		"one credential twice":            {nil, map[string]OperatorFile{"a": passkeyFile(es, "x"), "b": passkeyFile(es, "y")}, "share"},
 		"an approver's passkey":           {map[string]string{"webauthn:" + string(es.CredentialID): "approver-1"}, map[string]OperatorFile{"a": edFile(pub, ""), "b": passkeyFile(es, "bob")}, "approver"},
-		"an approver's ed25519 key":       {map[string]string{string(pub): "approver-1"}, map[string]OperatorFile{"a": edFile(pub, ""), "b": passkeyFile(es, "bob")}, "approver"},
+		"an approver's ed25519 key":       {map[string]string{pubKeyID(webauthn.EdDSA, pub): "approver-1"}, map[string]OperatorFile{"a": edFile(pub, ""), "b": passkeyFile(es, "bob")}, "approver"},
 		"an unknown scheme":               {nil, map[string]OperatorFile{"a": {Scheme: "rsa", PublicKey: "00"}, "b": passkeyFile(es, "bob")}, "scheme"},
 		"a passkey with a bad origin": {nil, map[string]OperatorFile{"a": edFile(pub, ""), "b": func() OperatorFile {
 			f := passkeyFile(es, "bob")
@@ -312,5 +313,261 @@ func TestEnrolmentOfAnOperatorsCredentialAsApproverIsRefused(t *testing.T) {
 	}
 	if err := enrol("fresh", ApproverFile{Enabled: true, PublicKey: hex.EncodeToString(pub2)}); err != nil {
 		t.Errorf("an unrelated approver: %v", err)
+	}
+}
+
+// ---- fix1: one key is one operator (P2-1) ----
+
+// Probes of the review. Each one was accepted before: a key is identified by its public key, not by the credential id written next to it.
+func TestOneKeyIsOneOperatorAndNeverTwoRoles(t *testing.T) {
+	pk := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	pkEd := webauthntest.New(t, webauthn.EdDSA, waRP, waOrigin)
+	other := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	build := func(approvers map[string]string, ops map[string]OperatorFile) error {
+		_, err := (&OperatorsFile{Keys: ops, MinOperators: 2}).build(approvers)
+		return err
+	}
+	// (a) the same ES256 key under two credential ids: one assertion would count twice
+	again := passkeyFile(pk, "carol")
+	again.CredentialID = other.CredentialIDString()
+	if err := build(nil, map[string]OperatorFile{"a": passkeyFile(pk, "alice"), "b": again}); err == nil || !strings.Contains(err.Error(), "share") {
+		t.Errorf("one ES256 key under two credential ids: %v", err)
+	}
+	// (b) an Ed25519 operator and an EdDSA passkey operator with the same key
+	edKey, _ := newEd(t)
+	edPass := passkeyFile(pkEd, "bob")
+	edPass.PublicKey = hex.EncodeToString(edKey)
+	if err := build(nil, map[string]OperatorFile{"a": edFile(edKey, ""), "b": edPass}); err == nil || !strings.Contains(err.Error(), "share") {
+		t.Errorf("an Ed25519 operator and an EdDSA passkey operator with one key: %v", err)
+	}
+	// (c) an approver passkey with an operator's public key (another credential id) is refused when the config is read, and when it is enrolled
+	cfgApprover := ApproverFile{Enabled: true, Scheme: "webauthn", PublicKey: pk.PublicKeyHex(), Alg: pk.Alg, CredentialID: other.CredentialIDString(), RPID: waRP, Origins: []string{waOrigin}}
+	ap, _, err := cfgApprover.build("approver-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := build(map[string]string{approverIDs(ap)[0]: "approver-1", approverIDs(ap)[1]: "approver-1"}, map[string]OperatorFile{"a": passkeyFile(pk, "alice"), "b": edFile(edKey, "")}); err == nil || !strings.Contains(err.Error(), "approver") {
+		t.Errorf("config: an approver with an operator's public key: %v", err)
+	}
+	oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": passkeyFile(pk, "alice"), "b": edFile(edKey, "")}, MinOperators: 2}).build(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Operators: oc, Approvers: map[string]Approver{}}
+	enrol := func(name string, a ApproverFile) error {
+		return cfg.StaticApprovers().apply(cfg, ApproverChange{Action: ActionEnrol, Name: name, Approver: &a, Seq: 1, SignedAt: 1}, true)
+	}
+	if err := enrol("x", cfgApprover); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Errorf("enrolment: an approver passkey with an operator's public key: %v", err)
+	}
+	asEd := ApproverFile{Enabled: true, PublicKey: hex.EncodeToString(edKey)}
+	if err := enrol("y", asEd); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Errorf("enrolment: an Ed25519 approver with an operator's key: %v", err)
+	}
+	passAsApprover := ApproverFile{Enabled: true, Scheme: "webauthn", PublicKey: hex.EncodeToString(edKey), Alg: webauthn.EdDSA, CredentialID: pkEd.CredentialIDString(), RPID: waRP, Origins: []string{waOrigin}}
+	if err := enrol("z", passAsApprover); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Errorf("enrolment: an EdDSA passkey approver with an Ed25519 operator's key: %v", err)
+	}
+	// (d) approver against approver: one key as an Ed25519 approver and as an EdDSA passkey approver
+	set := cfg.StaticApprovers()
+	apub, _ := newEd(t)
+	first := ApproverFile{Enabled: true, PublicKey: hex.EncodeToString(apub)}
+	if err := set.apply(cfg, ApproverChange{Action: ActionEnrol, Name: "p", Approver: &first, Seq: 1, SignedAt: 1}, true); err != nil {
+		t.Fatal(err)
+	}
+	// apply works on a copy: enrol the first into a set, then the second against it
+	set2 := cfg.StaticApprovers()
+	first1, _, _ := first.build("p")
+	set2.Approvers["p"] = first1
+	for _, id := range approverIDs(first1) {
+		set2.keys[id] = "p"
+	}
+	second := ApproverFile{Enabled: true, Scheme: "webauthn", PublicKey: hex.EncodeToString(apub), Alg: webauthn.EdDSA, CredentialID: pkEd.CredentialIDString(), RPID: waRP, Origins: []string{waOrigin}}
+	if err := set2.apply(cfg, ApproverChange{Action: ActionEnrol, Name: "q", Approver: &second, Seq: 2, SignedAt: 1}, true); err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Errorf("one key as an Ed25519 approver and an EdDSA passkey approver: %v", err)
+	}
+	// and a verification: one assertion cannot count for two operator names of one key (hand-built set, as the pre-fix probe did)
+	if _, err := oc.Verify(opMsg, []OperatorSignature{pkSig(pk, "a", opMsg, webauthntest.Options{})}, VerifyOptions{}); err == nil {
+		t.Error("one operator met the minimum of two")
+	}
+}
+
+// ---- fix1: removing an operator must not drop history (P2-2) ----
+
+func retiredConfig(r *regRig, retire string, bound RetiredAfter) *OperatorConfig {
+	oc := &OperatorConfig{Keys: map[string]ed25519.PublicKey{}, Retired: map[string]RetiredAfter{}, Min: 2, MaxAge: 10 * time.Minute}
+	for n, priv := range r.ops {
+		oc.Keys[n] = priv.Public().(ed25519.PublicKey)
+	}
+	if retire != "" {
+		oc.Retired[retire] = bound
+	}
+	return oc
+}
+
+// Guard: an operator who signed records and is later retired (never deleted): those records stay in force, and the operator can sign nothing new.
+func TestRetiredOperatorKeepsHistoryAndSignsNothingNew(t *testing.T) {
+	r := newRegRig(t)
+	now := r.clock()
+	// erin is enrolled (seq 1) and revoked (seq 2), both signed by op1 and op2
+	ap := r.enrolEntry("erin")
+	if err := r.apply(r.guard, r.change(ActionEnrol, "erin", ap, 1, now, "op1", "op2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.apply(r.guard, r.change(ActionRevoke, "erin", nil, 2, now, "op1", "op2")); err != nil {
+		t.Fatal(err)
+	}
+	if s := r.set(r.guard); !s.Revoked["erin"] || s.Seq != 2 {
+		t.Fatalf("before: %+v", s)
+	}
+	// op1 leaves. Deleting it from the config makes both records fall below quorum: the revoke would be undone (erin back)
+	deleted := &OperatorConfig{Keys: map[string]ed25519.PublicKey{"op2": r.ops["op2"].Public().(ed25519.PublicKey), "op3": r.ops["op3"].Public().(ed25519.PublicKey)}, Min: 2, MaxAge: 10 * time.Minute}
+	r.cfg.Operators = deleted
+	if s := r.set(r.guard); s.Revoked["erin"] || s.Ignored != 2 {
+		t.Fatalf("a deleted operator should drop the history (the problem retirement solves): %+v", s)
+	}
+	// retired at sequence 2: its signatures still count for records up to 2
+	r.cfg.Operators = retiredConfig(r, "op1", RetiredAfter{Approvers: 2})
+	s := r.set(r.guard)
+	if !s.Revoked["erin"] || s.Seq != 2 || s.Ignored != 0 {
+		t.Fatalf("after retiring: %+v", s)
+	}
+	// it cannot sign anything new: op1+op2 over seq 3 is one valid signature; op2+op3 is fine
+	ap2 := r.enrolEntry("frank")
+	if err := r.apply(r.guard, r.change(ActionEnrol, "frank", ap2, 3, now, "op1", "op2")); err == nil {
+		t.Error("a change signed by a retired operator and one active operator was applied")
+	}
+	if err := r.apply(r.guard, r.change(ActionEnrol, "frank", ap2, 3, now, "op2", "op3")); err != nil {
+		t.Errorf("two active operators: %v", err)
+	}
+	// the number of operators that can sign counts the active ones only
+	if oc := r.cfg.Operators; oc.count() != 2 {
+		t.Errorf("active operators %d, want 2", oc.count())
+	}
+}
+
+func TestRetiredBounds(t *testing.T) {
+	r := newOpRig(t)
+	oc := r.oc
+	oc.Retired = map[string]RetiredAfter{"ed-op": {Approvers: 5, Keysets: 0, Gate: 7}}
+	sigs := []OperatorSignature{edSig(r.ed, "ed-op", opMsg), pkSig(r.es, "es-op", opMsg, webauthntest.Options{})}
+	for name, c := range map[string]struct {
+		o  VerifyOptions
+		ok bool
+	}{
+		"approver change at the bound":    {VerifyOptions{Stream: StreamApprovers, Seq: 5}, true},
+		"approver change past the bound":  {VerifyOptions{Stream: StreamApprovers, Seq: 6}, false},
+		"gate version at the bound":       {VerifyOptions{Stream: StreamGate, Seq: 7}, true},
+		"gate version past the bound":     {VerifyOptions{Stream: StreamGate, Seq: 8}, false},
+		"keyset record: bound 0 is none":  {VerifyOptions{Stream: StreamKeysets, Seq: 1}, false},
+		"no stream: a retired one is out": {VerifyOptions{}, false},
+		"another stream name":             {VerifyOptions{Stream: "other", Seq: 1}, false},
+	} {
+		if _, err := oc.Verify(opMsg, sigs, c.o); (err == nil) != c.ok {
+			t.Errorf("%s: err = %v, want ok=%v", name, err, c.ok)
+		}
+	}
+	// config rules: at least one active operator; min counts the active ones; a retired entry keeps its key and identity unique
+	pub, _ := newEd(t)
+	pub2, _ := newEd(t)
+	pub3, _ := newEd(t)
+	ret := edFile(pub, "")
+	ret.RetiredAfter = &RetiredAfter{Approvers: 1}
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret}}).build(nil); err == nil {
+		t.Error("every operator retired")
+	}
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}, MinOperators: 3}).build(nil); err == nil {
+		t.Error("min 3 with two active operators")
+	}
+	if oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}}).build(nil); err != nil || oc.Min != 2 || len(oc.Retired) != 1 {
+		t.Errorf("a retired operator in a set of three: %v", err)
+	}
+	reuse := edFile(pub, "")
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": reuse, "c": edFile(pub2, "")}}).build(nil); err == nil {
+		t.Error("a retired operator's key reused by another entry")
+	}
+	neg := edFile(pub, "")
+	neg.RetiredAfter = &RetiredAfter{Gate: -1}
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": neg, "b": edFile(pub2, ""), "c": edFile(pub3, "")}}).build(nil); err == nil {
+		t.Error("a negative bound")
+	}
+}
+
+// ---- fix1: identities (P2-3) ----
+
+func TestIdentityRules(t *testing.T) {
+	pub, _ := newEd(t)
+	pub2, _ := newEd(t)
+	build := func(a, b string) error {
+		_, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": edFile(pub, a), "b": edFile(pub2, b)}, MinOperators: 2}).build(nil)
+		return err
+	}
+	if err := build("alice", "bob"); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string][2]string{
+		"not NFC (decomposed)":     {"Zoë", "bob"},
+		"leading space":            {" alice", "bob"},
+		"trailing space":           {"alice ", "bob"},
+		"a control character":      {"ali\x00ce", "bob"},
+		"only case differs":        {"Alice", "alice"},
+		"too long":                 {strings.Repeat("a", 257), "bob"},
+		"case differs from a name": {"A", "b"}, // identity "A" and the other operator's implicit identity "b" do not clash...
+	} {
+		err := build(c[0], c[1])
+		if name == "case differs from a name" {
+			if err != nil {
+				t.Errorf("%s: %v", name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	// an implicit identity (the operator's name) collides with another operator's explicit identity by case too
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"Bob": edFile(pub, ""), "b": edFile(pub2, "bob")}, MinOperators: 2}).build(nil); err == nil {
+		t.Error("operator named Bob and identity bob")
+	}
+	// approver identities: the same form rules
+	if _, _, err := (ApproverFile{PublicKey: hex.EncodeToString(pub), Enabled: true, Identity: "Zoë"}).build("x"); err == nil {
+		t.Error("a non-NFC approver identity")
+	}
+	// requested_by: a non-NFC value is refused; case does not get around the exclusion
+	r := newOpRig(t)
+	sigs := []OperatorSignature{edSig(r.ed, "ed-op", opMsg), pkSig(r.es, "es-op", opMsg, webauthntest.Options{})}
+	if _, err := r.oc.Verify(opMsg, sigs, VerifyOptions{RequestedBy: "Zoë"}); err == nil || !strings.Contains(err.Error(), "requested_by") {
+		t.Errorf("a non-NFC requested_by: %v", err)
+	}
+	if _, err := r.oc.Verify(opMsg, sigs, VerifyOptions{RequestedBy: "ALICE"}); err == nil || !strings.Contains(err.Error(), "requester") {
+		t.Errorf("requested_by in another case: %v", err)
+	}
+}
+
+// Rotation: a retired entry and its replacement may share the person's identity; two entries that can sign may not; case-only differences never.
+func TestRotationSharesTheIdentityOfARetiredEntry(t *testing.T) {
+	old := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	repl := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	pub, _ := newEd(t)
+	retired := passkeyFile(old, "alice")
+	retired.RetiredAfter = &RetiredAfter{Approvers: 3, Gate: 2}
+	ok := map[string]OperatorFile{"a-old": retired, "a-new": passkeyFile(repl, "alice"), "b": edFile(pub, "bob")}
+	oc, err := (&OperatorsFile{Keys: ok, MinOperators: 2}).build(nil)
+	if err != nil {
+		t.Fatalf("rotation: %v", err)
+	}
+	// the old and the new credential of one person count once for an old record
+	msg := []byte("old record")
+	got, err := oc.Verify(msg, []OperatorSignature{pkSig(old, "a-old", msg, webauthntest.Options{}), pkSig(repl, "a-new", msg, webauthntest.Options{})}, VerifyOptions{Stream: StreamApprovers, Seq: 3})
+	if err == nil {
+		t.Errorf("one person with the old and the new credential counted twice: %v", got)
+	}
+	both := map[string]OperatorFile{"a-old": passkeyFile(old, "alice"), "a-new": passkeyFile(repl, "alice"), "b": edFile(pub, "bob")}
+	if _, err := (&OperatorsFile{Keys: both, MinOperators: 2}).build(nil); err == nil {
+		t.Error("two entries that can sign share an identity")
+	}
+	caseOnly := map[string]OperatorFile{"a-old": retired, "a-new": passkeyFile(repl, "Alice"), "b": edFile(pub, "bob")}
+	if _, err := (&OperatorsFile{Keys: caseOnly, MinOperators: 2}).build(nil); err == nil {
+		t.Error("identities that differ only in case")
 	}
 }

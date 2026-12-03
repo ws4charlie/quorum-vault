@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -140,5 +141,33 @@ func operatorEntry(args []string) error {
 	j, _ := json.MarshalIndent(map[string]gateway.OperatorFile{*name: op}, "", "  ")
 	fmt.Println(string(j))
 	fmt.Fprintln(os.Stderr, "add this entry to operators.keys of the zone config of the gateway and every cosigner, and restart them. No approver may use the same credential; min_operators counts distinct identities.")
+	return nil
+}
+
+// operatorRetire prints the retired_after object for an operator that is leaving: the last sequence number or version of each of the three logs, the
+// highest any guard database holds. An operator is never deleted from the config (the logs are checked against the config at every read, so its old
+// signatures would stop counting and the changes it co-signed would fall below quorum: a revoked approver would come back); it gets this object and
+// stays, and from then on it signs nothing new. Run it on every guard database (-guard-dsn for the gateway and each cosigner), after the last record
+// the operator is meant to be able to sign has been applied everywhere.
+func operatorRetire(ctx context.Context, cfg *gateway.Config, stores []store) error {
+	var r gateway.RetiredAfter
+	for _, s := range stores {
+		set, err := s.guard.EffectiveApprovers(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.name, err)
+		}
+		ks, err := s.guard.EffectiveKeysets(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.name, err)
+		}
+		gs, err := s.guard.EffectiveGate(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("%s: %w", s.name, err)
+		}
+		r.Approvers, r.Keysets, r.Gate = max(r.Approvers, set.Seq), max(r.Keysets, ks.Seq), max(r.Gate, gs.Version)
+	}
+	j, _ := json.MarshalIndent(map[string]any{"retired_after": r}, "", "  ")
+	fmt.Println(string(j))
+	fmt.Fprintln(os.Stderr, "add this \"retired_after\" to the operator's entry in operators.keys of the gateway's and every cosigner's config (keep the entry, its key and identity), lower min_operators if it must, and restart. A retired operator's signature counts only for records up to these numbers.")
 	return nil
 }

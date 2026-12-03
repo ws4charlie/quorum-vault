@@ -724,7 +724,7 @@ func (v *KeysetView) apply(cfg *Config, c KeysetChange, fresh bool) error {
 func (c *Config) foldKeysets(rows []KeysetChange) *KeysetView {
 	v := c.StaticKeysets()
 	for _, r := range rows {
-		if _, err := c.Operators.verifyMsg(KeysetChangeMessage(r), r.Signatures); err != nil || r.Seq <= v.Seq {
+		if _, err := c.Operators.verifyMsg(StreamKeysets, r.Seq, KeysetChangeMessage(r), r.Signatures); err != nil || r.Seq <= v.Seq {
 			v.Ignored++
 			continue
 		}
@@ -789,7 +789,7 @@ func (g *Guard) ApplyKeysetChange(ctx context.Context, cfg *Config, c KeysetChan
 	if err := c.shape(); err != nil {
 		return refuse(err)
 	}
-	operators, err := cfg.Operators.verifyMsg(KeysetChangeMessage(c), c.Signatures)
+	operators, err := cfg.Operators.verifyMsg(StreamKeysets, c.Seq, KeysetChangeMessage(c), c.Signatures)
 	if err != nil {
 		return refuse(err)
 	}

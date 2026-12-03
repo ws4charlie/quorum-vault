@@ -9,6 +9,7 @@
 //	qv-approvers gate-apply -config C -guard-dsn ... F...    the Gate setting (internal/gateway/gate.go), signed and applied the same way
 //	qv-approvers gate-show  -config C -guard-dsn ...
 //	qv-approvers challenge | attach | operator-entry    passkey operators (passkey.go)
+//	qv-approvers operator-retire -config C -guard-dsn ...    the retired_after numbers for an operator that leaves (passkey.go)
 //
 // An approver is the person whose signature releases money; operators are a different, small key set in the zone config's "operators" section. A change
 // needs min_operators distinct operators. It goes into the guard database of the gateway and of every cosigner, each of which checks the signatures
@@ -46,7 +47,7 @@ func run(args []string) error {
 	switch args[0] {
 	case "sign":
 		return sign(args[1:])
-	case "show", "apply", "gate-show", "gate-apply":
+	case "show", "apply", "gate-show", "gate-apply", "operator-retire":
 		return withGuards(args[0], args[1:])
 	case "gate-sign":
 		return gateSign(args[1:])
@@ -205,6 +206,8 @@ func withGuards(cmd string, args []string) error {
 		stores = append(stores, store{name, guard})
 	}
 	switch cmd {
+	case "operator-retire":
+		return operatorRetire(ctx, cfg, stores)
 	case "gate-apply":
 		return gateApply(ctx, cfg, stores, fs.Args())
 	case "gate-show":

@@ -44,8 +44,8 @@ import (
 	"google.golang.org/grpc/credentials"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
-	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
+	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/domain"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/hsm"
@@ -173,6 +173,9 @@ func openZone(ctx context.Context, cfg *gateway.Config, guards []string) (*zoneD
 	if len(guards) == 0 {
 		return nil, nil, errors.New("at least one -guard-dsn is required")
 	}
+	if cfg.Operators == nil {
+		return nil, nil, errors.New("the zone's config has no operators section: keyset records cannot be signed")
+	}
 	z := &zoneDBs{cfg: cfg}
 	var closers []func()
 	closeAll := func() {
@@ -202,7 +205,14 @@ func openZone(ctx context.Context, cfg *gateway.Config, guards []string) (*zoneD
 	return z, closeAll, nil
 }
 
-func (z *zoneDBs) MinOperators() int { return z.cfg.Operators.Min }
+// MinOperators is how many operators a record needs; openZone refuses a config without an operators section, and 0 here would mean "nobody", so it is
+// never returned silently.
+func (z *zoneDBs) MinOperators() int {
+	if z.cfg.Operators == nil {
+		return 1 << 30 // unreachable (openZone refuses): fail closed rather than panic
+	}
+	return z.cfg.Operators.Min
+}
 
 func (z *zoneDBs) Views(ctx context.Context, shard string) (map[string]ZoneView, error) {
 	out := map[string]ZoneView{}

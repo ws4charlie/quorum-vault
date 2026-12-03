@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn"
 )
 
 // The operator-signed approver registry (approvers.go): who may change the approver set, what a change must carry, what a decision does with the
@@ -378,7 +379,7 @@ func TestApproverRegistryConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	raw, _ := hex.DecodeString(k)
-	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {PublicKey: k}}}).build(map[string]string{string(raw): "alice"}); err == nil {
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {PublicKey: k}}}).build(map[string]string{pubKeyID(webauthn.EdDSA, raw): "alice"}); err == nil {
 		t.Fatal("an operator with an approver's key was accepted")
 	}
 }
