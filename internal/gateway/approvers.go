@@ -292,7 +292,12 @@ func (o *OperatorsFile) build(approverKeys map[string]string) (*OperatorConfig, 
 			}
 			seen[kid] = name
 		}
-		who := name // the operator's own name is its identity when none is given
+		who := name // the operator's own name is its identity when none is given: it must be a valid one
+		if k.Identity == "" {
+			if err := ValidIdentity(name); err != nil {
+				return nil, fmt.Errorf("gateway: config: operator name %q (used as its identity, as none is given): %w", name, err)
+			}
+		}
 		if k.Identity != "" {
 			if err := ValidIdentity(k.Identity); err != nil {
 				return nil, fmt.Errorf("gateway: config: operator %q: %w", name, err)
@@ -323,6 +328,9 @@ func (o *OperatorsFile) build(approverKeys map[string]string) (*OperatorConfig, 
 	n := oc.count()
 	if n < 1 {
 		return nil, errors.New("gateway: config: every operator is retired: nobody can sign a new change")
+	}
+	if oc.Min == 0 && len(oc.Retired) > 0 {
+		return nil, errors.New("gateway: config: operators.min_operators must be set explicitly once an operator is retired (the default would shrink with the active operators, down to 1 of 1)")
 	}
 	if oc.Min == 0 {
 		oc.Min = min(2, n)

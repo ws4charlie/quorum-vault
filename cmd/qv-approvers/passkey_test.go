@@ -101,3 +101,24 @@ func TestPasskeyOperatorSignsAnApproverChangeThroughTheTools(t *testing.T) {
 		t.Error("an unknown kind")
 	}
 }
+
+func TestOperatorRetireNumbersMustAgree(t *testing.T) {
+	same := []guardNumbers{{"gateway", 4, 2, 7}, {"cosigner-b", 4, 2, 7}, {"cosigner-c", 4, 2, 7}}
+	r, err := agreedNumbers(same)
+	if err != nil || r.Approvers != 4 || r.Keysets != 2 || r.Gate != 7 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	for log, rows := range map[string][]guardNumbers{
+		"approvers": {{"gateway", 4, 2, 7}, {"cosigner-b", 3, 2, 7}},
+		"keysets":   {{"gateway", 4, 2, 7}, {"cosigner-b", 4, 2, 7}, {"cosigner-c", 4, 1, 7}},
+		"gate":      {{"gateway", 4, 2, 7}, {"cosigner-b", 4, 2, 8}},
+	} {
+		_, err := agreedNumbers(rows)
+		if err == nil || !strings.Contains(err.Error(), log+" log") {
+			t.Errorf("%s: %v", log, err)
+		}
+	}
+	if _, err := agreedNumbers([]guardNumbers{{"gateway", 4, 2, 7}, {"cosigner-b", 3, 2, 7}}); err == nil || !strings.Contains(err.Error(), "cosigner-b") {
+		t.Errorf("the lagging database is not named: %v", err)
+	}
+}

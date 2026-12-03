@@ -479,11 +479,11 @@ func TestRetiredBounds(t *testing.T) {
 	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}, MinOperators: 3}).build(nil); err == nil {
 		t.Error("min 3 with two active operators")
 	}
-	if oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}}).build(nil); err != nil || oc.Min != 2 || len(oc.Retired) != 1 {
+	if oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}, MinOperators: 2}).build(nil); err != nil || oc.Min != 2 || len(oc.Retired) != 1 {
 		t.Errorf("a retired operator in a set of three: %v", err)
 	}
 	reuse := edFile(pub, "")
-	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": reuse, "c": edFile(pub2, "")}}).build(nil); err == nil {
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": reuse, "c": edFile(pub2, "")}, MinOperators: 2}).build(nil); err == nil {
 		t.Error("a retired operator's key reused by another entry")
 	}
 	neg := edFile(pub, "")
@@ -569,5 +569,39 @@ func TestRotationSharesTheIdentityOfARetiredEntry(t *testing.T) {
 	caseOnly := map[string]OperatorFile{"a-old": retired, "a-new": passkeyFile(repl, "Alice"), "b": edFile(pub, "bob")}
 	if _, err := (&OperatorsFile{Keys: caseOnly, MinOperators: 2}).build(nil); err == nil {
 		t.Error("identities that differ only in case")
+	}
+}
+
+// An operator with no identity uses its name as one: the name gets the same checks.
+func TestImplicitIdentityIsValidated(t *testing.T) {
+	pub, _ := newEd(t)
+	pub2, _ := newEd(t)
+	for name, n := range map[string]string{"NFD name": "Zoe\u0308", "space": " a", "control": "a\x01", "too long": strings.Repeat("n", 257)} {
+		if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{n: edFile(pub, ""), "b": edFile(pub2, "")}, MinOperators: 2}).build(nil); err == nil || !strings.Contains(err.Error(), "identity") {
+			t.Errorf("%s as an operator name without identity: %v", name, err)
+		}
+	}
+	// with an explicit identity the name is free
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"Zoe\u0308": edFile(pub, "zoe"), "b": edFile(pub2, "")}, MinOperators: 2}).build(nil); err != nil {
+		t.Errorf("an unusual name with an explicit identity: %v", err)
+	}
+}
+
+// Once anyone is retired the minimum is explicit: the default must not shrink to 1 of 1.
+func TestRetiringNeedsAnExplicitMinimum(t *testing.T) {
+	pub, _ := newEd(t)
+	pub2, _ := newEd(t)
+	pub3, _ := newEd(t)
+	ret := edFile(pub, "")
+	ret.RetiredAfter = &RetiredAfter{Approvers: 1}
+	keys := map[string]OperatorFile{"a": ret, "b": edFile(pub2, ""), "c": edFile(pub3, "")}
+	if _, err := (&OperatorsFile{Keys: keys}).build(nil); err == nil || !strings.Contains(err.Error(), "min_operators") {
+		t.Errorf("a retired operator and no min_operators: %v", err)
+	}
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": ret, "b": edFile(pub2, "")}}).build(nil); err == nil {
+		t.Error("retiring down to one active operator with the default minimum")
+	}
+	if oc, err := (&OperatorsFile{Keys: keys, MinOperators: 2}).build(nil); err != nil || oc.Min != 2 {
+		t.Errorf("explicit: %v", err)
 	}
 }

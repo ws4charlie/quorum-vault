@@ -150,7 +150,7 @@ func operatorEntry(args []string) error {
 // stays, and from then on it signs nothing new. Run it on every guard database (-guard-dsn for the gateway and each cosigner), after the last record
 // the operator is meant to be able to sign has been applied everywhere.
 func operatorRetire(ctx context.Context, cfg *gateway.Config, stores []store) error {
-	var r gateway.RetiredAfter
+	var rows []guardNumbers
 	for _, s := range stores {
 		set, err := s.guard.EffectiveApprovers(ctx, cfg)
 		if err != nil {
@@ -164,10 +164,41 @@ func operatorRetire(ctx context.Context, cfg *gateway.Config, stores []store) er
 		if err != nil {
 			return fmt.Errorf("%s: %w", s.name, err)
 		}
-		r.Approvers, r.Keysets, r.Gate = max(r.Approvers, set.Seq), max(r.Keysets, ks.Seq), max(r.Gate, gs.Version)
+		rows = append(rows, guardNumbers{s.name, set.Seq, ks.Seq, gs.Version})
+	}
+	r, err := agreedNumbers(rows)
+	if err != nil {
+		return err
 	}
 	j, _ := json.MarshalIndent(map[string]any{"retired_after": r}, "", "  ")
 	fmt.Println(string(j))
-	fmt.Fprintln(os.Stderr, "add this \"retired_after\" to the operator's entry in operators.keys of the gateway's and every cosigner's config (keep the entry, its key and identity), lower min_operators if it must, and restart. A retired operator's signature counts only for records up to these numbers.")
+	fmt.Fprintln(os.Stderr, "add this \"retired_after\" to the operator's entry in operators.keys of the gateway's and every cosigner's config (keep the entry, its key and identity), set min_operators explicitly, and restart. A retired operator's signature counts only for records up to these numbers.")
 	return nil
+}
+
+// guardNumbers are the three log positions one guard database holds.
+type guardNumbers struct {
+	name                     string
+	approvers, keysets, gate int64
+}
+
+// agreedNumbers is the retired_after object for the guard databases, which must all hold the same position in all three logs: a database that lags
+// would make the bound too low for the records the others hold (an operator's later signature would stop counting there) and taking the highest would
+// be too high for the lagging one. A disagreement is an error naming the database and the log; apply the missing records everywhere first.
+func agreedNumbers(rows []guardNumbers) (gateway.RetiredAfter, error) {
+	if len(rows) == 0 {
+		return gateway.RetiredAfter{}, fmt.Errorf("no guard database given")
+	}
+	first := rows[0]
+	for _, r := range rows[1:] {
+		for _, c := range []struct {
+			log       string
+			got, want int64
+		}{{"approvers", r.approvers, first.approvers}, {"keysets", r.keysets, first.keysets}, {"gate", r.gate, first.gate}} {
+			if c.got != c.want {
+				return gateway.RetiredAfter{}, fmt.Errorf("the guard databases disagree on the %s log: %s is at %d, %s at %d: apply the same records to every database, then retire", c.log, r.name, c.got, first.name, c.want)
+			}
+		}
+	}
+	return gateway.RetiredAfter{Approvers: first.approvers, Keysets: first.keysets, Gate: first.gate}, nil
 }
