@@ -70,6 +70,17 @@ if login console-admin-1 "$R1"; then
     c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null; cj=$?; cn="$(con)"
     [ "$c" = 200 ] && [ "$cj" = 0 ] && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
       || bad "/console/v1/health: console token $c $cb, no token $cn"
+    # a flow: a noop flow made with the console token reaches succeeded in the worker (kind's core and worker run QV_ENV=dev, so noop exists); the same key and body returns the same flow
+    fl() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
+    fl -o "$d/flow.body" -w '%{http_code}' -H 'Idempotency-Key: smoke-flow-1' -H 'Content-Type: application/json' -d '{"kind":"noop"}' https://qv-core.qv.svc:8443/console/v1/flows > "$d/flow.code"
+    fid="$(jq -r '.id // empty' "$d/flow.body")"; fcode="$(cat "$d/flow.code")"
+    fl -o "$d/flow2.body" -w '%{http_code}' -H 'Idempotency-Key: smoke-flow-1' -H 'Content-Type: application/json' -d '{"kind":"noop"}' https://qv-core.qv.svc:8443/console/v1/flows > "$d/flow2.code"
+    fst=""; for _ in $(seq 1 60); do
+      [ -n "$fid" ] || break
+      fst="$(fl https://qv-core.qv.svc:8443/console/v1/flows/"$fid" | jq -r '.status // empty')"; [ "$fst" = succeeded ] && break; sleep 2
+    done
+    [ "$fcode" = 201 ] && [ -n "$fid" ] && [ "$(cat "$d/flow2.code")" = 200 ] && [ "$(jq -r .id "$d/flow2.body")" = "$fid" ] && [ "$fst" = succeeded ] && echo "console API: noop flow $fid created (201), repeated (200, same id), $fst" \
+      || bad "noop flow: create $fcode $(tr -d '\n' < "$d/flow.body"), repeat $(cat "$d/flow2.code"), status '$fst'"
   else bad "code exchange with the verifier: HTTP $st $(jq -c '{error,error_description}' "$d/tok.json" 2>/dev/null)"; fi
 else bad "login of console-admin-1 gave no code (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 

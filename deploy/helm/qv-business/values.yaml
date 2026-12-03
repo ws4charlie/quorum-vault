@@ -99,6 +99,9 @@ core:
   strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }
 worker:
   replicas: 2
+  # QV_ENV of qv-worker: "" (production, the default), dev or test. Never with an image referenced by digest. It decides which flow kinds the worker runs: the
+  # test kind noop exists only in dev and test. kind sets dev, as for core.env.
+  env: ""
   taskQueue: ""                  # empty: qv-core-<chain> (the same default the core uses)
   resources: { requests: { cpu: 500m, memory: 512Mi }, limits: { cpu: "2", memory: 1Gi } }
   probes: { mode: health, healthPort: 9100 }

@@ -45,6 +45,12 @@ QV_CORE_METRICS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quot
 {{- end -}}
 
 {{- define "qv.env.worker" -}}
+{{- $env := default "" .Values.worker.env -}}
+{{- if not (has $env (list "" "dev" "test")) }}{{ fail "worker.env must be empty (production), dev or test" }}{{ end -}}
+{{- if and $env .Values.images.worker.digest }}{{ fail "worker.env dev or test with an image referenced by digest: dev and test run images referenced by tag; production runs digests and worker.env empty" }}{{ end -}}
+{{- with $env }}
+QV_ENV: {{ . | quote }}
+{{- end }}
 DATABASE_URL: {{ include "qv.dsn" (dict "ctx" . "role" "qv_worker" "dir" "/etc/qv/tls") | quote }}
 QV_TEMPORAL_ADDR: {{ .Values.temporal.address | quote }}
 QV_KAFKA_BROKERS: {{ .Values.kafka.brokers | quote }}
