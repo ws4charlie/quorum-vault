@@ -133,6 +133,15 @@ func run(log *slog.Logger) error {
 		defer pub.Close()
 		// Publishing the head never holds up a decision; if Kafka is down the heads catch up when it is back.
 		go auditchain.PublishHeads(ctx, guard.Querier(), *auditSource, pub, auditchain.AnchorOptions{Interval: *anchorEvery, Logger: log})
+		// The cosigner's own status (heartbeat, the versions it enforces, its effective Gate setting as public data) on its own topic, for the console. Only this
+		// cosigner's link principal may write that topic (deploy/redpanda/acl.sh). Read-only information; it never holds up a decision.
+		if role != "" {
+			go func() {
+				if err := gateway.RunZoneStatusPublisher(ctx, statusPublisher{pub}, guard, cfg, "cosigner-"+role, 15*time.Second, log); err != nil {
+					log.Error("zone status is not published", "error", err.Error())
+				}
+			}()
+		}
 	}
 	c, err := cosigner.New(cfg, guard, log, nil)
 	if err != nil {
@@ -222,4 +231,11 @@ func sameDatabase(a, b string) (bool, error) {
 		return false, err
 	}
 	return ka == kb, nil
+}
+
+// statusPublisher adapts the Kafka publisher to the zone status reporter.
+type statusPublisher struct{ p *outbox.KafkaPublisher }
+
+func (s statusPublisher) PublishStatus(ctx context.Context, topic, key string, payload []byte) error {
+	return s.p.Publish(ctx, outbox.Event{Topic: topic, Key: key, Payload: payload})
 }

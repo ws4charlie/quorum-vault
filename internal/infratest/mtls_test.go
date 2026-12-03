@@ -106,6 +106,41 @@ func TestKafkaRefusesWhatItShould(t *testing.T) {
 			}
 		}
 	})
+	t.Run("each cosigner writes its own status topic and no other; the worker reads them", func(t *testing.T) {
+		for who, own := range map[string]string{"cosigner-link-b": "qv.zone.status.cosigner-b", "cosigner-link-c": "qv.zone.status.cosigner-c"} {
+			other := "qv.zone.status.cosigner-c"
+			if own == other {
+				other = "qv.zone.status.cosigner-b"
+			}
+			c := pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka")
+			if err := produce(c, own); err != nil {
+				t.Fatalf("%s could not write its status topic %s: %v", who, own, err)
+			}
+			if err := produce(c, other); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+				t.Fatalf("%s wrote the status topic of the other cosigner (%s): %v", who, other, err)
+			}
+		}
+		// No other principal may write a cosigner's status topic, the relay included: its allow rule is the whole qv. prefix, and a DENY on the status prefix wins over it.
+		for _, who := range []string{"gateway-link", "worker", "relay", "archiver", "guardian"} {
+			c := pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka")
+			for _, topic := range []string{"qv.zone.status.cosigner-b", "qv.zone.status.cosigner-c", "qv.zone.status.other"} {
+				if err := produce(c, topic); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+					t.Fatalf("%s wrote the status topic %s: %v", who, topic, err)
+				}
+			}
+		}
+		// and the relay still publishes the outbox topics next to the deny
+		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "relay", "", "kafka"), "qv.withdrawals"); err != nil {
+			t.Fatalf("the relay could not publish an outbox topic: %v", err)
+		}
+		wk := pkitest.ClientTLS(pki.ZoneBusiness, "worker", "", "kafka")
+		if err := consumeOnce(wk, "qv.zone.status.cosigner-b", "qv-zone-status"); err != nil {
+			t.Fatalf("the worker could not read a status topic: %v", err)
+		}
+		if err := consumeOnce(pkitest.ClientTLS(pki.ZoneBusiness, "archiver", "", "kafka"), "qv.zone.status.cosigner-b", "qv-zone-status"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+			t.Fatalf("the archiver read a status topic: %v", err)
+		}
+	})
 	t.Run("the relay publishes outbox topics; the archiver only reads heads", func(t *testing.T) {
 		topic := fmt.Sprintf("qv.mtls.relay.%d", time.Now().UnixNano())
 		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "relay", "", "kafka"), topic); err != nil {

@@ -83,6 +83,18 @@ spec:
     - to: [{ podSelector: { matchLabels: { app: redpanda } } }]
     - to: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } } }]
       ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+---
+# The cosigners (in the party namespaces here, their own clusters in production, each with its link to the business Kafka) publish their audit heads and their status
+# there. Kafka only: the business chart's signing link (Postgres and Kafka) stays the qv-signing namespace's.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: kind-redpanda-cosigners, namespace: qv }
+spec:
+  podSelector: { matchLabels: { app: redpanda } }
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{ namespaceSelector: { matchExpressions: [{ key: kubernetes.io/metadata.name, operator: In, values: [qv-party-b, qv-party-c] }] }, podSelector: { matchLabels: { app.kubernetes.io/name: qv-party } } }]
+      ports: [{ port: 9092, protocol: TCP }]
 Y
 
 for ns in qv-signing qv-party-b qv-party-c; do cat <<Y

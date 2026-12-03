@@ -166,6 +166,8 @@ type GateSetting struct {
 	Skew    time.Duration
 	MaxTTL  time.Duration
 	Wallets []GateWallet
+	// Signers are the operators whose signatures carried the version in force (empty with no version).
+	Signers []string
 	// Ignored counts the rows of the log that did not verify (operator signatures, order) and were skipped. None of them is operator-signed.
 	Ignored int
 	// UnreadableKeys counts the keys of the version in force that a stored, operator-signed version names but that no longer pass the key
@@ -442,7 +444,8 @@ func (c *Config) gateWalletFits(w GateWallet) error {
 func (c *Config) foldGate(rows []GateChange) *GateSetting {
 	s := c.StaticGate()
 	for _, r := range rows {
-		if _, err := c.Operators.verifyMsg(GateChangeMessage(r), r.Signatures); err != nil || r.Version <= s.Version {
+		ops, err := c.Operators.verifyMsg(GateChangeMessage(r), r.Signatures)
+		if err != nil || r.Version <= s.Version {
 			s.Ignored++
 			continue
 		}
@@ -450,6 +453,7 @@ func (c *Config) foldGate(rows []GateChange) *GateSetting {
 			s.Broken = fmt.Errorf("version %d: %w", r.Version, err)
 			return s
 		}
+		s.Signers = slices.Clone(ops)
 	}
 	return s
 }
@@ -483,6 +487,12 @@ func loadGateRows(ctx context.Context, q queryer) ([]GateChange, error) {
 // EffectiveGate reads the guard database's log and returns the setting in force. Without an operators section no version can verify: the config's
 // bootstrap keys and no Gate-governed wallet. An error is an outage: the caller retries.
 func (g *Guard) EffectiveGate(ctx context.Context, cfg *Config) (*GateSetting, error) {
+	return g.effectiveGate(ctx, cfg, false)
+}
+
+// effectiveGate is EffectiveGate; quiet leaves out the ALERT line for a broken setting (the status reporter reads the setting every few seconds and
+// reports the change of state itself, so it does not repeat the alert of every decision).
+func (g *Guard) effectiveGate(ctx context.Context, cfg *Config, quiet bool) (*GateSetting, error) {
 	if cfg.Operators == nil || g == nil {
 		return cfg.StaticGate(), nil
 	}
@@ -499,7 +509,9 @@ func (g *Guard) EffectiveGate(ctx context.Context, cfg *Config) (*GateSetting, e
 			"version", s.Version, "keys", s.UnreadableKeys)
 	}
 	if s.Broken != nil {
-		slog.Error("ALERT gate setting broken: nothing signs", "err", s.Broken)
+		if !quiet {
+			slog.Error("ALERT gate setting broken: nothing signs", "err", s.Broken)
+		}
 		return nil, fmt.Errorf("%w: %v", ErrGateSettingBroken, s.Broken)
 	}
 	return s, nil
