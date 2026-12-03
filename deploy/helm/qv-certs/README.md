@@ -10,7 +10,7 @@ The list of identities is **generated from the catalog** (`internal/pki/catalog.
 | `signing-core` | gateway, party A, the guard database, the pinned links of A, `gateway-link` | `qv-signing`, `qv-business-link` |
 | `party-b`, `party-c` | party and cosigner, the guard database, the cosigner socket, `cosigner-link-<role>` | `qv-signing`, `qv-business-link` |
 | `broker` | the attestation broker's server certificate | `qv-signing` |
-| `all` | everything (chart tests only; needs `issuers.mode: ca`) | `qv-business`, `qv-signing` |
+| `all` | everything (chart tests only) | `qv-business`, `qv-signing` |
 
 ## Secret names (the contract with the other charts)
 
@@ -31,11 +31,10 @@ Mount the ConfigMap `qv-trust-<zone>-<hash>` (key `ca.crt`; label `quorumvault.i
 
 ## Issuers
 
-- **Vault mode (`issuers.mode: vault`, the default: production, kind and CI)**: one cert-manager `Issuer` per zone, talking to OpenBao (or Vault) PKI with the cluster's own login (cert-manager asks Kubernetes for a token of a dedicated service account, which the chart makes with the minimal Role). **No CA key is in any cluster**, no Secret is rendered, no AppRole or token is in values. The chart refuses `http://` addresses and empty settings. kind and CI run OpenBao inside the kind cluster (`ci/kind/deps/openbao.yaml`; `ci/kind/install.sh` sets the `issuers.vault` values and the trust bundles) and use the same roles as production, with one Kubernetes-auth role per cluster. The root CA is never in OpenBao.
-- **CA mode (`issuers.mode: ca`, needs `env: dev` or `test`)**: kept in the chart only for chart tests (`ci/helm/certs-all-ca.yaml`); no lane uses it. A self-signed bootstrap, then a CA certificate per zone made by cert-manager (key in a Secret of that cluster).
-- **Link certificates** (`gateway-link` in signing-core, `cosigner-link-b` in party-b, `cosigner-link-c` in party-c) are signed by the **business** authority for a workload in a signing cluster. They use a second issuer, `qv-business-link`, that points at a Vault role which can sign only that cluster's link names. In `ca` mode it points at the business CA Secret named by `issuers.ca.linkSecretName` (chart tests only: the business CA key would be in that cluster).
+- **Issuers (production, kind and CI)**: one cert-manager `Issuer` per zone, talking to OpenBao (or Vault) PKI with the cluster's own login (cert-manager asks Kubernetes for a token of a dedicated service account, which the chart makes with the minimal Role). **No CA key is in any cluster**, no Secret is rendered, no AppRole or token is in values. The chart refuses `http://` addresses and empty settings. kind and CI run OpenBao inside the kind cluster (`ci/kind/deps/openbao.yaml`; `ci/kind/install.sh` sets the `issuers.vault` values and the trust bundles) and use the same roles as production, with one Kubernetes-auth role per cluster. The root CA is never in OpenBao.
+- **Link certificates** (`gateway-link` in signing-core, `cosigner-link-b` in party-b, `cosigner-link-c` in party-c) are signed by the **business** authority for a workload in a signing cluster. They use a second issuer, `qv-business-link`, that points at a Vault role which can sign only that cluster's link names.
 
-`env` is the same value as in `qv-party` and `qv-signing-core`: empty is production, and the chart then refuses `issuers.mode: ca`. `values-kind.yaml` sets `env: dev`. The catalog's loopback names (`localhost`, `127.0.0.1`, `::1`; `devDnsNames` and `devIpAddresses` in `catalog.json`) are in a certificate only with `env: dev` or `test`, so a production Vault role is never asked for them.
+`env` is the same value as in `qv-party` and `qv-signing-core`: empty is production. `values-kind.yaml` sets `env: dev`. The catalog's loopback names (`localhost`, `127.0.0.1`, `::1`; `devDnsNames` and `devIpAddresses` in `catalog.json`) are in a certificate only with `env: dev` or `test`, so a production Vault role is never asked for them.
 
 ### Vault roles (one per cluster and zone)
 

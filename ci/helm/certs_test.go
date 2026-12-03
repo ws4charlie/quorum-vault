@@ -209,7 +209,7 @@ func TestCertsEveryCatalogEntryIsRenderedInItsClusters(t *testing.T) {
 		})
 	}
 	t.Run("kind", func(t *testing.T) {
-		for _, m := range checkCatalog(mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml"), cat, "all", true) {
+		for _, m := range checkCatalog(mustRender(t, "values.yaml", "-f", "certs-all.yaml"), cat, "all", true) {
 			t.Error(m)
 		}
 	})
@@ -290,7 +290,7 @@ func TestCertsNoKeyMaterialRendered(t *testing.T) {
 			t.Errorf("%s: %s", c, m)
 		}
 	}
-	for _, m := range checkNoKeyMaterial(mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml")) {
+	for _, m := range checkNoKeyMaterial(mustRender(t, "values.yaml", "-f", "certs-all.yaml")) {
 		t.Errorf("kind: %s", m)
 	}
 	// the chart takes a bundle with a key in it as an error, and the check sees a PEM that sits anywhere else
@@ -330,7 +330,7 @@ func TestCertsPinnedIdentitiesNeverRotateKeys(t *testing.T) {
 	for _, c := range append(append([]string(nil), certClusters...), "all") {
 		var objs []Obj
 		if c == "all" {
-			objs = mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml")
+			objs = mustRender(t, "values.yaml", "-f", "certs-all.yaml")
 		} else {
 			objs = mustRender(t, "values.yaml", "--set", "cluster="+c)
 		}
@@ -489,17 +489,6 @@ func TestCertsProductionHoldsNoCA(t *testing.T) {
 			}
 		}
 	}
-	// kind makes the authorities at install time: two CA certificates and two CA issuers, and no key is in the repository
-	objs := mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml")
-	cas := 0
-	for _, o := range objs {
-		if o.Kind == "Certificate" && certSpecOf(o).IsCA {
-			cas++
-		}
-	}
-	if cas != 2 {
-		t.Errorf("kind renders %d CA certificates, want 2 (business and signing)", cas)
-	}
 	for _, f := range []string{"values.yaml", "values-kind.yaml", "certs-ci-values.yaml"} {
 		p := filepath.Join(certChart(), f)
 		if f == "certs-ci-values.yaml" {
@@ -516,9 +505,6 @@ func TestCertsRefusals(t *testing.T) {
 	for name, args := range map[string][]string{
 		"no cluster":                 {"--set", "cluster="},
 		"unknown cluster":            {"--set", "cluster=party-d"},
-		"all with vault":             {"--set", "cluster=all"},
-		"ca in production":           {"--set", "cluster=business", "--set", "issuers.mode=ca"},
-		"ca with an unknown env":     {"--set", "cluster=business", "--set", "issuers.mode=ca", "--set", "env=staging"},
 		"vault without a server":     {"--set", "cluster=business", "--set", "issuers.vault.business.server="},
 		"http vault":                 {"--set", "cluster=business", "--set", "issuers.vault.business.server=http://vault:8200"},
 		"empty trust":                {"--set", "cluster=business", "--set", "trust.allowEmpty=false"},
@@ -593,7 +579,7 @@ func TestCertsSecretNamesMatchTheBusinessChart(t *testing.T) {
 
 // Lifetimes: renewal must start before expiry for every identity, and pinned identities live longer than the 30-day pin alert.
 func TestCertsLifetimes(t *testing.T) {
-	for _, o := range leafCerts(mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml")) {
+	for _, o := range leafCerts(mustRender(t, "values.yaml", "-f", "certs-all.yaml")) {
 		s := certSpecOf(o)
 		d, err1 := time.ParseDuration(s.Duration)
 		r, err2 := time.ParseDuration(s.RenewBefore)
@@ -602,50 +588,6 @@ func TestCertsLifetimes(t *testing.T) {
 		}
 		if s.PrivateKey.Rotation == "Never" && d < 90*24*time.Hour {
 			t.Errorf("%s: a pinned identity with a lifetime of %s", o.Metadata.Name, d)
-		}
-	}
-}
-
-// kind runs one cluster with four namespaces, and all of them must issue under the SAME authority. With issuers.ca.existing the chart makes no CA of its own: it
-// renders only the issuers that read the Secrets the kind setup copied into the namespace. Without the switch a signing namespace would invent a second signing CA.
-func TestCertsExistingCAMakesNoAuthority(t *testing.T) {
-	for _, c := range []string{"business", "signing-core", "party-b", "party-c"} {
-		own := mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml", "--set", "cluster="+c)
-		shared := mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml", "--set", "cluster="+c, "--set", "issuers.ca.existing=true")
-		ownCAs, sharedCAs, selfSigned, caIssuers := 0, 0, 0, map[string]string{}
-		for _, o := range own {
-			if o.Kind == "Certificate" && certSpecOf(o).IsCA {
-				ownCAs++
-			}
-		}
-		for _, o := range shared {
-			if o.Kind == "Certificate" && certSpecOf(o).IsCA {
-				sharedCAs++
-			}
-			if o.Kind == "Issuer" && strings.Contains(o.Raw, "selfSigned") {
-				selfSigned++
-			}
-			if o.Kind == "Issuer" && strings.Contains(o.Raw, "secretName:") {
-				caIssuers[o.Metadata.Name] = o.Raw
-			}
-		}
-		if ownCAs == 0 {
-			t.Errorf("%s: without the switch kind makes no CA (the test would prove nothing)", c)
-		}
-		if sharedCAs != 0 || selfSigned != 0 {
-			t.Errorf("%s: with issuers.ca.existing the chart still makes %d CA certificates and %d self-signed issuers", c, sharedCAs, selfSigned)
-		}
-		if _, ok := caIssuers["qv-signing"]; c != "business" && !ok {
-			t.Errorf("%s: no CA issuer reads the signing Secret", c)
-		}
-		if _, ok := caIssuers["qv-business"]; c == "business" && !ok {
-			t.Errorf("%s: no CA issuer reads the business Secret", c)
-		}
-	}
-	// production never holds a CA, with or without the switch
-	for _, o := range mustRender(t, "values.yaml", "--set", "cluster=business", "--set", "issuers.ca.existing=true") {
-		if o.Kind == "Issuer" && !strings.Contains(o.Raw, "vault:") {
-			t.Errorf("issuer %s is not a Vault issuer", o.Metadata.Name)
 		}
 	}
 }
@@ -714,7 +656,7 @@ func TestCertsLoopbackNamesOnlyInDev(t *testing.T) {
 		t.Fatal(err)
 	}
 	kind := map[string]certSpec{}
-	for _, o := range leafCerts(mustRender(t, "values.yaml", "-f", "certs-all-ca.yaml")) {
+	for _, o := range leafCerts(mustRender(t, "values.yaml", "-f", "certs-all.yaml")) {
 		s := certSpecOf(o)
 		kind[s.URIs[0]] = s
 	}
