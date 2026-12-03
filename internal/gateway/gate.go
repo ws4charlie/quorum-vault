@@ -572,7 +572,7 @@ func (g *Guard) ApplyGateChange(ctx context.Context, cfg *Config, c GateChange, 
 		kids = append(kids, k.KID)
 	}
 	sort.Strings(wallets)
-	pj, _ := json.Marshal(map[string]any{"version": c.Version, "operators": operators, "signed_at": c.SignedAt, "audience": next.Audience,
+	pj, _ := json.Marshal(map[string]any{"version": c.Version, "operators": operators, "signers": cfg.Operators.signers(operators), "signed_at": c.SignedAt, "audience": next.Audience,
 		"kids": kids, "retired": c.Setting.Retired, "wallets": wallets, "skew_seconds": int64(next.Skew / time.Second),
 		"max_ttl_seconds": int64(next.MaxTTL / time.Second)})
 	if _, err := audit.AppendTx(ctx, tx, domain.AuditEvent{Actor: actor, Type: EventGateSettingChanged, Payload: pj}, ""); err != nil {

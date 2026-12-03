@@ -1,0 +1,144 @@
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn"
+)
+
+// Passkey operators (D1). An operator whose entry in the zone config is a passkey signs a change by answering a WebAuthn challenge that is the SHA-256 of
+// the change's message (the same bytes an Ed25519 operator signs). The browser page or `qv-approve` makes the assertion; these commands only hand it the
+// challenge and put the answer into the change file. The zone checks the assertion itself (gateway.OperatorConfig.Verify) in the gateway and in every
+// cosigner; nothing here is trusted.
+//
+//	qv-approvers challenge      -kind approver|gate|keyset -file F             prints the challenge (hex) for the passkey
+//	qv-approvers attach         -kind approver|gate|keyset -file F -operator NAME -assertion A [-out F]   adds the passkey operator's signature
+//	qv-approvers operator-entry -name NAME -identity SUB -entry E               turns an enrolment entry (from `qv-approve enrol -out`) into the operators.keys fragment
+//
+// An operator passkey is added to, or removed from, the operators section of the zone config (the root of trust, as the Ed25519 operators are): edit the
+// file and restart the gateway and the cosigners.
+
+// changeFile is the part of a change file the passkey commands touch.
+type changeFile interface {
+	message() []byte
+	sigs() *[]gateway.OperatorSignature
+}
+
+type approverCF struct{ c gateway.ApproverChange }
+type gateCF struct{ c gateway.GateChange }
+type keysetCF struct{ c gateway.KeysetChange }
+
+func (a *approverCF) message() []byte                    { return gateway.ApproverChangeMessage(a.c) }
+func (a *approverCF) sigs() *[]gateway.OperatorSignature { return &a.c.Signatures }
+func (g *gateCF) message() []byte                        { return gateway.GateChangeMessage(g.c) }
+func (g *gateCF) sigs() *[]gateway.OperatorSignature     { return &g.c.Signatures }
+func (k *keysetCF) message() []byte                      { return gateway.KeysetChangeMessage(k.c) }
+func (k *keysetCF) sigs() *[]gateway.OperatorSignature   { return &k.c.Signatures }
+
+func readChange(kind, path string) (changeFile, any, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch kind {
+	case "approver":
+		c := &approverCF{}
+		return c, &c.c, strictJSON(b, &c.c)
+	case "gate":
+		c := &gateCF{}
+		return c, &c.c, strictJSON(b, &c.c)
+	case "keyset":
+		c := &keysetCF{}
+		return c, &c.c, strictJSON(b, &c.c)
+	}
+	return nil, nil, fmt.Errorf("-kind is approver, gate or keyset")
+}
+
+func challenge(args []string) error {
+	fs := flag.NewFlagSet("challenge", flag.ContinueOnError)
+	kind := fs.String("kind", "", "approver, gate or keyset")
+	file := fs.String("file", "", "the change file (as written by sign, gate-sign or qv-keysets sign)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	c, _, err := readChange(*kind, *file)
+	if err != nil {
+		return err
+	}
+	h := sha256.Sum256(c.message())
+	fmt.Println(hex.EncodeToString(h[:]))
+	return nil
+}
+
+func attach(args []string) error {
+	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
+	kind := fs.String("kind", "", "approver, gate or keyset")
+	file := fs.String("file", "", "the change file")
+	operator := fs.String("operator", "", "the passkey operator's name in the zone config")
+	assertion := fs.String("assertion", "", "a JSON file with the WebAuthn assertion over the challenge (credential_id, authenticator_data, client_data_json, signature)")
+	out := fs.String("out", "", "write the change file here (default stdout)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *operator == "" || *assertion == "" {
+		return fmt.Errorf("-operator and -assertion are required")
+	}
+	c, v, err := readChange(*kind, *file)
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(*assertion)
+	if err != nil {
+		return err
+	}
+	var a webauthn.Assertion
+	if err := strictJSON(b, &a); err != nil {
+		return fmt.Errorf("%s: %w", *assertion, err)
+	}
+	*c.sigs() = append(*c.sigs(), gateway.OperatorSignature{Operator: *operator, WebAuthn: &a})
+	j, _ := json.MarshalIndent(v, "", "  ")
+	if *out == "" {
+		fmt.Println(string(j))
+		return nil
+	}
+	return os.WriteFile(*out, j, 0o600)
+}
+
+func operatorEntry(args []string) error {
+	fs := flag.NewFlagSet("operator-entry", flag.ContinueOnError)
+	name := fs.String("name", "", "the operator's name in the config")
+	identity := fs.String("identity", "", "the person's identity: the identity provider's sub")
+	entry := fs.String("entry", "", "a JSON file with the passkey's enrolment entry (what `qv-approve enrol -out` or the approval page's #/enrol gives: scheme webauthn, public_key, alg, credential_id, rp_id, origins)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" || *identity == "" || *entry == "" {
+		return fmt.Errorf("-name, -identity and -entry are required")
+	}
+	b, err := os.ReadFile(*entry)
+	if err != nil {
+		return err
+	}
+	var e gateway.ApproverFile
+	if err := strictJSON(b, &e); err != nil {
+		return fmt.Errorf("%s: %w", *entry, err)
+	}
+	if e.Scheme != "webauthn" {
+		return fmt.Errorf("%s: the entry is not a webauthn passkey", *entry)
+	}
+	op := gateway.OperatorFile{Scheme: "webauthn", Identity: *identity, PublicKey: e.PublicKey, Alg: e.Alg, CredentialID: e.CredentialID, RPID: e.RPID, Origins: e.Origins}
+	// the zone's own checks, on this one entry
+	if err := gateway.CheckOperatorFile(*name, op); err != nil {
+		return err
+	}
+	j, _ := json.MarshalIndent(map[string]gateway.OperatorFile{*name: op}, "", "  ")
+	fmt.Println(string(j))
+	fmt.Fprintln(os.Stderr, "add this entry to operators.keys of the zone config of the gateway and every cosigner, and restart them. No approver may use the same credential; min_operators counts distinct identities.")
+	return nil
+}

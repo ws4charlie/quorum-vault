@@ -828,7 +828,7 @@ func (g *Guard) ApplyKeysetChange(ctx context.Context, cfg *Config, c KeysetChan
 		c.Seq, c.Action, c.Shard, c.Generation, c.Address, c.Successor, caps, c.SignedAt, sigs, c.KeyRef, c.PublicKey, c.Window); err != nil {
 		return err
 	}
-	payload := map[string]any{"action": c.Action, "shard": c.Shard, "generation": c.Generation, "seq": c.Seq, "operators": operators, "signed_at": c.SignedAt,
+	payload := map[string]any{"action": c.Action, "shard": c.Shard, "generation": c.Generation, "seq": c.Seq, "operators": operators, "signers": cfg.Operators.signers(operators), "signed_at": c.SignedAt,
 		"state_after": next.entry(partition.ShardID(c.Shard), c.Generation).State}
 	if c.Address != "" {
 		payload["address"] = next.entry(partition.ShardID(c.Shard), c.Generation).Address

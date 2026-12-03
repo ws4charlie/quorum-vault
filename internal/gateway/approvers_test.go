@@ -354,8 +354,8 @@ func TestApproverRegistrySequenceMismatchDelaysNeverFails(t *testing.T) {
 func TestApproverRegistryConfigValidation(t *testing.T) {
 	pub := func() string { p, _, _ := ed25519.GenerateKey(rand.Reader); return hex.EncodeToString(p) }
 	ok := func(f OperatorsFile) error { _, err := f.build(map[string]string{}); return err }
-	one := map[string]OperatorFile{"a": {pub()}}
-	two := map[string]OperatorFile{"a": {pub()}, "b": {pub()}}
+	one := map[string]OperatorFile{"a": {PublicKey: pub()}}
+	two := map[string]OperatorFile{"a": {PublicKey: pub()}, "b": {PublicKey: pub()}}
 	if err := ok(OperatorsFile{Keys: one}); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestApproverRegistryConfigValidation(t *testing.T) {
 		"none":                     {},
 		"min 1 with two operators": {Keys: two, MinOperators: 1},
 		"min above the keys":       {Keys: two, MinOperators: 3},
-		"bad key":                  {Keys: map[string]OperatorFile{"a": {"zz"}}},
+		"bad key":                  {Keys: map[string]OperatorFile{"a": {PublicKey: "zz"}}},
 		"bad age":                  {Keys: two, MaxChangeAge: "soon"},
 	} {
 		if ok(f) == nil {
@@ -374,11 +374,11 @@ func TestApproverRegistryConfigValidation(t *testing.T) {
 		}
 	}
 	k := pub()
-	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {k}}}).build(map[string]string{}); err != nil {
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {PublicKey: k}}}).build(map[string]string{}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := hex.DecodeString(k)
-	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {k}}}).build(map[string]string{string(raw): "alice"}); err == nil {
+	if _, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a": {PublicKey: k}}}).build(map[string]string{string(raw): "alice"}); err == nil {
 		t.Fatal("an operator with an approver's key was accepted")
 	}
 }

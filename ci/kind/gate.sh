@@ -205,8 +205,8 @@ for r in b c; do
 done
 wait_all "${pids[@]}"
 
-# ---- 5. the gate setting: signed by both operators, applied to every guard database (skipped when the same setting is in force everywhere)
-log "gate setting: sign (op1, op2) and apply to gateway, cosigner-b, cosigner-c"
+# ---- 5. the gate setting: signed by an Ed25519 operator and a passkey operator, applied to every guard database (skipped when the same setting is in force everywhere)
+log "gate setting: sign (op1 Ed25519, op3 passkey) and apply to gateway, cosigner-b, cosigner-c"
 go build -o "$G/qv-approvers" ./cmd/qv-approvers
 # the three guard databases, each through its own port-forward with the certificate of the service that owns it (gateway: role and database
 # qv_gateway_guard; cosigner B/C: role qv_cosigner_<b|c>_guard, database qv_cosigner_guard), as the chart's signed-settings Job logs in. A forward dies when
@@ -241,8 +241,11 @@ if [ -s "$G/applied.json" ] && [ "$(jq -cS .setting "$G/applied.json")" = "$want
   echo "gate setting version $(jq .version "$G/applied.json") is in force everywhere: nothing to apply" >&2
 else
   v="$next"
+  # op1 signs with an Ed25519 key, op3 with a passkey (a software authenticator, simulated): a mixed set, verified by the gateway and both cosigners
   "$G/qv-approvers" gate-sign -operator op1 -key "$S/op1.key" -setting "$G/setting.json" -version "$v" -out "$G/tmp/gate-v.json" 2>/dev/null
-  "$G/qv-approvers" gate-sign -operator op2 -key "$S/op2.key" -join "$G/tmp/gate-v.json" -out "$G/tmp/gate-v.json" 2>/dev/null
+  chal="$("$G/qv-approvers" challenge -kind gate -file "$G/tmp/gate-v.json")"
+  "$G/kindgate" passkey-assert -ops "$S" -challenge "$chal" -out "$G/tmp/gate-v.assertion"
+  "$G/qv-approvers" attach -kind gate -file "$G/tmp/gate-v.json" -operator op3 -assertion "$G/tmp/gate-v.assertion" -out "$G/tmp/gate-v.json"
   approvers gate-apply "$G/tmp/gate-v.json" >&2
   jq -n --argjson v "$v" --argjson s "$want" '{version:$v, setting:$s}' > "$G/applied.json"
 fi

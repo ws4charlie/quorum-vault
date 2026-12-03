@@ -11,6 +11,8 @@
 //	                                                 to -out (Gate's hot shard 1 with keyset hot-1, USDC with x402 on it, the operators section, the core's gate section)
 //	                                                 and the gate setting (setting.json).
 //	                                                 The two zone operators' keys are made in -ops once. Prints {"partition","wallet_address"}.
+//	kindgate passkey-assert -ops DIR -challenge HEX -out FILE
+//	                                                 answers the challenge as the lane's passkey operator op3 (a software authenticator): the assertion JSON for `qv-approvers attach`
 //	kindgate book   -cfg custody.json -rpc URL -dsn DSN -pending FILE
 //	                                                 books each mint of -pending that the chain has on the Gate wallet's hot shard (the operator's seed step), once per mint
 //	                                                 transaction, then empties the file. The books follow the chain mint by mint, so a top-up while a payment is still being booked keeps them equal.
@@ -53,6 +55,8 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn/webauthntest"
 )
 
 const (
@@ -91,6 +95,8 @@ func main() {
 		err = seed(args)
 	case "urlinfo":
 		err = urlinfo(args)
+	case "passkey-assert":
+		err = passkeyAssert(args)
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -460,7 +466,40 @@ func cfg(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"partition": part, "wallet_address": common.HexToAddress(wallet).Hex()})
 }
 
-// operators makes (once, in dir) the two zone operators' keys and returns the operators section.
+// The passkey operator of the lane (op3): a software authenticator (throwaway, SIMULATED: no hardware, no real user verification), its key in -ops/op3.passkey.
+// Its identity and the relying party are fixed names of the lane.
+const (
+	passkeyOp       = "op3"
+	passkeyIdentity = "kind-passkey-operator"
+	passkeyRP       = "approve.kind.test"
+	passkeyOrigin   = "https://approve.kind.test"
+)
+
+func passkeyPath(dir string) string { return filepath.Join(dir, passkeyOp+".passkey") }
+
+// loadPasskey returns the lane's passkey operator, making it in dir once.
+func loadPasskey(dir string) (*webauthntest.Authenticator, error) {
+	b, err := os.ReadFile(passkeyPath(dir))
+	if errors.Is(err, os.ErrNotExist) {
+		a, err := webauthntest.NewKey(webauthn.ES256, passkeyRP, passkeyOrigin)
+		if err != nil {
+			return nil, err
+		}
+		if b, err = a.Marshal(); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(passkeyPath(dir), b, 0o600); err != nil {
+			return nil, err
+		}
+		return a, nil
+	} else if err != nil {
+		return nil, err
+	}
+	return webauthntest.Load(b)
+}
+
+// operators makes (once, in dir) the zone operators and returns the operators section: op1 and op2 with Ed25519 keys and op3 with a passkey; two of the
+// three sign (the kind lane signs the Gate setting with op1 and op3, so a mixed set goes through the gateway and both cosigners).
 func operators(dir string) (*gateway.OperatorsFile, error) {
 	opf := &gateway.OperatorsFile{Keys: map[string]gateway.OperatorFile{}, MinOperators: 2}
 	for _, n := range []string{"op1", "op2"} {
@@ -470,7 +509,34 @@ func operators(dir string) (*gateway.OperatorsFile, error) {
 		}
 		opf.Keys[n] = gateway.OperatorFile{PublicKey: k}
 	}
+	pk, err := loadPasskey(dir)
+	if err != nil {
+		return nil, err
+	}
+	opf.Keys[passkeyOp] = gateway.OperatorFile{Scheme: "webauthn", Identity: passkeyIdentity, PublicKey: pk.PublicKeyHex(), Alg: pk.Alg, CredentialID: pk.CredentialIDString(), RPID: passkeyRP, Origins: []string{passkeyOrigin}}
 	return opf, nil
+}
+
+// passkeyAssert answers a challenge (hex, from `qv-approvers challenge`) as the lane's passkey operator and writes the assertion JSON.
+func passkeyAssert(args []string) error {
+	fs := flag.NewFlagSet("passkey-assert", flag.ExitOnError)
+	ops := fs.String("ops", "", "the zone operators' directory")
+	chal := fs.String("challenge", "", "the challenge, hex")
+	out := fs.String("out", "", "write the assertion here")
+	fs.Parse(args)
+	c, err := hex.DecodeString(strings.TrimSpace(*chal))
+	if err != nil || len(c) != 32 || *out == "" {
+		return errors.New("-challenge (32 bytes of hex) and -out are required")
+	}
+	a, err := loadPasskey(*ops)
+	if err != nil {
+		return err
+	}
+	j, err := json.Marshal((*webauthn.Assertion)(a.Assert(c, webauthntest.Options{})))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(*out, j, 0o600)
 }
 
 // writeSetting writes the gate setting the operators sign: Gate's key, the wallet, its fast lane.

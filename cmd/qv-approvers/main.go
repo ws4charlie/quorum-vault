@@ -8,6 +8,7 @@
 //	qv-approvers gate-sign  -operator NAME -key FILE (-setting F -version N [-signed-at UNIX] | -join F) [-out F]
 //	qv-approvers gate-apply -config C -guard-dsn ... F...    the Gate setting (internal/gateway/gate.go), signed and applied the same way
 //	qv-approvers gate-show  -config C -guard-dsn ...
+//	qv-approvers challenge | attach | operator-entry    passkey operators (passkey.go)
 //
 // An approver is the person whose signature releases money; operators are a different, small key set in the zone config's "operators" section. A change
 // needs min_operators distinct operators. It goes into the guard database of the gateway and of every cosigner, each of which checks the signatures
@@ -49,6 +50,12 @@ func run(args []string) error {
 		return withGuards(args[0], args[1:])
 	case "gate-sign":
 		return gateSign(args[1:])
+	case "challenge":
+		return challenge(args[1:])
+	case "attach":
+		return attach(args[1:])
+	case "operator-entry":
+		return operatorEntry(args[1:])
 	}
 	return fmt.Errorf("unknown command %q", args[0])
 }
