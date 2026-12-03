@@ -198,6 +198,130 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/flows:
+    post:
+      operationId: createFlow
+      summary: Start a flow
+      description: |
+        Starts a flow of the given `kind` with `params` (checked by the kind; a bad one is a 400 naming the field). Roles: console-operator, console-admin.
+        `Idempotency-Key` is required (1-128 of `A-Za-z0-9._:~=-`): the same key from the same person with the same `kind` and `params` returns the flow it
+        made (200 instead of 201), with another body it is 409 `idempotency_conflict`. The flow is recorded with all its steps `pending` and the worker runs
+        it; nothing waits for a step, so the console polls `GET /flows/{id}`. The kind `noop` (steps prepare, wait, finish; params `wait_seconds` 0-3600)
+        exists only in a dev or test environment: in production it is a 400 on `kind`.
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FlowRequest" }
+      responses:
+        "201":
+          description: The flow was created.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "200":
+          description: The Idempotency-Key was used before with the same request; this is that flow, as it is now.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+    get:
+      operationId: listFlows
+      summary: Flows of this org, newest first
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Opaque; the `next_cursor` of the previous page. Bound to the filters it was made for. }
+        - { name: status, in: query, schema: { $ref: "#/components/schemas/FlowStatus" } }
+        - { name: kind, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of flows, each with its steps.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [flows, next_cursor]
+                properties:
+                  flows: { type: array, items: { $ref: "#/components/schemas/Flow" } }
+                  next_cursor: { type: string, nullable: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/flows/{id}:
+    get:
+      operationId: getFlow
+      summary: One flow with its steps
+      description: |
+        A flow of another org is 404. The flow is the record: it shows where the work stands, whatever happened to the worker or the browser.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The flow.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/flows/{id}/steps/{name}/retry:
+    post:
+      operationId: retryFlowStep
+      summary: Run a failed step again
+      description: |
+        Only a `failed` step of a `failed` flow: the step goes back to `pending` and the flow to `running`; anything else is 409 `step_not_failed`.
+        Roles: console-operator, console-admin.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The flow, with the step pending.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/flows/{id}/cancel:
+    post:
+      operationId: cancelFlow
+      summary: Cancel a flow
+      description: |
+        A running, waiting or failed flow is cancelled and its unfinished steps become `skipped`. It is refused with 409 `flow_irreversible` once an
+        irreversible step (one whose effect cannot be undone) has started (is running, done or failed), and a succeeded flow with 409 `flow_finished`.
+        Cancelling a flow that is already cancelled returns it unchanged. Roles: console-operator, console-admin.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The cancelled flow.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
 components:
   securitySchemes:
     bearer:
@@ -234,6 +358,14 @@ components:
       content:
         application/json:
           schema: { $ref: "#/components/schemas/Error" }
+    Conflict:
+      description: |
+        The request conflicts with the state of the flow; `error` says how: `idempotency_conflict` (the Idempotency-Key was used with another body),
+        `step_not_failed` (a retry of a step that is not failed), `flow_finished` (the flow has succeeded), `flow_irreversible` (an irreversible step has
+        started, so no cancel).
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
     Internal:
       description: Something failed in the core. The cause is in the core's log, never in the body.
       content:
@@ -246,7 +378,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
+          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable, idempotency_conflict, step_not_failed, flow_finished, flow_irreversible]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
     ZoneChecker:
@@ -449,3 +581,44 @@ components:
             scan_lag_blocks: { type: integer, format: int64, nullable: true }
             reconcile_clean: { type: boolean, nullable: true }
             reconcile_at: { type: string, format: date-time, nullable: true }
+    FlowStatus:
+      type: string
+      enum: [running, waiting, succeeded, failed, cancelled]
+      description: |
+        running (work to do), waiting (the current step waits for data), succeeded and cancelled (final), failed (a step failed: retry it or cancel).
+        Moves: running to waiting, succeeded, failed or cancelled; waiting to running, failed or cancelled; failed to running (retry) or cancelled.
+    FlowRequest:
+      type: object
+      required: [kind]
+      additionalProperties: false
+      properties:
+        kind: { type: string, description: "A lowercase word. Only `noop` exists in this version, in dev and test environments." }
+        params: { type: object, description: "Checked by the kind; defaults to an empty object. No secret goes in it." }
+    FlowStep:
+      type: object
+      required: [seq, name, status, irreversible, attempt, started_at, finished_at, result, error_code, error_msg]
+      properties:
+        seq: { type: integer }
+        name: { type: string }
+        status: { type: string, enum: [pending, running, waiting, done, failed, skipped] }
+        irreversible: { type: boolean, description: Once it has started the flow cannot be cancelled. }
+        attempt: { type: integer, description: How many times the step has been started (a retry or a crashed worker adds one). }
+        started_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time, nullable: true }
+        result: { nullable: true, description: What the step stored when it was done (JSON; never a secret). }
+        error_code: { type: string, nullable: true }
+        error_msg: { type: string, nullable: true }
+    Flow:
+      type: object
+      required: [id, org, kind, params, requested_by, status, current_step, created_at, updated_at, steps]
+      properties:
+        id: { type: string, format: uuid }
+        org: { type: string }
+        kind: { type: string }
+        params: { type: object }
+        requested_by: { type: string, description: The `sub` of the person who started it. }
+        status: { $ref: "#/components/schemas/FlowStatus" }
+        current_step: { type: string, nullable: true, description: The step the worker is in or waits at; null before the first and after the last. }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        steps: { type: array, items: { $ref: "#/components/schemas/FlowStep" }, description: All steps in order. }

@@ -472,3 +472,58 @@ func TestZoneStatusGrants(t *testing.T) {
 		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_status`)
 	}
 }
+
+// flows and flow_steps (0045): the core creates a flow and changes only what an operator's retry or cancel changes; the worker runs it and changes only
+// the status, the scheduling and the step outcome. Neither deletes, nobody changes what a flow is (kind, params, who asked, the key) and no other service
+// sees the tables. A finished flow does not move again.
+func TestFlowGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	c, w := as(t, pool, core), as(t, pool, worker)
+	const id = "11111111-1111-4111-8111-111111111111"
+	allowed(t, c, "core", `INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES ('`+id+`', 'o', 'noop', '{}', 'u', 'k', '\x00') ON CONFLICT (requested_by, idempotency_key) DO NOTHING`)
+	allowed(t, c, "core", `INSERT INTO flow_steps (flow_id, seq, name) VALUES ('`+id+`', 1, 'a'), ('`+id+`', 2, 'b')`)
+	allowed(t, c, "core", `SELECT * FROM flows`)
+	allowed(t, c, "core", `SELECT * FROM flow_steps`)
+	allowed(t, c, "core", `UPDATE flows SET status = 'running', current_step = 'a', next_run_at = now(), updated_at = now()`)
+	allowed(t, c, "core", `UPDATE flow_steps SET status = 'pending', started_at = NULL, finished_at = NULL, error_code = NULL, error_msg = NULL`)
+	for _, q := range []string{
+		`DELETE FROM flows`, `DELETE FROM flow_steps`, `TRUNCATE flows CASCADE`,
+		`UPDATE flows SET params = '{"x":1}'`, `UPDATE flows SET org = 'p'`, `UPDATE flows SET kind = 'x'`, `UPDATE flows SET requested_by = 'v'`,
+		`UPDATE flows SET idempotency_key = 'z'`, `UPDATE flows SET request_hash = '\x01'`, `UPDATE flows SET lease_owner = 'me'`, `UPDATE flows SET lease_until = now()`,
+		`UPDATE flow_steps SET result = '{}'`, `UPDATE flow_steps SET attempt = 9`, `UPDATE flow_steps SET irreversible = true`, `UPDATE flow_steps SET name = 'q'`,
+	} {
+		denied(t, c, "core", q)
+	}
+	allowed(t, w, "worker", `SELECT * FROM flows`)
+	allowed(t, w, "worker", `SELECT * FROM flow_steps`)
+	allowed(t, w, "worker", `UPDATE flows SET lease_owner = 'w', lease_until = now(), status = 'waiting', current_step = 'b', next_run_at = now(), updated_at = now()`)
+	allowed(t, w, "worker", `UPDATE flow_steps SET status = 'done', attempt = 2, started_at = now(), finished_at = now(), result = '{}', error_code = NULL, error_msg = NULL`)
+	for _, q := range []string{
+		`INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES (gen_random_uuid(), 'o', 'noop', '{}', 'u', 'k2', '\x00')`,
+		`INSERT INTO flow_steps (flow_id, seq, name) VALUES ('` + id + `', 3, 'c')`,
+		`DELETE FROM flows`, `DELETE FROM flow_steps`, `TRUNCATE flows CASCADE`,
+		`UPDATE flows SET params = '{"x":1}'`, `UPDATE flows SET org = 'p'`, `UPDATE flows SET requested_by = 'v'`, `UPDATE flows SET idempotency_key = 'z'`,
+		`UPDATE flow_steps SET irreversible = true`, `UPDATE flow_steps SET name = 'q'`, `UPDATE flow_steps SET flow_id = flow_id`,
+	} {
+		denied(t, w, "worker", q)
+	}
+	for _, s := range []service{relay, archive, gateway} {
+		cc := as(t, pool, s)
+		denied(t, cc, s.role, `SELECT * FROM flows`)
+		denied(t, cc, s.role, `SELECT * FROM flow_steps`)
+		denied(t, cc, s.role, `INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES (gen_random_uuid(), 'o', 'noop', '{}', 'u', 'k3', '\x00')`)
+	}
+	// even the owner cannot move a finished flow
+	if _, err := pool.Exec(ctx, `UPDATE flows SET status = 'succeeded'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []string{"running", "failed", "cancelled"} {
+		if _, err := pool.Exec(ctx, `UPDATE flows SET status = '`+to+`'`); err == nil {
+			t.Errorf("a succeeded flow moved to %s", to)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE flows SET status = 'bogus'`); err == nil {
+		t.Error("a bogus flow status was accepted")
+	}
+}

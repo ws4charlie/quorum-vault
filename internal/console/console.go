@@ -3,7 +3,8 @@
 // It is a separate route tree on the core with its own authenticator: the same issuer and keys as /v2, but the audience must be qv-console, only
 // people may call (no service token), and the roles are the console's own (console-viewer, -operator, -approver, -admin), read from the same `roles`
 // claim. A console token is refused on /v2 and a /v2 token on /console/v1, in both directions, by audience. The console needs no passkey or step-up:
-// it reads, and what it proposes is approved elsewhere. There is no approve route here at all.
+// it reads, and what it proposes is approved elsewhere. There is no approve route here at all. Its one kind of write is a flow (flows.go): a record the
+// worker runs, which approves nothing by itself.
 //
 // One Vault serves one org (Config.Org): a token whose `org` claim is missing or different is refused 403 org_mismatch before any route runs.
 package console
@@ -22,6 +23,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/flow"
 )
 
 // Audience is the audience a console token must carry.
@@ -41,13 +43,18 @@ type rule struct {
 // consoleRules is what every route needs. A route without a rule does not start (handle panics), so a new route cannot be open by omission. The
 // route/OpenAPI test also reads it: every key must be a path of api/console-v1.openapi.yaml and the other way round.
 var consoleRules = map[string]rule{
-	"GET /console/v1/health":                     {Roles: allConsole},
-	"GET /console/v1/signatures":                 {Roles: allConsole},
-	"GET /console/v1/signatures/{credential_id}": {Roles: allConsole},
-	"GET /console/v1/gate-settings":              {Roles: allConsole},
-	"GET /console/v1/gate-settings/{wallet_id}":  {Roles: allConsole},
-	"GET /console/v1/wallets":                    {Roles: allConsole},
-	"GET /console/v1/wallets/{id}":               {Roles: allConsole},
+	"GET /console/v1/health":                         {Roles: allConsole},
+	"GET /console/v1/signatures":                     {Roles: allConsole},
+	"GET /console/v1/signatures/{credential_id}":     {Roles: allConsole},
+	"GET /console/v1/gate-settings":                  {Roles: allConsole},
+	"GET /console/v1/gate-settings/{wallet_id}":      {Roles: allConsole},
+	"GET /console/v1/wallets":                        {Roles: allConsole},
+	"GET /console/v1/wallets/{id}":                   {Roles: allConsole},
+	"POST /console/v1/flows":                         {Roles: flowWriters},
+	"GET /console/v1/flows":                          {Roles: allConsole},
+	"GET /console/v1/flows/{id}":                     {Roles: allConsole},
+	"POST /console/v1/flows/{id}/steps/{name}/retry": {Roles: flowWriters},
+	"POST /console/v1/flows/{id}/cancel":             {Roles: flowWriters},
 }
 
 // Config is what an operator sets.
@@ -69,6 +76,8 @@ type Deps struct {
 	Workflow      func(context.Context) error                   // nil error: the workflow engine answers
 	AssetDecimals func(chain, asset string) (int, bool)         // decimals of a Gate credential's asset ("native" or a token address) on a CAIP-2 chain; nil: unknown
 	Reconcile     func(context.Context) (custody.Report, error) // run in the background, never per request
+	Env           auth.Environment                              // the environment: only dev and test have the noop flow kind; empty is taken as production
+	Flows         *flow.Registry                                // the kinds of flow this core accepts; nil: flow.NewRegistry(Env)
 	Wallets       WalletsConfig                                 // the wallet list's settings (WalletsFromConfig); the balances come from the cache table, never from the chain
 	Now           func() time.Time
 }
@@ -129,6 +138,9 @@ func New(cfg Config, d Deps) (*API, error) {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	if d.Flows == nil {
+		d.Flows = flow.NewRegistry(d.Env)
+	}
 	if d.Version == "" {
 		d.Version = buildVersion()
 	}
@@ -161,6 +173,11 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /console/v1/gate-settings/{wallet_id}", a.getGateWalletSetting)
 	a.handle(mux, "GET /console/v1/wallets", a.listWallets)
 	a.handle(mux, "GET /console/v1/wallets/{id}", a.getWallet)
+	a.handle(mux, "POST /console/v1/flows", a.createFlow)
+	a.handle(mux, "GET /console/v1/flows", a.listFlows)
+	a.handle(mux, "GET /console/v1/flows/{id}", a.getFlow)
+	a.handle(mux, "POST /console/v1/flows/{id}/steps/{name}/retry", a.retryFlowStep)
+	a.handle(mux, "POST /console/v1/flows/{id}/cancel", a.cancelFlow)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such route"})
 	})
