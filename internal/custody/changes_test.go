@@ -279,3 +279,88 @@ func TestChangeRoutesAreInTheApprovalCORSList(t *testing.T) {
 func testHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusTeapot) })
 }
+
+// An approver may replace their own approval while the change is pending: still one entry per approver, same place, with an audit event. After quorum a repeat changes nothing.
+func TestApproverCanReplaceTheirOwnApprovalWhilePending(t *testing.T) {
+	ctx := context.Background()
+	s := changeSvc(t, false)
+	c := mkChange(t, s, "alice", "k")
+	first := ChangeApproval{Actor: "bob", Signature: make([]byte, 64)}
+	if _, err := s.AddChangeApproval(ctx, c.ID, first); err != nil {
+		t.Fatal(err)
+	}
+	second := ChangeApproval{Actor: "bob", Signature: append([]byte{1}, make([]byte, 63)...)}
+	got, err := s.AddChangeApproval(ctx, c.ID, second)
+	if err != nil || len(got.Approvals) != 1 || got.Approvals[0].Signature[0] != 1 || got.Status != ChangePending {
+		t.Fatalf("replace: %v %+v", err, got)
+	}
+	var n int
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'change'=$1 AND payload->>'type'='change.approval_replaced' AND payload->>'actor'='bob'`, c.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("approval_replaced events %d %v", n, err)
+	}
+	for i := 0; len(got.Approvals) < s.ChangeApprovalsRequired(); i++ {
+		if got, err = s.AddChangeApproval(ctx, c.ID, ChangeApproval{Actor: "p" + string(rune('a'+i)), Signature: make([]byte, 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got.Status != ChangeApproved {
+		t.Fatalf("status %s", got.Status)
+	}
+	after, err := s.AddChangeApproval(ctx, c.ID, first)
+	if err != nil || after.Approvals[0].Signature[0] != 1 {
+		t.Errorf("a repeat after quorum changed the entry: %v", err)
+	}
+}
+
+func TestRejectReasonIsLimitedAndAudited(t *testing.T) {
+	ctx := context.Background()
+	s := changeSvc(t, false)
+	c := mkChange(t, s, "alice", "k")
+	if _, err := s.RejectChange(ctx, c.ID, "bob", strings.Repeat("x", MaxRejectReason+1)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("long reason: %v", err)
+	}
+	if _, err := s.RejectChange(ctx, c.ID, "bob", strings.Repeat("é", MaxRejectReason)); err != nil {
+		t.Fatalf("a reason of exactly the limit: %v", err)
+	}
+	var r string
+	if err := s.Pool.QueryRow(ctx, `SELECT payload->>'reason' FROM outbox WHERE topic='qv.audit' AND payload->>'change'=$1 AND payload->>'type'='change.rejected'`, c.ID).Scan(&r); err != nil || len([]rune(r)) != MaxRejectReason {
+		t.Errorf("audited reason %d %v", len(r), err)
+	}
+}
+
+// Guard: a token that names another org is refused on the change routes; one with no org claim or the right one is not.
+func TestChangeRoutesCheckTheOrgClaim(t *testing.T) {
+	s := changeSvc(t, false)
+	is, h := apiWith(t, s, false)
+	c := mkChange(t, s, "alice", "k")
+	tk := func(org string, roles ...string) map[string]string {
+		sp := authtest.Spec{Sub: "bob", Roles: roles}
+		if org != "" {
+			sp.Claims = map[string]any{"org": org}
+		}
+		return tok(is, sp)
+	}
+	for name, call := range map[string]func(org string) int{
+		"intent": func(o string) int { return do(h, "GET", "/v2/changes/"+c.ID+"/intent", tk(o, "approver"), nil).Code },
+		"approve": func(o string) int {
+			return do(h, "POST", "/v2/changes/"+c.ID+"/approvals", tk(o, "approver"), edBody("bob")).Code
+		},
+		"rejection": func(o string) int {
+			return do(h, "POST", "/v2/changes/"+c.ID+"/rejections", tk(o, "approver"), map[string]any{"reason": "x"}).Code
+		},
+	} {
+		if got := call("other-org"); got != 403 {
+			t.Errorf("%s with another org: %d", name, got)
+		}
+	}
+	w := do(h, "GET", "/v2/changes/"+c.ID+"/intent", tk("other-org", "approver"), nil)
+	if !strings.Contains(w.Body.String(), `"org_mismatch"`) {
+		t.Errorf("body %s", w.Body)
+	}
+	if got := do(h, "GET", "/v2/changes/"+c.ID+"/intent", tk("org-1", "approver"), nil).Code; got != 200 {
+		t.Errorf("own org: %d", got)
+	}
+	if got := do(h, "GET", "/v2/changes/"+c.ID+"/intent", tk("", "approver"), nil).Code; got != 200 {
+		t.Errorf("no org claim: %d", got)
+	}
+}

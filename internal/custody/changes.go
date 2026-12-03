@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -42,6 +43,9 @@ const (
 	ChangeExpired   = "expired"
 	ChangeCancelled = "cancelled"
 )
+
+// MaxRejectReason is the longest reason of a rejection, in characters.
+const MaxRejectReason = 256
 
 // DefaultChangeTTL is how long a change may be approved when no TTL is set.
 const DefaultChangeTTL = 24 * time.Hour
@@ -219,8 +223,7 @@ func (s *Service) GetChange(ctx context.Context, id string) (Change, error) {
 }
 
 // AddChangeApproval records an approval of a change (an Ed25519 signature or a WebAuthn assertion over its hash; the shape only, see above). Order of refusals:
-// the requester (ErrSelfApproval), a change past its expiry (ErrChangeExpired; the row is marked expired and the audit event written), a repeat by the same
-// approver (nothing changes, the count stays), a settled change (ErrChangeNotPending). At the quorum the status becomes approved. It returns the change as stored.
+// the requester (ErrSelfApproval), a change past its expiry (ErrChangeExpired; the row is marked expired and the audit event written), a settled change (ErrChangeNotPending). At the quorum the status becomes approved. It returns the change as stored.
 func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApproval) (Change, error) {
 	if !ValidID(ap.Actor) {
 		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
@@ -252,10 +255,28 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 			out = c
 			return err
 		}
-		for _, a := range c.Approvals {
+		replaced := false
+		for i, a := range c.Approvals {
 			if a.Actor == ap.Actor {
-				return nil // a repeat counts once
+				if c.Status != ChangePending {
+					return nil // after quorum a repeat changes nothing
+				}
+				// While pending an approver may replace their own approval (a bad first assertion must not poison the count): one entry per approver, same place.
+				ap.At = s.Now().UTC().Truncate(time.Second)
+				c.Approvals[i] = ap
+				replaced = true
 			}
+		}
+		if replaced {
+			b, err := json.Marshal(c.Approvals)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE change_requests SET approvals=$2::jsonb, updated_at=now() WHERE id=$1`, id, string(b)); err != nil {
+				return err
+			}
+			out = c
+			return auditEvent(ctx, tx, id, "change.approval_replaced", map[string]any{"actor": ap.Actor, "change": id, "scheme": ap.Scheme, "approvals": len(c.Approvals)})
 		}
 		if c.Status != ChangePending {
 			return ErrChangeNotPending
@@ -292,8 +313,8 @@ func (s *Service) RejectChange(ctx context.Context, id, actor, reason string) (C
 	if !ValidID(actor) {
 		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
 	}
-	if len(reason) > 512 {
-		return Change{}, fmt.Errorf("%w: reason is longer than 512 characters", ErrInvalid)
+	if utf8.RuneCountInString(reason) > MaxRejectReason {
+		return Change{}, fmt.Errorf("%w: reason is longer than %d characters", ErrInvalid, MaxRejectReason)
 	}
 	var out Change
 	var late bool

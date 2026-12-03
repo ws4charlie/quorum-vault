@@ -8,6 +8,10 @@
     "http://localhost:5173/cb"
   ],
   "bad": [
+    "https://console.example.com./",
+    "https://console.example.com.:443/",
+    "https://console.example.com.:8443/",
+    "http://localhost./",
     "https://console.example.com.evil",
     "https://console.example.com.evil/x",
     "https://evil.console.example.com/",

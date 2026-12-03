@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
@@ -64,6 +65,17 @@ func (a *API) failChange(w http.ResponseWriter, err error) {
 	writeJSON(w, status, map[string]string{"error": code, "message": msg})
 }
 
+// changeOrgOK keeps a token of another org out of the change routes: one Vault serves one org, and a token that names an org (the console's do; the page's client
+// may too) must name this one. A token with no org claim is judged by its roles alone, as on every other /v2 route.
+func (a *API) changeOrgOK(w http.ResponseWriter, r *http.Request) bool {
+	p, ok := auth.FromContext(r.Context())
+	if ok && p.Org != "" && a.svc.ChangeCfg.Org != "" && p.Org != a.svc.ChangeCfg.Org {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "org_mismatch", "message": "the token's org is not the org of this Vault"})
+		return false
+	}
+	return true
+}
+
 type changeApprovalOut struct {
 	Approver string `json:"approver"`
 	At       string `json:"at"`
@@ -82,6 +94,9 @@ func ChangeApprovals(c Change) []changeApprovalOut {
 // changeIntent is the statement an approver signs over: canonical (standard base64) and its hash (hex), as withdrawals give theirs, and what the page shows
 // beside it. The page recomputes the hash from the canonical bytes and reads the fields from them, never from the JSON next to them.
 func (a *API) changeIntent(w http.ResponseWriter, r *http.Request) {
+	if !a.changeOrgOK(w, r) {
+		return
+	}
 	c, err := a.svc.GetChange(r.Context(), r.PathValue("id"))
 	if err != nil {
 		a.failChange(w, err)
@@ -95,6 +110,9 @@ func (a *API) changeIntent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) changeApprove(w http.ResponseWriter, r *http.Request) {
+	if !a.changeOrgOK(w, r) {
+		return
+	}
 	actor, ok := a.actor(w, r)
 	if !ok {
 		return
@@ -137,6 +155,9 @@ func (a *API) changeApprove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) changeReject(w http.ResponseWriter, r *http.Request) {
+	if !a.changeOrgOK(w, r) {
+		return
+	}
 	actor, ok := a.actor(w, r)
 	if !ok {
 		return

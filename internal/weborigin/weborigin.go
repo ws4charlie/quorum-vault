@@ -104,6 +104,9 @@ func CheckReturn(raw string, allowed []string, allowHTTPLoopback bool) error {
 	if u.Fragment != "" || strings.Contains(raw, "#") {
 		return fmt.Errorf("return URL must not have a fragment")
 	}
+	if strings.HasSuffix(u.Hostname(), ".") {
+		return fmt.Errorf("return URL: the host must not end in a dot (a browser keeps it, so it is another origin)")
+	}
 	origin, perr := canonical(u)
 	if perr != nil {
 		return fmt.Errorf("return URL: %v", perr)

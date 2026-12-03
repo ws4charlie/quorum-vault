@@ -215,7 +215,7 @@ async function changeRequest(id, back) {
   const mine = change.requested_by === signedInAs();
   const open = r.data.status === "pending";
   const approveButton = h("button", { id: "approve", onclick: () => approveChange(id, hash, approveButton, rejectButton, result, back) }, "Approve with my security key");
-  const rejectButton = h("button", { id: "reject", class: "secondary", onclick: () => rejectChange(id, approveButton, rejectButton, result, back) }, "Reject");
+  const rejectButton = h("button", { id: "reject", class: "secondary", onclick: () => askReject(id, approveButton, rejectButton, result, back) }, "Reject…");
   show(
     title,
     h("p", { class: "sentence", id: "sentence" }, "A change of kind " + change.kind + " for " + change.org + ", requested by " + change.requested_by + ", valid until " + when(change.expires_at) + "."),
@@ -264,11 +264,20 @@ async function approveChange(id, hash, button, other, result, back) {
   }
 }
 
-async function rejectChange(id, approveButton, button, result, back) {
+// Rejecting cannot be undone, so the first click only asks: an optional reason (at most 256 characters, kept in the audit trail) and a second, explicit button.
+function askReject(id, approveButton, button, result, back) {
+  button.disabled = approveButton.disabled = true;
+  const reason = h("input", { id: "reason", name: "reason", maxlength: "256", size: "50", autocomplete: "off", placeholder: "reason (optional)" });
+  const confirm = h("button", { id: "confirm-reject", onclick: () => rejectChange(id, approveButton, button, result, back, reason.value, confirm, cancel) }, "Confirm: reject this change");
+  const cancel = h("button", { id: "cancel-reject", class: "secondary", onclick: () => { result.replaceChildren(); button.disabled = approveButton.disabled = false; } }, "Cancel");
+  result.replaceChildren(h("p", {}, "Reject this change request? This cannot be undone."), h("p", {}, h("label", { for: "reason" }, "Reason "), reason), h("p", {}, confirm, " ", cancel));
+}
+
+async function rejectChange(id, approveButton, button, result, back, reason, confirm, cancel) {
   const say = (...n) => result.replaceChildren(...n);
-  approveButton.disabled = button.disabled = true;
+  confirm.disabled = cancel.disabled = true;
   try {
-    const r = await core("POST", "/v2/changes/" + encodeURIComponent(id) + "/rejections", { reason: "" });
+    const r = await core("POST", "/v2/changes/" + encodeURIComponent(id) + "/rejections", { reason: String(reason || "").trim().slice(0, 256) });
     if (needsLogin(r)) return login(here("/changes/" + encodeURIComponent(id), back), true);
     if (r.status !== 200) {
       say(h("p", { id: "outcome", class: "bad" }, "Not rejected. The core answered " + r.status + ": " + (r.data.error || "")), goBack(back, "change", id, "error"));

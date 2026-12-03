@@ -119,3 +119,22 @@ func TestNoopKind(t *testing.T) {
 		t.Errorf("summary %+v", s)
 	}
 }
+
+// Guard: no registered kind may use a name the approvals queue uses for another source, and Lookup refuses such a name even if one were registered.
+func TestReservedKindNames(t *testing.T) {
+	for name := range registry {
+		if Reserved[name] {
+			t.Errorf("kind %q is reserved", name)
+		}
+	}
+	registry["withdrawal"] = Kind{Name: "withdrawal"}
+	defer delete(registry, "withdrawal")
+	for _, prod := range []bool{false, true} {
+		if _, err := NewRegistry(prod).Lookup("withdrawal"); !errors.Is(err, ErrUnknownKind) {
+			t.Errorf("production=%v: a reserved kind was looked up: %v", prod, err)
+		}
+		if _, err := NewRegistry(prod).Validate("withdrawal", []byte(`{}`)); err == nil {
+			t.Errorf("production=%v: a reserved kind validated", prod)
+		}
+	}
+}

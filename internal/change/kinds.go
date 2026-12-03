@@ -27,6 +27,10 @@ type Kind struct {
 	Summarize func(payload []byte) Summary
 }
 
+// Reserved are names a change kind may never have: the approvals queue uses them for other sources (a withdrawal's item kind is "withdrawal"), so a change of
+// that kind would be taken for one of them in the list's filter and in /approvals/{kind}/{id}.
+var Reserved = map[string]bool{"withdrawal": true}
+
 // ErrUnknownKind is returned for a kind that is not registered, or is not allowed here.
 var ErrUnknownKind = errors.New("change: unknown kind")
 
@@ -72,6 +76,9 @@ func NewRegistry(production bool) Registry { return Registry{production: product
 // Lookup returns the kind, or ErrUnknownKind when it is not registered or is dev-only in production.
 func (r Registry) Lookup(name string) (Kind, error) {
 	k, ok := registry[name]
+	if Reserved[name] {
+		return Kind{}, fmt.Errorf("%w %q: the name is reserved", ErrUnknownKind, name)
+	}
 	if !ok || (k.DevOnly && r.production) {
 		return Kind{}, fmt.Errorf("%w %q", ErrUnknownKind, name)
 	}

@@ -209,7 +209,7 @@ paths:
         24 hours; `expires_at`), and a pending change past it is shown as `expired`. `?return=` is optional: when given, its origin must equal an entry of the
         console origins (https; http only on loopback in dev and test; exact match, never a prefix), else 400 with `field: return`; `approval_url` then carries it.
         Kinds: V6 knows `noop` (payload `{"note": string of at most 256 characters}`), and only in dev and test; production refuses it with 400 `field: kind`.
-        A bad payload is 400 `field: payload`. There is no approve route in this API: the person opens `approval_url` (by navigation, never in a frame).
+        A bad payload is 400 `field: payload`. A change `status` of `approved` means only that the core recorded enough distinct approvers (a repeat by one approver counts once; an approver may replace their own approval while it is pending); the signing zone verifies the assertions before anything is applied (V9). There is no approve route in this API: the person opens `approval_url` (by navigation, never in a frame).
       parameters:
         - { name: return, in: query, schema: { type: string }, description: The console URL the approval page sends the person back to. }
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
@@ -592,4 +592,7 @@ components:
             `<approval page origin>/#/changes/{id}` or `#/withdrawals/{id}`, with `?return=<url-encoded return URL>` when `return` was given. The person opens it
             by navigation (a new tab or a redirect), never in a frame. After approving or rejecting, the page navigates to `<return>#change=<id>&result=approved|rejected|error`
             (`withdrawal=<id>` for a withdrawal); no token, assertion or hash is in it, and the console must read the state again from this API, never trust the fragment.
-        status: { type: string, enum: [pending, approved, rejected, expired] }
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired]
+          description: "`approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9)."

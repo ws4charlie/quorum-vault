@@ -273,7 +273,33 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 			allowed(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
 				VALUES ('00000000-0000-0000-0000-00000000c0de', 'o', 'noop', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k', '\x02')`)
 			allowed(t, c, s.role, `SELECT count(*) FROM change_requests`)
-			allowed(t, c, s.role, `UPDATE change_requests SET status = 'approved', approvals = '[]', updated_at = now() WHERE id = '00000000-0000-0000-0000-00000000c0de'`)
+			cid := `WHERE id = '00000000-0000-0000-0000-00000000c0de'`
+			refused := func(q, want string) {
+				t.Helper()
+				if _, err := c.Exec(context.Background(), q); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: %s: err = %v, want %q", s.role, q, err, want)
+				}
+			}
+			// approvals: grow, or replace one's own entry, while pending; never shrink, reorder or change approver
+			allowed(t, c, s.role, `UPDATE change_requests SET approvals = '[{"actor":"a","n":1}]' `+cid)
+			allowed(t, c, s.role, `UPDATE change_requests SET approvals = '[{"actor":"a","n":2}]' `+cid) // a replaced their own
+			allowed(t, c, s.role, `UPDATE change_requests SET approvals = '[{"actor":"a","n":2},{"actor":"b"}]' `+cid)
+			refused(`UPDATE change_requests SET approvals = '[{"actor":"a","n":2}]' `+cid, "only grow")
+			refused(`UPDATE change_requests SET approvals = '[]' `+cid, "only grow")
+			refused(`UPDATE change_requests SET approvals = '[{"actor":"b"},{"actor":"a"}]' `+cid, "changed its approver")
+			refused(`UPDATE change_requests SET approvals = '[{"actor":"x"},{"actor":"b"}]' `+cid, "changed its approver")
+			refused(`UPDATE change_requests SET approvals = '{}' `+cid, "only grow")
+			// status: pending -> approved | rejected | expired | cancelled; approved -> applied | expired
+			refused(`UPDATE change_requests SET status = 'applied' `+cid, "may not move from pending to applied")
+			allowed(t, c, s.role, `UPDATE change_requests SET status = 'approved' `+cid)
+			refused(`UPDATE change_requests SET approvals = '[{"actor":"a"},{"actor":"b"},{"actor":"c"}]' `+cid, "only while the change is pending")
+			refused(`UPDATE change_requests SET status = 'pending' `+cid, "may not move from approved to pending")
+			refused(`UPDATE change_requests SET status = 'rejected' `+cid, "may not move from approved to rejected")
+			allowed(t, c, s.role, `UPDATE change_requests SET status = 'applied' `+cid)
+			for _, to := range []string{"pending", "approved", "rejected", "expired", "cancelled"} {
+				refused(`UPDATE change_requests SET status = '`+to+`' `+cid, "may not move from applied to "+to)
+			}
+			allowed(t, c, s.role, `UPDATE change_requests SET updated_at = now() `+cid)
 			denied(t, c, s.role, `DELETE FROM change_requests`)
 			denied(t, c, s.role, `TRUNCATE change_requests`)
 			for _, col := range []string{`payload = '{"x":1}'`, `canonical = '\x03'`, `hash = decode(repeat('01', 32), 'hex')`, `requested_by = 'me'`, `expires_at = now() + interval '9 days'`, `kind = 'other'`, `org = 'p'`} {
