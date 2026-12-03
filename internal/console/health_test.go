@@ -40,7 +40,7 @@ func TestHealthReadsTheChainAndTheDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	var wfErr atomic.Value
-	a, err := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, ChainID: "eip155:31337", Version: "v-test",
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, ChainID: "eip155:31337", Version: "v-test",
 		Workflow: func(context.Context) error {
 			if e, _ := wfErr.Load().(error); e != nil {
 				return e
@@ -173,7 +173,7 @@ func TestReconcileRunsInTheBackgroundOnly(t *testing.T) {
 	is := authtest.New(tIss, tAud)
 	cauth, _ := NewAuthenticator(is.Config(), auth.Test)
 	var calls atomic.Int32
-	a, err := New(Config{Org: tOrg, Limits: DefaultLimits, ReconcileEvery: time.Hour}, Deps{Authn: cauth, Pool: pool, ChainID: "c",
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: DefaultLimits, ReconcileEvery: time.Hour}, Deps{Authn: cauth, Pool: pool, ChainID: "c",
 		Reconcile: func(context.Context) (custody.Report, error) {
 			calls.Add(1)
 			return custody.Report{Clean: false, Height: 7, ScanLag: 1}, nil
@@ -218,7 +218,7 @@ func TestReconcileOffRunsNothing(t *testing.T) {
 	is := authtest.New(tIss, tAud)
 	cauth, _ := NewAuthenticator(is.Config(), auth.Test)
 	var calls atomic.Int32
-	a, _ := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, Reconcile: func(context.Context) (custody.Report, error) { calls.Add(1); return custody.Report{Clean: true}, nil }})
+	a, _ := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: DefaultLimits}, Deps{Authn: cauth, Pool: pool, Reconcile: func(context.Context) (custody.Report, error) { calls.Add(1); return custody.Report{Clean: true}, nil }})
 	done := make(chan struct{})
 	go func() { a.Start(context.Background()); close(done) }()
 	select {

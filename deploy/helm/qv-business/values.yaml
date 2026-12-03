@@ -136,10 +136,14 @@ approval:
   terminationGracePeriodSeconds: 30
 # The operator console's read API (/console/v1 on the core's public host; api/console-v1.openapi.yaml). Off by default. When on, `org` is required: the console's tokens
 # must carry this `org` claim (one Vault serves one org). `origins` are the console's exact browser origins (scheme://host[:port], no wildcard); empty: no browser is let in.
+# `approvalOrigin` is where the console's approval_url points (scheme://host[:port]); empty uses the approval page's ingress host (approval.enabled), and the chart refuses to render
+# with neither. `changeTTL` is how long a change request can be approved (e.g. 24h, at least 1m); empty keeps the binary's default. The approval page's return origins are `origins`.
 console:
   enabled: false
   org: ""
   origins: ""
+  approvalOrigin: ""
+  changeTTL: ""
 podDisruptionBudgets: { enabled: true }                         # core, worker, relay: minAvailable 1 (archiver has one replica: none)
 topologySpread: { enabled: true }                               # spread replicas over nodes (soft)
 

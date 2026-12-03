@@ -11,7 +11,7 @@ import (
 )
 
 // The approval page (web/approval) is served from its own origin, so the browser asks the core's permission before it lets the page read a
-// reply. The permission is narrow: the origins named by -approval-origins (or QV_APPROVAL_ORIGINS), only the three routes the page uses,
+// reply. The permission is narrow: the origins named by -approval-origins (or QV_APPROVAL_ORIGINS), only the routes the page uses (three of a withdrawal, three of a change),
 // only the headers it sends, and never credentials (the page sends a bearer token it holds in memory; there are no cookies). With no origin
 // configured the core adds no CORS header at all, so a browser keeps refusing every cross-origin page.
 var (
@@ -47,6 +47,9 @@ var corsRoutes = []struct {
 	{regexp.MustCompile(`^/v2/withdrawals/[^/]+$`), http.MethodGet},
 	{regexp.MustCompile(`^/v2/withdrawals/[^/]+/intent$`), http.MethodGet},
 	{regexp.MustCompile(`^/v2/withdrawals/[^/]+/approvals$`), http.MethodPost},
+	{regexp.MustCompile(`^/v2/changes/[^/]+/intent$`), http.MethodGet},
+	{regexp.MustCompile(`^/v2/changes/[^/]+/approvals$`), http.MethodPost},
+	{regexp.MustCompile(`^/v2/changes/[^/]+/rejections$`), http.MethodPost},
 }
 
 func corsMethod(path string) string {
@@ -58,7 +61,7 @@ func corsMethod(path string) string {
 	return ""
 }
 
-// approvalCORS wraps the API handler. A request from a listed origin to one of the three routes gets the exact origin echoed back (never "*"),
+// approvalCORS wraps the API handler. A request from a listed origin to one of these routes gets the exact origin echoed back (never "*"),
 // with Vary: Origin; a preflight for one of them is answered here without reaching the routes. Anything else passes through untouched.
 func approvalCORS(next http.Handler) http.Handler {
 	if env := os.Getenv("QV_APPROVAL_ORIGINS"); env != "" {

@@ -51,7 +51,7 @@ func walletRig(t *testing.T) (*rig, *pgxpool.Pool) {
 			{Address: coldAddr, Asset: "USDC", Below: big.NewInt(50)},
 		},
 	}
-	a, err := New(Config{Org: tOrg, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Wallets: wc})
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain, Wallets: wc})
 	if err != nil {
 		t.Fatal(err)
 	}

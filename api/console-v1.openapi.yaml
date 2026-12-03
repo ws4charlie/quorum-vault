@@ -198,6 +198,115 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/changes:
+    post:
+      operationId: createChange
+      summary: Propose a change (a change request)
+      description: |
+        Stores a proposal that other people approve on the approval page; nothing is applied by this call. Needs console-operator or console-admin and an
+        `Idempotency-Key` header (1 to 128 characters): the same key with the same body returns the stored change (200), the same key with another body is a 409
+        `idempotency_conflict`. The requester (`requested_by`) and the org come from the token, never the body. The change expires after the Vault's TTL (default
+        24 hours; `expires_at`), and a pending change past it is shown as `expired`. `?return=` is optional: when given, its origin must equal an entry of the
+        console origins (https; http only on loopback in dev and test; exact match, never a prefix), else 400 with `field: return`; `approval_url` then carries it.
+        Kinds: V6 knows `noop` (payload `{"note": string of at most 256 characters}`), and only in dev and test; production refuses it with 400 `field: kind`.
+        A bad payload is 400 `field: payload`. A change `status` of `approved` means only that the core recorded enough distinct approvers (a repeat by one approver counts once; an approver may replace their own approval while it is pending); the signing zone verifies the assertions before anything is applied (V9). There is no approve route in this API: the person opens `approval_url` (by navigation, never in a frame).
+      parameters:
+        - { name: return, in: query, schema: { type: string }, description: The console URL the approval page sends the person back to. }
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, payload]
+              additionalProperties: false
+              properties:
+                kind: { type: string, example: noop }
+                payload: { type: object }
+      responses:
+        "201":
+          description: The change was stored.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalItem" }
+        "200":
+          description: "The same request again (same key, same body): the stored change."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalItem" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: The Idempotency-Key was used with a different request (`idempotency_conflict`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503":
+          description: Change requests are not available (`unavailable`).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /console/v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: What waits for approval in Vault (withdrawals and change requests), newest first
+      description: |
+        One list of two sources: withdrawals (while `requested`, and `approved` until they are signed; after that they leave the list) and change requests. The
+        order is `requested_at` newest first, then `kind` and `id` descending, which is a total order across both sources; the cursor holds that key and a
+        fingerprint of the filters, so with other filters it is a 400 on `cursor`. Rows added while paging are never repeated or skipped; a row whose status
+        changes between two pages (a pending change approved, or expired by the clock) may move in or out of a `status` filter. `status` is the derived status: a
+        pending item at or past `expires_at` is `expired`. Filters are exact. `?return=` adds the return URL to every `approval_url` (same rule as on create).
+        An unknown query parameter is a 400.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string }, description: Opaque; the `next_cursor` of the previous page. }
+        - { name: status, in: query, schema: { type: string, enum: [pending, approved, rejected, expired] } }
+        - { name: kind, in: query, schema: { type: string }, description: "`withdrawal` or the kind of a change, such as `noop`." }
+        - { name: requested_by, in: query, schema: { type: string } }
+        - { name: return, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of approval items.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [approvals, next_cursor]
+                properties:
+                  approvals:
+                    type: array
+                    items: { $ref: "#/components/schemas/ApprovalItem" }
+                  next_cursor: { type: string, nullable: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/approvals/{kind}/{id}:
+    get:
+      operationId: getApproval
+      summary: One item of the approvals queue
+      description: The kind is `withdrawal` or the kind of a change; the id is the withdrawal's or the change's. `?return=` as on the list. A withdrawal that has left the queue (signed) is 404.
+      parameters:
+        - { name: kind, in: path, required: true, schema: { type: string } }
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: return, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The item.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalItem" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
 components:
   securitySchemes:
     bearer:
@@ -246,7 +355,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, rate_limited, internal, unavailable]
+          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, idempotency_conflict, rate_limited, internal, unavailable]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
     ZoneChecker:
@@ -449,3 +558,41 @@ components:
             scan_lag_blocks: { type: integer, format: int64, nullable: true }
             reconcile_clean: { type: boolean, nullable: true }
             reconcile_at: { type: string, format: date-time, nullable: true }
+    ApprovalItem:
+      type: object
+      required: [kind, id, summary, requested_by, requested_at, expires_at, approvals_required, approvals, approval_url, status]
+      properties:
+        kind: { type: string, description: "`withdrawal` or the kind of the change (`noop` in dev and test)." }
+        id: { type: string }
+        summary:
+          type: object
+          required: [text, fields]
+          properties:
+            text: { type: string, description: The item in one line, built by Vault from the stored data. }
+            fields: { type: object, additionalProperties: { type: string } }
+            amount:
+              allOf: [ { $ref: "#/components/schemas/Money" } ]
+              description: A withdrawal's amount, when Vault knows the asset.
+        requested_by: { type: string, description: The requester's `sub`. }
+        requested_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time, nullable: true, description: Null for a withdrawal with no window recorded. }
+        approvals_required: { type: integer, description: "A withdrawal's tier for its asset and amount; a change's is the strictest tier any withdrawal can face (two if none is configured)." }
+        approvals:
+          type: array
+          items:
+            type: object
+            required: [approver, at, scheme]
+            properties:
+              approver: { type: string }
+              at: { type: string, format: date-time, nullable: true, description: Null for a withdrawal's approval (not recorded there). }
+              scheme: { type: string, enum: [webauthn, ed25519] }
+        approval_url:
+          type: string
+          description: |
+            `<approval page origin>/#/changes/{id}` or `#/withdrawals/{id}`, with `?return=<url-encoded return URL>` when `return` was given. The person opens it
+            by navigation (a new tab or a redirect), never in a frame. After approving or rejecting, the page navigates to `<return>#change=<id>&result=approved|rejected|error`
+            (`withdrawal=<id>` for a withdrawal); no token, assertion or hash is in it, and the console must read the state again from this API, never trust the fragment.
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired]
+          description: "`approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9)."

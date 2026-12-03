@@ -14,3 +14,4 @@ button, input { font: inherit; padding: .5rem .8rem; }
 .ok { color: #0a7a2f; }
 .bad { color: #c0262d; font-weight: 600; }
 .note { opacity: .75; font-size: .9rem; }
+button.secondary { background: transparent; border: 1px solid currentColor; }

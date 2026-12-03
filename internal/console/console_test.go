@@ -17,9 +17,10 @@ import (
 )
 
 const (
-	tIss = "https://idp.test/realms/qv"
-	tAud = "qv-core"
-	tOrg = "tenant-1"
+	tIss      = "https://idp.test/realms/qv"
+	tAud      = "qv-core"
+	tOrg      = "tenant-1"
+	tApproval = "https://approve.example"
 )
 
 // deadPool is a pool whose database is nobody: nothing connects until a query runs, and then it is refused at once.
@@ -50,7 +51,7 @@ func newRig(t *testing.T, mut func(*Config)) *rig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Org: tOrg, Origins: []string{"https://console.example"}, Limits: DefaultLimits}
+	cfg := Config{Org: tOrg, ApprovalOrigin: tApproval, Origins: []string{"https://console.example"}, Limits: DefaultLimits}
 	if mut != nil {
 		mut(&cfg)
 	}
@@ -377,15 +378,15 @@ func TestNewRefusesWhatItCannotServe(t *testing.T) {
 			t.Errorf("org %q accepted", org)
 		}
 	}
-	if _, err := New(Config{Org: tOrg, Limits: DefaultLimits}, Deps{Pool: deadPool(t)}); err == nil {
+	if _, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: DefaultLimits}, Deps{Pool: deadPool(t)}); err == nil {
 		t.Error("no authenticator accepted")
 	}
 	for _, l := range []Limits{{}, {ReadsPerMin: 0, WritesPerMin: 5}, {ReadsPerMin: 5, WritesPerMin: 0}, {ReadsPerMin: -1, WritesPerMin: 5}, {ReadsPerMin: 5, WritesPerMin: -1}} {
-		if _, err := New(Config{Org: tOrg, Limits: l}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
+		if _, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: l}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
 			t.Errorf("limits %+v accepted: there is no zero-means-default or off", l)
 		}
 	}
-	if _, err := New(Config{Org: tOrg, Limits: DefaultLimits, ReconcileEvery: -time.Second}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
+	if _, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: DefaultLimits, ReconcileEvery: -time.Second}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
 		t.Error("a negative reconcile interval was accepted")
 	}
 }

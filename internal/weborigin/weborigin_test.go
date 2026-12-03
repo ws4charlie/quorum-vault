@@ -1,6 +1,8 @@
 package weborigin
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
@@ -73,5 +75,42 @@ func TestCheck(t *testing.T) {
 				t.Errorf("origin %q: error does not name the canonical form %q: %v", c.origin, c.canonical, err)
 			}
 		}
+	}
+}
+
+// Guard: the return URL's origin must equal an allowed origin. The tricks that a prefix, suffix or loose parser lets through are refused. The cases are in
+// internal/weborigin/testdata/return-cases.json, and the page's own check (web/approval/return.js) runs the same file (cmd/qv-approval-web).
+func TestCheckReturn(t *testing.T) {
+	b, err := os.ReadFile("testdata/return-cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var c struct {
+		Allowed []string `json:"allowed"`
+		OK      []string `json:"ok"`
+		Bad     []string `json:"bad"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil || len(c.OK) == 0 || len(c.Bad) == 0 {
+		t.Fatalf("cases: %v", err)
+	}
+	for _, u := range c.OK {
+		if err := CheckReturn(u, c.Allowed, true); err != nil {
+			t.Errorf("%q refused: %v", u, err)
+		}
+	}
+	for _, u := range c.Bad {
+		if err := CheckReturn(u, c.Allowed, true); err == nil {
+			t.Errorf("%q accepted", u)
+		}
+	}
+	if err := CheckReturn("https://console.example.com/"+strings.Repeat("a", 2100), c.Allowed, true); err == nil {
+		t.Error("a URL of 2100 characters accepted")
+	}
+	// production: http is refused even on loopback, whatever the list says
+	if err := CheckReturn("http://localhost:5173/cb", c.Allowed, false); err == nil {
+		t.Error("http accepted in production")
+	}
+	if err := CheckReturn("https://console.example.com/", nil, false); err == nil {
+		t.Error("accepted with no allowed origin")
 	}
 }

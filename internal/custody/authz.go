@@ -70,6 +70,9 @@ var routeRules = map[string]auth.Rule{
 	"POST /v2/keysets/drains":                   {Roles: adminsOnly, StepUp: true, HumanOnly: true},
 	"POST /v2/keysets/retirements":              {Roles: adminsOnly, StepUp: true, HumanOnly: true},
 	"POST /v2/keysets/compromises":              {Roles: adminsOnly, StepUp: true, HumanOnly: true},
+	"GET /v2/changes/{id}/intent":               {Roles: readers},
+	"POST /v2/changes/{id}/approvals":           {Roles: approvers, StepUp: true, HumanOnly: true},
+	"POST /v2/changes/{id}/rejections":          {Roles: rejecters, HumanOnly: true},
 	GateRoute:                                   {Roles: gateOnly},
 }
 

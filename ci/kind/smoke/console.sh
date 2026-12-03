@@ -3,6 +3,7 @@
 #   1. console.sh sets up the client, roles and users; the output files have their modes (dir 0700, users.json 0600)
 #   2. a real authorization code flow with PKCE (S256) for console-admin-1: the login form, the credentials, the redirect with `code`, the exchange with
 #      `code_verifier`; the access and the ID token carry roles ["console-admin"], org, aud allowra-console and qv-console, and not the core's audience qv-core
+#   2b. V6: console-admin proposes a noop change, sees it in GET /console/v1/approvals, a foreign return URL is a 400, a console token is refused on /v2/changes, and there is no approve route
 #   3. refused: the exchange without code_verifier, an authorization request without code_challenge, a redirect not in REDIRECTS (another host, and a
 #      longer path of a listed one), a password grant, a wrong password; the core refuses the console's access token on /v2 (401, as no token), and takes it on /console/v1/health (200; 401 without a token)
 #   4. a second run changes nothing (same users.json, "no change"); new REDIRECTS update only the client; a missing users.json resets the passwords and
@@ -70,6 +71,24 @@ if login console-admin-1 "$R1"; then
     c="$(con -H @"$d/auth.h")"; cb="$(tr -d '\n' < "$d/con.body")"; jq -e '.core.up == true and .core.db == "ok"' "$d/con.body" > /dev/null; cj=$?; cn="$(con)"
     [ "$c" = 200 ] && [ "$cj" = 0 ] && [ "$cn" = 401 ] && echo "console API: console token $c, no token $cn" \
       || bad "/console/v1/health: console token $c $cb, no token $cn"
+    # change requests (V6): console-admin proposes a noop change (the kind lane is dev), the approvals queue lists it with a link to the approval page and the
+    # return URL, a return URL of another origin is refused (400, field return), and the console token is no page token: /v2/changes/{id}/intent refuses its audience.
+    # A self-approval needs the page's own token (client qv-approval, aal3 by passkey), which has no login without a browser: the core's refusal is tested in
+    # internal/custody (TestSelfApprovalOfAChangeIsRefusedOnTheCore), the page in the browser e2e.
+    chg() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -o "$d/chg.body" -w '%{http_code}' -H @"$d/auth.h" "$@"; }
+    CB=https://qv-core.qv.svc:8443; RET='http://localhost:5173/cb'; RETQ='http%3A%2F%2Flocalhost%3A5173%2Fcb'
+    cc="$(chg -H "Idempotency-Key: kind-$(openssl rand -hex 8)" -H 'Content-Type: application/json' -d '{"kind":"noop","payload":{"note":"kind smoke"}}' "$CB/console/v1/changes?return=$RETQ")"
+    CHG="$(jq -r '.id // empty' "$d/chg.body")"
+    [ "$cc" = 201 ] && [ -n "$CHG" ] && jq -e --arg u "#/changes/$CHG?return=$RETQ" '.kind == "noop" and .status == "pending" and (.approval_url | endswith($u)) and .requested_by != "" and .approvals == []' "$d/chg.body" > /dev/null \
+      && echo "change created: $CHG" || bad "create a noop change: $cc $(cat "$d/chg.body")"
+    lc="$(chg "$CB/console/v1/approvals?kind=noop&status=pending")"
+    [ "$lc" = 200 ] && jq -e --arg id "$CHG" '[.approvals[] | select(.id == $id)] | length == 1' "$d/chg.body" > /dev/null && echo "queue lists it" || bad "the approvals queue does not list the change: $lc $(head -c 300 "$d/chg.body")"
+    bc="$(chg "$CB/console/v1/approvals?return=https%3A%2F%2Fconsole.kind.test.evil%2Fx")"
+    [ "$bc" = 400 ] && jq -e '.field == "return"' "$d/chg.body" > /dev/null && echo "foreign return URL: 400" || bad "a return URL of another origin was not refused: $bc $(cat "$d/chg.body")"
+    pc="$(chg "$CB/v2/changes/$CHG/intent")"; pb="$(tr -d '\n' < "$d/chg.body")"
+    [ "$pc" = 401 ] && grep -q 'wrong audience' <<< "$pb" && echo "console token on /v2/changes: $pc" || bad "the core took or mis-refused a console token on /v2/changes/{id}/intent: $pc $pb"
+    ac="$(chg -X POST -H 'Content-Type: application/json' -d '{}' "$CB/console/v1/changes/$CHG/approvals")"
+    [ "$ac" = 404 ] && echo "no approve route on the console: $ac" || bad "an approve route answers on the console: $ac"
   else bad "code exchange with the verifier: HTTP $st $(jq -c '{error,error_description}' "$d/tok.json" 2>/dev/null)"; fi
 else bad "login of console-admin-1 gave no code (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 

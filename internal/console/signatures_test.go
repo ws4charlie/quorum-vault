@@ -33,7 +33,7 @@ func sigRig(t *testing.T) (*rig, *pgxpool.Pool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := New(Config{Org: tOrg, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain,
+	a, err := New(Config{Org: tOrg, ApprovalOrigin: tApproval, Limits: Limits{ReadsPerMin: 100000, WritesPerMin: 10}}, Deps{Authn: cauth, Pool: pool, ChainID: chain,
 		AssetDecimals: func(c, asset string) (int, bool) {
 			if c == chain && asset == token1 {
 				return 6, true
