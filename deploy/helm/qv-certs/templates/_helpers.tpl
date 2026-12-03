@@ -11,6 +11,7 @@ fails when catalog.json (generated from the Go rule) disagrees:
 {{- define "qv-certs.selected" -}}
 {{- $c := .Values.cluster -}}
 {{- if not $c -}}{{ fail "cluster is required: business, signing-core, party-b, party-c or broker (all: chart tests only)" }}{{- end -}}
+{{- if and (eq $c "all") (not (has .Values.env (list "dev" "test"))) -}}{{ fail "cluster: all puts every zone in one cluster and is for chart tests, kind and CI only: it needs env dev or test" }}{{- end -}}
 {{- $cat := .Files.Get "catalog.json" | fromJson -}}
 {{- $out := list -}}
 {{- range $e := $cat.entries -}}

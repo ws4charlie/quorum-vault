@@ -10,7 +10,7 @@ The list of identities is **generated from the catalog** (`internal/pki/catalog.
 | `signing-core` | gateway, party A, the guard database, the pinned links of A, `gateway-link` | `qv-signing`, `qv-business-link` |
 | `party-b`, `party-c` | party and cosigner, the guard database, the cosigner socket, `cosigner-link-<role>` | `qv-signing`, `qv-business-link` |
 | `broker` | the attestation broker's server certificate | `qv-signing` |
-| `all` | everything (chart tests only) | `qv-business`, `qv-signing` |
+| `all` | everything (chart tests, kind and CI only; needs `env: dev` or `test`) | `qv-business`, `qv-signing` |
 
 ## Secret names (the contract with the other charts)
 

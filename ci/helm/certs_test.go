@@ -505,6 +505,8 @@ func TestCertsRefusals(t *testing.T) {
 	for name, args := range map[string][]string{
 		"no cluster":                 {"--set", "cluster="},
 		"unknown cluster":            {"--set", "cluster=party-d"},
+		"all in production":          {"--set", "cluster=all"},
+		"all with an unknown env":    {"--set", "cluster=all", "--set", "env=staging"},
 		"vault without a server":     {"--set", "cluster=business", "--set", "issuers.vault.business.server="},
 		"http vault":                 {"--set", "cluster=business", "--set", "issuers.vault.business.server=http://vault:8200"},
 		"empty trust":                {"--set", "cluster=business", "--set", "trust.allowEmpty=false"},
