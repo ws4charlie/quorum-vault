@@ -476,13 +476,13 @@ const (
 	passkeyOrigin   = "https://approve.kind.test"
 )
 
-// The console's change flow (V9) has two more passkey operators, who approve as the realm's users bob and carol (their ids are fixed in the dev realm,
+// The console's change flow (V9) has two more passkey operators, who approve as the realm's users bob and carol (the dev realm's user ids are their names,
 // deploy/keycloak/quorumvault-realm.json: the zone maps an approval's actor, the token's sub, to the operator with that identity). changeOrg is the console org
 // of values-kind.yaml: the zone accepts the changes of that org.
 const (
 	changeOrg  = "tenant-kind-smoke"
-	bobSub     = "b0b00000-0000-4000-8000-000000000001"
-	carolSub   = "ca401000-0000-4000-8000-000000000002"
+	bobSub     = "bob"
+	carolSub   = "carol"
 	opBob      = "op-bob"
 	opCarol    = "op-carol"
 	passkeyAlg = webauthn.ES256

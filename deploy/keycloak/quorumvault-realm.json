@@ -3012,8 +3012,7 @@
       ],
       "requiredActions": [],
       "totp": false,
-      "username": "bob",
-      "id": "b0b00000-0000-4000-8000-000000000001"
+      "username": "bob"
     },
     {
       "credentials": [
@@ -3038,8 +3037,7 @@
       ],
       "requiredActions": [],
       "totp": false,
-      "username": "carol",
-      "id": "ca401000-0000-4000-8000-000000000002"
+      "username": "carol"
     },
     {
       "credentials": [
