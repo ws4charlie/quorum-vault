@@ -3,11 +3,13 @@ package custody
 import (
 	"fmt"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
 
 // The approval page (web/approval) is served from its own origin, so the browser asks the core's permission before it lets the page read a
@@ -19,6 +21,12 @@ var (
 	corsOrigins []string
 )
 
+// loopbackHTTPAllowed: http://localhost (127.0.0.1, [::1]) is an approval-page origin only in dev and test (QV_ENV); production takes https only.
+func loopbackHTTPAllowed() bool {
+	env := auth.EnvironmentFromEnv()
+	return env == auth.Dev || env == auth.Test
+}
+
 // AllowApprovalOrigins adds the comma separated origins (scheme://host[:port], nothing else) that may call the approval routes from a browser.
 // It is the function behind the -approval-origins flag, so a bad value stops qv-core at start.
 func AllowApprovalOrigins(list string) error {
@@ -27,11 +35,11 @@ func AllowApprovalOrigins(list string) error {
 		if o = strings.TrimSpace(o); o == "" {
 			continue
 		}
-		u, err := url.Parse(o)
-		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil || strings.Contains(o, "*") {
-			return fmt.Errorf("approval origin %q: want scheme://host[:port] with no path and no wildcard", o)
+		// the one origin rule (internal/weborigin, shared with the signing zone and the chart): exact, canonical, https; http only on loopback and only in dev or test
+		if err := weborigin.Check(o, loopbackHTTPAllowed()); err != nil {
+			return fmt.Errorf("approval origin: %w", err)
 		}
-		add = append(add, u.Scheme+"://"+u.Host)
+		add = append(add, o)
 	}
 	corsMu.Lock()
 	corsOrigins = append(corsOrigins, add...)

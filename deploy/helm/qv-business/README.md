@@ -40,6 +40,7 @@ Tested with Helm 4.3.2 (the chart is `apiVersion: v2`).
 |---|---|
 | `approval.ingress.host` (+ `className`, `tlsSecret`) | The page's own host. TLS ends at the Ingress; inside the cluster the page speaks plain http on `approval.port` (8090). |
 | core's `-approval-origins` | **Not a value you set.** The chart writes `QV_APPROVAL_ORIGINS=https://<approval.ingress.host>` into the core's ConfigMap from the same value, so the page's origin and the core's CORS list cannot disagree. |
+| `console.approvalPageOrigins` | A list of further approval-page origins for the core's `QV_APPROVAL_ORIGINS`, joined with the one above (no duplicates), with or without `approval.enabled`; only while `console.enabled`. For a page run elsewhere, e.g. `["http://localhost:8090"]` on a developer's machine. Each entry is an exact origin: `https://host[:port]`, or `http://` on `localhost`, `127.0.0.1` or `[::1]` only with `core.env` dev or test; no path, query, trailing dot, wildcard or default port. The chart refuses to render otherwise, and the core refuses to start on the same rules. |
 | `approval.clientId`, `oidc.issuer` | The page's public OIDC client and the identity provider (the same issuer the core trusts). Register the client with the page's origin as redirect URI. |
 | the page's `api` | `https://<ingress.public.host>`, the core's public host. |
 | `approval.assetDecimals`, `approval.maxLoginAge` | Display only / the page's sign-in age (keep it under the core's step-up age). |
