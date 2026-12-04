@@ -28,6 +28,7 @@ import (
 	sdklog "go.temporal.io/sdk/log"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
 	"github.com/ws4charlie/quorum-vault/internal/consoleflows"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
@@ -81,6 +82,9 @@ func run(log *slog.Logger) error {
 	certCA := flag.String("gate-cert-ca-file", os.Getenv("QV_GATE_CERT_CA_FILE"), "the CA that signed OpenBao's own certificate (env QV_GATE_CERT_CA_FILE)")
 	certTTL := flag.Duration("gate-cert-ttl", 720*time.Hour, "the lifetime of a Gate client certificate, from 1h to 720h (the role's maximum): 30 days, renewed at two thirds (about day 20); never taken from a request")
 	certMinInterval := flag.Duration("gate-cert-min-interval", 10*time.Minute, "a new gate_cert flow for a Gate is refused while another for it runs or one was issued less than this ago; negative turns it off")
+	dkgDomain := flag.String("dkg-domain", os.Getenv("QV_DKG_DOMAIN"), "the parties' admin_domain, signed into every DKG request the dkg flow proposes (env QV_DKG_DOMAIN)")
+	dkgWindow := flag.Duration("dkg-max-window", envDurationOr("QV_DKG_MAX_WINDOW", time.Hour), "the longest request window of a dkg flow: the parties' admin_max_validity_seconds (default 1h) (env QV_DKG_MAX_WINDOW)")
+	dkgThreshold := flag.Int("dkg-threshold", envIntOr("QV_DKG_THRESHOLD", 0), "the parties' admin_threshold, for the signatures a dkg flow reports (env QV_DKG_THRESHOLD); 0 turns the dkg flow off")
 	flowClaimers := flag.Int("flow-claimers", flow.DefaultClaimers, "how many flows this worker runs at once")
 	flowLease := flag.Duration("flow-lease", flow.DefaultLease, "how long a worker may hold a flow before another takes it over (a step is limited to four fifths of it)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
@@ -230,6 +234,13 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil {
 			return err
 		}
+		if *dkgThreshold > 0 {
+			ceremony.RegisterChangeKinds()
+			svc.ChangeCfg.DKG = custody.DKGSettings{AdminKeys: [][]byte{make([]byte, 32)}, Threshold: *dkgThreshold, Domain: *dkgDomain, MaxWindow: *dkgWindow} // the worker proposes and follows; the admin set is the core's
+			if err := flowReg.Register(consoleflows.DKG(svc)); err != nil {
+				return err
+			}
+		}
 	}
 	if env := auth.EnvironmentFromEnv(); *idpURL != "" && env != auth.Dev && env != auth.Test {
 		// the adapter's credential has realm-wide rights (internal/idp, KeycloakConfig): dev and test only. A production worker that is told to run it stops, instead of ignoring the setting.
@@ -353,4 +364,19 @@ func idpDeps(url, realm, credsDir, caFile, audience, k8sNS, k8sSecret string) (*
 		}
 	}
 	return &consoleflows.IDPDeps{Adapter: kc, Deliver: del, Audience: audience}, nil
+}
+
+func envDurationOr(k string, d time.Duration) time.Duration {
+	if v, err := time.ParseDuration(os.Getenv(k)); err == nil {
+		return v
+	}
+	return d
+}
+
+func envIntOr(k string, d int) int {
+	var n int
+	if _, err := fmt.Sscanf(os.Getenv(k), "%d", &n); err == nil {
+		return n
+	}
+	return d
 }

@@ -1,0 +1,106 @@
+{{- if .Values.ceremony.enabled }}
+{{- /* The ceremony runner (V13a). A Deployment of one replica (Recreate: one record of the requests it ran), no signing key, no port. */}}
+{{- $c := .Values.ceremony }}
+{{- if not $c.adminKeys }}{{ fail "ceremony.adminKeys is required: the parties' admin_keys" }}{{ end }}
+{{- if lt (int $c.adminThreshold) 1 }}{{ fail "ceremony.adminThreshold is required: the parties' admin_threshold" }}{{ end }}
+{{- if gt (int $c.adminThreshold) (len $c.adminKeys) }}{{ fail "ceremony.adminThreshold is above the number of ceremony.adminKeys" }}{{ end }}
+{{- if not $c.parties }}{{ fail "ceremony.parties is required: NAME=HOST:PORT@PIN of every party, A first" }}{{ end }}
+{{- $name := include "qvs.fullname" (dict "ctx" . "c" "ceremony") }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels: {{- include "qvs.labels" (dict "ctx" . "c" "ceremony") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}-state
+  labels: {{- include "qvs.labels" (dict "ctx" . "c" "ceremony") | nindent 4 }}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: {{ $c.stateSize | quote }} } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "qvs.labels" (dict "ctx" . "c" "ceremony") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: {{- include "qvs.selector" (dict "ctx" . "c" "ceremony") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "qvs.labels" (dict "ctx" . "c" "ceremony") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      hostNetwork: false
+      hostPID: false
+      hostIPC: false
+      terminationGracePeriodSeconds: 30
+      securityContext: {{- include "qvs.podSecurityContext" . | nindent 8 }}
+      {{- include "qvs.pullSecrets" . | nindent 6 }}
+      containers:
+        - name: ceremony
+          image: {{ include "qvs.image" (dict "ctx" . "k" "tools") | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          command: ["/usr/local/bin/qv-ceremony"]
+          args:
+            {{- range $p := $c.parties }}
+            - -party
+            - {{ $p | quote }}
+            {{- end }}
+            {{- range $k := $c.adminKeys }}
+            - -admin-key
+            - {{ $k | quote }}
+            {{- end }}
+            - -admin-threshold
+            - {{ $c.adminThreshold | quote }}
+            - -admin-domain
+            - {{ $c.adminDomain | quote }}
+            - -admin-max-validity
+            - {{ $c.adminMaxValidity | quote }}
+            - -poll
+            - {{ printf "%ds" (int $c.pollSeconds) | quote }}
+            - -timeout
+            - {{ printf "%ds" (int $c.timeoutSeconds) | quote }}
+            - -caller-cert
+            - /etc/qv/caller-tls/tls.crt
+            - -caller-key
+            - /etc/qv/caller-tls/tls.key
+            - -state-file
+            - /var/lib/qv/ceremony/record.jsonl
+          env:
+            - { name: QV_CEREMONY_DSN, value: {{ include "qvs.dsn" (dict "role" "qv_ceremony" "host" (include "qvs.req" (dict "k" "jobs.host" "v" .Values.jobs.host)) "port" .Values.jobs.port "name" .Values.jobs.name "sslmode" .Values.jobs.sslmode "dir" "/etc/qv/link-tls") | quote }} }
+            - { name: QV_LINK_TLS_CERT, value: /etc/qv/link-tls/tls.crt }
+            - { name: QV_LINK_TLS_KEY, value: /etc/qv/link-tls/tls.key }
+            - { name: QV_LINK_TLS_CA, value: /etc/qv/link-tls/ca.crt }
+            - { name: QV_LINK_TLS_RELOAD, value: {{ .Values.tls.reload | quote }} }
+            - { name: QV_HEALTH_LISTEN, value: "0.0.0.0:9100" }
+            {{- if .Values.env }}
+            - { name: QV_ENV, value: {{ .Values.env | quote }} }
+            {{- end }}
+          ports:
+            - { name: health, containerPort: 9100, protocol: TCP }
+          startupProbe: { httpGet: { path: /readyz, port: health }, periodSeconds: 5, failureThreshold: 24 }
+          readinessProbe: { httpGet: { path: /readyz, port: health }, periodSeconds: 10, failureThreshold: 3 }
+          livenessProbe: { httpGet: { path: /livez, port: health }, periodSeconds: 20, failureThreshold: 3 }
+          resources: {{- toYaml $c.resources | nindent 12 }}
+          securityContext: {{- include "qvs.containerSecurityContext" . | nindent 12 }}
+          volumeMounts:
+            - { name: link-tls, mountPath: /etc/qv/link-tls, readOnly: true }
+            - { name: caller-tls, mountPath: /etc/qv/caller-tls, readOnly: true }
+            - { name: state, mountPath: /var/lib/qv/ceremony }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        {{- include "qvs.secretVolume" (dict "name" "link-tls" "secret" .Values.tls.ceremonyLink.secretName "trust" .Values.tls.trust.business) | nindent 8 }}
+        {{- include "qvs.secretVolume" (dict "name" "caller-tls" "secret" .Values.tls.ceremonyCaller.secretName) | nindent 8 }}
+        - name: state
+          persistentVolumeClaim: { claimName: {{ $name }}-state }
+        - name: tmp
+          emptyDir: { sizeLimit: 8Mi }
+{{- end }}

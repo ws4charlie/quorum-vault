@@ -41,6 +41,9 @@ for n in $NS_SIGN $NS_B $NS_C; do
 done
 PA="$(pin $NS_SIGN qv-signing-mpc-party-a-tls)"; PB="$(pin $NS_B qv-signing-mpc-party-b-tls)"; PC="$(pin $NS_C qv-signing-mpc-party-c-tls)"
 GW="$(pin $NS_SIGN qv-signing-gateway-party-tls)"
+# the ceremony runner (V13a, signing/ceremony): a pinned caller of all three parties, only used when a case enables qv-signing-core's ceremony.* (smoke/dkg-flow.sh)
+CER="$(pin $NS_SIGN qv-signing-ceremony-tls)"
+CERSEL="{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: $NS_SIGN } }, podSelector: { matchLabels: { app.kubernetes.io/component: ceremony } } }"
 addr_b="qv-party-b-peer.$NS_B.svc:7003"; addr_c="qv-party-c-peer.$NS_C.svc:7003"
 GWSEL="{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: $NS_SIGN } }, podSelector: { matchLabels: { app.kubernetes.io/component: gateway } } }"
 common() { cat <<Y
@@ -51,10 +54,10 @@ Y
 }
 { common; cat <<Y
 role: A
-callerPins: ["$GW"]
+callerPins: ["$GW", { pin: "$CER", name: ceremony, rpcs: [DKG, Health] }]
 peers: { b: { address: "$addr_b", pins: ["$PB"] }, c: { address: "$addr_c", pins: ["$PC"] } }
 network:
-  callerIngress: { from: [ $GWSEL ] }
+  callerIngress: { from: [ $GWSEL, $CERSEL ] }
   peerEgress: { to: [ $(sel $NS_B), $(sel $NS_C) ] }
 Y
 } > "$WORK/party-a.yaml"
@@ -70,7 +73,7 @@ for r in B C; do
   fi
   { common; cat <<Y
 role: $r
-callerPins: ["$GW"]
+callerPins: ["$GW", { pin: "$CER", name: ceremony, rpcs: [Health] }]
 $peers
 cosigner:
   config: { chains: [], approvers: [] }
@@ -79,7 +82,7 @@ cosigner:
   database: { host: qv-guard-rw, port: 5432, name: qv_cosigner_guard, role: qv_cosigner_${l}_guard }
   kafka: { brokers: "redpanda.$NS_BIZ.svc:9092" }
 network:
-  callerIngress: { from: [ $GWSEL ] }
+  callerIngress: { from: [ $GWSEL, $CERSEL ] }
   peerIngress: { from: [ $pin_in ] }
   $pe
   guardDatabase: { to: [ { podSelector: { matchLabels: { cnpg.io/cluster: qv-guard } } } ], ports: [5432] }

@@ -7,7 +7,21 @@
 {{- $role := include "qp.role" . -}}
 {{- if not $v.callerPins }}{{ fail "callerPins is required: the certificates allowed on the caller port" }}{{ end -}}
 {{- if not $v.adminKeys }}{{ fail "adminKeys is required: the operators' Ed25519 public keys" }}{{ end -}}
-{{- $c := dict "role" $role "caller_listen" (printf "0.0.0.0:%d" (int $v.ports.caller)) "data_dir" "/var/lib/qv/party/data" "metrics_listen" (printf "127.0.0.1:%d" (int $v.ports.metrics)) "caller_pins" $v.callerPins "admin_keys" $v.adminKeys "admin_max_age_seconds" (int $v.adminMaxAgeSeconds) "admin_max_validity_seconds" (int $v.adminMaxValiditySeconds) -}}
+{{- /* callerPins: a plain pin (all RPCs, the gateway) or {pin, name, rpcs}: the RPCs that pin may call (config caller_rpcs) */ -}}
+{{- $pins := list -}}{{- $rpcs := dict -}}{{- $seen := dict -}}
+{{- range $p := $v.callerPins -}}
+{{- $pin := "" -}}{{- if kindIs "string" $p -}}{{- $pin = lower $p -}}{{- else if $p.pin -}}{{- $pin = lower $p.pin -}}{{- end -}}
+{{- if and $pin (hasKey $seen $pin) }}{{ fail (printf "callerPins: duplicate pin %s" $pin) }}{{ end -}}
+{{- $_ := set $seen $pin true -}}
+{{- if kindIs "string" $p -}}{{- $pins = append $pins $p -}}
+{{- else -}}
+{{- if not $p.pin }}{{ fail "callerPins: an entry with rpcs needs a pin" }}{{ end -}}
+{{- if not $p.rpcs }}{{ fail (printf "callerPins: %s lists no rpcs (a plain pin string allows every RPC)" (default $p.pin $p.name)) }}{{ end -}}
+{{- $pins = append $pins $p.pin -}}{{- $_ := set $rpcs $p.pin $p.rpcs -}}
+{{- end -}}
+{{- end -}}
+{{- $c := dict "role" $role "caller_listen" (printf "0.0.0.0:%d" (int $v.ports.caller)) "data_dir" "/var/lib/qv/party/data" "metrics_listen" (printf "127.0.0.1:%d" (int $v.ports.metrics)) "caller_pins" $pins "admin_keys" $v.adminKeys "admin_max_age_seconds" (int $v.adminMaxAgeSeconds) "admin_max_validity_seconds" (int $v.adminMaxValiditySeconds) -}}
+{{- if $rpcs -}}{{- $_ := set $c "caller_rpcs" $rpcs -}}{{- end -}}
 {{- if include "qp.sealedTLS" . -}}
 {{- $_ := set $c "tls_sealed" true -}}
 {{- else -}}

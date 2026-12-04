@@ -88,7 +88,7 @@ func TestClustersFollowTheZones(t *testing.T) {
 
 // Every pinned link is Pinned, and nothing else is: the chart turns Pinned into rotationPolicy Never (the key, hence the pin, survives a renewal).
 func TestPinnedIdentities(t *testing.T) {
-	want := []string{"mpc-party-a", "mpc-party-b", "mpc-party-c", "gateway-party", "cosigner-socket", "attest-broker", "attest-caller-a", "attest-caller-b", "attest-caller-c"}
+	want := []string{"mpc-party-a", "mpc-party-b", "mpc-party-c", "gateway-party", "ceremony", "cosigner-socket", "attest-broker", "attest-caller-a", "attest-caller-b", "attest-caller-c"}
 	got := map[string]bool{}
 	for _, e := range pki.Catalog {
 		if e.Pinned {

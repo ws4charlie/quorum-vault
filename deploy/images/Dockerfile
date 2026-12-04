@@ -68,7 +68,7 @@ ENV GOFLAGS="-mod=readonly -trimpath -buildvcs=false" LDFLAGS="-s -w -buildid="
 # gobin-static: no cgo anywhere in these (go list -deps shows no cgo package): static binaries for the `static` base.
 FROM src AS gobin-static
 RUN --mount=type=cache,target=/go/pkg/mod set -eu; mkdir -p /out; \
-    for c in qv-relay qv-anchor-archiver qv-migrate qv-approval-web; do \
+    for c in qv-relay qv-anchor-archiver qv-migrate qv-approval-web qv-ceremony; do \
       CGO_ENABLED=0 go build -ldflags "$LDFLAGS" -o /out/$c ./cmd/$c; \
     done
 
@@ -181,6 +181,8 @@ ENTRYPOINT ["/usr/local/bin/qv-attest-broker"]
 FROM ${CC_BASE} AS qv-tools-signing
 COPY --from=gobin-cgo /out/qv-route /out/qv-fee-caps /out/qv-approvers /out/qv-btc-xpub /out/qv-keysets /usr/local/bin/
 COPY --from=gobin-partyadmin /out/qv-party-admin /usr/local/bin/qv-party-admin
+# the ceremony runner (V13a): a caller certificate for party A and no signing key; it executes qv-party-admin for the DKG call
+COPY --from=gobin-static /out/qv-ceremony /usr/local/bin/qv-ceremony
 # qv-migrate is a schema tool, not a business service: the signing clusters run it as a Job (-zone signing) for their guard databases' roles. Its embedded business
 # migrations are public SQL and give no access. The one allowed exception to "no business binary in a signing image" (check-secrets.sh, ZONE_ALLOW).
 COPY --from=gobin-static /out/qv-migrate /usr/local/bin/qv-migrate

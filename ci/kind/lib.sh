@@ -148,6 +148,13 @@ biz_values() {
   local f; for f in "$WORK"/values-business-*.yaml; do if [ -e "$f" ]; then printf -- '-f %s ' "$f"; fi; done
   return 0
 }
+# The values files of qv-signing-core in the lane, as helm flags: values-kind.yaml, then the overlays other lane steps registered ($WORK/values-signing-*.yaml;
+# smoke/dkg-flow.sh writes values-signing-dkg.yaml for the ceremony runner). signing.sh core installs with it, so a re-run keeps what a case enabled.
+sign_values() {
+  kind_values qv-signing-core
+  local f; for f in "$WORK"/values-signing-*.yaml; do if [ -e "$f" ]; then printf -- '-f %s ' "$f"; fi; done
+  return 0
+}
 # The keep dir of Gate's keyset hot-1 (keep mode, QV_KIND_KEEP_GATE=1; README "Keep mode"): outside .work, so kind-down leaves it. The one place that decides it:
 # QV_KIND_KEEP_DIR wins, else ~/.qv-kind-keep/<cluster name>. It must be absolute, and its real path (symbolic links resolved, letter case ignored on macOS)
 # must be neither inside nor an ancestor of this checkout or the main checkout of its repository (it holds testnet key material, which never goes near git).

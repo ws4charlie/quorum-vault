@@ -280,7 +280,7 @@ func checkPartyConfig(role string, c map[string]any) []string {
 	var v []string
 	add := func(f string, a ...any) { v = append(v, "party.json: "+fmt.Sprintf(f, a...)) }
 	known := map[string]bool{"role": true, "caller_listen": true, "peer_listen": true, "peer_address": true, "cert_file": true, "key_file": true, "peer_pins": true, "caller_pins": true,
-		"peer_c_address": true, "peer_c_pins": true, "peer_a_pins": true, "peer_b_pins": true, "data_dir": true, "metrics_listen": true, "admin_keys": true, "admin_max_age_seconds": true, "admin_threshold": true, "admin_allow_v1": true, "admin_max_validity_seconds": true, "admin_domain": true,
+		"peer_c_address": true, "peer_c_pins": true, "peer_a_pins": true, "peer_b_pins": true, "data_dir": true, "metrics_listen": true, "admin_keys": true, "admin_max_age_seconds": true, "admin_threshold": true, "admin_allow_v1": true, "admin_max_validity_seconds": true, "admin_domain": true, "caller_rpcs": true,
 		"sealer": true, "authorizer": true, "limits": true}
 	for k := range c {
 		if !known[k] {
@@ -1457,6 +1457,43 @@ func TestCosignerGuardDatabaseKeepsItsNameOnUpgrade(t *testing.T) {
 		}
 		if got, want := dsn(out), "postgres://qv_x@qv-signing-db-rw:5432/qv_cosigner_new"; got != want {
 			t.Errorf("role %s explicit values: %s, want %s", role, got, want)
+		}
+	}
+}
+
+// A caller pin with an RPC allow-list (V13a fix1): a plain pin stays in caller_pins and may call every RPC; {pin, name, rpcs} puts its pin in caller_pins and its RPCs in
+// caller_rpcs; an entry with no rpcs and an unknown RPC name are refused by the chart.
+func TestPartyCallerPinsWithRPCs(t *testing.T) {
+	gw, cer := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	objs, _ := partyObjs(t, false, "A", "--set-json", `callerPins=["`+gw+`",{"pin":"`+cer+`","name":"ceremony","rpcs":["DKG","Health"]}]`)
+	c, msg := partyConfigOf(objs)
+	if c == nil {
+		t.Fatal(msg)
+	}
+	pins, _ := c["caller_pins"].([]any)
+	if len(pins) != 2 || pins[0] != gw || pins[1] != cer {
+		t.Errorf("caller_pins: %v", pins)
+	}
+	rules, _ := c["caller_rpcs"].(map[string]any)
+	if len(rules) != 1 || fmt.Sprint(rules[cer]) != "[DKG Health]" {
+		t.Errorf("caller_rpcs: %v (only the ceremony pin is restricted)", rules)
+	}
+	// the plain form alone adds no caller_rpcs
+	objs, _ = partyObjs(t, false, "A", "--set-json", `callerPins=["`+gw+`"]`)
+	if c, _ := partyConfigOf(objs); c["caller_rpcs"] != nil {
+		t.Errorf("a plain pin got caller_rpcs: %v", c["caller_rpcs"])
+	}
+	for name, v := range map[string]string{
+		"no rpcs":                          `[{"pin":"` + cer + `","name":"ceremony"}]`,
+		"empty rpcs":                       `[{"pin":"` + cer + `","rpcs":[]}]`,
+		"unknown rpc":                      `[{"pin":"` + cer + `","rpcs":["Dkg"]}]`,
+		"no pin":                           `[{"rpcs":["Health"]}]`,
+		"duplicate plain pins":             `["` + gw + `","` + gw + `"]`,
+		"duplicate, plain then restricted": `["` + cer + `",{"pin":"` + cer + `","rpcs":["Health"]}]`,
+		"duplicate, restricted twice":      `[{"pin":"` + cer + `","rpcs":["Health"]},{"pin":"` + strings.ToUpper(cer) + `","rpcs":["DKG"]}]`,
+	} {
+		if _, err := partyRender(false, "A", "--set-json", "callerPins="+v); err == nil {
+			t.Errorf("%s: the chart rendered", name)
 		}
 	}
 }

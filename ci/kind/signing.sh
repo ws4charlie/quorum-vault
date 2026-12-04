@@ -39,7 +39,7 @@ configs)
 core)
   log "qv-signing-core"
   # every signer is an MPC signer: no HSM in the gateway pod (the softhsm of values-kind is for a pkcs11 signer, which the lane has none of)
-  hm upgrade --install qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" $(kind_values qv-signing-core) $(trust_args "$NS_SIGN") --set hsm.mode=none \
+  hm upgrade --install qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" $(sign_values) $(trust_args "$NS_SIGN") --set hsm.mode=none \
     --set-file config.signing="$C/signing.json" --wait --timeout 6m > /dev/null
   ;;
 esac

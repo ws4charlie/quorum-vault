@@ -224,6 +224,10 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	callerRPCs, err := parseCallerRPCs(c.CallerRPCs, c.CallerPins)
+	if err != nil {
+		return err
+	}
 	maxMsg := c.Limits.MaxFrameBytes + 64<<10
 	common := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxMsg), grpc.MaxSendMsgSize(maxMsg),
@@ -243,7 +247,8 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
-	s.callerSrv = grpc.NewServer(append(common, grpc.Creds(credentials.NewTLS(s.tlsServer(callerPins))))...)
+	s.callerSrv = grpc.NewServer(append(common, grpc.Creds(credentials.NewTLS(s.tlsServer(callerPins))),
+		grpc.ChainUnaryInterceptor(s.callerUnary(callerRPCs)), grpc.ChainStreamInterceptor(s.callerStream(callerRPCs)))...)
 	dial := func(addr string, pins map[Pin]bool) (*grpc.ClientConn, error) {
 		return grpc.NewClient(addr,
 			grpc.WithTransportCredentials(credentials.NewTLS(s.tlsClient(pins))),

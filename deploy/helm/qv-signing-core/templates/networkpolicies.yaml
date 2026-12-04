@@ -61,6 +61,30 @@ spec:
         - { port: {{ . }}, protocol: TCP }
         {{- end }}
     {{- end }}
+{{- if .Values.ceremony.enabled }}
+---
+{{- /* 3b. The ceremony runner dials out to: the business job queue's database (the signing link) and the parties' caller ports. Nothing else: not Kafka, not the guard database. */}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "qvs.fullname" (dict "ctx" . "c" "ceremony") }}-egress
+  labels: {{- include "qvs.labels" (dict "ctx" . "c" "ceremony") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "qvs.selector" (dict "ctx" . "c" "ceremony") | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    - to: {{- toYaml $n.jobsDb.peers | nindent 8 }}
+      ports: [{ port: {{ $n.jobsDb.port }}, protocol: TCP }]
+    {{- range $p := list "a" "b" "c" }}
+    {{- with index $n.parties $p }}
+    {{- if .peers }}
+    - to: {{- toYaml .peers | nindent 8 }}
+      ports: [{ port: {{ .port }}, protocol: TCP }]
+    {{- end }}
+    {{- end }}
+    {{- end }}
+{{- end }}
 ---
 {{- /* 4. The operator Job (signed settings) reaches the guard database and nothing else. */}}
 apiVersion: networking.k8s.io/v1

@@ -4,6 +4,8 @@
 //	kindctl adminkey -seed FILE                       makes the seed if missing, prints the public key (hex)
 //	kindctl dkg  -addr HOST:PORT -cert C -key K -pin SHA256HEX -seed FILE -id ID -scheme ecdsa-2of3|hd   prints {"keyset","public_key","address"} (JSON)
 //	kindctl xpub -addr HOST:PORT -cert C -key K -pin SHA256HEX -id ID                                      prints the regtest account xpub of an hd keyset
+//	kindctl rpc  -addr HOST:PORT -cert C -key K -pin SHA256HEX -method Sign|Node|Derive|Refresh|Unfreeze|AdminSet|RecoveryKey|Health|DKG   one empty call, to see WHO MAY CALL WHAT: prints
+//	                                                                      "<gRPC code> <message>" and exits 0 (what the party answers is the answer; the case reads it)
 //	kindctl status -addr HOST:PORT -cert C -key K -pin SHA256HEX -id ID   one party's view of a keyset: {"keyset","public_key","address","generation","resolved"};
 //	                                                                      exit 3 = no such keyset, 4 = present but not resolved. Read only: it never makes a keyset (gate.sh keep mode)
 package main
@@ -49,6 +51,8 @@ func main() {
 		err = xpub(os.Args[2:])
 	case "status":
 		err = keysetStatus(os.Args[2:])
+	case "rpc":
+		err = rpcCall(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -270,5 +274,46 @@ func xpub(args []string) error {
 		return err
 	}
 	fmt.Println(x)
+	return nil
+}
+
+// rpcCall makes one empty call of the caller service with the given certificate and prints the gRPC code and message. The requests are empty on purpose: a party that lets the
+// caller through answers with its own refusal of an empty request (InvalidArgument and the like, or PermissionDenied for lack of an admin authorization); the allow-list's refusal is
+// PermissionDenied "this caller certificate may not call X on this party".
+func rpcCall(args []string) error {
+	fs := flag.NewFlagSet("rpc", flag.ExitOnError)
+	method := fs.String("method", "", "the RPC")
+	cl, closeFn, _, _, err := connect(fs, args)
+	if err != nil {
+		return err
+	}
+	defer closeFn()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var e error
+	switch *method {
+	case "Sign":
+		_, e = cl.Sign(ctx, &pb.SignRequest{})
+	case "Node":
+		_, e = cl.Node(ctx, &pb.NodeRequest{})
+	case "Derive":
+		_, e = cl.Derive(ctx, &pb.DeriveRequest{})
+	case "Refresh":
+		_, e = cl.Refresh(ctx, &pb.RefreshRequest{})
+	case "Unfreeze":
+		_, e = cl.Unfreeze(ctx, &pb.UnfreezeRequest{})
+	case "AdminSet":
+		_, e = cl.AdminSet(ctx, &pb.AdminSetRequest{})
+	case "RecoveryKey":
+		_, e = cl.RecoveryKey(ctx, &pb.RecoveryKeyRequest{})
+	case "DKG":
+		_, e = cl.DKG(ctx, &pb.DKGRequest{})
+	case "Health":
+		_, e = cl.Health(ctx, &pb.HealthRequest{})
+	default:
+		return fmt.Errorf("unknown -method %q", *method)
+	}
+	st, _ := status.FromError(e)
+	fmt.Printf("%s %s\n", st.Code(), st.Message())
 	return nil
 }

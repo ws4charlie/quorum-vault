@@ -33,6 +33,8 @@ var GateClient = LegacyGateClient
 //   - Step-up (a fresh auth_time and the required acr) is for approving, and for what moves the books of the cold address or changes
 //     what the factory contracts do. Services have no interactive login and are exempt; HumanOnly keeps them out of approvals and admin actions.
 var routeRules = map[string]auth.Rule{
+	"POST /v2/changes/{id}/party-signatures":    {Roles: operators},
+	"GET /v2/changes/{id}/party-request":        {Roles: operators},
 	"POST /v2/customers":                        {Roles: requesters},
 	"POST /v2/customers/{id}/deposit-addresses": {Roles: requesters},
 	"GET /v2/customers/{id}/balances":           {Roles: readers},
