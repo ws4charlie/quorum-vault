@@ -12,14 +12,16 @@
 #      they took the record into the running configuration
 #   5. one transfer signed from the NEW partition: the case puts the job in the sign queue as the core would (the core's registry of shards is V14b), the gateway decides it with the new hot address
 #      and the new signer, the parties sign under the new keyset, a cosigner approves it from its reloaded config, and the signature recovers to the new address
-#   6. the record cannot be undone and nothing about the lane's release values changed (this case runs no helm upgrade of its own)
+#   6. the record cannot be undone; the releases gate.sh touched (business, signing core, parties B and C) are rolled back to the revisions the case found, so the lane's values are as they were
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 GNS=agentgate
 RUN="$(date +%s)"
 d="$WORK/shard-record-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 PFS=()
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -rf "$d"' EXIT
+# gate.sh below re-applies the zone's and the business release's config (idempotent in content, but not in the values Helm records): the releases are put back to the revisions the case found
+REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core" "$NS_B/qv-party-b" "$NS_C/qv-party-c")"
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -rf "$d"; rel_rollback "$REL0"' EXIT
 t0=$SECONDS
 go build -o "$d/kindzone" ./ci/kind/tools/kindzone || { bad "build kindzone"; exit 1; }
 go build -o "$d/kindctl" ./ci/kind/tools/kindctl || { bad "build kindctl"; exit 1; }
