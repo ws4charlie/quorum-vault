@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -298,6 +299,14 @@ func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow 
 	f = r.until(t, f.ID, waitingAt("shard_apply"))
 	if s := stepOf(f, "shard_patch"); s.Status != flow.StepDone || !strings.Contains(string(s.Result), r.address()) {
 		t.Fatalf("shard_patch: %s %s", s.Status, s.Result)
+	}
+	// the patch carries the key as the zone's signer config wants it: 65 bytes, the point of the verified address
+	var sp onbShard
+	json.Unmarshal(stepOf(f, "shard_patch").Result, &sp)
+	if b, _ := hex.DecodeString(sp.SignerPublicKey); len(b) != 65 || !strings.Contains(string(sp.Patch), sp.SignerPublicKey) {
+		t.Errorf("the signer's public key in the patch: %q", sp.SignerPublicKey)
+	} else if k, err := crypto.UnmarshalPubkey(b); err != nil || strings.ToLower(crypto.PubkeyToAddress(*k).Hex()) != r.address() {
+		t.Errorf("the signer's public key is not the verified key's point: %v", err)
 	}
 	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
 		t.Fatal(err)

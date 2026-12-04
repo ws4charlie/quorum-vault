@@ -25,7 +25,18 @@ restore() { # the release values as the case found them
     hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set ceremony.enabled=false --wait --timeout 6m > /dev/null 2>&1
   fi
 }
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-onb-out kind-onb-key >/dev/null 2>&1; restore; rm -rf "$d"' EXIT
+# a run that fails after the patch is applied puts the zone and the core back on the configs gate.sh made (a broken shard config must not break the cases after this one)
+unpatch() {
+  [ -n "${PATCHED:-}" ] && [ "$rc" != 0 ] || return 0
+  echo "putting the zone and the core back on gate.sh's configs"
+  jq '{cosigner:{config:.}}' "$G/cosigner.json" > "$d/cosigner-config.base.yaml"
+  hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set-file config.signing="$G/signing.json" --wait --timeout 6m > /dev/null 2>&1
+  for r in b c; do ns="$NS_B"; [ "$r" = c ] && ns="$NS_C"
+    hm upgrade --install "qv-party-$r" $partychart -n "$ns" --set role="$(echo $r | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$ns") -f "$WORK/party-$r.yaml" -f "$d/cosigner-config.base.yaml" --wait --timeout 6m > /dev/null 2>&1; done
+  kn "$NS_BIZ" create secret generic qv-custody-config --from-file=config.json="$G/custody.json" --dry-run=client -o yaml | k apply -f - > /dev/null 2>&1
+  kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null 2>&1
+}
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; unpatch; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-onb-out kind-onb-key >/dev/null 2>&1; restore; rm -rf "$d"' EXIT
 t0=$SECONDS
 for i in 0 1 2; do [ -s "$S/admin.seed.$i" ] || { bad "no $S/admin.seed.$i (the lane's admin seeds)"; exit 1; }; done
 KEYS=(); while read -r k; do KEYS+=("$k"); done < <(go run ./ci/kind/tools/kindctl adminkey -seed "$S/admin.seed")
@@ -111,7 +122,7 @@ await_step shard_apply waiting 80 || { bad "the flow did not reach shard_apply: 
 jq -e '[.steps[] | select(.name=="dkg_ceremony" or .name=="verify_key") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "the ceremony and verify_key: $(failed_why)"
 jq -e '.steps[] | select(.name=="dkg_ceremony") | .result | (.health != null and .health.resolved == true and .health.public_key != null)' "$d/f.json" > /dev/null || bad "the runner's result has no party A report: $(jq -c '.steps[] | select(.name=="dkg_ceremony") | .result' "$d/f.json")"
 ADDR="$(jq -r '.steps[] | select(.name=="verify_key") | .result.address' "$d/f.json")"
-jq -r '.steps[] | select(.name=="shard_patch") | .result | {keyset: .keyset_id, public_key: .public_key, address: .address}' "$d/f.json" > "$d/hot-new.json"
+jq -r '.steps[] | select(.name=="shard_patch") | .result | {keyset: .keyset_id, public_key: .signer_public_key, address: .address}' "$d/f.json" > "$d/hot-new.json"
 PART="$(jq -r '.steps[] | select(.name=="shard_patch") | .result.partition' "$d/f.json")"
 echo "address $ADDR, partition $PART; patch: $(jq -c '.steps[] | select(.name=="shard_patch") | .result.patch.then' "$d/f.json")"
 [ "$(jq -r '.address' "$d/hot-new.json" | tr A-Z a-z)" = "$ADDR" ] || bad "the shard patch has another address than verify_key"
@@ -122,6 +133,7 @@ code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/val
 sleep 20
 getflow; [ "$(stepst shard_apply)" = waiting ] || bad "shard_apply went on although this Vault's config does not have the shard: $(stepst shard_apply)"
 echo "applying the patch (kindgate addshard, helm upgrades, the custody config, restarts)"
+PATCHED=1
 NEW="$G/shard-$RUN"; "$G/kindgate" addshard -in "$G" -out "$NEW" -hot "$d/hot-new.json" > "$d/addshard.json" || { bad "kindgate addshard"; exit 1; }
 [ "$(jq -r .partition "$d/addshard.json")" = "$PART" ] || bad "the lane's tool made partition $(jq -r .partition "$d/addshard.json"), the flow said $PART"
 jq '{cosigner:{config:.}}' "$NEW/cosigner.json" > "$NEW/cosigner-config.yaml"

@@ -3,8 +3,10 @@ package consoleflows
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/ceremony"
@@ -223,12 +226,14 @@ func onboardingWalletID(in *flow.In) string {
 }
 
 type onbShard struct {
-	Partition string          `json:"partition"`
-	Shard     int             `json:"shard"`
-	KeysetID  string          `json:"keyset_id"`
-	PublicKey string          `json:"public_key"`
-	Address   string          `json:"address"`
-	Patch     json.RawMessage `json:"patch"`
+	Partition string `json:"partition"`
+	Shard     int    `json:"shard"`
+	KeysetID  string `json:"keyset_id"`
+	PublicKey string `json:"public_key"` // as the ceremony and party A report it (compressed)
+	// SignerPublicKey is the key as the signing zone's config wants it: the 65-byte uncompressed secp256k1 point (signers.<partition>.public_key)
+	SignerPublicKey string          `json:"signer_public_key"`
+	Address         string          `json:"address"`
+	Patch           json.RawMessage `json:"patch"`
 }
 
 type onbVerified struct {
@@ -401,6 +406,10 @@ func onboardingShardPatch(svc *custody.Service, in *flow.In) (json.RawMessage, e
 		assets = append(assets, a)
 	}
 	sort.Strings(assets)
+	signerPub, err := uncompressedKey(v.PublicKey)
+	if err != nil {
+		return nil, &flow.StepError{Code: "key_mismatch", Message: err.Error()}
+	}
 	shard := svc.HotShardCount()
 	if i, ok := svc.HotShardIndexOf(v.Address); ok { // a rerun after the config already has the shard: the same index, not the next one
 		shard = i
@@ -409,7 +418,7 @@ func onboardingShardPatch(svc *custody.Service, in *flow.In) (json.RawMessage, e
 	signers, hot := map[string]any{}, map[string]string{}
 	for _, a := range svc.GateTokenSymbols() { // every token the zone serves has a signer on the new shard (the config's other shards do)
 		pa := svc.HotPartition(a, shard)
-		signers[pa] = map[string]any{"backend": "mpc", "scheme": p.DKG.Scheme, "keyset_id": v.KeysetID, "public_key": v.PublicKey, "coordinators": "copy the `coordinators` of the existing hot shard's signer"}
+		signers[pa] = map[string]any{"backend": "mpc", "scheme": p.DKG.Scheme, "keyset_id": v.KeysetID, "public_key": signerPub, "coordinators": "copy the `coordinators` of the existing hot shard's signer"}
 		hot[pa] = v.Address
 	}
 	patch, _ := json.Marshal(map[string]any{
@@ -425,7 +434,7 @@ func onboardingShardPatch(svc *custody.Service, in *flow.In) (json.RawMessage, e
 		"then": []string{"upgrade the signing core and both cosigners with the new config", "upgrade the business chart with the new custody config", "wait until the pods are ready", "confirm the shard_apply step"},
 	})
 	in.Audit("console.onboarding.shard_patch", map[string]any{"partition": part, "shard": shard, "keyset_id": v.KeysetID, "address": v.Address})
-	return json.Marshal(onbShard{Partition: part, Shard: shard, KeysetID: v.KeysetID, PublicKey: v.PublicKey, Address: v.Address, Patch: patch})
+	return json.Marshal(onbShard{Partition: part, Shard: shard, KeysetID: v.KeysetID, PublicKey: v.PublicKey, SignerPublicKey: signerPub, Address: v.Address, Patch: patch})
 }
 
 // onboardingShardApply is the assisted step: it waits for a console-admin's confirmation, then verifies what it can (this process's config knows the partition, with the verified address) and stays
@@ -644,4 +653,22 @@ func onboardingFinish(in *flow.In) (json.RawMessage, error) {
 		out["funding"] = f
 	}
 	return json.Marshal(out)
+}
+
+// uncompressedKey is the 65-byte uncompressed encoding (hex) of a secp256k1 public key given compressed or not: what the signing zone's signer config takes.
+func uncompressedKey(pubHex string) (string, error) {
+	b, err := hex.DecodeString(pubHex)
+	if err != nil {
+		return "", fmt.Errorf("the public key is not hex")
+	}
+	var k *ecdsa.PublicKey
+	if len(b) == 65 {
+		k, err = crypto.UnmarshalPubkey(b)
+	} else {
+		k, err = crypto.DecompressPubkey(b)
+	}
+	if err != nil || k == nil {
+		return "", fmt.Errorf("the public key is not a secp256k1 point")
+	}
+	return hex.EncodeToString(crypto.FromECDSAPub(k)), nil
 }
