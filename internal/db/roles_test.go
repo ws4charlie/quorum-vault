@@ -308,12 +308,12 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 				}
 			}
 		case worker:
-			// 0046: the worker's flow reads a change and may only move its status (the zone's rule for `applied` is in TestZoneApplierGrants)
+			// 0046: the worker's flow proposes a change, reads it and may only move its status (the zone's rule for `applied` is in TestZoneApplierGrants)
 			allowed(t, c, s.role, `SELECT count(*) FROM change_requests`)
 			denied(t, c, s.role, `UPDATE change_requests SET payload = '{}'`)
 			denied(t, c, s.role, `DELETE FROM change_requests`)
-			denied(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
-				VALUES (gen_random_uuid(), 'o', 'noop', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k2', '\x02')`)
+			allowed(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+				VALUES (gen_random_uuid(), 'o', 'gate_setting', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k2', '\x02')`)
 		default:
 			denied(t, c, s.role, `SELECT count(*) FROM change_requests`)
 			denied(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)

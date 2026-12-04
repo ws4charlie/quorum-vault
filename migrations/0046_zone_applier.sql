@@ -89,8 +89,8 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- The worker's flow reads a change and marks it applied (the trigger holds the rule); it moves nothing else.
-GRANT SELECT ON change_requests TO qv_worker;
+-- The worker's flow proposes a change (as the person who started the flow), reads it and marks it applied (the trigger holds that rule); it moves nothing else.
+GRANT SELECT, INSERT ON change_requests TO qv_worker;
 GRANT UPDATE (status, updated_at) ON change_requests TO qv_worker;
 
 -- The version a new Gate setting change should carry: one above the highest the checkers report. Information for building a proposal; the zone checks the
