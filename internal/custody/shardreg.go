@@ -16,9 +16,9 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/change"
-	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/ledger"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
+	"github.com/ws4charlie/quorum-vault/internal/shardrec"
 )
 
 // The core's registry of hot shards the signing zone added by a signed record (V14b; migration 0052). The shards of this core are the configuration's (HotShards: shard i is HotShards[i]) PLUS
@@ -31,7 +31,7 @@ import (
 type RegShard struct {
 	Index      int
 	Version    int64
-	Use        string // gateway.ShardUseWithdrawals | gateway.ShardUseGate
+	Use        string // shardrec.UseWithdrawals | shardrec.UseGate
 	KeysetID   string
 	PublicKey  string
 	Address    common.Address
@@ -224,8 +224,8 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 var errShardRegistered = errors.New("custody: shard already registered")
 
 // verifyShardChange is the core's own check of a shard_activation change, from its bytes.
-func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payload string) (gateway.ShardDef, int64, error) {
-	var zero gateway.ShardDef
+func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
+	var zero shardrec.ShardDef
 	c := s.Cfg
 	h := change.Hash(canonical)
 	if !bytes.Equal(h[:], hash) {
@@ -235,13 +235,13 @@ func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payl
 	if err != nil {
 		return zero, 0, fmt.Errorf("the canonical bytes: %w", err)
 	}
-	if f.Kind != gateway.ChangeKindShardActivation || f.Org != org || f.Org != s.Org() || f.ID != id {
+	if f.Kind != shardrec.ChangeKind || f.Org != org || f.Org != s.Org() || f.ID != id {
 		return zero, 0, errors.New("the canonical bytes are not this shard_activation change of this org")
 	}
-	if err := gateway.ValidateShardPayload(f.Payload); err != nil {
+	if err := shardrec.Validate(f.Payload); err != nil {
 		return zero, 0, err
 	}
-	var rowP, bytesP gateway.ShardPayload
+	var rowP, bytesP shardrec.ShardPayload
 	if err := json.Unmarshal([]byte(payload), &rowP); err != nil {
 		return zero, 0, fmt.Errorf("the row's payload: %w", err)
 	}
@@ -274,7 +274,7 @@ func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payl
 }
 
 // registerShard writes the registry row, the shard's partitions and ledger accounts, its keyset generation 1 and an audit event, in one transaction.
-func (s *Service) registerShard(ctx context.Context, changeID string, d gateway.ShardDef, version int64) error {
+func (s *Service) registerShard(ctx context.Context, changeID string, d shardrec.ShardDef, version int64) error {
 	c := s.Cfg
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-shard-registry'))`); err != nil {

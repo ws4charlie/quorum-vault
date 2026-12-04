@@ -7,19 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/domain"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
+	"github.com/ws4charlie/quorum-vault/internal/shardrec"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
 
@@ -39,21 +38,20 @@ import (
 //     so a record never names a party endpoint.
 
 // ChangeKindShardActivation is the kind of the console's change request that carries a shard record.
-const ChangeKindShardActivation = "shard_activation"
+const ChangeKindShardActivation = shardrec.ChangeKind
 
 // The uses of a shard (the segregation of V10). The zone enforces it for the partitions a record adds (shardUseRule in decider.go): a `gate` shard signs only payments of a Gate-governed wallet and
 // never a Vault withdrawal; a `withdrawals` shard is no Gate wallet's. The core's own choice of a shard (V14b) is the first line; the zone does not trust it.
 const (
-	ShardUseWithdrawals = "withdrawals"
-	ShardUseGate        = "gate"
+	ShardUseWithdrawals = shardrec.UseWithdrawals
+	ShardUseGate        = shardrec.UseGate
 )
 
 // Audit events of the shard records.
 const (
 	EventShardActivated      = "shard.activated"
 	EventShardRefused        = "shard.activation_refused"
-	maxShardPartitions       = 16
-	shardSchemeECDSA2of3     = "ecdsa-2of3"
+	shardSchemeECDSA2of3     = shardrec.SchemeECDSA2of3
 	maxShardRecords          = 4096
 	shardEnvelopeMaxJSONSize = 64 << 10
 )
@@ -72,84 +70,19 @@ var (
 	ErrShardKeysetMismatch = errors.New("gateway: the parties do not report this keyset with this public key")
 )
 
-// ShardDef is the shard a record adds.
-type ShardDef struct {
-	Chain      string   `json:"chain"`
-	Use        string   `json:"use"` // withdrawals | gate
-	Index      int      `json:"index"`
-	KeysetID   string   `json:"keyset_id"`
-	Scheme     string   `json:"scheme"`     // ecdsa-2of3
-	PublicKey  string   `json:"public_key"` // 65-byte uncompressed secp256k1, hex
-	Address    string   `json:"address"`    // 0x, derived from the public key
-	Partitions []string `json:"partitions"` // one hot partition per asset, all with shard Index
-}
-
-// ShardPayload is the payload of a shard_activation change.
-type ShardPayload struct {
-	Version int64    `json:"version"`
-	Shard   ShardDef `json:"shard"`
-}
-
-var reShardKeyset = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+// ShardDef is the shard a record adds; ShardPayload is the payload of a shard_activation change (internal/shardrec, shared with the core).
+type (
+	ShardDef     = shardrec.ShardDef
+	ShardPayload = shardrec.ShardPayload
+)
 
 // RegisterShardChangeKind adds the kind to the change registry (called with RegisterChangeKinds).
 func registerShardKind() {
 	change.Register(change.Kind{Name: ChangeKindShardActivation, Validate: ValidateShardPayload, Summarize: SummarizeShardPayload})
 }
 
-// ValidateShardPayload is the check that needs no configuration: exactly {"version","shard"}, the shape of every field, the public key a point of secp256k1, the address the one it derives,
-// every partition a hot omnibus partition of the chain with the shard's index.
-func ValidateShardPayload(payload []byte) error {
-	var p ShardPayload
-	if err := strictJSON(payload, &p); err != nil {
-		return fmt.Errorf("payload: %v", err)
-	}
-	if p.Version < 1 {
-		return errors.New("version is at least 1")
-	}
-	d := p.Shard
-	switch {
-	case d.Chain == "" || len(d.Chain) > 64:
-		return errors.New("shard.chain is required")
-	case d.Use != ShardUseWithdrawals && d.Use != ShardUseGate:
-		return fmt.Errorf("shard.use is %s or %s", ShardUseWithdrawals, ShardUseGate)
-	case d.Index < 1 || d.Index > 1<<20:
-		return errors.New("shard.index is at least 1 (shard 0 is configuration)")
-	case !reShardKeyset.MatchString(d.KeysetID):
-		return errors.New("shard.keyset_id is 1-64 of [A-Za-z0-9._-]")
-	case d.Scheme != shardSchemeECDSA2of3:
-		return fmt.Errorf("shard.scheme is %s: the only scheme of an EVM hot shard", shardSchemeECDSA2of3)
-	}
-	pub, err := hex.DecodeString(d.PublicKey)
-	if err != nil || len(pub) != 65 {
-		return errors.New("shard.public_key is a 65-byte uncompressed secp256k1 key in hex")
-	}
-	k, err := crypto.UnmarshalPubkey(pub)
-	if err != nil {
-		return errors.New("shard.public_key is not a point of secp256k1")
-	}
-	if !common.IsHexAddress(d.Address) || !strings.EqualFold(crypto.PubkeyToAddress(*k).Hex(), d.Address) {
-		return errors.New("shard.address is not the address the public key derives")
-	}
-	if len(d.Partitions) < 1 || len(d.Partitions) > maxShardPartitions {
-		return fmt.Errorf("shard.partitions has 1 to %d entries", maxShardPartitions)
-	}
-	seen := map[string]bool{}
-	for _, id := range d.Partitions {
-		pk, err := partition.Parse(id)
-		if err != nil || pk.String() != id {
-			return fmt.Errorf("partition %q is not a partition id", id)
-		}
-		if pk.Tier != partition.TierHot || pk.Pool != partition.PoolOmnibus || pk.Shard != d.Index || pk.Chain != d.Chain {
-			return fmt.Errorf("partition %q is not a hot omnibus partition of chain %s with shard index %d", id, d.Chain, d.Index)
-		}
-		if seen[pk.Asset] {
-			return fmt.Errorf("two partitions of asset %s", pk.Asset)
-		}
-		seen[pk.Asset] = true
-	}
-	return nil
-}
+// ValidateShardPayload is the check that needs no configuration (internal/shardrec).
+func ValidateShardPayload(payload []byte) error { return shardrec.Validate(payload) }
 
 // SummarizeShardPayload puts a valid payload into words.
 func SummarizeShardPayload(payload []byte) change.Summary {

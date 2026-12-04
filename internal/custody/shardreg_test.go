@@ -18,6 +18,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/shardrec"
 )
 
 // V14b: the core's registry of shards the zone added by a signed record.
@@ -51,8 +52,8 @@ func newRegSvc(t *testing.T) (*Service, *Config) {
 }
 
 // shardDef is a record for the next shard of the core (index 2 here): the partitions of both assets.
-func (s *Service) shardDef(k regKey, idx int, use string) gateway.ShardDef {
-	d := gateway.ShardDef{Chain: s.Cfg.Chain, Use: use, Index: idx, KeysetID: "ks-" + k.addr[2:8], Scheme: "ecdsa-2of3", PublicKey: k.pub, Address: k.addr}
+func (s *Service) shardDef(k regKey, idx int, use string) shardrec.ShardDef {
+	d := shardrec.ShardDef{Chain: s.Cfg.Chain, Use: use, Index: idx, KeysetID: "ks-" + k.addr[2:8], Scheme: "ecdsa-2of3", PublicKey: k.pub, Address: k.addr}
 	for _, sym := range s.Cfg.AssetList {
 		d.Partitions = append(d.Partitions, s.Cfg.PartitionKey(sym, idx).String())
 	}
@@ -60,14 +61,14 @@ func (s *Service) shardDef(k regKey, idx int, use string) gateway.ShardDef {
 }
 
 // proposeShard stores a shard_activation change, approved and handed to the zone (zone_applied_at), the way the zone's marker leaves it.
-func (s *Service) proposeShard(t *testing.T, version int64, d gateway.ShardDef) (id string, hash []byte) {
+func (s *Service) proposeShard(t *testing.T, version int64, d shardrec.ShardDef) (id string, hash []byte) {
 	t.Helper()
 	ctx := context.Background()
-	pj, err := json.Marshal(gateway.ShardPayload{Version: version, Shard: d})
+	pj, err := json.Marshal(shardrec.ShardPayload{Version: version, Shard: d})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _, err := s.CreateChange(ctx, ChangeRequest{Kind: gateway.ChangeKindShardActivation, Payload: pj, RequestedBy: "req", IdempotencyKey: "k-" + d.KeysetID})
+	c, _, err := s.CreateChange(ctx, ChangeRequest{Kind: shardrec.ChangeKind, Payload: pj, RequestedBy: "req", IdempotencyKey: "k-" + d.KeysetID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestRegisterShardsOnlyWhenTheZoneHoldsTheRecord(t *testing.T) {
 	ctx := context.Background()
 	s, cfg := newRegSvc(t)
 	k := newRegKey(t)
-	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, gateway.ShardUseWithdrawals))
+	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
 	good := chainHashOf(h)
 
 	rep, err := s.RegisterShards(ctx, quietLog())
@@ -189,16 +190,16 @@ func TestRegisterShardsOnlyWhenTheZoneHoldsTheRecord(t *testing.T) {
 func TestVerifyShardChangeRefusals(t *testing.T) {
 	s, cfg := newRegSvc(t)
 	k := newRegKey(t)
-	good := s.shardDef(k, 2, gateway.ShardUseWithdrawals)
-	mk := func(version int64, d gateway.ShardDef, org string) (id string, canonical, hash []byte, payload string) {
-		pj, _ := json.Marshal(gateway.ShardPayload{Version: version, Shard: d})
+	good := s.shardDef(k, 2, shardrec.UseWithdrawals)
+	mk := func(version int64, d shardrec.ShardDef, org string) (id string, canonical, hash []byte, payload string) {
+		pj, _ := json.Marshal(shardrec.ShardPayload{Version: version, Shard: d})
 		cj, err := change.CanonicalJSON(pj)
 		if err != nil {
 			t.Fatal(err)
 		}
 		id = "00000000-0000-4000-8000-000000000001"
 		now := time.Now().UTC().Truncate(time.Second)
-		canonical, err = change.Canonical(change.Header{ID: id, Org: org, Kind: gateway.ChangeKindShardActivation, RequestedBy: "req", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, cj)
+		canonical, err = change.Canonical(change.Header{ID: id, Org: org, Kind: shardrec.ChangeKind, RequestedBy: "req", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, cj)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +225,7 @@ func TestVerifyShardChangeRefusals(t *testing.T) {
 			t.Error("a row payload that is not the signed payload")
 		}
 	}
-	mut := func(name string, f func(d *gateway.ShardDef)) {
+	mut := func(name string, f func(d *shardrec.ShardDef)) {
 		d := good
 		d.Partitions = append([]string{}, good.Partitions...)
 		f(&d)
@@ -233,17 +234,17 @@ func TestVerifyShardChangeRefusals(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	mut("another chain", func(d *gateway.ShardDef) { d.Chain = "other" })
-	mut("an index with a gap", func(d *gateway.ShardDef) {
+	mut("another chain", func(d *shardrec.ShardDef) { d.Chain = "other" })
+	mut("an index with a gap", func(d *shardrec.ShardDef) {
 		d.Index = 5
 		d.Partitions = []string{cfg.PartitionKey("ETH", 5).String()}
 	})
-	mut("an index the core already has", func(d *gateway.ShardDef) {
+	mut("an index the core already has", func(d *shardrec.ShardDef) {
 		d.Index = 1
 		d.Partitions = []string{cfg.PartitionKey("ETH", 1).String()}
 	})
-	mut("an address that is not the key's", func(d *gateway.ShardDef) { d.Address = newRegKey(t).addr })
-	mut("a partition of an asset this core does not have", func(d *gateway.ShardDef) {
+	mut("an address that is not the key's", func(d *shardrec.ShardDef) { d.Address = newRegKey(t).addr })
+	mut("a partition of an asset this core does not have", func(d *shardrec.ShardDef) {
 		d.Partitions = []string{"qv-us/" + cfg.Chain + "/DAI/hot/omnibus/2"}
 	})
 	for name, addr := range map[string]common.Address{"a config hot address": cfg.HotShards[0], "the cold address": cfg.EVM.ColdAddresses["omnibus/native"], "the factory": cfg.EVM.Factory} {
@@ -260,7 +261,7 @@ func TestShardRegistryTableRules(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newRegSvc(t)
 	k := newRegKey(t)
-	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, gateway.ShardUseWithdrawals))
+	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
 	insertSQL := `INSERT INTO shards (org, chain, idx, use, keyset_id, public_key, address, partitions, version, change_id) VALUES ('org-1', $1, 2, 'withdrawals', $2, $3, $4, $5, 1, $6::uuid)`
 	args := []any{s.Cfg.Chain, "ks-" + k.addr[2:8], k.pub, k.addr, []string{s.Cfg.PartitionKey("ETH", 2).String(), s.Cfg.PartitionKey("USDT", 2).String()}, id}
 	asRole := func(role string, f func(tx pgx.Tx)) {
@@ -332,7 +333,7 @@ func TestRegistryShardsFollowTheSegregationRules(t *testing.T) {
 		}
 		return h
 	}
-	h1 := reg(1, 2, gateway.ShardUseGate)
+	h1 := reg(1, 2, shardrec.UseGate)
 	if !cfg.GateShard(2) || !s.GateShard(2) || s.GateShard(0) {
 		t.Fatalf("gate shard: config %v service %v, shard 0 %v", cfg.GateShard(2), s.GateShard(2), s.GateShard(0))
 	}
@@ -378,7 +379,7 @@ func TestRegistryShardsFollowTheSegregationRules(t *testing.T) {
 		}
 	}
 	// a withdrawals shard of the registry (index 3): the richest, so a withdrawal takes it; the rebalance planner leaves it alone (the configuration gives it no target)
-	reg(2, 3, gateway.ShardUseWithdrawals, h1)
+	reg(2, 3, shardrec.UseWithdrawals, h1)
 	if err := s.FundHotAsset(ctx, "seed-3", 3, "USDT", big.NewInt(2_000_000)); err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +419,7 @@ func TestReconcileIsCleanWithARegistryShard(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := newRegKey(t)
-	_, h := s.proposeShard(t, 1, s.shardDef(k, 2, gateway.ShardUseWithdrawals))
+	_, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
 		s.report(t, n, 1, chainHashOf(h))
 	}
