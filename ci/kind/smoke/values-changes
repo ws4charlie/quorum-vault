@@ -1,0 +1,2 @@
+# Smoke cases that change a Helm release's values on purpose and do not put them back. One line each, tab separated: <case> <TAB> <namespace>/<release> (or *) <TAB> <reason>
+# Lines start with # are comments. An entry needs a reason a reviewer can weigh; a case that can restore its values should, and not be listed.
