@@ -40,6 +40,8 @@ postgres://{{ .role }}@{{ $d.host }}:{{ $d.port }}/{{ $d.name }}?sslmode={{ $d.s
 {{- define "qv.approvalOrigin" -}}
 {{- $a := .Values.approval -}}
 {{- $h := required "approval.ingress.host is required when approval.enabled" $a.ingress.host -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$" $h) }}{{ fail (printf "approval.ingress.host %q must be a bare lowercase host name: no scheme, port, path, trailing dot or upper case (the core refuses any other origin at start)" $h) }}{{ end -}}
+{{- include "qv.checkOrigin" (dict "o" (printf "https://%s" $h) "env" "" "key" "approval.ingress.host origin") | trim -}}
 {{- if not .Values.ingress.public.enabled }}{{ fail "approval.enabled needs ingress.public.enabled: the page calls the core's public origin" }}{{ end -}}
 {{- if eq (lower $h) (lower .Values.ingress.public.host) }}{{ fail (printf "approval.ingress.host %q is the core's public host: the approval page must be a different origin" $h) }}{{ end -}}
 {{- if and .Values.ingress.passthrough.enabled (eq (lower $h) (lower .Values.ingress.passthrough.host)) }}{{ fail (printf "approval.ingress.host %q is the core's passthrough host: the approval page must be a different origin" $h) }}{{ end -}}
@@ -56,6 +58,41 @@ https://{{ $h }}
 {{- else -}}
 {{- fail "console.enabled needs the approval page's origin: set approval.enabled=true (its ingress host is used) or console.approvalOrigin" -}}
 {{- end -}}
+{{- end -}}
+
+{{/* Fails unless .o is an exact approval-page origin (the rule of internal/weborigin, which the core applies at start): lowercase scheme://host[:port], no path, query, fragment, userinfo,
+     wildcard, trailing dot, leading-zero, out-of-range or default port; http only on localhost, 127.0.0.1 or [::1] and only with .env dev or test. .key names the value in the message. */}}
+{{- define "qv.checkOrigin" -}}
+{{- $o := .o -}}{{- $env := .env -}}{{- $key := .key -}}
+{{- $https := regexMatch "^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?$" $o -}}
+{{- $http := regexMatch "^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[1-9][0-9]{0,4})?$" $o -}}
+{{- if not (or $https $http) }}{{ fail (printf "%s %q must be exactly scheme://host[:port], lowercase, with no path, query, fragment, userinfo, wildcard, trailing dot or leading-zero port; http only on localhost, 127.0.0.1 or [::1]" $key $o) }}{{ end -}}
+{{- $port := regexFind ":[0-9]+$" (trimPrefix "http://" (trimPrefix "https://" $o)) -}}
+{{- if $port -}}
+{{- $n := int (trimPrefix ":" $port) -}}
+{{- if or (gt $n 65535) (and $https (eq $n 443)) (and $http (eq $n 80)) }}{{ fail (printf "%s %q: the port is out of range or the scheme's default (write the origin without it)" $key $o) }}{{ end -}}
+{{- end -}}
+{{- if and $http (not (has $env (list "dev" "test"))) }}{{ fail (printf "%s %q is http: allowed only with core.env dev or test (production uses https)" $key $o) }}{{ end -}}
+{{- end -}}
+
+{{/* The origins the core's QV_APPROVAL_ORIGINS lists (the browser origins that may call the approval routes): the approval page's own origin when approval.enabled, then
+     console.approvalPageOrigins when the console is on (a page run somewhere else, e.g. http://localhost:8090 on a developer's machine), without duplicates. Each entry is an
+     exact origin as the browser writes it (internal/weborigin.Check): lowercase scheme://host[:port], no path, query, fragment, userinfo, wildcard, trailing dot or default port.
+     http only for localhost, 127.0.0.1 or [::1], and only when core.env is dev or test (the core refuses it at start otherwise). */}}
+{{- define "qv.approvalOrigins" -}}
+{{- $env := default "" .Values.core.env -}}
+{{- $list := list -}}
+{{- if .Values.approval.enabled }}{{ $list = append $list (include "qv.approvalOrigin" .) }}{{ end -}}
+{{- if .Values.console.enabled -}}
+{{- range $o := (default (list) .Values.console.approvalPageOrigins) -}}
+{{- $o = toString $o -}}
+{{- include "qv.checkOrigin" (dict "o" $o "env" $env "key" "console.approvalPageOrigins entry") | trim -}}
+{{- $pub := printf "https://%s" (lower $.Values.ingress.public.host) -}}
+{{- if or (eq $o $pub) (and $.Values.ingress.passthrough.enabled (eq $o (printf "https://%s" (lower $.Values.ingress.passthrough.host)))) }}{{ fail (printf "console.approvalPageOrigins entry %q is the core's own origin: an approval page must be a different origin than the API" $o) }}{{ end -}}
+{{- if not (has $o $list) }}{{ $list = append $list $o }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $list -}}
 {{- end -}}
 
 {{- define "qv.podSecurityContext" -}}
