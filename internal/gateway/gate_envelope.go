@@ -53,6 +53,11 @@ var ErrGateChangeRefused = errors.New("gateway: gate change refused")
 // by file), only not applied.
 var ErrGateVersionStale = errors.New("gateway: gate change is not newer than the zone's setting")
 
+// ErrGateVersionGap is the answer to an envelope that is ahead of the zone: its version is above the next one, so a version between is missing here. It is not
+// final: a cosigner waits (and raises an ALERT once) because the missing version may arrive from the topic or be applied from a file; the gateway, which has no
+// topic to wait on, refuses it.
+var ErrGateVersionGap = errors.New("gateway: gate change is ahead of the zone's setting: an earlier version is missing")
+
 // ChangeKindGateSetting is the kind of the console's change request that carries a Gate setting.
 const ChangeKindGateSetting = "gate_setting"
 
@@ -185,7 +190,7 @@ func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnve
 		return fmt.Errorf("%w: %w: version %d, the zone holds %d", ErrGateChangeRefused, ErrGateVersionStale, ch.Version, cur.Version)
 	}
 	if ch.Version != cur.Version+1 {
-		return refuse(fmt.Errorf("version %d is not the next after the current %d", ch.Version, cur.Version))
+		return fmt.Errorf("%w: %w: version %d, the zone holds %d", ErrGateChangeRefused, ErrGateVersionGap, ch.Version, cur.Version)
 	}
 	next := cur.clone()
 	if err := next.apply(cfg, ch, true); err != nil {

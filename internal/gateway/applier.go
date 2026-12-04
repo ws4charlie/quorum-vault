@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -172,6 +173,8 @@ func RunApplier(ctx context.Context, src ApplierSource, g *Guard, cfg *Config, f
 	}
 }
 
+var gapAlerted sync.Map // cosigner name -> the last gap alerted, so a wait is one ALERT, not one per retry
+
 // ConsumeApply handles one message of ApplyTopic at a cosigner: verify and apply, or record the refusal. It reports whether the message is done with (applied,
 // stale or refused: move on) or must be tried again (a transient error).
 func ConsumeApply(ctx context.Context, g *Guard, cfg *Config, actor string, value []byte, now time.Time, log *slog.Logger) (done bool) {
@@ -191,6 +194,14 @@ func ConsumeApply(ctx context.Context, g *Guard, cfg *Config, actor string, valu
 	case errors.Is(err, ErrGateVersionStale):
 		log.Info("gate change already in the zone; skipped", "error", err.Error())
 		return true
+	case errors.Is(err, ErrGateVersionGap):
+		// ahead of this cosigner: an earlier version is missing. Wait for it (the topic is in order, so it can only have been skipped, refused or applied from a file); one
+		// ALERT per version, then a quiet retry.
+		if v, ok := gapAlerted.Load(actor); !ok || v != err.Error() {
+			gapAlerted.Store(actor, err.Error())
+			log.Error("ALERT gate setting change is ahead of this cosigner: an earlier version is missing; waiting for it (apply it with qv-approvers gate-apply, docs/runbooks/gate-setting.md)", "error", err.Error())
+		}
+		return false
 	case errors.Is(err, ErrGateChangeRefused):
 		id := "unknown"
 		if f, perr := changeID(env); perr == nil {

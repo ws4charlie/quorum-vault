@@ -151,7 +151,7 @@ func TestKafkaRefusesWhatItShould(t *testing.T) {
 				t.Fatalf("%s wrote the apply topic: %v", who, err)
 			}
 		}
-		for who, group := range map[string]string{"cosigner-link-b": "qv-zone-apply-cosigner-b", "cosigner-link-c": "qv-zone-apply-cosigner-c"} {
+		for who, group := range map[string]string{"cosigner-link-b": "qv-zone-apply-cosigner-b", "cosigner-link-c": "qv-zone-apply-cosigner-c"} { // each reads in its own group
 			if err := consumeOnce(pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka"), topic, group); err != nil {
 				t.Fatalf("%s could not read the apply topic: %v", who, err)
 			}

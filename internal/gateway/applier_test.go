@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeSource struct {
@@ -118,5 +119,47 @@ func TestApplierRoundAndCosignerConsumption(t *testing.T) {
 	db.Close()
 	if ConsumeApply(ctx, g2, r.cfg, "cosigner-c", fwd.sent[0], r.clock(), log) {
 		t.Error("a database error was treated as done")
+	}
+}
+
+// Out of order and replay at a cosigner: a version ahead of it waits (not done, one ALERT) until the one before arrives; a lower version is skipped; each is applied once, in order.
+func TestCosignerOrdersAndReplaysTheApplyTopic(t *testing.T) {
+	r := newEnvRig(t)
+	ctx := context.Background()
+	log := slog.Default()
+	v1 := r.good(envOpt{})
+	other := r.settingFile()
+	other.SkewSeconds = 45
+	v2 := r.good(envOpt{version: 2, payload: GatePayload{Version: 2, Setting: other}})
+	m1, _ := json.Marshal(v1)
+	m2, _ := json.Marshal(v2)
+	now := r.clock()
+	if ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", m2, now, log) {
+		t.Fatal("version 2 was taken before version 1")
+	}
+	if ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", m2, now, log) {
+		t.Fatal("version 2 was taken on the retry")
+	}
+	if s, _ := r.cosGuard.EffectiveGate(ctx, r.cfg); s.Version != 0 {
+		t.Fatalf("a version ahead was applied: %d", s.Version)
+	}
+	if !ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", m1, now, log) {
+		t.Fatal("version 1 not done")
+	}
+	if !ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", m2, now, log) {
+		t.Fatal("version 2 not done after version 1")
+	}
+	// replays and an older version are skipped, nothing changes
+	for _, m := range [][]byte{m1, m2, m1} {
+		if !ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", m, now, log) {
+			t.Error("a replay was retried")
+		}
+	}
+	if s, err := r.cosGuard.EffectiveGate(ctx, r.cfg); err != nil || s.Version != 2 || s.Skew != 45*time.Second {
+		t.Fatalf("%+v %v", s, err)
+	}
+	var n int
+	if err := r.cosDB.QueryRow(ctx, `SELECT count(*) FROM gate_setting_changes`).Scan(&n); err != nil || n != 2 {
+		t.Errorf("%d rows, want 2 (%v)", n, err)
 	}
 }

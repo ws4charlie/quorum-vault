@@ -14,6 +14,9 @@ acl --deny-principal User:relay --operation write,create,delete,alter --topic qv
 # the gateway hands the Gate setting changes it has verified to the cosigners on qv.zone.apply (V9): only the gateway's link principal writes it (the relay's qv. prefix
 # above would cover it, so it is denied too) and only the cosigners' link principals read it, each in its own group. A cosigner verifies every message itself.
 acl --deny-principal User:relay --operation write,create,delete,alter --topic qv.zone.apply
+# the topic keeps every message for ever (retention.ms=-1): a cosigner that was down for any time catches up from it, in order, from its own group's offset (docs/runbooks/gate-setting.md)
+rpk topic create qv.zone.apply -c retention.ms=-1 -c retention.bytes=-1 "${X[@]}" >/dev/null 2>&1 || true
+rpk topic alter-config qv.zone.apply --set retention.ms=-1 --set retention.bytes=-1 "${X[@]}" >/dev/null
 acl --allow-principal User:gateway-link --operation write,describe,create --topic qv.zone.apply
 for b in b c; do
   acl --allow-principal "User:cosigner-link-$b" --operation read,describe --topic qv.zone.apply
