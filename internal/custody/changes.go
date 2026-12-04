@@ -32,6 +32,10 @@ var (
 	ErrChangeExpired = errors.New("custody: the change request has expired")
 	// ErrChangeNotPending is returned for a change that is no longer awaiting approval.
 	ErrChangeNotPending = errors.New("custody: the change request is no longer awaiting approval")
+	// ErrChangeApproved is returned when a change that the operators have approved (or the zone has applied) is withdrawn: it can no longer be.
+	ErrChangeApproved = errors.New("custody: the change request is already approved, so it can no longer be withdrawn")
+	// ErrNotRequester is returned when someone other than the requester withdraws a change.
+	ErrNotRequester = errors.New("custody: only the person who requested the change can withdraw it")
 )
 
 // Change statuses as stored (change_requests.status). "expired" is also derived at read time (Change.EffectiveStatus).
@@ -383,4 +387,77 @@ func (s *Service) expireIfLate(ctx context.Context, tx pgx.Tx, c *Change) (bool,
 		}
 	}
 	return true, nil
+}
+
+// cancelChangeIn withdraws a pending change in the caller's transaction: pending -> cancelled with its audit event (change.cancelled: change_id, flow_id when a
+// flow withdraws it, requested_by, the actor). A pending change past its expiry becomes expired instead (as every other move does) and is left so. An approved or
+// applied change is ErrChangeApproved (the operators' approvals exist, and the zone may be applying it); a rejected, expired or cancelled one is left as it is.
+// It reports whether this call cancelled it.
+func (s *Service) cancelChangeIn(ctx context.Context, tx pgx.Tx, id, actor, flowID string) (bool, error) {
+	c, err := s.lockChange(ctx, tx, id)
+	if err != nil {
+		return false, err
+	}
+	if late, err := s.expireIfLate(ctx, tx, &c); err != nil || late {
+		return false, err
+	}
+	switch c.Status {
+	case ChangePending:
+	case ChangeApproved, ChangeApplied:
+		return false, ErrChangeApproved
+	default:
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='cancelled', updated_at=now() WHERE id=$1 AND status='pending'`, id); err != nil {
+		return false, err
+	}
+	ev := map[string]any{"actor": actor, "change": id, "change_id": id, "requested_by": c.RequestedBy}
+	if flowID != "" {
+		ev["flow_id"] = flowID
+	}
+	return true, auditEvent(ctx, tx, id, "change.cancelled", ev)
+}
+
+// WithdrawFlowChange is what cancelling a flow does to the change the flow proposed (found by the flow's key, requestedBy and key as the flow made them): in the
+// flow's cancel transaction tx, a pending change is cancelled (see cancelChangeIn); no change yet (the flow had not proposed) is nothing to do.
+func (s *Service) WithdrawFlowChange(ctx context.Context, tx pgx.Tx, requestedBy, key, flowID, actor string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, requestedBy, key).Scan(&id)
+	if isNoRows(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = s.cancelChangeIn(ctx, tx, id, actor, flowID)
+	return err
+}
+
+// CancelChange withdraws a pending change at its requester's request (POST /console/v1/changes/{id}/cancel): anyone else is ErrNotRequester, a change that is
+// not pending is ErrChangeNotPending (an approved one ErrChangeApproved). The change is returned as it is after the call.
+func (s *Service) CancelChange(ctx context.Context, id, actor string) (Change, error) {
+	if !ValidID(actor) {
+		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
+	}
+	var out Change
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		out = c
+		if c.RequestedBy != actor {
+			return ErrNotRequester
+		}
+		did, err := s.cancelChangeIn(ctx, tx, id, actor, "")
+		if err != nil {
+			return err
+		}
+		if !did {
+			return ErrChangeNotPending
+		}
+		out.Status = ChangeCancelled
+		return nil
+	})
+	return out, err
 }

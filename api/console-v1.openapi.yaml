@@ -485,6 +485,29 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/changes/{id}/cancel:
+    post:
+      operationId: cancelChange
+      summary: Withdraw a pending change request
+      description: |
+        The person who requested a change withdraws it while it is still `pending`: it becomes `cancelled` (audit event `change.cancelled`), and an approval on it is
+        refused by the core as no longer awaiting approval. Anyone else gets 403 `forbidden`. A change that is already approved is 409 `change_approved`; one that is
+        not pending (rejected, expired, cancelled) is 409 `change_not_pending`. Roles: console-operator, console-admin.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The change, now `cancelled`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalItem" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Change requests are not available in this deployment. }
   /console/v1/flows/{id}/cancel:
     post:
       operationId: cancelFlow
@@ -493,6 +516,9 @@ paths:
         A running, waiting or failed flow is cancelled and its unfinished steps become `skipped`. It is refused with 409 `flow_irreversible` once an
         irreversible step (one whose effect cannot be undone) has started (it is no longer pending: running, waiting, done or failed), and a succeeded flow with 409 `flow_finished`.
         Cancelling a flow that is already cancelled returns it unchanged. Roles: console-operator, console-admin.
+        A `gate_setting` flow also WITHDRAWS its change request in the same transaction (a pending change becomes `cancelled`); for that kind only the person who
+        started the flow, or a console-admin, may cancel (others get 403 `forbidden`), and a change the operators have approved refuses the cancel with 409
+        `flow_irreversible`. A change that is already rejected, expired or cancelled is left as it is.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
       responses:

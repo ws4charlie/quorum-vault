@@ -57,6 +57,8 @@ func (a *API) flowError(w http.ResponseWriter, what string, err error) {
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeStepNotFailed, Message: "only a failed step of a failed flow can be retried"})
 	case errors.Is(err, flow.ErrFinished):
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeFlowFinished, Message: "the flow has succeeded"})
+	case errors.Is(err, flow.ErrNotRequester):
+		WriteError(w, &Error{Status: http.StatusForbidden, Code: CodeForbidden, Message: "only the person who started this flow, or a console-admin, can cancel it"})
 	case errors.Is(err, flow.ErrIrreversible):
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeFlowIrreversible, Message: "an irreversible step of this flow has started, so it can no longer be cancelled"})
 	default:
@@ -229,7 +231,7 @@ func (a *API) cancelFlow(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, e)
 		return
 	}
-	f, err := flow.Cancel(r.Context(), a.d.Pool, a.cfg.Org, id, principal(r).Sub)
+	f, err := flow.CancelBy(r.Context(), a.d.Pool, a.d.Flows, a.cfg.Org, id, principal(r).Sub, principal(r).Has(auth.ConsoleAdmin))
 	if err != nil {
 		a.flowError(w, "cancel flow", err)
 		return

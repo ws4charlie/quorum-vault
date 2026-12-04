@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/custody"
@@ -26,7 +27,10 @@ import (
 //	                approved, the flow cannot be cancelled from the console.
 //	finish          nothing left to do; the result says which version is in force.
 //
-// Cancelling the flow before approval does not withdraw the change request: it stays pending until it expires or is rejected.
+// Cancelling the flow before approval WITHDRAWS the change request (V9.1): in the cancel's own transaction a pending change becomes cancelled (audit
+// change.cancelled with change_id, flow_id, requested_by), so no operator can approve it any more (the core answers 409 "no longer awaiting approval"). Who
+// may cancel: the flow's requester, or a console-admin (anyone else: 403). A change the operators have approved is not withdrawn and the cancel is refused
+// (409 flow_irreversible), as it is once await_apply has started; a change already rejected, expired or cancelled is left as it is and the flow cancels.
 
 // Params is the params of the kind.
 type Params struct {
@@ -47,6 +51,13 @@ func GateSetting(svc *custody.Service) flow.Kind {
 				return nil, &flow.ParamError{Field: "params.setting", Message: err.Error()}
 			}
 			return json.Marshal(p)
+		},
+		OnCancel: func(ctx context.Context, tx pgx.Tx, c flow.CancelCtx) error {
+			err := svc.WithdrawFlowChange(ctx, tx, c.RequestedBy, "flow-"+c.FlowID.String(), c.FlowID.String(), c.Actor)
+			if errors.Is(err, custody.ErrChangeApproved) {
+				return flow.ErrIrreversible // the operators have approved it: no longer withdrawable
+			}
+			return err
 		},
 		Steps: []flow.Step{
 			{Name: "propose", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return propose(ctx, svc, in) }},

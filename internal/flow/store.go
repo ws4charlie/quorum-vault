@@ -23,6 +23,7 @@ var (
 	ErrIdempotencyConflict = errors.New("flow: the Idempotency-Key was used with another request")
 	ErrStepNotFailed       = errors.New("flow: only a failed step can be retried")
 	ErrFinished            = errors.New("flow: the flow is finished")
+	ErrNotRequester        = errors.New("flow: only the person who started the flow, or a console-admin, can cancel it")
 	ErrIrreversible        = errors.New("flow: an irreversible step has started, so the flow can no longer be cancelled")
 )
 
@@ -293,12 +294,18 @@ func Retry(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, st
 // has started (any status but pending: the engine marks a step running before its first look, so a step that does its effect and then waits has started) and a succeeded flow is ErrFinished. A flow that is already cancelled is returned as
 // it is.
 func Cancel(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, actor string) (*Flow, error) {
+	return CancelBy(ctx, pool, nil, org, id, actor, true)
+}
+
+// CancelBy is Cancel for a flow whose kind (reg) may withdraw what the flow proposed (Kind.OnCancel): the kind's hook runs in the same transaction, and for such a
+// kind only the flow's requester or an admin may cancel (ErrNotRequester). A flow that is already cancelled is returned as it is, whoever asks.
+func CancelBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string, id uuid.UUID, actor string, admin bool) (*Flow, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, requestedBy, status, err := lock(ctx, tx, org, id)
+	kind, requestedBy, status, err := lock(ctx, tx, org, id)
 	if err != nil {
 		return nil, err
 	}
@@ -316,6 +323,16 @@ func Cancel(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, a
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
+	}
+	if reg != nil {
+		if k, ok := reg.Get(kind); ok && k.OnCancel != nil {
+			if actor != requestedBy && !admin {
+				return nil, ErrNotRequester
+			}
+			if err := k.OnCancel(ctx, tx, CancelCtx{FlowID: id, Org: org, RequestedBy: requestedBy, Actor: actor, Admin: admin}); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'skipped', finished_at = now() WHERE flow_id = $1 AND status IN ('pending', 'running', 'waiting', 'failed')`, id); err != nil {
 		return nil, err
