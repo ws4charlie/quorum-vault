@@ -76,6 +76,14 @@ QV_IDP_K8S_TARGET: {{ required "idp.delivery.k8sSecret.name is required" .Values
 {{- end }}
 {{- else if .Values.idp.delivery.k8sSecret.enabled }}{{ fail "idp.delivery.k8sSecret.enabled needs idp.keycloak.enabled" }}
 {{- end }}
+{{- if .Values.gateCert.enabled }}
+{{- if not .Values.console.enabled }}{{ fail "gateCert.enabled needs console.enabled (the Gate registry is read for console.org)" }}{{ end }}
+QV_GATE_CERT_OPENBAO_URL: {{ required "gateCert.openbao is required when gateCert.enabled" .Values.gateCert.openbao | quote }}
+QV_GATE_CERT_TOKEN_FILE: /etc/qv/gate-cert/token
+{{- if .Values.gateCert.caSecret }}
+QV_GATE_CERT_CA_FILE: /etc/qv/gate-cert-ca/ca.crt
+{{- end }}
+{{- end }}
 {{- if .Values.custody.autoApprover.enabled }}
 QV_AUTO_APPROVER_KEY_FILE: /etc/qv/approver/{{ .Values.custody.autoApprover.key }}
 {{- end }}

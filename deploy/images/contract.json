@@ -19,12 +19,12 @@
     },
     "qv-worker": {
       "zone": "business",
-      "flags": ["config", "dsn", "temporal", "namespace", "task-queue", "auto-approver-key-file", "watchdog-stall", "watchdog-interval", "stop-timeout", "brokers", "console-org", "idp-keycloak-url", "idp-realm", "idp-credentials-dir", "idp-ca-file", "idp-audience", "idp-k8s-namespace", "idp-k8s-target", "metrics-listen", "tls-cert", "tls-key", "tls-ca", "tls-reload", "health-listen"],
-      "env": ["DATABASE_URL", "QV_TEMPORAL_ADDR", "QV_KAFKA_BROKERS", "QV_AUTO_APPROVER_KEY_FILE", "QV_HEALTH_LISTEN", "QV_WORKER_METRICS_LISTEN", "QV_METRICS_ALLOW_NON_LOOPBACK", "QV_ENV", "QV_CONSOLE_ORG", "QV_IDP_KEYCLOAK_URL", "QV_IDP_REALM", "QV_IDP_CREDENTIALS_DIR", "QV_IDP_CA_FILE", "QV_IDP_AUDIENCE", "QV_IDP_K8S_NAMESPACE", "QV_IDP_K8S_TARGET"],
+      "flags": ["config", "dsn", "temporal", "namespace", "task-queue", "auto-approver-key-file", "watchdog-stall", "watchdog-interval", "stop-timeout", "brokers", "console-org", "idp-keycloak-url", "idp-realm", "idp-credentials-dir", "idp-ca-file", "idp-audience", "idp-k8s-namespace", "idp-k8s-target", "gate-cert-openbao-url", "gate-cert-token-file", "gate-cert-ca-file", "gate-cert-ttl", "gate-cert-min-interval", "metrics-listen", "tls-cert", "tls-key", "tls-ca", "tls-reload", "health-listen"],
+      "env": ["DATABASE_URL", "QV_TEMPORAL_ADDR", "QV_KAFKA_BROKERS", "QV_AUTO_APPROVER_KEY_FILE", "QV_HEALTH_LISTEN", "QV_WORKER_METRICS_LISTEN", "QV_METRICS_ALLOW_NON_LOOPBACK", "QV_ENV", "QV_CONSOLE_ORG", "QV_IDP_KEYCLOAK_URL", "QV_IDP_REALM", "QV_IDP_CREDENTIALS_DIR", "QV_IDP_CA_FILE", "QV_IDP_AUDIENCE", "QV_IDP_K8S_NAMESPACE", "QV_IDP_K8S_TARGET", "QV_GATE_CERT_OPENBAO_URL", "QV_GATE_CERT_TOKEN_FILE", "QV_GATE_CERT_CA_FILE"],
       "requiredFlags": ["config"],
       "requiredAny": [["dsn", "DATABASE_URL"], ["temporal", "QV_TEMPORAL_ADDR"], ["tls-cert", "QV_TLS_CERT"]],
-      "pathFlags": ["config", "auto-approver-key-file", "idp-credentials-dir", "idp-ca-file", "tls-cert", "tls-key", "tls-ca"],
-      "pathEnv": ["QV_AUTO_APPROVER_KEY_FILE", "QV_IDP_CREDENTIALS_DIR", "QV_IDP_CA_FILE", "QV_TLS_CERT", "QV_TLS_KEY", "QV_TLS_CA"],
+      "pathFlags": ["config", "auto-approver-key-file", "idp-credentials-dir", "idp-ca-file", "gate-cert-token-file", "gate-cert-ca-file", "tls-cert", "tls-key", "tls-ca"],
+      "pathEnv": ["QV_AUTO_APPROVER_KEY_FILE", "QV_IDP_CREDENTIALS_DIR", "QV_IDP_CA_FILE", "QV_GATE_CERT_TOKEN_FILE", "QV_GATE_CERT_CA_FILE", "QV_TLS_CERT", "QV_TLS_KEY", "QV_TLS_CA"],
       "dsnRole": "qv_worker",
       "listen": { "ports": 0 },
       "loopbackOnly": ["metrics-listen", "QV_WORKER_METRICS_LISTEN"]

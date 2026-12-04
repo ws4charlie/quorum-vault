@@ -111,6 +111,17 @@ kind_operator_secrets() {
   done < <(jq -c '.entries[] | select(.operator)' "$QV_KIND_ROOT/deploy/helm/qv-certs/catalog.json")
 }
 
+# The worker's credential for the gate_cert flow (V12): a PERIODIC, renewable token (the worker renews it itself) whose policy is `update` on pki-business/sign/gate-client and renew-self only (deploy/openbao/prod/policies/gate-cert-signer.hcl),
+# mounted as the file `token`; and OpenBao's own CA for the worker to check it by. Run inside bao_in_cluster (lib-openbao.sh's bao). A new token each run; the old one expires.
+kind_gate_cert_token() {
+  local tok
+  bao PUT "sys/policies/acl/qv-gate-cert-signer" "$(jq -n --arg p "$(cat "$QV_KIND_ROOT/deploy/openbao/prod/policies/gate-cert-signer.hcl")" '{policy:$p}')" >/dev/null
+  tok="$(bao POST auth/token/create '{"policies":["qv-gate-cert-signer"],"no_default_policy":true,"no_parent":true,"period":"720h","renewable":true,"display_name":"qv-gate-cert-signer"}' | jq -r .auth.client_token)"
+  [ -n "$tok" ] && [ "$tok" != null ] || { echo "install.sh: OpenBao gave no token for the gate_cert flow" >&2; return 1; }
+  kn "$NS_BIZ" create secret generic qv-gate-cert-signer --from-literal=token="$tok" --dry-run=client -o yaml | k apply -f - >/dev/null
+  kn "$NS_BIZ" create secret generic qv-openbao-ca --from-file=ca.crt="$S/bao-tls.crt" --dry-run=client -o yaml | k apply -f - >/dev/null
+}
+
 # The trust a SERVER of the lane reads (CloudNativePG, Redpanda, Temporal and its gate, Keycloak, SeaweedFS): the zone's whole bundle (every anchor of the zone, so a
 # CA roll has an overlap), NOT the `ca.crt` cert-manager writes into a certificate Secret, which is the single newest anchor. Kept in step with the anchors by this
 # phase: after `scripts/pki.sh rotate-child`-style rotation run `ci/kind/install.sh pki`, which rewrites these Secrets (and the chart's trust bundles with phase certs).
@@ -141,6 +152,7 @@ phase_pki() {
   cp "$WORK/openbao/anchor-business.pem" "$S/ca-business.crt"; cp "$WORK/openbao/anchor-signing.pem" "$S/ca-signing.crt"
   lane_trust_secrets
   bao_in_cluster kind_operator_secrets
+  bao_in_cluster kind_gate_cert_token
 }
 
 phase_certs() {

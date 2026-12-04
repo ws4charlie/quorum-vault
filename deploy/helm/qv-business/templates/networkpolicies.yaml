@@ -42,6 +42,10 @@ spec:
 {{- if not $n.kubeApi.peers }}{{ fail "idp.delivery.k8sSecret.enabled needs network.kubeApi.peers (the API server's addresses): an empty list would allow every destination" }}{{ end }}
 {{- $w = append $w (dict "peers" $n.kubeApi.peers "ports" $n.kubeApi.ports) }}
 {{- end }}
+{{- if .Values.gateCert.enabled }}
+{{- if not $n.openbao.peers }}{{ fail "gateCert.enabled needs network.openbao.peers (OpenBao's addresses): an empty list would allow every destination" }}{{ end }}
+{{- $w = append $w (dict "peers" $n.openbao.peers "ports" $n.openbao.ports) }}
+{{- end }}
 {{- $_ := set $egress "worker" $w }}
 {{- range $c, $rules := $egress }}
 {{- if or (ne $c "archiver") $.Values.archiver.enabled }}

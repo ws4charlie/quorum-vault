@@ -135,9 +135,21 @@ func (r GateClientRow) LifetimeDays() float64 {
 	return r.CertNotAfter.Sub(r.CertNotBefore).Hours() / 24
 }
 
-// GateClients lists the stored clients that called within GateClientMaxIdle of now, by name.
+// GateClients lists the clients the expiry check and the console's health show: the clients that called within GateClientMaxIdle of now, with the certificate the core has SEEN in
+// use; and the registered active clients the core has not seen yet, with the newest certificate the gate_cert flow issued for them (while it has not ended more than
+// GateClientMaxIdle ago), so a Gate that has a certificate and has not called yet still alerts. Once a certificate has been seen, only the seen one decides: a certificate issued
+// for the client by someone else never moves the alert (gate_cert_issuances is read only for a client with no observation).
 func GateClients(ctx context.Context, pool *pgxpool.Pool, now time.Time) ([]GateClientRow, error) {
-	rows, err := pool.Query(ctx, `SELECT name, cert_not_before, cert_not_after, last_call_at FROM gate_clients WHERE last_call_at > $1 ORDER BY name`, now.Add(-GateClientMaxIdle))
+	cut := now.Add(-GateClientMaxIdle)
+	rows, err := pool.Query(ctx, `SELECT c.name,
+			CASE WHEN c.cert_not_after > 'epoch' THEN c.cert_not_before ELSE i.nb END,
+			CASE WHEN c.cert_not_after > 'epoch' THEN c.cert_not_after ELSE i.na END,
+			c.last_call_at
+		FROM gate_clients c
+		LEFT JOIN LATERAL (SELECT cert_not_before AS nb, cert_not_after AS na FROM gate_cert_issuances WHERE client = c.name ORDER BY cert_not_after DESC LIMIT 1) i ON true
+		WHERE c.last_call_at > $1
+		   OR (c.registered_at IS NOT NULL AND c.status = 'active' AND c.cert_not_after <= 'epoch' AND i.na > $1)
+		ORDER BY c.name`, cut)
 	if err != nil {
 		return nil, err
 	}

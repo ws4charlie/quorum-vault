@@ -394,6 +394,8 @@ paths:
         made (200 instead of 201), with another body it is 409 `idempotency_conflict`. The flow is recorded with all its steps `pending` and the worker runs
         it; nothing waits for a step, so the console polls `GET /flows/{id}`. The kind `noop` (steps prepare, wait, finish; params `wait_seconds` 0-3600)
         exists only in a dev or test environment: in production it is a 400 on `kind`.
+        The kind `gate_cert` (a certificate for a registered Gate from its CSR; params `slug` and `csr_pem`, checked when the flow is created) needs the role **console-admin**:
+        a console-operator gets 403 `forbidden`. The kind `gate_client` exists only in dev and test.
       parameters:
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string } }
       requestBody:

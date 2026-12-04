@@ -430,3 +430,29 @@ func TestCancelRouteOfAKindThatWithdraws(t *testing.T) {
 		t.Fatalf("requester cancel: %d %s (withdrawn %d)", w.Code, w.Body.String(), withdrawn)
 	}
 }
+
+// Guard (V12 fix1, lead's decision): starting a gate_cert flow needs console-admin; an operator is refused (403) before anything is created, an admin is not; every other kind keeps the
+// route's roles. The rule is one entry (kindRoles).
+func TestGateCertNeedsConsoleAdmin(t *testing.T) {
+	g := newFlowRig(t, auth.Test)
+	k := flowtest.Kind("gate_cert", flowtest.Step{Name: "a"})
+	if err := g.reg.Register(k); err != nil {
+		t.Fatal(err)
+	}
+	op := g.consoleToken("op", operator, nil)
+	adm := g.consoleToken("root", admin, nil)
+	errCode(t, g.post("/console/v1/flows", op, "gc1", `{"kind":"gate_cert"}`), 403, CodeForbidden)
+	if w := g.post("/console/v1/flows", adm, "gc2", `{"kind":"gate_cert"}`); w.Code != 201 {
+		t.Fatalf("an admin: %d %s", w.Code, w.Body.String())
+	}
+	// another kind is still open to an operator
+	if err := g.reg.Register(flowtest.Kind("other", flowtest.Step{Name: "a"})); err != nil {
+		t.Fatal(err)
+	}
+	if w := g.post("/console/v1/flows", op, "gc3", `{"kind":"other"}`); w.Code != 201 {
+		t.Fatalf("an operator on another kind: %d %s", w.Code, w.Body.String())
+	}
+	if n := len(kindRoles); n != 1 {
+		t.Errorf("%d kind rules: the rule is one entry", n)
+	}
+}

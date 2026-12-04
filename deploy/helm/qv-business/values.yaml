@@ -161,6 +161,17 @@ idp:
       enabled: false
       namespace: ""                  # Gate's namespace (a Role and RoleBinding are made THERE: create of Secrets, and get/update of the one named Secret)
       name: gate-credentials         # the one Secret (keys client_id, client_secret)
+# The worker's Gate certificate issuer (V12; docs/runbooks/agentgate-client.md): the flow kind gate_cert signs a Gate's CSR through OpenBao's PKI, role gate-client of pki-business
+# (deploy/openbao/pki-plan.json). The worker holds NO CA key: its credential is an OpenBao token whose policy is `update` on pki-business/sign/gate-client and nothing else
+# (deploy/openbao/prod/policies/gate-cert-signer.hcl), mounted as the file `token` of an existing Secret. Needs console.enabled (the Gate registry is read for console.org).
+gateCert:
+  enabled: false
+  openbao: ""                    # https://openbao.example:8443 (http only with worker.env dev or test)
+  tokenSecret: qv-gate-cert-signer   # an existing Secret with the key `token`
+  caSecret: ""                   # an existing Secret with the key `ca.crt` of the CA that signed OpenBao's certificate; empty for a public one
+  ttl: 720h                      # the Gate certificate's lifetime (1h-720h, the role's maximum): 30 days, renewed at two thirds
+  minInterval: 10m               # a new gate_cert for a Gate is refused while another for it runs or one was issued less than this ago
+  # tokenSecret's token must be PERIODIC and renewable (the worker renews it itself; deploy/openbao/prod/policies/gate-cert-signer.hcl)
 podDisruptionBudgets: { enabled: true }                         # core, worker, relay: minAvailable 1 (archiver has one replica: none)
 topologySpread: { enabled: true }                               # spread replicas over nodes (soft)
 
@@ -215,6 +226,8 @@ network:
   # Outside the cluster: the identity provider, the chain nodes, the archive store. NetworkPolicy matches addresses, not names: replace with the provider's
   # addresses or a private endpoint. The default allows public addresses only (not the cluster's private ranges).
   idp:     { peers: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }], ports: [443] }
+  # OpenBao, for the Gate certificate flow only (gateCert.enabled): there is no default, name its addresses (an empty list would allow every destination).
+  openbao: { peers: [], ports: [8200] }
   # The Kubernetes API server, for k8s_secret delivery only (idp.delivery.k8sSecret.enabled): there is no default, name its addresses.
   kubeApi: { peers: [], ports: [443, 6443] }
   chain:   { peers: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }], ports: [443] }

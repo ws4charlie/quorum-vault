@@ -166,6 +166,7 @@ func run(log *slog.Logger) error {
 	} else if *consoleOrg != "" || *consoleOrigins != "" || *approvalPageOrigin != "" {
 		return errors.New("-console-org, -console-origins or -approval-page-origin is set but -console is off: turn the console on (QV_CONSOLE=1) or remove them")
 	}
+	var gatePeer pki.AllowFunc // set once the service exists (below): the registry is read through it
 	// TLS is required: only an explicit dev switch (QV_ALLOW_PLAINTEXT=1 with QV_ENV=dev) runs without it, and production refuses that.
 	tsrc, err := tlsFor("qv-core", pki.ZoneBusiness, log)
 	if err != nil {
@@ -176,7 +177,8 @@ func run(log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("-service-allow: %w", err)
 		}
-		authn.RequireServiceCert(pki.ZoneBusiness, allow)
+		// per-Gate names (business/agentgate-<slug>) pass when the Gate registry holds them as active clients, without a config edit; the legacy name stays on the list
+		authn.RequireServiceCertOr(pki.ZoneBusiness, allow, func(n string) bool { return gatePeer != nil && gatePeer(n) })
 	} else {
 		log.Warn("DEV ONLY: serving plain http (QV_ALLOW_PLAINTEXT=1)")
 	}
@@ -212,6 +214,7 @@ func run(log *slog.Logger) error {
 	}
 	defer backend.Close()
 	svc := custody.New(pool, cfg, backend.Adapter, backend.Reader)
+	gatePeer = svc.GateCertPeerAllowed
 	svc.ChangeCfg = custody.ChangeSettings{Org: consoleCfg.Org, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL, GateSettingApprovals: *gateApprovals}
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
@@ -247,6 +250,9 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil { // the core only checks params; the worker runs the steps
 			return err
 		}
+		if err := flowReg.Register(consoleflows.GateCert(nil)); err != nil { // the core checks the params (the CSR included); the worker issues
+			return err
+		}
 		if env := auth.EnvironmentFromEnv(); env == auth.Dev || env == auth.Test { // the Gate client flow: dev and test only; the core checks its params, the worker runs it
 			if err := flowReg.Register(consoleflows.GateClient(nil)); err != nil {
 				return err
@@ -270,7 +276,7 @@ func run(log *slog.Logger) error {
 		// People come with a bearer token and no certificate; a caller that does show a certificate must have a valid, allow-listed one, and a
 		// service token is accepted only with one (internal/auth). Humans and services share this one address.
 		allow, _ := pki.ParseAllow(*serviceAllow)
-		srv.TLSConfig = tsrc.ServerConfig(pki.OptionalClient, allow)
+		srv.TLSConfig = tsrc.ServerConfigOr(pki.OptionalClient, allow, func(n string) bool { return svc.GateCertPeerAllowed(n) })
 		go tsrc.Run(ctx.Done())
 	}
 	if *metricsListen != "" {

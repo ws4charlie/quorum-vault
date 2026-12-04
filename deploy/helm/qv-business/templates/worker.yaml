@@ -37,6 +37,12 @@ spec:
             - {{ .Values.temporal.namespace | quote }}
             - -stop-timeout
             - {{ printf "%ds" (int .Values.worker.stopTimeoutSeconds) | quote }}
+            {{- if .Values.gateCert.enabled }}
+            - -gate-cert-ttl
+            - {{ .Values.gateCert.ttl | quote }}
+            - -gate-cert-min-interval
+            - {{ .Values.gateCert.minInterval | quote }}
+            {{- end }}
           envFrom:
             - configMapRef: { name: {{ include "qv.cmName" (dict "ctx" . "c" "worker-env" "data" (include "qv.env.worker" .)) }} }
           {{- if ne .Values.worker.probes.mode "none" }}
@@ -50,6 +56,12 @@ spec:
             {{- if .Values.custody.autoApprover.enabled }}
             - { name: approver, mountPath: /etc/qv/approver, readOnly: true }
             {{- end }}
+            {{- if .Values.gateCert.enabled }}
+            - { name: gate-cert-token, mountPath: /etc/qv/gate-cert, readOnly: true }
+            {{- if .Values.gateCert.caSecret }}
+            - { name: gate-cert-ca, mountPath: /etc/qv/gate-cert-ca, readOnly: true }
+            {{- end }}
+            {{- end }}
             {{- if .Values.idp.keycloak.enabled }}
             - { name: idp-credentials, mountPath: /etc/qv/idp, readOnly: true }
             {{- if .Values.oidc.caSecret }}
@@ -62,6 +74,14 @@ spec:
         {{- if .Values.custody.autoApprover.enabled }}
         - name: approver
           secret: { secretName: {{ .Values.custody.autoApprover.secretName }}, defaultMode: 288 }
+        {{- end }}
+        {{- if .Values.gateCert.enabled }}
+        - name: gate-cert-token
+          secret: { secretName: {{ .Values.gateCert.tokenSecret }}, defaultMode: 288, items: [{ key: token, path: token }] }
+        {{- if .Values.gateCert.caSecret }}
+        - name: gate-cert-ca
+          secret: { secretName: {{ .Values.gateCert.caSecret }}, defaultMode: 292, items: [{ key: ca.crt, path: ca.crt }] }
+        {{- end }}
         {{- end }}
         {{- if .Values.idp.keycloak.enabled }}
         - name: idp-credentials
