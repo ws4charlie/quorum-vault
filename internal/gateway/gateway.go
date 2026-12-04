@@ -103,17 +103,22 @@ type Options struct {
 
 // Gateway claims sign jobs and signs the ones it independently approves.
 type Gateway struct {
-	cfg     *Config
-	codecs  map[string]ChainCodec
-	signers map[string]signer.Signer // partition ID -> signer
-	guard   *Guard
-	dec     *Decider
-	jobs    *pgxpool.Pool // business database, role qv_gateway
-	opt     Options
-	gens    *genSigners // later generations of a key: Options.Generations and the built-in deposit-tree builder
-	edMu    sync.Mutex
-	edGens  map[string]signer.MessageDeriver // later generations of a Solana deposit tree, by partition and keyset
-	msgGens map[string]signer.MessageSigner  // later generations of a Solana hot shard, by partition, keyset and key (guarded by edMu)
+	viewMu       sync.RWMutex // guards cfg, codecs, signers and dec: ReloadShards swaps them when a shard record is applied (shards.go)
+	cfg          *Config
+	codecs       map[string]ChainCodec
+	signers      map[string]signer.Signer // partition ID -> signer
+	guard        *Guard
+	dec          *Decider
+	shardVersion int64
+	shardHash    string        // hash of the newest record the current view holds
+	reloadMu     sync.Mutex    // one reload at a time: two would open the same signers twice
+	shardClosers []func()      // closers of the signers ReloadShards opened
+	jobs         *pgxpool.Pool // business database, role qv_gateway
+	opt          Options
+	gens         *genSigners // later generations of a key: Options.Generations and the built-in deposit-tree builder
+	edMu         sync.Mutex
+	edGens       map[string]signer.MessageDeriver // later generations of a Solana deposit tree, by partition and keyset
+	msgGens      map[string]signer.MessageSigner  // later generations of a Solana hot shard, by partition, keyset and key (guarded by edMu)
 
 	inflight sync.WaitGroup // signer calls still running, abandoned ones included
 
@@ -255,11 +260,12 @@ var errSigner = errors.New("signer failed")
 var errUnavailable = errors.New("signer unavailable")
 
 func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, replayed bool, err error) {
-	if mc, ok := g.codecs[job.Chain].(MessageCodec); ok {
+	v := g.view() // ONE snapshot for the whole decision: a reload in the middle never gives it a decider of one view and signers of another
+	if mc, ok := v.codecs[job.Chain].(MessageCodec); ok {
 		return g.evaluateMessage(ctx, job, mc)
 	}
 	var pub *ecdsa.PublicKey
-	s := g.signers[job.PartitionID]
+	s := v.signers[job.PartitionID]
 	if s != nil {
 		var err error
 		if s, err = g.signerFor(ctx, job, s); err != nil {
@@ -268,7 +274,7 @@ func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, re
 	}
 	if d, ok := s.(signer.Deriver); ok {
 		// A signer for a key tree: the job names its key by path, and that key is the one that would sign.
-		kp, ok := g.codecs[job.Chain].(KeyPathCodec)
+		kp, ok := v.codecs[job.Chain].(KeyPathCodec)
 		if !ok {
 			return nil, false, fmt.Errorf("%w: chain %q has no key paths but partition %q has a key tree", errSigner, job.Chain, job.PartitionID)
 		}
@@ -300,12 +306,12 @@ func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, re
 	if s != nil {
 		pub = s.PublicKey()
 	}
-	v, err := g.dec.Decide(ctx, job, pub)
+	verdict, err := v.dec.Decide(ctx, job, pub)
 	if err != nil {
 		return nil, false, err
 	}
-	if !v.NeedSign {
-		return v.Signature, v.Replayed, nil
+	if !verdict.NeedSign {
+		return verdict.Signature, verdict.Replayed, nil
 	}
 
 	// Phase 2, sign, outside any lock or transaction, within sign_timeout.
@@ -354,7 +360,7 @@ func (g *Gateway) sign(ctx context.Context, s signer.Signer, digest []byte) ([]b
 func (g *Gateway) signWith(ctx context.Context, s signer.Signer, digest []byte, opts signer.SignOptions) ([]byte, error) {
 	var dg [32]byte
 	copy(dg[:], digest)
-	sctx, cancel := context.WithTimeout(ctx, g.cfg.SignTimeout)
+	sctx, cancel := context.WithTimeout(ctx, g.curCfg().SignTimeout)
 	defer cancel()
 	type result struct {
 		res signer.Result
@@ -381,9 +387,9 @@ func (g *Gateway) signWith(ctx context.Context, s signer.Signer, digest []byte, 
 		return raw, nil
 	case <-sctx.Done():
 		if rt, ok := s.(interface{ RetryOnTimeout() bool }); ok && rt.RetryOnTimeout() {
-			return nil, fmt.Errorf("%w: sign timed out after %s", errUnavailable, g.cfg.SignTimeout)
+			return nil, fmt.Errorf("%w: sign timed out after %s", errUnavailable, g.curCfg().SignTimeout)
 		}
-		return nil, fmt.Errorf("%w: sign timed out after %s", errSigner, g.cfg.SignTimeout)
+		return nil, fmt.Errorf("%w: sign timed out after %s", errSigner, g.curCfg().SignTimeout)
 	}
 }
 
@@ -447,7 +453,7 @@ func (g *Gateway) evaluateMessage(ctx context.Context, job signjob.Job, mc Messa
 	if s != nil {
 		key.Ed25519 = s.PublicKey()
 	}
-	v, err := g.dec.DecideKey(ctx, job, key)
+	v, err := g.curDec().DecideKey(ctx, job, key)
 	if err != nil {
 		return nil, false, err
 	}
@@ -472,7 +478,7 @@ func (g *Gateway) evaluateMessage(ctx context.Context, job signjob.Job, mc Messa
 
 // signMessage is signWith for a MessageSigner.
 func (g *Gateway) signMessage(ctx context.Context, s signer.MessageSigner, msg []byte, opts signer.SignOptions) ([]byte, error) {
-	sctx, cancel := context.WithTimeout(ctx, g.cfg.SignTimeout)
+	sctx, cancel := context.WithTimeout(ctx, g.curCfg().SignTimeout)
 	defer cancel()
 	type result struct {
 		res signer.MessageResult
@@ -496,9 +502,9 @@ func (g *Gateway) signMessage(ctx context.Context, s signer.MessageSigner, msg [
 		return r.res.Signature, nil
 	case <-sctx.Done():
 		if rt, ok := s.(interface{ RetryOnTimeout() bool }); ok && rt.RetryOnTimeout() {
-			return nil, fmt.Errorf("%w: sign timed out after %s", errUnavailable, g.cfg.SignTimeout)
+			return nil, fmt.Errorf("%w: sign timed out after %s", errUnavailable, g.curCfg().SignTimeout)
 		}
-		return nil, fmt.Errorf("%w: sign timed out after %s", errSigner, g.cfg.SignTimeout)
+		return nil, fmt.Errorf("%w: sign timed out after %s", errSigner, g.curCfg().SignTimeout)
 	}
 }
 
@@ -525,4 +531,49 @@ func (g *Gateway) resumed(chain string) {
 	if was {
 		g.opt.Logger.Info("signer available again: signing resumed", "chain", chain)
 	}
+}
+
+// zoneView is the running configuration as one value: the effective config, the chains' codecs, the signers and the decider that were built from them together.
+type zoneView struct {
+	cfg     *Config
+	codecs  map[string]ChainCodec
+	signers map[string]signer.Signer
+	dec     *Decider
+}
+
+func (g *Gateway) view() zoneView {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return zoneView{cfg: g.cfg, codecs: g.codecs, signers: g.signers, dec: g.dec}
+}
+
+// LiveShards is the newest shard record this gateway ENFORCES (version and hash): what the zone status reports. It stays behind the stored records when a reload failed.
+func (g *Gateway) LiveShards() (int64, string) {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.shardVersion, g.shardHash
+}
+
+func (g *Gateway) curCfg() *Config {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.cfg
+}
+
+func (g *Gateway) curCodecs() map[string]ChainCodec {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.codecs
+}
+
+func (g *Gateway) curSigners() map[string]signer.Signer {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.signers
+}
+
+func (g *Gateway) curDec() *Decider {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.dec
 }

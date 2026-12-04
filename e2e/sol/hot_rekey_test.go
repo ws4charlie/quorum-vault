@@ -109,6 +109,9 @@ func TestSwFlowsHotKeyReplacementDrivenByTheTool(t *testing.T) {
 	s.waitDeposits("k4-a", 30*oneSOL, 5_000*tknUnit)
 	addrA, _ := s.depositAddressOf("k4-a")["address"].(string)
 	s.waitSwept("the deposits swept into the old key", "SOL", addrA)
+	// The token deposit is its own sweep. A sweep that could not take a nonce (the pool is small) is planned again, so the SOL can be gone while the tokens are still on the deposit key:
+	// waiting for the SOL alone let `tokensBefore` be read before the token sweep landed (CI run 47404950667, 5000 TKN more in the drain than the test had counted). Wait for both.
+	s.waitSwept("the token deposit swept into the old key", "TKN", addrA)
 	s.reconcileClean("before the replacement")
 	tokensBefore := s.tokensOf(oldHot)
 	if tokensBefore == 0 {

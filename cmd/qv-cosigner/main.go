@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -121,6 +122,13 @@ func run(log *slog.Logger) error {
 	if *brokers == "" {
 		log.Error("ALERT no -brokers: this zone's audit chain heads are not published, so a truncated or rewritten chain cannot be detected from outside the database")
 	}
+	var cosRef atomic.Pointer[cosigner.Cosigner] // the running cosigner, for the shard records the consumer stores and for the status
+	guard.SetLiveShards(func() (int64, string) { // the status reports the shard record this cosigner ENFORCES, not the one stored
+		if cs := cosRef.Load(); cs != nil {
+			return cs.LiveShards()
+		}
+		return 0, ""
+	})
 	if *brokers != "" {
 		kopts, err := kafkatls.Options(lsrc)
 		if err != nil {
@@ -139,7 +147,14 @@ func run(log *slog.Logger) error {
 		// this cosigner's own guard database (internal/gateway/applier.go).
 		if role != "" && cfg.Operators != nil && cfg.ChangeOrg != "" {
 			go func() {
-				if err := gateway.RunApplyConsumer(ctx, guard, cfg, strings.Split(*brokers, ","), kopts, "cosigner-"+role, log); err != nil {
+				if err := gateway.RunApplyConsumer(ctx, guard, cfg, strings.Split(*brokers, ","), kopts, "cosigner-"+role, log,
+					gateway.WithShardsApplied(func(c context.Context) { // a stored shard record is taken into the running decider at once
+						if cs := cosRef.Load(); cs != nil {
+							if err := cs.ReloadShards(c, cfg, guard); err != nil {
+								log.Error("ALERT a stored shard record could not be taken into the running cosigner; the reloader tries again", "error", err.Error())
+							}
+						}
+					})); err != nil {
 					log.Error("the gate change consumer stopped", "error", err.Error())
 				}
 			}()
@@ -156,6 +171,19 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	cosRef.Store(c)
+	go func() { // records stored while this process was down, or whose reload failed
+		for {
+			if err := c.ReloadShards(ctx, cfg, guard); err != nil {
+				log.Error("ALERT shard records could not be taken into the cosigner", "error", err.Error())
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+			}
+		}
+	}()
 	// The channel to the party is mutually authenticated. Missing material stops the process; plain text only under the development switch.
 	var sockTLS *tls.Config
 	if *sockCert == "" && *sockKey == "" && *partyPins == "" {

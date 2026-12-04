@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -25,6 +26,8 @@ type ZoneStatus struct {
 	SettingVersion *int64          `json:"setting_version"`
 	ApproverSeq    *int64          `json:"approver_seq"`
 	KeysetSeq      *int64          `json:"keyset_seq"`
+	ShardVersion   *int64          `json:"shard_version"`          // the newest shard record the checker ENFORCES (V14a: the live version, not the stored one); nil: not reported
+	ShardHash      string          `json:"shard_hash,omitempty"`   // hex SHA-256 of that record's bytes: next to the version it shows a split
 	GateSetting    json.RawMessage `json:"gate_setting,omitempty"` // PublicGateSetting
 }
 
@@ -111,6 +114,16 @@ func (g *Guard) zoneStatus(ctx context.Context, cfg *Config, name string, now ti
 	} else {
 		notes = append(notes, "keysets: "+err.Error())
 	}
+	if g.liveShards != nil { // what the running checker enforces: behind the stored version when a reload failed
+		v, h := g.liveShards()
+		st.ShardVersion, st.ShardHash = &v, h
+	} else if _, set, err := g.EffectiveShards(ctx, cfg); err == nil || set != nil { // no running view to ask (a tool, a test): what the guard holds
+		v, h := set.ShardHead()
+		v = set.Version
+		st.ShardVersion, st.ShardHash = &v, h
+	} else {
+		notes = append(notes, "shard records: "+err.Error())
+	}
 	return st, strings.Join(notes, "; ")
 }
 
@@ -145,21 +158,46 @@ func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) err
 		return fmt.Errorf("gateway: zone status: %q is not the gateway's row", st.Name)
 	}
 	update := func() (int64, error) {
-		tag, err := db.Exec(ctx, `UPDATE zone_status SET heartbeat = now(), setting_version = $1, approver_seq = $2, keyset_seq = $3, gate_setting = $4`,
-			st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+		tag, err := db.Exec(ctx, `UPDATE zone_status SET heartbeat = now(), setting_version = $1, approver_seq = $2, keyset_seq = $3, gate_setting = $4, shard_version = $5, shard_hash = $6`,
+			st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting), st.ShardVersion, nullStr(st.ShardHash))
 		return tag.RowsAffected(), err
 	}
 	n, err := update()
 	if err != nil || n > 0 {
 		return err
 	}
-	_, err = db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5)`,
-		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+	_, err = db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting, shard_version, shard_hash) VALUES ($1, now(), $2, $3, $4, $5, $6, $7)`,
+		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting), st.ShardVersion, nullStr(st.ShardHash))
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
 		_, err = update()
 	}
 	return err
+}
+
+// replicaName is this process's name in the replica rows: its host name (the pod's), cut to the characters a row name allows.
+func replicaName() string {
+	h, _ := os.Hostname()
+	var b []byte
+	for _, c := range []byte(h) {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' {
+			b = append(b, c)
+		}
+	}
+	if len(b) == 0 {
+		return "unknown"
+	}
+	if len(b) > 63 {
+		b = b[:63]
+	}
+	return string(b)
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func nullJSON(b json.RawMessage) any {
@@ -182,6 +220,12 @@ func RunZoneStatus(ctx context.Context, db ZoneStatusExec, g *Guard, cfg *Config
 		st, note := g.zoneStatus(rctx, cfg, name, time.Now())
 		parts.note(log, "zone status: a part of the report cannot be read", note)
 		err := UpsertZoneStatus(rctx, db, st)
+		if err == nil && name == "gateway" && st.ShardVersion != nil {
+			// this replica's own shard state, in its own row: one replica that failed to reload does not hide behind another's report (migration 0051)
+			if _, rerr := db.Exec(rctx, `SELECT zone_shard_replica_report($1, $2, $3)`, replicaName(), *st.ShardVersion, nullStr(st.ShardHash)); rerr != nil {
+				send.note(log, "this gateway replica's shard state could not be reported", fmt.Sprint(rerr))
+			}
+		}
 		if ctx.Err() == nil {
 			if err != nil {
 				send.note(log, "zone status could not be reported; the console shows the zone's last report", fmt.Sprint(err))

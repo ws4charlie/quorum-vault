@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -119,6 +120,14 @@ func run(log *slog.Logger) error {
 	go gateway.RunGatePruner(ctx, guard, time.Hour, log)
 	// The gateway's own row of the zone status table in the business database (heartbeat, the versions it holds, the effective Gate setting as public data): read-only
 	// information for the console. The role may upsert its own row and nothing else (migration 0043); a failure is logged and never touches a decision.
+	var gwRef atomic.Pointer[gateway.Gateway] // the running gateway, for the shard records the applier stores and for the status
+	// the status reports the shard record the RUNNING gateway enforces, not the one stored: a reload that failed shows as a version behind
+	guard.SetLiveShards(func() (int64, string) {
+		if g := gwRef.Load(); g != nil {
+			return g.LiveShards()
+		}
+		return 0, ""
+	})
 	go gateway.RunZoneStatus(ctx, jobs, guard, cfg, "gateway", 15*time.Second, log)
 
 	// The routing of 2-of-3 signatures: the gateway's own health checks of the parties and the operators' signed preferred pair (mpc_route).
@@ -217,7 +226,16 @@ func run(log *slog.Logger) error {
 		if cfg.Operators != nil && cfg.ChangeOrg != "" {
 			go gateway.RunApplier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, gateway.KafkaForwarder{Publish: func(c context.Context, topic, key string, payload []byte) error {
 				return pub.Publish(c, outbox.Event{Topic: topic, Key: key, Payload: payload})
-			}}, 5*time.Second, log)
+			}}, 5*time.Second, log,
+				// shard records (V14a): the parties are asked for the keyset before a record is stored, and a stored record is taken into the running gateway at once
+				gateway.WithKeysetCheck(gateway.PartyKeysetCheck(cfg)),
+				gateway.WithShardsApplied(func(c context.Context) {
+					if g := gwRef.Load(); g != nil {
+						if err := g.ReloadShards(c, cfg, router, log); err != nil {
+							log.Error("ALERT a stored shard record could not be taken into the running gateway; the reloader tries again", "error", err.Error())
+						}
+					}
+				}))
 		}
 	}
 	id := *worker
@@ -230,6 +248,9 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	gwRef.Store(gw)
+	defer gw.CloseShardSigners()
+	go gw.RunShardReloader(ctx, cfg, router, 15*time.Second, nil, log) // records applied by another replica, a reload that failed, a restart behind the guard
 	log.Info("qv-gateway started", "worker", id, "chains", len(cfg.Chains), "partitions", len(signers)+len(hotMsg))
 	probe.SetReady(true)
 	if err := gw.Run(ctx, *interval); err != nil {

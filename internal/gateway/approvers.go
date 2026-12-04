@@ -107,6 +107,7 @@ type RetiredAfter struct {
 	Approvers int64 `json:"approvers"` // the approver changes' sequence number
 	Keysets   int64 `json:"keysets"`   // the keyset records' sequence number
 	Gate      int64 `json:"gate"`      // the Gate setting's version
+	Shards    int64 `json:"shards"`    // the shard records' version (V14a)
 }
 
 // The logs an operator signature is judged for (VerifyOptions.Stream).
@@ -114,6 +115,7 @@ const (
 	StreamApprovers = "approvers"
 	StreamKeysets   = "keysets"
 	StreamGate      = "gate"
+	StreamShards    = "shards" // the shard_activation records (V14a)
 )
 
 func (r RetiredAfter) bound(stream string) int64 {
@@ -124,6 +126,8 @@ func (r RetiredAfter) bound(stream string) int64 {
 		return r.Keysets
 	case StreamGate:
 		return r.Gate
+	case StreamShards:
+		return r.Shards
 	}
 	return 0
 }
@@ -545,6 +549,9 @@ type ApproverSet struct {
 	// Ignored counts the rows of the log that did not verify (signatures, order, content) and were skipped.
 	Ignored int
 
+	// Former holds the approvers a signed revoke removed, as they were: a shard record they signed while they served still verifies when the zone reads its log back.
+	Former map[string]Approver
+
 	keys    map[string]string // key identifier of every approver ever known (revoked too) -> name
 	applied map[int64][]byte  // sequence number -> message of the change applied
 }
@@ -572,7 +579,7 @@ func (c *Config) StaticApprovers() *ApproverSet {
 }
 
 func (s *ApproverSet) clone() *ApproverSet {
-	return &ApproverSet{Approvers: maps.Clone(s.Approvers), Revoked: maps.Clone(s.Revoked), Seq: s.Seq, Ignored: s.Ignored, keys: maps.Clone(s.keys),
+	return &ApproverSet{Approvers: maps.Clone(s.Approvers), Revoked: maps.Clone(s.Revoked), Former: maps.Clone(s.Former), Seq: s.Seq, Ignored: s.Ignored, keys: maps.Clone(s.keys),
 		applied: maps.Clone(s.applied)}
 }
 
@@ -662,6 +669,10 @@ func (s *ApproverSet) apply(cfg *Config, c ApproverChange, strict bool) error {
 		if _, ok := next.Approvers[c.Name]; !ok {
 			return fmt.Errorf("approver %q is unknown", c.Name)
 		}
+		if next.Former == nil {
+			next.Former = map[string]Approver{}
+		}
+		next.Former[c.Name] = next.Approvers[c.Name]
 		delete(next.Approvers, c.Name)
 		next.Revoked[c.Name] = true
 	case ActionDisable, ActionEnable:

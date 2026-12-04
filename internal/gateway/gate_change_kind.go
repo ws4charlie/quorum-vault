@@ -18,6 +18,7 @@ var registerOnce sync.Once
 func RegisterChangeKinds() {
 	registerOnce.Do(func() {
 		change.Register(change.Kind{Name: ChangeKindGateSetting, Validate: ValidateGatePayload, Summarize: SummarizeGatePayload})
+		registerShardKind()
 	})
 }
 
