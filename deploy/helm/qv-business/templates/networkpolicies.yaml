@@ -35,6 +35,14 @@ spec:
     "relay"    (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port)) (dict "peers" $n.kafka.peers "ports" (list $n.kafka.port)))
     "archiver" (list (dict "peers" $n.kafka.peers "ports" (list $n.kafka.port)) (dict "peers" $n.archive.peers "ports" $n.archive.ports))
     "migrate"  (list (dict "peers" $n.postgres.peers "ports" (list $n.postgres.port))) }}
+{{- /* The worker's IdP adapter reaches the IdP, and k8s_secret delivery reaches the Kubernetes API server (named by network.kubeApi: never "everywhere"). */}}
+{{- $w := get $egress "worker" }}
+{{- if .Values.idp.keycloak.enabled }}{{ $w = append $w (dict "peers" $n.idp.peers "ports" $n.idp.ports) }}{{ end }}
+{{- if .Values.idp.delivery.k8sSecret.enabled }}
+{{- if not $n.kubeApi.peers }}{{ fail "idp.delivery.k8sSecret.enabled needs network.kubeApi.peers (the API server's addresses): an empty list would allow every destination" }}{{ end }}
+{{- $w = append $w (dict "peers" $n.kubeApi.peers "ports" $n.kubeApi.ports) }}
+{{- end }}
+{{- $_ := set $egress "worker" $w }}
 {{- range $c, $rules := $egress }}
 {{- if or (ne $c "archiver") $.Values.archiver.enabled }}
 {{- if or (ne $c "migrate") $.Values.migration.enabled }}

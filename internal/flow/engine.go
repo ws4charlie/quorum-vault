@@ -262,8 +262,9 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		now = startedAt
 	}
 	began := time.Now()
-	res, runErr := e.run(ctx, fn, &In{FlowID: c.id, Org: c.org, Kind: c.kind, RequestedBy: c.requestedBy, Params: c.params, Step: s.name, Attempt: attempt,
-		StartedAt: startedAt, Now: now, Results: results, Q: e.Pool})
+	in := &In{FlowID: c.id, Org: c.org, Kind: c.kind, RequestedBy: c.requestedBy, Params: c.params, Step: s.name, Attempt: attempt,
+		StartedAt: startedAt, Now: now, Results: results, Q: e.Pool}
+	res, runErr := e.run(ctx, fn, in)
 	if err := e.hook(HookEffectDone, c.id, s.name); err != nil {
 		return err
 	}
@@ -273,7 +274,7 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		if len(res) == 0 {
 			res = json.RawMessage(`null`)
 		}
-		o = outcome{done: res, last: cur == len(steps)-1}
+		o = outcome{done: res, last: cur == len(steps)-1, events: in.Events}
 	case errors.Is(runErr, ErrNotYet):
 		o = outcome{notYet: true}
 	default:
@@ -358,6 +359,7 @@ type outcome struct {
 	notYet   bool            // the step waits
 	failed   *StepError      // the step failed
 	flowDone bool            // no step was left: the flow succeeds
+	events   []Event         // audit events the step asked for (written with a done step)
 	waited   time.Duration   // how long the step has waited (for the next look)
 	took     time.Duration
 }
@@ -402,6 +404,11 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 		}
 		if err := Audit(ctx, tx, "console.flow.step", c.id, c.requestedBy, actor, fields(map[string]any{"outcome": "done", "attempt": s.attempt})); err != nil {
 			return err
+		}
+		for _, ev := range o.events {
+			if err := Audit(ctx, tx, ev.Type, c.id, c.requestedBy, actor, ev.Fields); err != nil {
+				return err
+			}
 		}
 		if o.last {
 			if _, err := tx.Exec(ctx, `UPDATE flows SET status = 'succeeded', current_step = NULL, `+release+` WHERE id = $1`, c.id); err != nil {

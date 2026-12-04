@@ -34,6 +34,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/health"
+	"github.com/ws4charlie/quorum-vault/internal/idp"
 	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 	"github.com/ws4charlie/quorum-vault/internal/workermetrics"
@@ -67,6 +68,13 @@ func run(log *slog.Logger) error {
 	flowWaitPoll := flag.Duration("flow-wait-poll", flow.DefaultWaitPoll, "how often a step that has just started to wait is looked at again (the wait between looks then grows to a minute)")
 	consoleOrg := flag.String("console-org", os.Getenv("QV_CONSOLE_ORG"), "the org of this Vault (the core's console.org): the console's flows that propose changes (gate_setting) need it; without it those flows are not run (env QV_CONSOLE_ORG)")
 	changeTTL := flag.Duration("change-ttl", custody.DefaultChangeTTL, "how long a change request proposed by a flow can be approved, at least 1m (the core's -change-ttl)")
+	idpURL := flag.String("idp-keycloak-url", os.Getenv("QV_IDP_KEYCLOAK_URL"), "Keycloak's base URL (scheme://host[:port]) for the Gate client flows (gate_client): the adapter makes a Gate's OAuth client there; empty: those flows are not run (env QV_IDP_KEYCLOAK_URL)")
+	idpRealm := flag.String("idp-realm", envOr("QV_IDP_REALM", "quorumvault"), "the Keycloak realm of the Gate clients and of the adapter's own client (env QV_IDP_REALM)")
+	idpCreds := flag.String("idp-credentials-dir", envOr("QV_IDP_CREDENTIALS_DIR", "/etc/qv/idp"), "a mounted Secret with the files client_id and client_secret of the adapter's own service-account client (roles manage-clients, manage-users, view-realm of realm-management); never a flag or env value (env QV_IDP_CREDENTIALS_DIR)")
+	idpCA := flag.String("idp-ca-file", os.Getenv("QV_IDP_CA_FILE"), "the CA that signed Keycloak's certificate (env QV_IDP_CA_FILE)")
+	idpAudience := flag.String("idp-audience", envOr("QV_IDP_AUDIENCE", os.Getenv("QV_OIDC_AUDIENCE")), "the audience the core expects in a Gate's token (the core's QV_OIDC_AUDIENCE): the adapter puts it into the Gate client's token (env QV_IDP_AUDIENCE)")
+	idpK8sNS := flag.String("idp-k8s-namespace", os.Getenv("QV_IDP_K8S_NAMESPACE"), "k8s_secret delivery: the namespace of Gate, where the worker writes the credentials Secret; empty: k8s_secret delivery is off (env QV_IDP_K8S_NAMESPACE)")
+	idpK8sSecret := flag.String("idp-k8s-target", os.Getenv("QV_IDP_K8S_TARGET"), "k8s_secret delivery: the name of that one Secret (the chart's Role names the same one) (env QV_IDP_K8S_TARGET)")
 	flowClaimers := flag.Int("flow-claimers", flow.DefaultClaimers, "how many flows this worker runs at once")
 	flowLease := flag.Duration("flow-lease", flow.DefaultLease, "how long a worker may hold a flow before another takes it over (a step is limited to four fifths of it)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
@@ -217,6 +225,19 @@ func run(log *slog.Logger) error {
 			return err
 		}
 	}
+	if env := auth.EnvironmentFromEnv(); *idpURL != "" && env != auth.Dev && env != auth.Test {
+		// the adapter's credential has realm-wide rights (internal/idp, KeycloakConfig): dev and test only. A production worker that is told to run it stops, instead of ignoring the setting.
+		return errors.New("-idp-keycloak-url: the IdP adapter is for dev and test only (QV_ENV dev or test); its Keycloak credential has realm-wide rights")
+	} else if *idpURL != "" { // the Gate client flow is dev and test only until a production design exists (V13 precondition)
+		d, err := idpDeps(*idpURL, *idpRealm, *idpCreds, *idpCA, *idpAudience, *idpK8sNS, *idpK8sSecret)
+		if err != nil {
+			return err
+		}
+		if err := flowReg.Register(consoleflows.GateClient(d)); err != nil {
+			return err
+		}
+		log.Info("gate_client flows on", "keycloak", *idpURL, "realm", *idpRealm, "k8s_secret_delivery", *idpK8sNS != "")
+	}
 	fe := &flow.Engine{Pool: pool, Reg: flowReg, Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
 		StopGrace: *stopTimeout, Unknown: flowMetrics.Unknown}
 	flowDone := make(chan struct{})
@@ -263,4 +284,34 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// idpDeps builds the gate_client step's dependencies. The adapter's credential is read from the mounted Secret's files (never a flag), Keycloak is reached over TLS with
+// the given CA, and k8s_secret delivery needs the pod's service account (the chart turns that on only with it).
+func idpDeps(url, realm, credsDir, caFile, audience, k8sNS, k8sSecret string) (*consoleflows.IDPDeps, error) {
+	if audience == "" {
+		return nil, errors.New("-idp-audience (or QV_OIDC_AUDIENCE) is required with -idp-keycloak-url: the Gate client's token must carry the audience the core expects")
+	}
+	hc := &http.Client{Timeout: 20 * time.Second}
+	if caFile != "" {
+		c, err := pki.HTTPClientWithCA(caFile, 20*time.Second)
+		if err != nil {
+			return nil, fmt.Errorf("-idp-ca-file: %w", err)
+		}
+		hc = c
+	}
+	kc, err := idp.NewKeycloak(idp.KeycloakConfig{BaseURL: url, Realm: realm, CredentialsDir: credsDir, HTTP: hc, AllowHTTP: true}) // only reached in dev and test (the caller refuses production); the https rule is still the default of NewKeycloak
+	if err != nil {
+		return nil, err
+	}
+	del := idp.Deliveries{}
+	if k8sNS != "" {
+		if k8sSecret == "" {
+			return nil, errors.New("-idp-k8s-target is required with -idp-k8s-namespace")
+		}
+		if del.K8s, err = idp.InClusterK8sSecret(k8sNS, k8sSecret); err != nil {
+			return nil, err
+		}
+	}
+	return &consoleflows.IDPDeps{Adapter: kc, Deliver: del, Audience: audience}, nil
 }

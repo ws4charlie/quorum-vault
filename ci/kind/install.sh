@@ -16,7 +16,12 @@ phase_secrets() {
   # passwords and keys of the dependencies
   kn "$NS_BIZ" create secret generic keycloak-env --dry-run=client -o yaml \
     --from-literal=KC_BOOTSTRAP_ADMIN_PASSWORD="$(val kc-admin)" --from-literal=QV_TEST_PASSWORD_ALICE="$(val kc-alice)" --from-literal=QV_TEST_PASSWORD_BOB="$(val kc-bob)" \
-    --from-literal=QV_TEST_PASSWORD_CAROL="$(val kc-carol)" --from-literal=QV_TEST_PASSWORD_OPS="$(val kc-ops)" --from-literal=QV_KEYCLOAK_GUARDIAN_SECRET="$(val kc-guardian)" | k apply -f - >/dev/null
+    --from-literal=QV_TEST_PASSWORD_CAROL="$(val kc-carol)" --from-literal=QV_TEST_PASSWORD_OPS="$(val kc-ops)" --from-literal=QV_KEYCLOAK_GUARDIAN_SECRET="$(val kc-guardian)" \
+    --from-literal=QV_KEYCLOAK_IDP_ADMIN_SECRET="$(val kc-idp-admin)" | k apply -f - >/dev/null
+  # the worker's IdP adapter: the credential of its own Keycloak client (qv-idp-admin, realm-management roles manage-clients, manage-users, view-realm only), mounted as files
+  kn "$NS_BIZ" create secret generic qv-idp-admin --dry-run=client -o yaml --from-literal=client_id=qv-idp-admin --from-literal=client_secret="$(val kc-idp-admin)" | k apply -f - >/dev/null
+  # Gate's namespace for k8s_secret delivery: the chart makes the worker's Role there (values-kind.yaml idp.delivery.k8sSecret); the namespace has to exist before the chart is installed
+  k create namespace qv-gate-delivery --dry-run=client -o yaml | k apply -f - >/dev/null
   kn "$NS_BIZ" create secret generic seaweedfs-env --dry-run=client -o yaml \
     --from-literal=ROOT_AK="$(val s3-root-ak 10)" --from-literal=ROOT_SK="$(val s3-root-sk 20)" --from-literal=ARC_AK="$(val s3-arc-ak 10)" --from-literal=ARC_SK="$(val s3-arc-sk 20)" | k apply -f - >/dev/null
   kn "$NS_BIZ" create secret generic qv-archive-credentials --dry-run=client -o yaml \

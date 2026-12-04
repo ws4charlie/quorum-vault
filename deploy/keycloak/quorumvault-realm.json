@@ -2125,6 +2125,38 @@
     {
       "alwaysDisplayInConsole": false,
       "attributes": {
+        "realm_client": "false"
+      },
+      "authenticationFlowBindingOverrides": {},
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "clientId": "qv-idp-admin",
+      "consentRequired": false,
+      "defaultClientScopes": [
+        "basic"
+      ],
+      "directAccessGrantsEnabled": false,
+      "enabled": true,
+      "frontchannelLogout": false,
+      "fullScopeAllowed": true,
+      "id": "5f1c7e64-2a3b-4c9d-8e0f-6a7b8c9d0e1f",
+      "implicitFlowEnabled": false,
+      "name": "Service identity: the worker's IdP adapter (client credentials, realm-management roles only)",
+      "nodeReRegistrationTimeout": -1,
+      "notBefore": 0,
+      "optionalClientScopes": [],
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "redirectUris": [],
+      "secret": "${QV_KEYCLOAK_IDP_ADMIN_SECRET}",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "surrogateAuthRequired": false,
+      "webOrigins": []
+    },
+    {
+      "alwaysDisplayInConsole": false,
+      "attributes": {
         "realm_client": "true"
       },
       "authenticationFlowBindingOverrides": {},
@@ -2880,6 +2912,15 @@
         "clientRole": false,
         "composite": false,
         "containerId": "af163212-abe3-48d7-aa46-53255ae3500b",
+        "description": "AgentGate: POST /v2/gate/signatures only",
+        "id": "7c2d9e10-4b6a-4f38-9a15-0d3e8f1b2c47",
+        "name": "gate"
+      },
+      {
+        "attributes": {},
+        "clientRole": false,
+        "composite": false,
+        "containerId": "af163212-abe3-48d7-aa46-53255ae3500b",
         "id": "4efb2587-f36d-4bcf-88d5-05a3cf1cec56",
         "name": "approver"
       },
@@ -3081,6 +3122,29 @@
       "serviceAccountClientId": "qv-guardian",
       "totp": false,
       "username": "service-account-qv-guardian"
+    },
+    {
+      "clientRoles": {
+        "realm-management": [
+          "manage-clients",
+          "manage-users",
+          "view-realm"
+        ]
+      },
+      "credentials": [],
+      "disableableCredentialTypes": [],
+      "emailVerified": false,
+      "enabled": true,
+      "groups": [],
+      "id": "service-account-qv-idp-admin",
+      "notBefore": 0,
+      "realmRoles": [
+        "default-roles-quorumvault"
+      ],
+      "requiredActions": [],
+      "serviceAccountClientId": "qv-idp-admin",
+      "totp": false,
+      "username": "service-account-qv-idp-admin"
     }
   ],
   "verifiableCredentialsEnabled": false,

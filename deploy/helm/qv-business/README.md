@@ -64,6 +64,20 @@ The Secret is made outside the chart (External Secrets, sealed secrets, the kind
 
 Database access: each service's DSN names its own role (`qv_core`, `qv_worker`, `qv_relay`) and the files of its own certificate; there is no password. Key files are mounted mode 0440 with `fsGroup` 65532, so only the image's user reads them.
 
+## IdP adapter (the worker; dev and test only)
+
+`idp.keycloak.enabled: true` lets the worker run the flow kind `gate_client` (V11): it makes a Gate's OAuth client in Keycloak and delivers the secret. The chart refuses to render it with `worker.env`
+empty (production) until the onboarding flow uses the step. `docs/runbooks/agentgate-client.md` has the design; the settings:
+
+| Setting | Meaning |
+|---|---|
+| `idp.keycloak.url`, `.realm` | Keycloak's base URL (the same Keycloak as `oidc.issuer`) and the realm of the Gate clients. The worker also gets `QV_IDP_AUDIENCE` from `oidc.audience` and the CA of `oidc.caSecret`. |
+| `idp.keycloak.credentialsSecret` | An existing Secret with `client_id` and `client_secret` of the adapter's own service-account client, mounted at `/etc/qv/idp`. That client's service account holds `manage-clients`, `manage-users` and `view-realm` of the `realm-management` client: **realm-wide rights** (whoever holds them can create users with any realm role, edit any client, the console's included, and read any client's secret). The adapter's own code does none of that; this is why it is dev and test only. Never the admin password. |
+| `idp.delivery.k8sSecret.enabled`, `.namespace`, `.name` | k8s_secret delivery. The chart **pre-creates** the one Secret (empty, Opaque) in Gate's namespace and makes a Role and RoleBinding there for the worker's service account: `get` and `update` of that one Secret (`resourceNames`) and nothing else, **no `create`** (an unbounded create would let the worker mint a service-account-token Secret for any service account of the namespace). The pod token is mounted for the worker only with this on, and the chart policy gives it only to a Role of exactly that shape. **One release owns the Secret** (it is kept when the release is removed, with that release\'s ownership annotations): a second release, or a reinstall under another name, that renders the same namespace/name fails with a message saying so; give it its own name or namespace, or turn the adapter off for it (the kind lane\'s second release, `gate-sepolia`, does). The same release name again adopts it. |
+| `network.kubeApi.peers`, `.ports` | The API server's addresses for the worker's egress. No default: an empty list would allow every destination, so the chart refuses to render k8s_secret delivery without it. |
+
+Sealed delivery needs no setting: the key comes with the flow.
+
 ## Migration
 
 Two Helm hooks, `pre-install` and `pre-upgrade`, run before the Deployments are created or changed:
