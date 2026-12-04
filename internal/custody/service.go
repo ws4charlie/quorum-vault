@@ -45,6 +45,8 @@ type Service struct {
 	// ChangeCfg is the org, environment and lifetime of change requests (changes.go); set by qv-core before serving.
 	ChangeCfg ChangeSettings
 
+	gateReg gateRegistryCache // the Gate registry as last read from the database (gateregistry.go)
+
 	keysets atomic.Pointer[map[partition.ShardID]partition.Keyset] // the active keyset of every shard of this chain, from the registry (nil until Bootstrap)
 
 	sweepAlerted sync.Map // address -> true: the ALERT for a refused sweep of a later key generation was given (per process)

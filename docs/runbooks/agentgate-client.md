@@ -57,6 +57,14 @@ In the identity provider, a confidential client for AgentGate (client-credential
 
 Rows of `gate_requests` are removed by the worker's x402 pass after the credential's `expires_at` + skew + 1 day. The x402 authorizations themselves stay, with their books ([x402-hot-wallet](x402-hot-wallet.md)).
 
+## Several Gates, and the registry
+
+Every Gate has its own client certificate and its own wallets. The certificate name is `business/agentgate-<slug>` (the slug is 1-32 of `[a-z0-9-]`); the older `business/agentgate` is one more client. The registry in the database (tables `gate_clients` and `gate_wallets`) says which clients exist and which wallets each may use, and the signing API reads it on every call: a call is served only when its certificate is a registered, active client, its token has the `gate` role, and the wallet in the request is an active wallet bound to that client. A client that asks for another client's wallet, an unregistered client and a disabled wallet or client are all refused with 403 (`client_not_authorized`, or `wallet_not_gate_governed`, which is also what a wallet of another client looks like), and the refusal is not stored.
+
+To add a Gate in a development or test environment: issue its client certificate with the new name and put the name on the core's service allow list (`QV_CORE_SERVICE_ALLOW`), then `qv-gate register-client -slug acme` and `qv-gate register-wallet -id <UUIDv4> -name acme-main -partition <hot partition> -client acme`. `qv-gate` refuses to write in production; there the registry is filled by the import and, later, by the onboarding flow. `qv-gate wallet-status` and `client-status` disable and re-enable (nothing is deleted). Every change is audited (`gate.client_registered`, `gate.wallet_registered`, `gate.wallet_status_changed`).
+
+**Moving off the config key.** On start the core imports every `gate.wallets` entry of the config that the database does not have yet, bound to the legacy client, once (audited, idempotent; a row that differs from the config is reported with an ALERT and kept). After the first start with the import, remove `gate.wallets` from the config (keep `audience`, `skew` and `wait`) and restart; the registry now holds the wallets. Until then a config entry that the database lacks still serves, bound to the legacy client. The legacy name can be retired once every Gate has its own certificate: disable the legacy client with `qv-gate client-status -legacy -status disabled` and remove its certificate from the allow list.
+
 ## Revoking AgentGate
 
 Remove `business/agentgate` from the allow-list (`agentgate.enabled: false`) and disable the client in the identity provider; revoke the certificate at the issuer. Either one alone already stops every call. Signatures already returned stay valid until their `validBefore`: their liability is in the books until the worker sees them used or expired.

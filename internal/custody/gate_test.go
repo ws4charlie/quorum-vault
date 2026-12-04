@@ -478,7 +478,6 @@ func TestGateConfig(t *testing.T) {
 	}
 	for name, g := range map[string]*GateFile{
 		"bad audience":   {Audience: "QV", Wallets: map[string]GateWalletFile{gateWallet: {Partition: part}}},
-		"no wallets":     {Audience: "qv"},
 		"upper-case id":  {Audience: "qv", Wallets: map[string]GateWalletFile{strings.ToUpper(gateWallet): {Partition: part}}},
 		"cold partition": {Audience: "qv", Wallets: map[string]GateWalletFile{gateWallet: {Partition: strings.Replace(part, "/hot/", "/cold/", 1)}}},
 		"no such shard":  {Audience: "qv", Wallets: map[string]GateWalletFile{gateWallet: {Partition: strings.TrimSuffix(part, "1") + "7"}}},
@@ -552,7 +551,7 @@ func TestGatePayloadMemberOrderIsTheSameRequest(t *testing.T) {
 	}
 }
 
-// Fix 3: a request already answered gets its answer whatever the state says now (another hot key, the wallet gone from the config, the clock past the
+// Fix 3: a request already answered gets its answer whatever the state says now (another hot key, the clock past the
 // credential's expiry); only a new request is checked against the current state.
 func TestGateStoredAnswerOutlivesStateChanges(t *testing.T) {
 	g := gateWorld(t)
@@ -571,15 +570,14 @@ func TestGateStoredAnswerOutlivesStateChanges(t *testing.T) {
 	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
 		t.Fatalf("after the key change: %s != %s", s2, sig)
 	}
-	g.s.Cfg.Gate.Wallets = map[string]GateWallet{}
 	g.s.Now = func() time.Time { return time.Unix(5000, 0) }
 	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
-		t.Fatalf("after the wallet left the config: %s != %s", s2, sig)
+		t.Fatalf("after the clock passed the expiry: %s != %s", s2, sig)
 	}
 	g.zoneSigns(t, id2)
 	g.checkSigned(t, g.post(b2), id2)
-	// A new request is judged now: the wallet is no longer Gate-governed here.
-	if w := g.post(g.body(t, g.cred("0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a25", 100, nil), g.typed(t, 100, 9))); w.Code != 403 || code(t, w) != "wallet_not_gate_governed" {
+	// A new request is judged now: the clock is past the credential's expiry.
+	if w := g.post(g.body(t, g.cred("0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a25", 100, nil), g.typed(t, 100, 9))); w.Code != 403 || code(t, w) != "expired" {
 		t.Fatalf("new request: %d %s", w.Code, w.Body)
 	}
 }
@@ -617,26 +615,14 @@ func TestGateAuditFailureAnswersWithACode(t *testing.T) {
 	}
 }
 
-// GCF2 fix 3: a refusal decided against the current state (the wallet is not Gate-governed, another audience) is stored: the same request gets the
+// GCF2 fix 3: a refusal decided against the current state (another audience) is stored (a wallet that is not the caller's is refused earlier and not stored, V10): the same request gets the
 // same answer after the state changes, and never a job.
 func TestGateStateRefusalIsStored(t *testing.T) {
 	g := gateWorld(t)
-	w0 := g.s.Cfg.Gate.Wallets
-	const id = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a30"
-	b := g.body(t, g.cred(id, 100, nil), g.typed(t, 100, 30))
-	g.s.Cfg.Gate.Wallets = map[string]GateWallet{}
-	first := g.post(b)
-	if first.Code != 403 || code(t, first) != "wallet_not_gate_governed" {
-		t.Fatalf("first: %d %s", first.Code, first.Body)
-	}
-	g.s.Cfg.Gate.Wallets = w0
-	if w := g.post(b); w.Code != first.Code || w.Body.String() != first.Body.String() {
-		t.Fatalf("after the wallet was added: %d %s, want the stored %d %s", w.Code, w.Body, first.Code, first.Body)
-	}
 	const id2 = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a31"
 	b2 := g.body(t, g.cred(id2, 100, nil), g.typed(t, 100, 31))
 	g.s.Cfg.Gate.Audience = "qv-other"
-	first = g.post(b2)
+	first := g.post(b2)
 	if first.Code != 403 || code(t, first) != "audience_mismatch" {
 		t.Fatalf("audience: %d %s", first.Code, first.Body)
 	}
@@ -648,7 +634,7 @@ func TestGateStateRefusalIsStored(t *testing.T) {
 		t.Fatalf("%d jobs", n)
 	}
 	var audits int
-	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request'`).Scan(&audits); err != nil || audits != 2 {
+	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request'`).Scan(&audits); err != nil || audits != 1 {
 		t.Fatalf("audit events %d %v", audits, err)
 	}
 }

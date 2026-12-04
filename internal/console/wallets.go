@@ -199,7 +199,20 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 	}
 
 	gateOfShard := map[string][2]string{} // shard id -> {gate wallet id, partition id}
+	gates := map[string]string{}          // the Gate wallets: the registry (the database), and the config's entries it does not have yet
 	for id, p := range a.d.Wallets.Gate {
+		gates[id] = p
+	}
+	if grows, err := a.d.Pool.Query(r.Context(), `SELECT wallet_id, partition FROM gate_wallets WHERE org = $1`, a.cfg.Org); err == nil {
+		for grows.Next() {
+			var id, p string
+			if grows.Scan(&id, &p) == nil {
+				gates[id] = p
+			}
+		}
+		grows.Close()
+	}
+	for id, p := range gates {
 		if k, err := partition.Parse(p); err == nil {
 			gateOfShard[string(k.ShardID())] = [2]string{id, p}
 		}

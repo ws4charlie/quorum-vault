@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
@@ -121,9 +122,7 @@ func (c *Config) buildGate(f *GateFile) error {
 	if g.Wait > 2*time.Minute {
 		return fmt.Errorf("custody: config: gate wait %s is above 2m", g.Wait)
 	}
-	if len(f.Wallets) == 0 {
-		return errors.New("custody: config: gate: no wallets")
-	}
+	// No wallets is allowed: a deployment that has moved off the config key keeps its Gate wallets in the registry only.
 	seen, gs := map[string]string{}, map[int]bool{}
 	for id, w := range f.Wallets {
 		if !reGateUUID.MatchString(id) {
@@ -300,6 +299,26 @@ func (s *Service) GateSign(ctx context.Context, r GateRequest, log *slog.Logger)
 	case len(bytes.TrimSpace(r.Payload)) == 0 || bytes.Equal(bytes.TrimSpace(r.Payload), []byte("null")):
 		return refusal(gatecred.RequestInvalid, "payload", "payload is required")
 	}
+	// The caller's certificate must be a registered, active Gate client, and the wallet must be one of ITS wallets and active. These refusals are decided before any
+	// row exists and are not stored: a request of another client must never take a credential_id of this one's, and the answer must not tell a wallet of another client from none.
+	if p, ok := auth.FromContext(ctx); ok && p != nil && s.Cfg.Gate != nil {
+		active, err := s.GateClientActive(ctx, p.Cert)
+		if err != nil {
+			log.Error("gate: the registry could not be read", "error", err.Error())
+			return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+		}
+		if !active {
+			return refusal(gatecred.ClientNotAuthorized, "", "this client certificate is not a registered, active Gate client")
+		}
+		rw, found, err := s.GateWallet(ctx, r.WalletID)
+		if err != nil {
+			log.Error("gate: the registry could not be read", "error", err.Error())
+			return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+		}
+		if !found || rw.Status != "active" || rw.Client != p.Cert {
+			return refusal(gatecred.WalletNotGateGoverned, "wallet_id", "wallet %s is not an active Gate wallet of this client", r.WalletID)
+		}
+	}
 	// The EIP-3009 nonce is Gate's: it is required, and it is signed as given (an all-zero nonce included), never drawn by Vault.
 	var shape struct {
 		Message map[string]json.RawMessage `json:"message"`
@@ -348,7 +367,19 @@ func (s *Service) GateSign(ctx context.Context, r GateRequest, log *slog.Logger)
 		return s.gateWait(ctx, log, g.Wait, cred, r)
 	}
 	// 4. A new request (or one recorded but not placed): the checks against the current state. A refusal here is decided and stored.
-	w, ok := g.Wallets[r.WalletID]
+	rw, found, werr := s.GateWallet(ctx, r.WalletID)
+	if werr != nil {
+		return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+	}
+	var w GateWallet
+	ok := found && rw.Status == "active"
+	if ok {
+		if k, perr := partition.Parse(rw.Partition); perr == nil {
+			w = GateWallet{ID: rw.ID, Partition: rw.Partition, Asset: k.Asset}
+		} else {
+			ok = false
+		}
+	}
 	if !ok {
 		return s.gateRefuse(ctx, log, cred, r, hash, gateRefusal(gatecred.WalletNotGateGoverned, "", "wallet %s is not Gate-governed in this deployment", r.WalletID))
 	}
@@ -593,6 +624,9 @@ func (s *Service) gateFinish(ctx context.Context, log *slog.Logger, cred *gatecr
 func (s *Service) gatePartition(walletID string) string {
 	if s.Cfg.Gate == nil {
 		return ""
+	}
+	if w, ok, err := s.GateWallet(context.Background(), walletID); err == nil && ok {
+		return w.Partition
 	}
 	return s.Cfg.Gate.Wallets[walletID].Partition
 }

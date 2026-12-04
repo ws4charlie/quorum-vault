@@ -640,7 +640,7 @@ func (s *Service) RequestAction(ctx context.Context, kind, param, signer string)
 				return Refill{}, err
 			}
 			if strings.EqualFold(h, param) {
-				ok, gate = true, s.Cfg.GateShard(i)
+				ok, gate = true, s.GateShard(i)
 			}
 		}
 		if gate {

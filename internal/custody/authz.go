@@ -7,7 +7,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
-	"github.com/ws4charlie/quorum-vault/internal/pki"
 )
 
 var (
@@ -25,8 +24,9 @@ var (
 // GateRoute is the signing API for AgentGate. It is the only route AgentGate may call, and only AgentGate may call it (handle).
 const GateRoute = "POST /v2/gate/signatures"
 
-// GateClient is the name of AgentGate's client certificate (internal/pki Catalog).
-var GateClient = pki.ID(pki.ZoneBusiness, "agentgate")
+// GateClient is the legacy name of AgentGate's client certificate (internal/pki Catalog). Since V10 every Gate has its own certificate, business/agentgate-<slug>
+// (IsGateCertName), registered in the Gate registry and bound to its own wallets (gateregistry.go); this name is one such client.
+var GateClient = LegacyGateClient
 
 // routeRules is what every route needs. A route without a rule does not start (Handler panics), so a new route cannot be open by omission.
 //
@@ -127,14 +127,14 @@ func (a *API) handle(mux *http.ServeMux, pattern string, h http.HandlerFunc) {
 // holds the role AND shows AgentGate's certificate (so a stolen token without the certificate's key, or another service's certificate, is refused).
 // Without TLS (the dev plaintext switch) no caller has a certificate, so the API is closed.
 func gateAuthorize(p *auth.Principal, pattern string) *auth.Failure {
-	isGate := p.Has(auth.Gate) || p.Cert == GateClient
+	isGate := p.Has(auth.Gate) || IsGateCertName(p.Cert)
 	if pattern != GateRoute {
 		if isGate {
 			return &auth.Failure{Status: http.StatusForbidden, Code: "client_not_authorized", Message: "AgentGate may call only " + GateRoute}
 		}
 		return nil
 	}
-	if !p.Service || !p.Has(auth.Gate) || p.Cert != GateClient {
+	if !p.Service || !p.Has(auth.Gate) || !IsGateCertName(p.Cert) {
 		return &auth.Failure{Status: http.StatusForbidden, Code: "client_not_authorized", Message: "only AgentGate (its service token and its client certificate) may call this route"}
 	}
 	return nil

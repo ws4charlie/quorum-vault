@@ -882,3 +882,29 @@ func TestChangeInsertGuardAndPropose(t *testing.T) {
 		t.Errorf("the proposed change is %q (%v)", st, err)
 	}
 }
+
+// The Gate registry's rights (0047): only the core writes gate_wallets and the registry columns of gate_clients; the worker reads; nobody else sees them; no delete.
+func TestGateRegistryGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const cl = "spiffe://quorumvault/business/agentgate-g"
+	c, w := as(t, pool, core), as(t, pool, worker)
+	allowed(t, c, "core", `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at, org, status, registered_at, registered_by) VALUES ('`+cl+`', 'epoch', 'epoch', 'epoch', 'o', 'active', now(), 'x')`)
+	allowed(t, c, "core", `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('33333333-3333-4333-8333-333333333333', 'o', 'w', 'c', 'p', '`+cl+`', 'x')`)
+	allowed(t, c, "core", `UPDATE gate_wallets SET status = 'disabled'`)
+	allowed(t, c, "core", `UPDATE gate_clients SET status = 'disabled' WHERE name = '`+cl+`'`)
+	denied(t, c, "core", `DELETE FROM gate_wallets`)
+	denied(t, c, "core", `DELETE FROM gate_clients`)
+	allowed(t, w, "worker", `SELECT count(*) FROM gate_wallets`)
+	allowed(t, w, "worker", `SELECT count(*) FROM gate_clients`)
+	denied(t, w, "worker", `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('44444444-4444-4444-8444-444444444444', 'o', 'w2', 'c', 'p2', '`+cl+`', 'x')`)
+	denied(t, w, "worker", `UPDATE gate_wallets SET status = 'active'`)
+	denied(t, w, "worker", `UPDATE gate_clients SET status = 'active'`)
+	denied(t, w, "worker", `DELETE FROM gate_wallets`)
+	for _, s := range []service{relay, archive, gateway} {
+		cc := as(t, pool, s)
+		denied(t, cc, s.role, `SELECT count(*) FROM gate_wallets`)
+		denied(t, cc, s.role, `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('55555555-5555-4555-8555-555555555555', 'o', 'w3', 'c', 'p3', '`+cl+`', 'x')`)
+	}
+	_ = ctx
+}

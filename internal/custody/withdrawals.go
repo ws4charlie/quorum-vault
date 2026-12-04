@@ -290,7 +290,7 @@ func (s *Service) freeHot(ctx context.Context, q interface {
 func (s *Service) pickShard(ctx context.Context, tx pgx.Tx, asset string, amount *big.Int) (string, error) {
 	best, bestFree := "", (*big.Int)(nil)
 	for i := 0; i < s.Cfg.shardCount(); i++ {
-		if s.Cfg.GateShard(i) {
+		if s.GateShard(i) {
 			continue
 		}
 		p := s.Cfg.PartitionKey(asset, i).String()
