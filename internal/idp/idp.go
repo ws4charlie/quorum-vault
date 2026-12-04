@@ -48,6 +48,10 @@ var reSlug = regexp.MustCompile(`^[a-z0-9-]{1,32}$`)
 type GateClientSpec struct {
 	Slug     string // 1-32 of [a-z0-9-], the slug of the Gate's certificate name business/agentgate-<slug> (custody.GateClientName): the client id is agentgate-<slug>
 	Audience string // what the core expects in the token's aud (its -oidc-audience / QV_OIDC_AUDIENCE)
+	// Owner is the id of the flow that asks (recorded on a client it creates). DeliveryTag names where the secret goes (Deliverer.Tag: the mode and the sealing key or the
+	// Secret): a client the adapter made may have its secret handed out again only to the same tag. Both are required.
+	Owner       string
+	DeliveryTag string
 }
 
 // ClientID is agentgate-<slug>.
@@ -65,6 +69,9 @@ func (s GateClientSpec) Validate() error {
 	}
 	if strings.TrimSpace(s.Audience) == "" {
 		return fmt.Errorf("%w: the audience the core expects is required", ErrInvalid)
+	}
+	if s.Owner == "" || s.DeliveryTag == "" {
+		return fmt.Errorf("%w: the owning flow and the delivery tag are required", ErrInvalid)
 	}
 	return nil
 }

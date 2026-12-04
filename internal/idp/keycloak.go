@@ -19,20 +19,25 @@ import (
 
 // KeycloakConfig is what the adapter is given.
 //
-// The adapter's own credential is a service-account client of the same realm (client credentials), NOT the realm admin's password. Its service account needs
-// exactly these roles of the realm-management client, and no other (deploy/keycloak/quorumvault-realm.json has it for the dev realm as qv-idp-admin):
+// The adapter's own credential is a service-account client of the same realm (client credentials), NOT the realm admin's password. Its service account holds these roles of the
+// realm-management client (deploy/keycloak/quorumvault-realm.json has it for the dev realm as qv-idp-admin):
 //
-//	manage-clients  create and update the Gate's client, read and regenerate its secret, set its scope mappings and mappers
-//	manage-users    read the client's service-account user and change its realm role mappings (Keycloak has no narrower right for a service account's role mappings)
-//	view-realm      read the realm's roles (the role gate must exist: the adapter does not create roles, which would need manage-realm)
+//	manage-clients  create and update clients, read and regenerate any client's secret, set scope mappings and mappers
+//	manage-users    read users and service-account users, change realm role mappings
+//	view-realm      read the realm's roles
 //
-// It cannot create realm roles, change the realm, touch other realms or add users that log in. The realm role `gate` is made once by the realm's owner.
+// THE REAL BLAST RADIUS: these are REALM-WIDE. With them the holder can create users and give them any realm role (console-admin, approver, ...), edit any client (the console's
+// redirect URIs, mappers, secrets) and read every client's secret. The adapter's own code does none of that, but whoever steals the credential, or the worker, can. That is why the
+// adapter is for dev and test only (the chart and the worker refuse it otherwise). Keycloak's fine-grained admin permissions (v2, in the repo's Keycloak 26.4.7) do not fit: they bind
+// to named resources or to a whole resource type, with no pattern such as agentgate-*, and creating a client needs the type-wide permission (a client that does not exist yet has no
+// permission of its own): see V11-r2. A production adapter needs a different design (V13 precondition).
 type KeycloakConfig struct {
 	BaseURL        string // https://keycloak.example:8443 (no path)
 	Realm          string // the realm that holds the Gate clients and the adapter's own client
 	CredentialsDir string // a mounted Secret: files client_id and client_secret (read on every token request, so a rotated Secret is picked up)
 	HTTP           *http.Client
 	Now            func() time.Time
+	AllowHTTP      bool // an http:// Keycloak URL (dev and test only; the credential and the secrets would cross in clear)
 }
 
 // Keycloak is the Keycloak implementation of Adapter.
@@ -46,8 +51,8 @@ type Keycloak struct {
 // NewKeycloak checks the configuration.
 func NewKeycloak(cfg KeycloakConfig) (*Keycloak, error) {
 	u, err := url.Parse(cfg.BaseURL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || (u.Path != "" && u.Path != "/") {
-		return nil, fmt.Errorf("%w: the Keycloak URL must be scheme://host[:port], got %q", ErrInvalid, cfg.BaseURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && cfg.AllowHTTP)) || (u.Path != "" && u.Path != "/") {
+		return nil, fmt.Errorf("%w: the Keycloak URL must be https://host[:port] (http only in dev and test), got %q", ErrInvalid, cfg.BaseURL)
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	if cfg.Realm == "" || cfg.CredentialsDir == "" {
@@ -66,6 +71,14 @@ func NewKeycloak(cfg KeycloakConfig) (*Keycloak, error) {
 func defaultRoles(realm string) map[string]bool {
 	return map[string]bool{"default-roles-" + realm: true, "offline_access": true, "uma_authorization": true}
 }
+
+// Attributes the adapter puts on a client it makes: the marker, the flow that made it, and where its secret was first delivered. A client without the marker is not the
+// adapter's and is never adopted; the delivery tag is what stops a second flow from asking for a live client's secret to be sent to a key or Secret of its own.
+const (
+	attrManaged  = "qv.managed"
+	attrFlow     = "qv.flow"
+	attrDelivery = "qv.delivery"
+)
 
 // protocol mapper names the adapter owns on a Gate's client
 const (
@@ -186,22 +199,25 @@ func isStatus(err error, code int) bool {
 // ---- the client as the adapter wants it ----
 
 type kcClient struct {
-	ID                        string     `json:"id,omitempty"`
-	ClientID                  string     `json:"clientId"`
-	Name                      string     `json:"name,omitempty"`
-	Enabled                   bool       `json:"enabled"`
-	Protocol                  string     `json:"protocol,omitempty"`
-	PublicClient              bool       `json:"publicClient"`
-	BearerOnly                bool       `json:"bearerOnly"`
-	ClientAuthenticatorType   string     `json:"clientAuthenticatorType,omitempty"`
-	ServiceAccountsEnabled    bool       `json:"serviceAccountsEnabled"`
-	StandardFlowEnabled       bool       `json:"standardFlowEnabled"`
-	DirectAccessGrantsEnabled bool       `json:"directAccessGrantsEnabled"`
-	ImplicitFlowEnabled       bool       `json:"implicitFlowEnabled"`
-	FullScopeAllowed          bool       `json:"fullScopeAllowed"`
-	DefaultClientScopes       []string   `json:"defaultClientScopes"`
-	OptionalClientScopes      []string   `json:"optionalClientScopes"`
-	ProtocolMappers           []kcMapper `json:"protocolMappers,omitempty"`
+	ID                        string            `json:"id,omitempty"`
+	ClientID                  string            `json:"clientId"`
+	Name                      string            `json:"name,omitempty"`
+	Enabled                   bool              `json:"enabled"`
+	Protocol                  string            `json:"protocol,omitempty"`
+	PublicClient              bool              `json:"publicClient"`
+	BearerOnly                bool              `json:"bearerOnly"`
+	ClientAuthenticatorType   string            `json:"clientAuthenticatorType,omitempty"`
+	ServiceAccountsEnabled    bool              `json:"serviceAccountsEnabled"`
+	StandardFlowEnabled       bool              `json:"standardFlowEnabled"`
+	DirectAccessGrantsEnabled bool              `json:"directAccessGrantsEnabled"`
+	ImplicitFlowEnabled       bool              `json:"implicitFlowEnabled"`
+	FullScopeAllowed          bool              `json:"fullScopeAllowed"`
+	DefaultClientScopes       []string          `json:"defaultClientScopes"`
+	OptionalClientScopes      []string          `json:"optionalClientScopes"`
+	ProtocolMappers           []kcMapper        `json:"protocolMappers,omitempty"`
+	Attributes                map[string]string `json:"attributes,omitempty"`
+	RedirectURIs              []string          `json:"redirectUris,omitempty"`
+	AuthorizationServices     bool              `json:"authorizationServicesEnabled"`
 }
 
 type kcMapper struct {
@@ -280,7 +296,8 @@ func (k *Keycloak) EnsureGateClient(ctx context.Context, spec GateClientSpec) (C
 		body := map[string]any{"clientId": clientID, "name": "Service identity: Gate " + strings.TrimPrefix(clientID, "agentgate-") + " (client credentials)", "enabled": true,
 			"protocol": "openid-connect", "publicClient": false, "bearerOnly": false, "clientAuthenticatorType": "client-secret", "serviceAccountsEnabled": true,
 			"standardFlowEnabled": false, "directAccessGrantsEnabled": false, "implicitFlowEnabled": false, "fullScopeAllowed": false,
-			"defaultClientScopes": []string{"basic"}, "optionalClientScopes": []string{}, "protocolMappers": wantMappers(spec.Audience)}
+			"defaultClientScopes": []string{"basic"}, "optionalClientScopes": []string{}, "protocolMappers": wantMappers(spec.Audience),
+			"attributes": map[string]string{attrManaged: "true", attrFlow: spec.Owner, attrDelivery: spec.DeliveryTag}}
 		if _, _, err := k.do(ctx, "create client", http.MethodPost, "/clients", body, nil); err != nil && !isStatus(err, http.StatusConflict) {
 			return ref, Secret{}, err
 		}
@@ -292,8 +309,16 @@ func (k *Keycloak) EnsureGateClient(ctx context.Context, spec GateClientSpec) (C
 		}
 		ref.Created = true
 		ref.Changed = append(ref.Changed, "client")
-	} else if err := k.refuseForeign(c); err != nil {
-		return ref, Secret{}, err
+	} else {
+		if c.Attributes[attrManaged] != "true" {
+			return ref, Secret{}, &RefusedError{Reason: fmt.Sprintf("client %s already exists and was not made by this adapter (no %s marker): it is never adopted, so that no one can have the secret of a live client delivered to them; use another slug", clientID, attrManaged)}
+		}
+		if c.Attributes[attrDelivery] != spec.DeliveryTag {
+			return ref, Secret{}, &RefusedError{Reason: fmt.Sprintf("client %s was made for another delivery target: its secret is not handed out again to a different Secret or key. To move it, rotate the secret (a console-admin's rotation), or use another slug", clientID)}
+		}
+		if err := k.refuseForeign(c); err != nil {
+			return ref, Secret{}, err
+		}
 	}
 	ref.InternalID = c.ID
 
@@ -468,6 +493,12 @@ func (k *Keycloak) refuseForeign(c *kcClient) error {
 	for _, s := range c.OptionalClientScopes {
 		extra = append(extra, "optional scope "+s)
 	}
+	if c.AuthorizationServices {
+		extra = append(extra, "authorization services")
+	}
+	if len(c.RedirectURIs) > 0 {
+		extra = append(extra, "redirect URIs")
+	}
 	for _, m := range c.ProtocolMappers {
 		if m.Name != mapperRoles && m.Name != mapperAudience {
 			extra = append(extra, "mapper "+m.Name)
@@ -501,7 +532,8 @@ func (k *Keycloak) secret(ctx context.Context, id string, regenerate bool) (Secr
 	return NewSecret(out.Value), nil
 }
 
-// RotateGateSecret implements Adapter. Only a client whose id is agentgate-<slug> and that holds the adapter's mappers (one it made) is rotated.
+// RotateGateSecret implements Adapter. Only a client whose id is agentgate-<slug> and that carries the adapter's marker (one it made) is rotated. The caller decides who may ask for a
+// rotation (a console-admin; there is no flow for it yet) and where the new secret goes.
 func (k *Keycloak) RotateGateSecret(ctx context.Context, clientID string) (Secret, error) {
 	slug, ok := strings.CutPrefix(clientID, "agentgate-")
 	if !ok || !reSlug.MatchString(slug) {
@@ -513,6 +545,9 @@ func (k *Keycloak) RotateGateSecret(ctx context.Context, clientID string) (Secre
 	}
 	if c == nil {
 		return Secret{}, &RefusedError{Reason: fmt.Sprintf("client %s does not exist", clientID)}
+	}
+	if c.Attributes[attrManaged] != "true" {
+		return Secret{}, &RefusedError{Reason: fmt.Sprintf("client %s was not made by this adapter: its secret is not rotated here", clientID)}
 	}
 	if err := k.refuseForeign(c); err != nil {
 		return Secret{}, err

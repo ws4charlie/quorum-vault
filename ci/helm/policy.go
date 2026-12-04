@@ -43,14 +43,18 @@ func CheckPolicy(objs []Obj, opt PolicyOptions) []string {
 	workerRole := false
 	for _, o := range objs {
 		if o.Kind == "Role" && o.Component() == "worker" {
-			workerRole = true
+			if bad := workerRoleViolation(o); bad != "" {
+				add("%s/%s: the worker's Role is not the Secret-delivery Role: %s", o.Kind, o.Metadata.Name, bad)
+			} else {
+				workerRole = true // only a Role of exactly that shape earns the pod token
+			}
 		}
 	}
 	for _, o := range objs {
 		id := o.Kind + "/" + o.Metadata.Name
 		// no Secret object, no key material anywhere in the output
-		if o.Kind == "Secret" {
-			add("%s: the chart must not render a Secret (certificates come from cert-manager, credentials from the operator)", id)
+		if o.Kind == "Secret" && !emptyDeliverySecret(o) {
+			add("%s: the chart must not render a Secret (certificates come from cert-manager, credentials from the operator): the one exception is the worker's empty Opaque delivery Secret", id)
 		}
 		if pemRe.MatchString(o.Raw) {
 			add("%s: a PEM block is in the rendered output", id)
@@ -307,4 +311,56 @@ func CheckMigration(objs []Obj, enableLogin bool) []string {
 		}
 	}
 	return v
+}
+
+// workerRoleViolation says why a worker's Role is not the Secret-delivery Role of templates/idp.yaml: rules over core Secrets only, each naming exactly one Secret (resourceNames), the verbs
+// get and update only, in a namespace. "" = it is that Role. A worker-labelled Role of any other shape is a violation and earns no pod token.
+func workerRoleViolation(o Obj) string {
+	var r struct {
+		Metadata struct {
+			Namespace string `yaml:"namespace"`
+		} `yaml:"metadata"`
+		Rules []struct {
+			APIGroups     []string `yaml:"apiGroups"`
+			Resources     []string `yaml:"resources"`
+			ResourceNames []string `yaml:"resourceNames"`
+			Verbs         []string `yaml:"verbs"`
+		} `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal([]byte(o.Raw), &r); err != nil {
+		return "unreadable"
+	}
+	if r.Metadata.Namespace == "" {
+		return "no namespace"
+	}
+	if len(r.Rules) == 0 {
+		return "no rules"
+	}
+	for _, rule := range r.Rules {
+		if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "" || len(rule.Resources) != 1 || rule.Resources[0] != "secrets" {
+			return fmt.Sprintf("a rule over %v %v (core secrets only)", rule.APIGroups, rule.Resources)
+		}
+		if len(rule.ResourceNames) != 1 {
+			return "a rule without exactly one resourceName"
+		}
+		for _, v := range rule.Verbs {
+			if v != "get" && v != "update" {
+				return fmt.Sprintf("the verb %q (get and update only)", v)
+			}
+		}
+	}
+	return ""
+}
+
+// emptyDeliverySecret is the one Secret the chart may render: Opaque, no data, made for the worker's delivery.
+func emptyDeliverySecret(o Obj) bool {
+	var s struct {
+		Type       string         `yaml:"type"`
+		Data       map[string]any `yaml:"data"`
+		StringData map[string]any `yaml:"stringData"`
+	}
+	if err := yaml.Unmarshal([]byte(o.Raw), &s); err != nil {
+		return false
+	}
+	return o.Component() == "worker" && s.Type == "Opaque" && len(s.Data) == 0 && len(s.StringData) == 0
 }

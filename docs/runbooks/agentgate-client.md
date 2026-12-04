@@ -62,6 +62,11 @@ Rows of `gate_requests` are removed by the worker's x402 pass after the credenti
 Today the client in section 2 is made by hand (or by `ci/kind/gate.sh`, which uses the IdP's admin password). The Vault's worker can make it instead, with an adapter that holds **no admin
 password**: the flow kind `gate_client` (dev and test only until the onboarding flow uses its step) runs `internal/idp`'s Keycloak adapter.
 
+**Who may ask for a secret.** A client the adapter makes carries the attributes `qv.managed=true`, `qv.flow=<the creating flow>` and `qv.delivery=<where its secret goes>` (the mode and the SHA-256 of the
+sealing key, or the Secret). The adapter **never adopts a client without the marker**, and hands the secret of a client it made out again **only to the same delivery target**: a second flow
+(another operator, with their own sealing key or Secret) for an existing slug is refused (`idp_refused`). Sending the secret somewhere else is a **rotation**, a console-admin's act
+(`RotateGateSecret`; there is no flow for it yet, V13).
+
 **What the adapter makes.** A confidential client `agentgate-<slug>` (the slug is the one of the certificate name `business/agentgate-<slug>`, 1-32 of `[a-z0-9-]`) with client
 credentials only (no browser, password or implicit flow), a service account that holds the realm role `gate` and no other role (the realm's default roles `default-roles-*`, `offline_access`
 and `uma_authorization` are taken off it), full scope off with the scope mapped to `gate` alone, and two mappers: the `roles` claim (the realm roles of the service account) and the audience the
@@ -78,14 +83,19 @@ remove the extra or use another slug.
 | `manage-users` | read the client's service-account user and change its realm role mappings (Keycloak has no narrower right for that) |
 | `view-realm` | read the realm's roles: the role `gate` must exist |
 
-It cannot create realm roles (that needs `manage-realm`): create the realm role `gate` once. In a customer's realm, make the client with these three roles, give the worker its secret, and set
-`idp.keycloak.*` in the chart (`deploy/helm/qv-business/README.md`, "IdP adapter").
+**What that credential can do (the real blast radius).** The three roles are **realm-wide**: with them the holder can create users and give them any realm role (console-admin, approver, ...),
+edit any client (the console's redirect URIs, mappers and secrets) and read every client's secret. The adapter's own code does none of this (it touches only `agentgate-<slug>` clients it made and
+their service accounts), but a stolen credential or a compromised worker would. It cannot create realm roles (that needs `manage-realm`): create the realm role `gate` once. **Because of this the
+adapter is dev and test only**: the chart refuses to render it with `worker.env` empty and the worker refuses to start with `-idp-keycloak-url` in production. Keycloak's fine-grained admin permissions
+(v2, in the repo's Keycloak 26.4.7) were tried and do not fit: they bind to named resources or to a whole resource type, with no pattern such as `agentgate-*`, and creating a client needs the
+type-wide permission, since a client that does not exist yet has no permission of its own. A production adapter needs another design (a V13 precondition: for example the IdP's own
+registration or a customer-run step that creates the client, with the Vault only reading it).
 
 **Receiving the secret (C8).** The flow's params choose the mode:
 
-- `{"delivery": {"mode": "k8s_secret"}}`: the worker writes the Secret `idp.delivery.k8sSecret.name` in Gate's namespace (`.namespace`) with the keys `client_id` and `client_secret`. Its Role in that
-  namespace is `create` of Secrets (Kubernetes cannot limit a create by name) and `get`/`update` of that one named Secret; nothing else. It refuses to overwrite a Secret that holds another client
-  (one Secret per Gate). Dev and kind by default.
+- `{"delivery": {"mode": "k8s_secret"}}`: the worker fills the Secret `idp.delivery.k8sSecret.name` in Gate's namespace (`.namespace`) with the keys `client_id` and `client_secret`. **The chart
+  pre-creates that Secret** (empty, Opaque) and the worker's Role there is `get` and `update` of that one Secret and nothing else: the worker cannot create a Secret (with an unbounded create it could
+  mint a service-account-token Secret for any service account of the namespace). It refuses a Secret that is missing, not Opaque, or holds another client (one Secret per Gate). Dev and kind only.
 - `{"delivery": {"mode": "sealed", "sealed_public_key": "<base64>"}}`: Gate makes a key pair with `go run ./cmd/qv-seal keygen -out gate-seal.key`, which prints the public key to put in the
   params and keeps the private key. The worker seals `{client_id, client_secret}` to it (a NaCl sealed box: X25519 and XSalsa20-Poly1305, `internal/idp/seal.go`) and stores only the
   ciphertext in the step result (`GET /console/v1/flows/{id}`, `steps[0].result.delivery.sealed`). Gate opens it on its side:

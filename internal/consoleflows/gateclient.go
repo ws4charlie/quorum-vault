@@ -111,15 +111,18 @@ func EnsureGateClientStep(d *IDPDeps) flow.Step {
 			}
 			return nil, err
 		}
-		ref, secret, err := d.Adapter.EnsureGateClient(ctx, idp.GateClientSpec{Slug: p.Slug, Audience: d.Audience})
-		if err != nil {
-			return fail(err)
-		}
 		req := idp.DeliveryRequest{Mode: p.Delivery.Mode}
 		if p.Delivery.Mode == idp.ModeSealed {
-			if req.SealKey, err = idp.ParsePublicKey(p.Delivery.SealedPublicKey); err != nil {
-				return fail(err)
+			var perr error
+			if req.SealKey, perr = idp.ParsePublicKey(p.Delivery.SealedPublicKey); perr != nil {
+				return fail(perr)
 			}
+		}
+		// The client is made for this flow and this delivery target; a client that exists is adopted only if this adapter made it, and only for the same target (a second flow
+		// cannot have a live client's secret sent to a key or Secret of its own).
+		ref, secret, err := d.Adapter.EnsureGateClient(ctx, idp.GateClientSpec{Slug: p.Slug, Audience: d.Audience, Owner: in.FlowID.String(), DeliveryTag: d.Deliver.Tag(req)})
+		if err != nil {
+			return fail(err)
 		}
 		got, err := d.Deliver.Deliver(ctx, ref.ClientID, secret, req)
 		if err != nil {

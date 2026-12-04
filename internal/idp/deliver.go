@@ -3,9 +3,11 @@ package idp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +22,9 @@ import (
 
 // Secret delivery (C8). Two modes, chosen by the flow's params:
 //
-//	k8s_secret  the worker writes ONE named Secret in Gate's namespace (dev and kind by default). Its service account may do only this: create a Secret in that
-//	            namespace (Kubernetes cannot limit a create by name, so the Role is namespaced and holds nothing else there), and get and update that one Secret
-//	            (resourceNames). The worker's code writes only the configured name and refuses to overwrite a Secret that holds another client.
+//	k8s_secret  the worker fills ONE named Secret in Gate's namespace (dev and kind by default). The chart pre-creates it, empty and Opaque; the worker's service account may
+//	            only get and update that one Secret (resourceNames) and can create nothing: an unbounded create would let it mint a service-account-token Secret for any
+//	            service account of that namespace. The worker refuses a Secret that is missing, not Opaque, or holds another client.
 //	sealed      the secret is sealed to a public key Gate gave at flow start; only the ciphertext is kept (in the step's result) and Gate opens it with its private key.
 //
 // The plaintext reaches exactly two places: the Secret of Gate's namespace, or the sealed box. Not the flow record, audit, logs, errors or console responses.
@@ -48,6 +50,9 @@ type Delivered struct {
 // Deliverer hands a secret to Gate.
 type Deliverer interface {
 	Deliver(ctx context.Context, clientID string, s Secret, req DeliveryRequest) (Delivered, error)
+	// Tag names where a request would send the secret (mode and sealing key, or the Secret): the adapter records it on a client it creates and refuses to hand the secret of that
+	// client to another tag. It holds no secret.
+	Tag(req DeliveryRequest) string
 }
 
 // Deliveries is the Deliverer of a worker: sealed always; k8s_secret when a K8s writer is configured.
@@ -82,6 +87,21 @@ func (d Deliveries) Deliver(ctx context.Context, clientID string, s Secret, req 
 	return Delivered{}, fmt.Errorf("%w: delivery mode %q (k8s_secret or sealed)", ErrInvalid, req.Mode)
 }
 
+// Tag implements Deliverer.
+func (d Deliveries) Tag(req DeliveryRequest) string {
+	switch req.Mode {
+	case ModeSealed:
+		h := sha256.Sum256(req.SealKey[:])
+		return "sealed:" + hex.EncodeToString(h[:])
+	case ModeK8sSecret:
+		if d.K8s != nil {
+			return "k8s_secret:" + d.K8s.Namespace + "/" + d.K8s.Name
+		}
+		return "k8s_secret:"
+	}
+	return req.Mode
+}
+
 var reK8sName = regexp.MustCompile(`^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$`)
 
 // K8sSecret writes one named Secret through the Kubernetes API with the pod's service account token.
@@ -109,14 +129,14 @@ func InClusterK8sSecret(namespace, name string) (*K8sSecret, error) {
 	if !pool.AppendCertsFromPEM(ca) {
 		return nil, errors.New("idp: the pod's service account CA is not PEM")
 	}
-	return NewK8sSecret("https://"+host+":"+port, namespace, name, saDir+"/token", &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}})
+	return NewK8sSecret("https://"+host+":"+port, namespace, name, saDir+"/token", &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}, false)
 }
 
-// NewK8sSecret checks the settings.
-func NewK8sSecret(apiURL, namespace, name, tokenFile string, hc *http.Client) (*K8sSecret, error) {
+// NewK8sSecret checks the settings; http is refused unless allowHTTP (dev and test).
+func NewK8sSecret(apiURL, namespace, name, tokenFile string, hc *http.Client, allowHTTP bool) (*K8sSecret, error) {
 	u, err := url.Parse(apiURL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-		return nil, fmt.Errorf("%w: the Kubernetes API URL %q", ErrInvalid, apiURL)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && !(u.Scheme == "http" && allowHTTP)) {
+		return nil, fmt.Errorf("%w: the Kubernetes API URL %q must be https", ErrInvalid, apiURL)
 	}
 	if !reK8sName.MatchString(namespace) || !reK8sName.MatchString(name) {
 		return nil, fmt.Errorf("%w: namespace and Secret name must be Kubernetes names", ErrInvalid)
@@ -125,15 +145,6 @@ func NewK8sSecret(apiURL, namespace, name, tokenFile string, hc *http.Client) (*
 		hc = &http.Client{Timeout: 20 * time.Second}
 	}
 	return &K8sSecret{APIURL: strings.TrimRight(apiURL, "/"), Namespace: namespace, Name: name, TokenFile: tokenFile, HTTP: hc}, nil
-}
-
-type k8sSecretObj struct {
-	APIVersion string            `json:"apiVersion"`
-	Kind       string            `json:"kind"`
-	Metadata   map[string]any    `json:"metadata"`
-	Type       string            `json:"type"`
-	StringData map[string]string `json:"stringData,omitempty"`
-	Data       map[string]string `json:"data,omitempty"`
 }
 
 func (k *K8sSecret) call(ctx context.Context, method, path string, in, out any) (int, error) {
@@ -171,47 +182,38 @@ func (k *K8sSecret) call(ctx context.Context, method, path string, in, out any) 
 	return resp.StatusCode, nil
 }
 
-// Write puts client_id and client_secret into the Secret: created when it does not exist, updated when it holds the same client, refused (*RefusedError) when it holds
-// another one (one Secret per Gate). It returns the target for the audit event.
+// Write puts client_id and client_secret into the Secret the chart pre-created: the Secret must exist and be Opaque (the worker never creates one), be empty or hold the same
+// client, and is updated. Another client's Secret is refused (one Secret per Gate). It returns the target for the audit event.
 func (k *K8sSecret) Write(ctx context.Context, clientID string, s Secret) (string, error) {
-	base := "/api/v1/namespaces/" + url.PathEscape(k.Namespace) + "/secrets"
-	obj := k8sSecretObj{APIVersion: "v1", Kind: "Secret", Type: "Opaque",
-		Metadata:   map[string]any{"name": k.Name, "namespace": k.Namespace, "labels": map[string]string{"app.kubernetes.io/managed-by": "qv-worker", "qv/gate-client": clientID}},
-		StringData: map[string]string{"client_id": clientID, "client_secret": s.Reveal()}}
-	for try := 0; try < 2; try++ {
-		var have k8sSecretObj
-		code, err := k.call(ctx, http.MethodGet, base+"/"+url.PathEscape(k.Name), nil, &have)
-		if err != nil {
-			return "", err
-		}
-		switch code {
-		case http.StatusNotFound:
-			code, err := k.call(ctx, http.MethodPost, base, obj, nil)
-			if err != nil {
-				return "", err
-			}
-			if code == http.StatusConflict { // made meanwhile: read it again
-				continue
-			}
-			if code >= 300 {
-				return "", &APIError{Status: code, Op: "create Secret"}
-			}
-		case http.StatusOK:
-			cur, _ := base64.StdEncoding.DecodeString(have.Data["client_id"])
-			if string(cur) != clientID {
-				return "", &RefusedError{Reason: fmt.Sprintf("the Secret %s/%s already holds another client's credentials: one Secret per Gate; configure another name", k.Namespace, k.Name)}
-			}
-			code, err := k.call(ctx, http.MethodPut, base+"/"+url.PathEscape(k.Name), obj, nil)
-			if err != nil {
-				return "", err
-			}
-			if code >= 300 {
-				return "", &APIError{Status: code, Op: "update Secret"}
-			}
-		default:
-			return "", &APIError{Status: code, Op: "read Secret"}
-		}
-		return "k8s:" + k.Namespace + "/" + k.Name, nil
+	path := "/api/v1/namespaces/" + url.PathEscape(k.Namespace) + "/secrets/" + url.PathEscape(k.Name)
+	var have map[string]any // the whole object: it is sent back with only its data changed, so its labels, annotations and owners (Helm's) stay as they are
+	code, err := k.call(ctx, http.MethodGet, path, nil, &have)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("%w: the Secret kept changing", ErrTransient)
+	typ, _ := have["type"].(string)
+	switch {
+	case code == http.StatusNotFound:
+		return "", &RefusedError{Reason: fmt.Sprintf("the Secret %s/%s does not exist: the chart creates it (empty, Opaque); the worker never creates a Secret", k.Namespace, k.Name)}
+	case code != http.StatusOK:
+		return "", &APIError{Status: code, Op: "read Secret"}
+	case typ != "Opaque":
+		return "", &RefusedError{Reason: fmt.Sprintf("the Secret %s/%s is of type %q, not Opaque: refused", k.Namespace, k.Name, typ)}
+	}
+	data, _ := have["data"].(map[string]any)
+	if cur, _ := data["client_id"].(string); cur != "" {
+		if id, _ := base64.StdEncoding.DecodeString(cur); string(id) != clientID {
+			return "", &RefusedError{Reason: fmt.Sprintf("the Secret %s/%s already holds another client's credentials: one Secret per Gate; configure another name", k.Namespace, k.Name)}
+		}
+	}
+	have["data"] = map[string]string{"client_id": base64.StdEncoding.EncodeToString([]byte(clientID)), "client_secret": base64.StdEncoding.EncodeToString([]byte(s.Reveal()))}
+	delete(have, "stringData")
+	code, err = k.call(ctx, http.MethodPut, path, have, nil)
+	if err != nil {
+		return "", err
+	}
+	if code >= 300 {
+		return "", &APIError{Status: code, Op: "update Secret"}
+	}
+	return "k8s:" + k.Namespace + "/" + k.Name, nil
 }

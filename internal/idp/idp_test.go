@@ -2,6 +2,8 @@ package idp
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,14 +21,14 @@ import (
 func newKC(t *testing.T) (*Keycloak, *idptest.Fake) {
 	t.Helper()
 	f, dir := idptest.New(t)
-	kc, err := NewKeycloak(KeycloakConfig{BaseURL: f.URL, Realm: f.Realm, CredentialsDir: dir})
+	kc, err := NewKeycloak(KeycloakConfig{BaseURL: f.URL, Realm: f.Realm, CredentialsDir: dir, AllowHTTP: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return kc, f
 }
 
-var spec = GateClientSpec{Slug: "acme", Audience: "qv-core"}
+var spec = GateClientSpec{Slug: "acme", Audience: "qv-core", Owner: "flow-1", DeliveryTag: "k8s_secret:gate-ns/gate-credentials"}
 
 // The client id follows the V10 slug rule exactly: the same slugs custody.GateClientName takes make a client id, the same ones it refuses are refused.
 func TestSlugRuleIsTheV10Rule(t *testing.T) {
@@ -145,7 +147,7 @@ func TestEnsureTightensAndTransientIsTransient(t *testing.T) {
 	down := httptest.NewServer(http.NotFoundHandler())
 	url := down.URL
 	down.Close()
-	kc2, _ := NewKeycloak(KeycloakConfig{BaseURL: url, Realm: "r", CredentialsDir: kc.cfg.CredentialsDir})
+	kc2, _ := NewKeycloak(KeycloakConfig{BaseURL: url, Realm: "r", CredentialsDir: kc.cfg.CredentialsDir, AllowHTTP: true})
 	if _, _, err := kc2.EnsureGateClient(ctx, spec); !errors.Is(err, ErrTransient) {
 		t.Errorf("unreachable: %v", err)
 	}
@@ -219,5 +221,97 @@ func TestSealRoundTrip(t *testing.T) {
 	var zero [32]byte
 	if _, err := ParsePublicKey(strings.Repeat("A", 43) + "="); err == nil || zero != [32]byte{} {
 		t.Error("an all-zero key parsed")
+	}
+}
+
+// V11 fix1 (P2-3): a client the adapter did not make (no marker) is never adopted, and a client it made is handed out again only to the same delivery target.
+func TestEnsureAdoptsOnlyItsOwnClientsAndOnlyForTheSameTarget(t *testing.T) {
+	ctx := context.Background()
+	kc, f := newKC(t)
+	ref, sec, err := kc.EnsureGateClient(ctx, spec)
+	if err != nil || !ref.Created {
+		t.Fatal(err)
+	}
+	c := f.Client("agentgate-acme")
+	attrs, _ := c["attributes"].(map[string]any)
+	if attrs["qv.managed"] != "true" || attrs["qv.flow"] != "flow-1" || attrs["qv.delivery"] != spec.DeliveryTag {
+		t.Fatalf("the marker: %v", attrs)
+	}
+	// the same target (even from another flow): allowed, the same secret
+	again := spec
+	again.Owner = "flow-2"
+	if _, sec2, err := kc.EnsureGateClient(ctx, again); err != nil || sec2.Reveal() != sec.Reveal() {
+		t.Fatalf("the same target from another flow: %v", err)
+	}
+	// another target (another sealing key, or another Secret): refused, and nothing changed
+	f.ResetCounters()
+	other := spec
+	other.Owner, other.DeliveryTag = "flow-3", "sealed:deadbeef"
+	var rf *RefusedError
+	if _, _, err := kc.EnsureGateClient(ctx, other); !errors.As(err, &rf) || !strings.Contains(rf.Reason, "another delivery target") {
+		t.Fatalf("another target: %v", err)
+	}
+	if f.Mutations != 0 {
+		t.Errorf("a refused re-delivery changed the client: %v", f.Calls)
+	}
+	// an unmarked client (made by hand, or by gate.sh) is never adopted
+	delete(c["attributes"].(map[string]any), "qv.managed")
+	if _, _, err := kc.EnsureGateClient(ctx, spec); !errors.As(err, &rf) || !strings.Contains(rf.Reason, "not made by this adapter") {
+		t.Fatalf("an unmarked client: %v", err)
+	}
+	if _, err := kc.RotateGateSecret(ctx, "agentgate-acme"); !errors.As(err, &rf) {
+		t.Errorf("rotating an unmarked client: %v", err)
+	}
+	// a client with authorization services or redirect URIs is refused too
+	kc2, f2 := newKC(t)
+	kc2.EnsureGateClient(ctx, spec)
+	f2.Client("agentgate-acme")["redirectUris"] = []any{"https://evil.example/*"}
+	if _, _, err := kc2.EnsureGateClient(ctx, spec); !errors.As(err, &rf) || !strings.Contains(rf.Reason, "redirect URIs") {
+		t.Errorf("redirect URIs: %v", err)
+	}
+	f2.Client("agentgate-acme")["redirectUris"] = nil
+	f2.Client("agentgate-acme")["authorizationServicesEnabled"] = true
+	if _, _, err := kc2.EnsureGateClient(ctx, spec); !errors.As(err, &rf) || !strings.Contains(rf.Reason, "authorization services") {
+		t.Errorf("authorization services: %v", err)
+	}
+	if _, _, err := kc.EnsureGateClient(ctx, GateClientSpec{Slug: "x", Audience: "qv-core"}); !errors.Is(err, ErrInvalid) {
+		t.Errorf("a spec without an owner and a tag: %v", err)
+	}
+}
+
+// V11 fix1: http is refused for Keycloak unless dev or test.
+func TestKeycloakNeedsHTTPSOutsideDevAndTest(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := NewKeycloak(KeycloakConfig{BaseURL: "http://keycloak:8080", Realm: "r", CredentialsDir: dir}); err == nil {
+		t.Error("http accepted without AllowHTTP")
+	}
+	if _, err := NewKeycloak(KeycloakConfig{BaseURL: "https://keycloak:8443", Realm: "r", CredentialsDir: dir}); err != nil {
+		t.Errorf("https refused: %v", err)
+	}
+	if _, err := NewKeycloak(KeycloakConfig{BaseURL: "http://keycloak:8080", Realm: "r", CredentialsDir: dir, AllowHTTP: true}); err != nil {
+		t.Errorf("http refused in dev: %v", err)
+	}
+}
+
+// V11 fix1: a low-order X25519 point is not a sealing key (every shared secret would be one of a few values).
+func TestSealKeyRefusesLowOrderPoints(t *testing.T) {
+	// the small-order points of Curve25519 (RFC 7748 / libsodium's blocklist), little-endian hex
+	for _, h := range []string{
+		"0000000000000000000000000000000000000000000000000000000000000000", // 0, order 4
+		"0100000000000000000000000000000000000000000000000000000000000000", // 1, order 1
+		"e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800", // order 8
+		"5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157", // order 8
+		"ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p-18
+		"edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p-19, order 4
+		"eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", // p-18 (order 8 twist)
+	} {
+		raw, _ := hex.DecodeString(h)
+		if _, err := ParsePublicKey(base64.StdEncoding.EncodeToString(raw)); err == nil {
+			t.Errorf("low-order point %s accepted", h)
+		}
+	}
+	k, _ := GenerateSealKey()
+	if _, err := ParsePublicKey(base64.StdEncoding.EncodeToString(k.Public[:])); err != nil {
+		t.Errorf("a real key refused: %v", err)
 	}
 }

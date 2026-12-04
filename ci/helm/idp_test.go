@@ -92,22 +92,20 @@ func TestK8sSecretDeliveryRoleTouchesOnlyTheNamedSecret(t *testing.T) {
 			if r.Metadata.Namespace != "agentgate" {
 				t.Errorf("the Role is in namespace %q, not Gate's", r.Metadata.Namespace)
 			}
-			var create, named bool
+			var named bool
 			for _, rule := range r.Rules {
 				if len(rule.APIGroups) != 1 || rule.APIGroups[0] != "" || len(rule.Resources) != 1 || rule.Resources[0] != "secrets" {
 					t.Errorf("a rule over %v %v", rule.APIGroups, rule.Resources)
 				}
 				switch {
-				case len(rule.ResourceNames) == 0 && len(rule.Verbs) == 1 && rule.Verbs[0] == "create":
-					create = true
 				case len(rule.ResourceNames) == 1 && rule.ResourceNames[0] == "gate-credentials" && strings.Join(rule.Verbs, ",") == "get,update":
 					named = true
 				default:
 					t.Errorf("an unexpected rule: names %v verbs %v", rule.ResourceNames, rule.Verbs)
 				}
 			}
-			if !create || !named {
-				t.Errorf("rules: create=%v named=%v", create, named)
+			if !named || len(r.Rules) != 1 {
+				t.Errorf("rules: named=%v, %d rules (get and update of the one Secret, and no create)", named, len(r.Rules))
 			}
 		case "RoleBinding", "ClusterRoleBinding":
 			bindings++
@@ -125,6 +123,20 @@ func TestK8sSecretDeliveryRoleTouchesOnlyTheNamedSecret(t *testing.T) {
 	if roles != 1 || bindings != 1 {
 		t.Fatalf("%d roles, %d bindings", roles, bindings)
 	}
+	// the chart pre-creates the Secret: Opaque, empty, named as configured, in Gate's namespace
+	var secrets int
+	for _, o := range objs {
+		if o.Kind != "Secret" {
+			continue
+		}
+		secrets++
+		if !strings.Contains(o.Raw, "type: Opaque") || strings.Contains(o.Raw, "\ndata:") || o.Metadata.Name != "gate-credentials" || !strings.Contains(o.Raw, "namespace: \"agentgate\"") {
+			t.Errorf("the delivery Secret: %s", o.Raw)
+		}
+	}
+	if secrets != 1 {
+		t.Errorf("%d Secrets rendered, want the one empty delivery Secret", secrets)
+	}
 	for _, o := range objs {
 		if o.Component() == "worker" && o.Kind == "Deployment" && !strings.Contains(o.Raw, "automountServiceAccountToken: true") {
 			t.Error("the worker has no pod token to write the Secret with")
@@ -137,6 +149,10 @@ func TestK8sSecretDeliveryRoleTouchesOnlyTheNamedSecret(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %s", want)
 		}
+	}
+	// the worker has no create right: Kubernetes could not limit it by name
+	if strings.Contains(text, `"create"`) {
+		t.Error("the delivery Role has a create verb")
 	}
 	// without an API server address the egress would allow every destination: the chart refuses
 	if _, err := Render("values-kind.yaml", append(append([]string{}, idpOn...), "--set", "idp.delivery.k8sSecret.enabled=true", "--set", "idp.delivery.k8sSecret.namespace=agentgate", "--set-json", "network.kubeApi.peers=[]")...); err == nil || !strings.Contains(err.Error(), "network.kubeApi.peers") {
@@ -151,4 +167,64 @@ func idpRender(t *testing.T, values string, args ...string) string {
 		t.Fatal(err)
 	}
 	return text
+}
+
+// Guard (V11 fix1): the policy gives the worker the pod token only for a Role of exactly the delivery shape. A worker-labelled Role with more verbs, more resources, no resourceNames
+// or a ClusterRole-like wildcard fails; so does a chart Secret that holds data or is not Opaque.
+func TestPolicyHoldsTheWorkerRoleToTheDeliveryShape(t *testing.T) {
+	text := idpRender(t, "values-kind.yaml", deliveryOn...)
+	objs, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// (kind's values are dev: the policy has other things to say about them; only the delivery's are looked at)
+	delivery := func(m []string) []string {
+		var out []string
+		for _, l := range m {
+			if strings.Contains(l, "Secret-delivery Role") || strings.Contains(l, "automountServiceAccountToken") || strings.Contains(l, "must not render a Secret") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	if m := delivery(CheckPolicy(objs, PolicyOptions{})); len(m) > 0 {
+		t.Fatalf("the real chart fails the policy on the delivery: %v", m)
+	}
+	const rule = `verbs: ["get", "update"]`
+	if !strings.Contains(text, rule) {
+		t.Fatalf("stale: %q is not in the rendered Role", rule)
+	}
+	for name, mut := range map[string]func(string) string{
+		"create":           func(s string) string { return strings.Replace(s, rule, `verbs: ["get", "update", "create"]`, 1) },
+		"delete":           func(s string) string { return strings.Replace(s, rule, `verbs: ["get", "update", "delete"]`, 1) },
+		"list":             func(s string) string { return strings.Replace(s, rule, `verbs: ["get", "list"]`, 1) },
+		"no resourceNames": func(s string) string { return strings.Replace(s, `resourceNames: ["gate-credentials"]`, ``, 1) },
+		"two names": func(s string) string {
+			return strings.Replace(s, `resourceNames: ["gate-credentials"]`, `resourceNames: ["gate-credentials", "other"]`, 1)
+		},
+		"other resources": func(s string) string {
+			return strings.Replace(s, `resources: ["secrets"]`, `resources: ["secrets", "configmaps"]`, 1)
+		},
+		"a wildcard resource": func(s string) string { return strings.Replace(s, `resources: ["secrets"]`, `resources: ["*"]`, 1) },
+		"another api group":   func(s string) string { return strings.Replace(s, `apiGroups: [""]`, `apiGroups: ["apps"]`, 1) },
+		"a Secret with data": func(s string) string {
+			return strings.Replace(s, "type: Opaque", "type: Opaque\ndata: { client_secret: eA== }", 1)
+		},
+		"a token Secret": func(s string) string {
+			return strings.Replace(s, "type: Opaque", "type: kubernetes.io/service-account-token", 1)
+		},
+	} {
+		bad := mut(text)
+		if bad == text {
+			t.Errorf("%s: the mutation changed nothing", name)
+			continue
+		}
+		objs, err := Parse(bad)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if m := delivery(CheckPolicy(objs, PolicyOptions{})); len(m) == 0 {
+			t.Errorf("%s: the policy passes a worker Role or Secret outside the delivery shape", name)
+		}
+	}
 }

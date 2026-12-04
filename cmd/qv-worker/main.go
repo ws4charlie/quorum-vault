@@ -225,7 +225,10 @@ func run(log *slog.Logger) error {
 			return err
 		}
 	}
-	if env := auth.EnvironmentFromEnv(); (env == auth.Dev || env == auth.Test) && *idpURL != "" { // the Gate client flow is dev and test only until V13 uses its step
+	if env := auth.EnvironmentFromEnv(); *idpURL != "" && env != auth.Dev && env != auth.Test {
+		// the adapter's credential has realm-wide rights (internal/idp, KeycloakConfig): dev and test only. A production worker that is told to run it stops, instead of ignoring the setting.
+		return errors.New("-idp-keycloak-url: the IdP adapter is for dev and test only (QV_ENV dev or test); its Keycloak credential has realm-wide rights")
+	} else if *idpURL != "" { // the Gate client flow is dev and test only until a production design exists (V13 precondition)
 		d, err := idpDeps(*idpURL, *idpRealm, *idpCreds, *idpCA, *idpAudience, *idpK8sNS, *idpK8sSecret)
 		if err != nil {
 			return err
@@ -297,7 +300,7 @@ func idpDeps(url, realm, credsDir, caFile, audience, k8sNS, k8sSecret string) (*
 		}
 		hc = c
 	}
-	kc, err := idp.NewKeycloak(idp.KeycloakConfig{BaseURL: url, Realm: realm, CredentialsDir: credsDir, HTTP: hc})
+	kc, err := idp.NewKeycloak(idp.KeycloakConfig{BaseURL: url, Realm: realm, CredentialsDir: credsDir, HTTP: hc, AllowHTTP: true}) // only reached in dev and test (the caller refuses production); the https rule is still the default of NewKeycloak
 	if err != nil {
 		return nil, err
 	}

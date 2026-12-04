@@ -96,7 +96,7 @@ func claims(t *testing.T, tok string) map[string]any {
 func TestKeycloakEnsureGateClientAgainstARealKeycloak(t *testing.T) {
 	r := realKeycloak(t)
 	ctx := context.Background()
-	spec := GateClientSpec{Slug: slug(t), Audience: "qv-core"}
+	spec := GateClientSpec{Slug: slug(t), Audience: "qv-core", Owner: "flow-real", DeliveryTag: "k8s_secret:gate-ns/gate-credentials"}
 	clientID, _ := spec.ClientID()
 
 	ref, sec, err := r.kc.EnsureGateClient(ctx, spec)
@@ -110,6 +110,13 @@ func TestKeycloakEnsureGateClientAgainstARealKeycloak(t *testing.T) {
 	ref2, sec2, err := r.kc.EnsureGateClient(ctx, spec)
 	if err != nil || ref2.Created || len(ref2.Changed) != 0 || sec2.Reveal() != sec.Reveal() {
 		t.Fatalf("second run: %+v %v (secret same: %v)", ref2, err, sec2.Reveal() == sec.Reveal())
+	}
+	// the marker is on the client, and another delivery target (another flow asking for the secret of a live Gate) is refused
+	var rf0 *RefusedError
+	thief := spec
+	thief.Owner, thief.DeliveryTag = "flow-thief", "sealed:attacker-key"
+	if _, _, err := r.kc.EnsureGateClient(ctx, thief); !errors.As(err, &rf0) || !strings.Contains(rf0.Reason, "another delivery target") {
+		t.Fatalf("re-delivery to another target: %v", err)
 	}
 	if list := r.kc.mustList(t, clientID); list != 1 {
 		t.Fatalf("%d clients with the id", list)
@@ -184,7 +191,7 @@ func TestKeycloakEnsureGateClientAgainstARealKeycloak(t *testing.T) {
 func TestKeycloakRefusesAClientWithForeignScopes(t *testing.T) {
 	r := realKeycloak(t)
 	ctx := context.Background()
-	spec := GateClientSpec{Slug: slug(t), Audience: "qv-core"}
+	spec := GateClientSpec{Slug: slug(t), Audience: "qv-core", Owner: "flow-real", DeliveryTag: "k8s_secret:gate-ns/gate-credentials"}
 	clientID, _ := spec.ClientID()
 	if _, _, err := r.kc.EnsureGateClient(ctx, spec); err != nil {
 		t.Fatal(err)

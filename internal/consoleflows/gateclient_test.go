@@ -34,6 +34,8 @@ type capture struct {
 	secrets map[string]string
 }
 
+func (c *capture) Tag(req idp.DeliveryRequest) string { return idp.Deliveries{}.Tag(req) }
+
 func (c *capture) Deliver(_ context.Context, clientID string, s idp.Secret, req idp.DeliveryRequest) (idp.Delivered, error) {
 	if req.Mode == idp.ModeSealed {
 		return idp.Deliveries{}.Deliver(context.Background(), clientID, s, req)
@@ -58,7 +60,7 @@ func newIDPRig(t *testing.T) *idpRig {
 	t.Helper()
 	pool := dbtest.New(t)
 	fake, dir := idptest.New(t)
-	kc, err := idp.NewKeycloak(idp.KeycloakConfig{BaseURL: fake.URL, Realm: fake.Realm, CredentialsDir: dir})
+	kc, err := idp.NewKeycloak(idp.KeycloakConfig{BaseURL: fake.URL, Realm: fake.Realm, CredentialsDir: dir, AllowHTTP: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,7 +227,7 @@ func TestGateClientFlowWaitsOutATransientFailure(t *testing.T) {
 // Guard: a client with other roles fails the flow with idp_refused and the reason; nothing is delivered and the secret is not in the failure.
 func TestGateClientFlowRefusalIsAFailureWithTheReason(t *testing.T) {
 	r := newIDPRig(t)
-	if _, _, err := r.kc.EnsureGateClient(context.Background(), idp.GateClientSpec{Slug: "taken", Audience: "qv-core"}); err != nil {
+	if _, _, err := r.kc.EnsureGateClient(context.Background(), idp.GateClientSpec{Slug: "taken", Audience: "qv-core", Owner: "f0", DeliveryTag: idp.Deliveries{}.Tag(idp.DeliveryRequest{Mode: idp.ModeK8sSecret})}); err != nil {
 		t.Fatal(err)
 	}
 	r.fake.GrantRole("agentgate-taken", "operator")
@@ -277,4 +279,46 @@ func uuidOf(t *testing.T, s string) uuid.UUID {
 		t.Fatal(err)
 	}
 	return u
+}
+
+// Guard (V11 fix1, P2-3): an operator who starts gate_client for an existing Gate's slug with their own sealing key (or another delivery) does not get the live client's secret; a client the adapter
+// did not make is not adopted; the same target again works.
+func TestGateClientFlowDoesNotHandALiveClientsSecretToAnotherTarget(t *testing.T) {
+	r := newIDPRig(t)
+	ka, _ := idp.GenerateSealKey()
+	kb, _ := idp.GenerateSealKey()
+	params := func(slug string, k idp.SealKey) string {
+		b, _ := json.Marshal(map[string]any{"slug": slug, "delivery": map[string]any{"mode": "sealed", "sealed_public_key": base64.StdEncoding.EncodeToString(k.Public[:])}})
+		return string(b)
+	}
+	done := func(f *flow.Flow) bool { return f.Status == flow.FlowSucceeded || f.Status == flow.FlowFailed }
+	first := r.until(t, r.start(t, params("live", ka)).ID.String(), done)
+	if first.Status != flow.FlowSucceeded {
+		t.Fatalf("the first flow: %+v", first.Steps[0])
+	}
+	// another key, same slug: refused, no blob
+	thief := r.until(t, r.start(t, params("live", kb)).ID.String(), done)
+	st := thief.Steps[0]
+	if thief.Status != flow.FlowFailed || st.ErrorCode == nil || *st.ErrorCode != "idp_refused" || strings.Contains(string(st.Result), "qv-sealed") {
+		t.Fatalf("a second key for a live client: %s %+v", thief.Status, st)
+	}
+	// the same key again (the same Gate retrying): works
+	again := r.until(t, r.start(t, params("live", ka)).ID.String(), done)
+	if again.Status != flow.FlowSucceeded {
+		t.Fatalf("the same target again: %+v", again.Steps[0])
+	}
+	// a k8s_secret flow for that slug is another target too
+	k8s := r.until(t, r.start(t, `{"slug":"live","delivery":{"mode":"k8s_secret"}}`).ID.String(), done)
+	if k8s.Status != flow.FlowFailed || len(r.cap.secrets) != 0 {
+		t.Errorf("a k8s_secret flow for a sealed client: %s (delivered %v)", k8s.Status, r.cap.secrets)
+	}
+	// an unmarked client is not adopted
+	if _, _, err := r.kc.EnsureGateClient(context.Background(), idp.GateClientSpec{Slug: "hand", Audience: "qv-core", Owner: "f0", DeliveryTag: "k8s_secret:"}); err != nil {
+		t.Fatal(err)
+	}
+	delete(r.fake.Client("agentgate-hand")["attributes"].(map[string]any), "qv.managed")
+	hand := r.until(t, r.start(t, params("hand", ka)).ID.String(), done)
+	if hand.Status != flow.FlowFailed || hand.Steps[0].ErrorCode == nil || *hand.Steps[0].ErrorCode != "idp_refused" {
+		t.Errorf("an unmarked client: %s %+v", hand.Status, hand.Steps[0])
+	}
 }

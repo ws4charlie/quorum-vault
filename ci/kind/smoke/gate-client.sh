@@ -8,13 +8,13 @@
 #      oidc.serviceClients) takes it on /v2/gate/signatures (it gets as far as asking for Gate's client certificate), and refuses a token of a client it does not list
 #   4. the same flow again (new Idempotency-Key) changes nothing: the same client, the same secret; a second slug into the same Secret is refused (one Secret per Gate)
 #   5. sealed delivery: Gate's public key goes in, the flow holds only ciphertext, qv-seal opens it to the client's real secret, another key does not
-#   6. the worker's Role: it can read and update only that one Secret, and nothing else in the namespace (kubectl auth can-i --as the worker's service account)
+#   6. the worker's Role: it can read and update only that one Secret (pre-created by the chart), can CREATE nothing (no token-Secret minting), and nothing else in the namespace (kubectl auth can-i)
 . "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"; set +e
 cd "$QV_KIND_ROOT"
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 S="$WORK/secrets"; d="$WORK/gate-client-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 chart=deploy/helm/qv-business   # its values: lib.sh biz_values (values-kind.yaml and the lane's overlays)
-GNS=qv-gate-delivery SECRET=gate-credentials SLUG=kindflow SLUG2=kindflow2
+GNS=qv-gate-delivery SECRET=gate-credentials SLUG=kindflow SLUG2=kindflow2 SLUG3=kindflow3
 PFS=()
 trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; rm -f "$WORK/values-business-zgate-client.yaml"; rm -rf "$d"' EXIT
 t0=$SECONDS
@@ -87,13 +87,13 @@ jq -e '.status == "failed" and .steps[0].error_code == "idp_refused"' "$d/flow-c
 echo "-- 5. sealed delivery"
 go build -o "$d/qv-seal" ./cmd/qv-seal || { bad "build qv-seal"; exit 1; }
 pub="$("$d/qv-seal" keygen -out "$d/seal.key")"; "$d/qv-seal" keygen -out "$d/other.key" > /dev/null
-flow "$SLUG2" "{\"slug\":\"$SLUG2\",\"delivery\":{\"mode\":\"sealed\",\"sealed_public_key\":\"$pub\"}}" d
+flow "$SLUG3" "{\"slug\":\"$SLUG3\",\"delivery\":{\"mode\":\"sealed\",\"sealed_public_key\":\"$pub\"}}" d
 [ "$(jq -r .status "$d/flow-d.json")" = succeeded ] || { bad "the sealed flow: $(jq -c '.steps[] | {status,error_code,error_msg}' "$d/flow-d.json")"; }
 jq -r '.steps[0].result.delivery.sealed' "$d/flow-d.json" > "$d/blob"
 if "$d/qv-seal" open -key "$d/seal.key" -in "$d/blob" -out "$d/sealed-secret" 2> "$d/open.err"; then
-  grep -q "agentgate-$SLUG2" "$d/open.err" || bad "the sealed blob is for another client: $(cat "$d/open.err")"
+  grep -q "agentgate-$SLUG3" "$d/open.err" || bad "the sealed blob is for another client: $(cat "$d/open.err")"
   ( umask 077; tr -d '\n' < "$d/sealed-secret" > "$d/sealed-secret.trim" )   # qv-seal writes the secret and a newline
-  tok2="$(token_of "agentgate-$SLUG2" "$d/sealed-secret.trim")"; [ -n "$tok2" ] || bad "the sealed secret does not give a token"
+  tok2="$(token_of "agentgate-$SLUG3" "$d/sealed-secret.trim")"; [ -n "$tok2" ] || bad "the sealed secret does not give a token"
   grep -qF "$(cat "$d/sealed-secret.trim")" "$d/flow-d.json" && bad "the plaintext secret is in the sealed flow's record"
 else bad "qv-seal could not open the blob"; fi
 "$d/qv-seal" open -key "$d/other.key" -in "$d/blob" -out "$d/x" 2>/dev/null && bad "another key opened the blob"
@@ -101,8 +101,8 @@ else bad "qv-seal could not open the blob"; fi
 echo "-- 6. the worker's Role"
 SA="system:serviceaccount:$NS_BIZ:qv-business-worker"
 can() { kn "$GNS" auth can-i "$@" --as "$SA" 2>/dev/null; }
-[ "$(can get "secret/$SECRET")" = yes ] && [ "$(can update "secret/$SECRET")" = yes ] && [ "$(can create secrets)" = yes ] || bad "the worker cannot do what the delivery needs"
-for x in "get secret/other" "update secret/other" "delete secret/$SECRET" "list secrets" "get configmaps" "create pods"; do
+[ "$(can get "secret/$SECRET")" = yes ] && [ "$(can update "secret/$SECRET")" = yes ] && [ "$(can create secrets)" = no ] || bad "the worker cannot do what the delivery needs, or can create Secrets"
+for x in "create secrets" "create secret/$SECRET" "get secret/other" "update secret/other" "delete secret/$SECRET" "list secrets" "get configmaps" "create pods"; do
   # shellcheck disable=SC2086
   [ "$(can $x)" = no ] || bad "the worker's Role allows: $x"
 done

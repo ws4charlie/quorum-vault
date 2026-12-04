@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/nacl/box"
 )
 
@@ -52,6 +53,15 @@ func ParsePublicKey(s string) ([32]byte, error) {
 	var zero [32]byte
 	if out == zero {
 		return out, fmt.Errorf("%w: the sealing key is all zero", ErrInvalid)
+	}
+	// a low-order point (a small subgroup element) makes every shared secret the same few values, so the ciphertext would be open to anyone: the X25519 of a throwaway
+	// scalar with it must not fail or be all zero
+	var scalar [32]byte
+	if _, err := rand.Read(scalar[:]); err != nil {
+		return out, err
+	}
+	if sh, err := curve25519.X25519(scalar[:], out[:]); err != nil || [32]byte(sh) == zero {
+		return out, fmt.Errorf("%w: the sealing key is a low-order point, not a public key", ErrInvalid)
 	}
 	return out, nil
 }
