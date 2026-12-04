@@ -13,7 +13,7 @@ chart=deploy/helm/qv-business
 RUN="$(date +%s)"
 d="$WORK/dkg-flow-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 PFS=()
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml"; rm -rf "$d"' EXIT
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml"; rm -rf "$d"; if [ -n "${CEREMONY_ON:-}" ]; then hm upgrade qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" --reuse-values --set ceremony.enabled=false --wait --timeout 6m > /dev/null 2>&1; fi' EXIT
 t0=$SECONDS
 for i in 0 1 2; do [ -s "$S/admin.seed.$i" ] || { bad "no $S/admin.seed.$i (the lane's admin seeds)"; exit 1; }; done
 KEYS=()
@@ -29,7 +29,8 @@ PA="$(pin "$NS_SIGN" qv-signing-mpc-party-a-tls)"; PB="$(pin "$NS_B" qv-signing-
   echo "  parties:"; echo "    - \"A=qv-party-a-caller.$NS_SIGN.svc:7001@$PA\""; echo "    - \"B=qv-party-b-caller.$NS_B.svc:7001@$PB\""; echo "    - \"C=qv-party-c-caller.$NS_C.svc:7001@$PC\""; } > "$WORK/values-signing-dkg.yaml"
 { echo "dkg:"; echo "  threshold: 2"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done; } > "$WORK/values-business-zdkg.yaml"
 hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade qv-business"; exit 1; }
-ci/kind/signing.sh core > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "signing.sh core"; exit 1; }
+# --reuse-values: keep the zone's config as the lane has it NOW (gate.sh upgrades qv-signing-core with its own signing config: a plain re-install from the lane's base config would revert it)
+CEREMONY_ON=1; hm upgrade qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" --reuse-values -f "$WORK/values-signing-dkg.yaml" --wait --timeout 6m > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "helm upgrade qv-signing-core"; exit 1; }
 for x in core worker; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=180s > /dev/null; done
 kn "$NS_SIGN" rollout status deploy/qv-signing-core-ceremony --timeout=180s > /dev/null || { bad "the ceremony runner did not start"; kn "$NS_SIGN" get pods; exit 1; }
 
