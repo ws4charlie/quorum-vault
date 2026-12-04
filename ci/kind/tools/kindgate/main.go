@@ -443,6 +443,7 @@ func cfg(args []string) error {
 			}
 		}
 		f.Operators = opf
+		f.ChangeOrg = changeOrg
 		return nil
 	}
 	for name, f := range map[string]*gateway.File{"signing.json": &gf, "cosigner.json": &cos} {
@@ -475,20 +476,32 @@ const (
 	passkeyOrigin   = "https://approve.kind.test"
 )
 
-func passkeyPath(dir string) string { return filepath.Join(dir, passkeyOp+".passkey") }
+// The console's change flow (V9) has two more passkey operators, who approve as the realm's users bob and carol (their ids are fixed in the dev realm,
+// deploy/keycloak/quorumvault-realm.json: the zone maps an approval's actor, the token's sub, to the operator with that identity). changeOrg is the console org
+// of values-kind.yaml: the zone accepts the changes of that org.
+const (
+	changeOrg  = "tenant-kind-smoke"
+	bobSub     = "b0b00000-0000-4000-8000-000000000001"
+	carolSub   = "ca401000-0000-4000-8000-000000000002"
+	opBob      = "op-bob"
+	opCarol    = "op-carol"
+	passkeyAlg = webauthn.ES256
+)
 
-// loadPasskey returns the lane's passkey operator, making it in dir once.
-func loadPasskey(dir string) (*webauthntest.Authenticator, error) {
-	b, err := os.ReadFile(passkeyPath(dir))
+func passkeyPath(dir, name string) string { return filepath.Join(dir, name+".passkey") }
+
+// loadPasskey returns the passkey operator `name`, making it in dir once.
+func loadPasskey(dir, name string) (*webauthntest.Authenticator, error) {
+	b, err := os.ReadFile(passkeyPath(dir, name))
 	if errors.Is(err, os.ErrNotExist) {
-		a, err := webauthntest.NewKey(webauthn.ES256, passkeyRP, passkeyOrigin)
+		a, err := webauthntest.NewKey(passkeyAlg, passkeyRP, passkeyOrigin)
 		if err != nil {
 			return nil, err
 		}
 		if b, err = a.Marshal(); err != nil {
 			return nil, err
 		}
-		if err := os.WriteFile(passkeyPath(dir), b, 0o600); err != nil {
+		if err := os.WriteFile(passkeyPath(dir, name), b, 0o600); err != nil {
 			return nil, err
 		}
 		return a, nil
@@ -509,11 +522,13 @@ func operators(dir string) (*gateway.OperatorsFile, error) {
 		}
 		opf.Keys[n] = gateway.OperatorFile{PublicKey: k}
 	}
-	pk, err := loadPasskey(dir)
-	if err != nil {
-		return nil, err
+	for name, identity := range map[string]string{passkeyOp: passkeyIdentity, opBob: bobSub, opCarol: carolSub} {
+		pk, err := loadPasskey(dir, name)
+		if err != nil {
+			return nil, err
+		}
+		opf.Keys[name] = gateway.OperatorFile{Scheme: "webauthn", Identity: identity, PublicKey: pk.PublicKeyHex(), Alg: pk.Alg, CredentialID: pk.CredentialIDString(), RPID: passkeyRP, Origins: []string{passkeyOrigin}}
 	}
-	opf.Keys[passkeyOp] = gateway.OperatorFile{Scheme: "webauthn", Identity: passkeyIdentity, PublicKey: pk.PublicKeyHex(), Alg: pk.Alg, CredentialID: pk.CredentialIDString(), RPID: passkeyRP, Origins: []string{passkeyOrigin}}
 	return opf, nil
 }
 
@@ -521,6 +536,7 @@ func operators(dir string) (*gateway.OperatorsFile, error) {
 func passkeyAssert(args []string) error {
 	fs := flag.NewFlagSet("passkey-assert", flag.ExitOnError)
 	ops := fs.String("ops", "", "the zone operators' directory")
+	name := fs.String("name", passkeyOp, "the passkey operator: op3, op-bob or op-carol")
 	chal := fs.String("challenge", "", "the challenge, hex")
 	out := fs.String("out", "", "write the assertion here")
 	fs.Parse(args)
@@ -528,7 +544,7 @@ func passkeyAssert(args []string) error {
 	if err != nil || len(c) != 32 || *out == "" {
 		return errors.New("-challenge (32 bytes of hex) and -out are required")
 	}
-	a, err := loadPasskey(*ops)
+	a, err := loadPasskey(*ops, *name)
 	if err != nil {
 		return err
 	}

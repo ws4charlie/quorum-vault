@@ -449,6 +449,7 @@ func cfgSepolia(args []string) error {
 			return fmt.Errorf("signing.json: no signer for the lane's %s", laneEVMPart)
 		}
 		f.Operators = opf
+		f.ChangeOrg = changeOrg
 		p := filepath.Join(*out, fname)
 		if err := writeJSON(p, f); err != nil {
 			return err
