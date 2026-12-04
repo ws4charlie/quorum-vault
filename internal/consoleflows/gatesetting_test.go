@@ -1,0 +1,272 @@
+package consoleflows
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
+	"github.com/ws4charlie/quorum-vault/internal/flow"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
+)
+
+const (
+	org      = "org-1"
+	walletID = "11111111-1111-4111-8111-111111111111"
+)
+
+type rig struct {
+	pool *pgxpool.Pool
+	svc  *custody.Service
+	reg  *flow.Registry
+	e    *flow.Engine
+}
+
+func newRig(t *testing.T) *rig {
+	t.Helper()
+	gateway.RegisterChangeKinds()
+	pool := dbtest.New(t)
+	cfg := &custody.Config{Chain: "eth", Tiers: map[string][]custody.Tier{"USDC": {{Min: big.NewInt(0), Approvals: 1}}}}
+	svc := custody.New(pool, cfg, nil, nil)
+	svc.ChangeCfg = custody.ChangeSettings{Org: org, Production: true, TTL: time.Hour, GateSettingApprovals: 2}
+	reg := flow.NewRegistry(auth.Production)
+	if err := reg.Register(GateSetting(svc)); err != nil {
+		t.Fatal(err)
+	}
+	return &rig{pool: pool, svc: svc, reg: reg, e: &flow.Engine{Pool: pool, Reg: reg, Poll: 10 * time.Millisecond, WaitPoll: 10 * time.Millisecond}}
+}
+
+const settingJSON = `{"setting": {"audience": "qv-test", "keys": [{"kid": "gate-1", "public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}], "wallets": [{"wallet_id": "` + walletID + `", "partition": "qv-us/evm-kind/USDC/hot/omnibus/2", "limits": {"USDC": {"per_payment": "100", "per_hour": "500", "per_day": "1000"}}}]}}`
+
+func (r *rig) start(t *testing.T, by, key string) *flow.Flow {
+	t.Helper()
+	k, _ := r.reg.Get("gate_setting")
+	p, err := k.Validate(json.RawMessage(settingJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _, err := flow.Create(context.Background(), r.pool, flow.CreateIn{Org: org, RequestedBy: by, Key: key, Kind: k, Params: p})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// run lets the engine work until the flow's status or current step shows what the test waits for.
+func (r *rig) until(t *testing.T, id uuid.UUID, ok func(*flow.Flow) bool) *flow.Flow {
+	t.Helper()
+	var f *flow.Flow
+	for i := 0; i < 300; i++ {
+		if _, err := r.e.Once(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if f, err = flow.Get(context.Background(), r.pool, org, id); err != nil {
+			t.Fatal(err)
+		}
+		if ok(f) {
+			return f
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("flow %s stayed %s at %v", id, f.Status, f.CurrentStep)
+	return nil
+}
+
+func waitingAt(step string) func(*flow.Flow) bool {
+	return func(f *flow.Flow) bool {
+		for _, s := range f.Steps {
+			if s.Name == step && s.Status == flow.StepWaiting {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func status(s string) func(*flow.Flow) bool { return func(f *flow.Flow) bool { return f.Status == s } }
+
+func (r *rig) changeOf(t *testing.T, f *flow.Flow) custody.Change {
+	t.Helper()
+	var p struct {
+		ChangeID string `json:"change_id"`
+	}
+	json.Unmarshal(f.Steps[0].Result, &p)
+	c, err := r.svc.GetChange(context.Background(), p.ChangeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (r *rig) approve(t *testing.T, id string, actors ...string) {
+	t.Helper()
+	for _, a := range actors {
+		if _, err := r.svc.AddChangeApproval(context.Background(), id, custody.ChangeApproval{Actor: a, Signature: make([]byte, 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (r *rig) zone(t *testing.T, version int64, names ...string) {
+	t.Helper()
+	for _, n := range names {
+		if _, err := r.pool.Exec(context.Background(), `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ($1, now(), $2) ON CONFLICT (name) DO UPDATE SET setting_version = $2`, n, version); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func (r *rig) audit(t *testing.T, typ, change string) int {
+	t.Helper()
+	var n int
+	if err := r.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic = 'qv.audit' AND payload->>'type' = $1 AND payload->>'change' = $2`, typ, change).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The whole flow: propose, the operators' approvals (needs two, not the withdrawal tiers), then the zone: it is applied only when the gateway handed it over and the
+// gateway and both cosigners report the version.
+func TestGateSettingFlowEndToEnd(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.start(t, "carol", "k1")
+	f = r.until(t, f.ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	if c.Kind != "gate_setting" || c.RequestedBy != "carol" || c.Status != custody.ChangePending {
+		t.Fatalf("change %+v", c)
+	}
+	var pl gateway.GatePayload
+	if err := json.Unmarshal(c.Payload, &pl); err != nil || pl.Version != 1 || len(pl.Setting.Wallets) != 1 {
+		t.Fatalf("payload %s %v", c.Payload, err)
+	}
+	// one approval is not enough (the zone needs two operators); the requester cannot approve
+	r.approve(t, c.ID, "eve")
+	if _, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "carol", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrSelfApproval) {
+		t.Errorf("the requester approved: %v", err)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangePending {
+		t.Fatalf("one operator approved: %s", got.Status)
+	}
+	r.approve(t, c.ID, "alice")
+	f = r.until(t, f.ID, waitingAt("await_apply"))
+	// the flow cannot be cancelled once the operators approved
+	if _, err := flow.Cancel(ctx, r.pool, org, f.ID, "carol"); !errors.Is(err, flow.ErrIrreversible) {
+		t.Errorf("cancel after approval: %v", err)
+	}
+	// nothing is applied on the business side's word: not before the gateway handed it over ...
+	r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+	r.until(t, f.ID, waitingAt("await_apply"))
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeApproved {
+		t.Fatalf("applied although the gateway has not handed it over: %s", got.Status)
+	}
+	// ... the gateway hands it over (its marker), but a cosigner is still on the old version ...
+	if _, err := r.pool.Exec(ctx, `SELECT zone_gate_change_mark($1::uuid, true, NULL)`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	r.zone(t, 0, "cosigner-c")
+	for i := 0; i < 15; i++ {
+		r.e.Once(ctx)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeApproved {
+		t.Fatalf("applied while a cosigner reports an older version: %s", got.Status)
+	}
+	// ... and when every checker reports the version it is applied and the flow finishes
+	r.zone(t, 1, "cosigner-c")
+	f = r.until(t, f.ID, status(flow.FlowSucceeded))
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeApplied {
+		t.Fatalf("change %s after the flow succeeded", got.Status)
+	}
+	if n := r.audit(t, "console.change.applied", c.ID); n != 1 {
+		t.Errorf("%d applied events", n)
+	}
+	var res struct{ Version int64 }
+	json.Unmarshal(f.Steps[3].Result, &res)
+	if res.Version != 1 {
+		t.Errorf("finish result %s", f.Steps[3].Result)
+	}
+}
+
+// A change the zone refused fails the flow with the zone's reason, and the business audit says so once.
+func TestGateSettingFlowZoneRefusal(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "k2").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	r.approve(t, c.ID, "eve", "alice")
+	r.until(t, f.ID, waitingAt("await_apply"))
+	if _, err := r.pool.Exec(ctx, `SELECT zone_gate_change_mark($1::uuid, false, 'fewer than min_operators')`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	f = r.until(t, f.ID, status(flow.FlowFailed))
+	last := f.Steps[2]
+	if last.ErrorCode == nil || *last.ErrorCode != "apply_refused" || last.ErrorMsg == nil || !strings.Contains(*last.ErrorMsg, "min_operators") {
+		t.Fatalf("step %+v", last)
+	}
+	if n := r.audit(t, "console.change.apply_failed", c.ID); n != 1 {
+		t.Errorf("%d apply_failed events", n)
+	}
+	// retrying the step does not apply it either, and does not repeat the event
+	if _, err := flow.Retry(ctx, r.pool, org, f.ID, "await_apply", "carol"); err != nil {
+		t.Fatal(err)
+	}
+	r.until(t, f.ID, status(flow.FlowFailed))
+	if n := r.audit(t, "console.change.apply_failed", c.ID); n != 1 {
+		t.Errorf("%d apply_failed events after a retry", n)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status == custody.ChangeApplied {
+		t.Error("a refused change was applied")
+	}
+}
+
+// A change that is rejected or expires before the operators approve it fails the flow; propose is idempotent (a second run finds its change).
+func TestGateSettingFlowRejectedAndIdempotentPropose(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "k3").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	if _, err := r.svc.RejectChange(ctx, c.ID, "eve", "not now"); err != nil {
+		t.Fatal(err)
+	}
+	f = r.until(t, f.ID, status(flow.FlowFailed))
+	if code := f.Steps[1].ErrorCode; code == nil || *code != "change_rejected" {
+		t.Errorf("step %+v", f.Steps[1])
+	}
+	// propose again for the same flow (as after a crash): the same change, not a second one
+	res, err := propose(ctx, r.svc, &flow.In{FlowID: f.ID, RequestedBy: "carol", Params: f.Params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p struct {
+		ChangeID string `json:"change_id"`
+	}
+	json.Unmarshal(res, &p)
+	if p.ChangeID != c.ID {
+		t.Errorf("propose made another change: %s vs %s", p.ChangeID, c.ID)
+	}
+	// an invalid setting is refused at the API (params) before any flow exists
+	k, _ := r.reg.Get("gate_setting")
+	for name, params := range map[string]string{
+		"no setting":    `{}`,
+		"unknown field": `{"setting": {"audience": "a", "keys": [{"kid": "g", "public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}], "wallets": []}, "x": 1}`,
+		"bad wallet id": `{"setting": {"audience": "a", "keys": [{"kid": "g", "public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}], "wallets": [{"wallet_id": "nope", "partition": "p"}]}}`,
+		"no audience":   `{"setting": {"audience": "", "wallets": []}}`,
+		"a bad key":     `{"setting": {"audience": "a", "keys": [{"kid": "k", "public_key": "short"}], "wallets": []}}`,
+		"a bad limit":   `{"setting": {"audience": "a", "keys": [{"kid": "g", "public_key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"}], "wallets": [{"wallet_id": "` + walletID + `", "partition": "p", "limits": {"USDC": {"per_payment": "-1", "per_hour": "1", "per_day": "1"}}}]}}`,
+	} {
+		if _, err := k.Validate(json.RawMessage(params)); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
