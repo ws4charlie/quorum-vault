@@ -7,12 +7,14 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/gatecred"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 )
@@ -89,7 +91,7 @@ func TestGateRegistryBindsClientsToTheirWallets(t *testing.T) {
 				return err
 			}
 		}
-		_, err := g.s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: gateWallet, Name: "alpha-main", Chain: "eip155:1", Partition: part, Client: a}, "test")
+		_, err := g.s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: gateWallet, Name: "alpha-main", Chain: g.s.Cfg.Chain, Partition: part, Client: a}, "test")
 		return err
 	})
 	const id = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e2b01"
@@ -165,14 +167,15 @@ func TestGateClientAndWalletValidation(t *testing.T) {
 	cl := clientName(t, "v")
 	g.inTx(t, func(tx pgx.Tx) error { _, err := g.s.RegisterGateClient(ctx, tx, cl, "test"); return err })
 	bad := map[string]GateWalletReg{
-		"not a UUID":              {ID: "nope", Name: "w", Chain: "c", Partition: part, Client: cl},
-		"a UUIDv1":                {ID: "5f0c7a1e-3b2d-1c8e-9a6f-1d2e3f4a5b6c", Name: "w", Chain: "c", Partition: part, Client: cl},
-		"upper case":              {ID: strings.ToUpper(gateWallet), Name: "w", Chain: "c", Partition: part, Client: cl},
-		"a bad name":              {ID: gateWallet, Name: "Bad Name", Chain: "c", Partition: part, Client: cl},
-		"not a partition":         {ID: gateWallet, Name: "w", Chain: "c", Partition: "nope", Client: cl},
-		"not a hot partition":     {ID: gateWallet, Name: "w", Chain: "c", Partition: "qv-us/other/USDC/hot/omnibus/1", Client: cl},
-		"no client name":          {ID: gateWallet, Name: "w", Chain: "c", Partition: part, Client: "agentgate"},
-		"an address not in lower": {ID: gateWallet, Name: "w", Chain: "c", Partition: part, Client: cl, Address: ptr("0xABCDEF0123456789012345678901234567890123")},
+		"not a UUID":              {ID: "nope", Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: cl},
+		"a UUIDv1":                {ID: "5f0c7a1e-3b2d-1c8e-9a6f-1d2e3f4a5b6c", Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: cl},
+		"upper case":              {ID: strings.ToUpper(gateWallet), Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: cl},
+		"a bad name":              {ID: gateWallet, Name: "Bad Name", Chain: g.s.Cfg.Chain, Partition: part, Client: cl},
+		"not a partition":         {ID: gateWallet, Name: "w", Chain: g.s.Cfg.Chain, Partition: "nope", Client: cl},
+		"not a hot partition":     {ID: gateWallet, Name: "w", Chain: g.s.Cfg.Chain, Partition: "qv-us/other/USDC/hot/omnibus/1", Client: cl},
+		"another chain":           {ID: gateWallet, Name: "w", Chain: "other-chain", Partition: part, Client: cl},
+		"no client name":          {ID: gateWallet, Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: "agentgate"},
+		"an address not in lower": {ID: gateWallet, Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: cl, Address: ptr("0xABCDEF0123456789012345678901234567890123")},
 	}
 	for name, w := range bad {
 		err := InTx(ctx, g.s.Pool, func(tx pgx.Tx) error { _, e := g.s.RegisterGateWallet(ctx, tx, w, "test"); return e })
@@ -182,7 +185,7 @@ func TestGateClientAndWalletValidation(t *testing.T) {
 	}
 	// a wallet bound to a client nobody registered is refused by the database
 	err := InTx(ctx, g.s.Pool, func(tx pgx.Tx) error {
-		_, e := g.s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: gateWallet, Name: "w", Chain: "c", Partition: part, Client: clientName(t, "unregistered")}, "test")
+		_, e := g.s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: gateWallet, Name: "w", Chain: g.s.Cfg.Chain, Partition: part, Client: clientName(t, "unregistered")}, "test")
 		return e
 	})
 	if err == nil {
@@ -499,5 +502,78 @@ func TestGateRegistryOrgMustMatchTheCore(t *testing.T) {
 	g.s.ChangeCfg.Org = "another-org" // the console's org changed after the registry was filled
 	if err := g.s.CheckGateRegistryOrg(ctx); err == nil || !strings.Contains(err.Error(), "org") {
 		t.Fatalf("a registry of another org: %v", err)
+	}
+}
+
+// Guard: cores of different chains share one database (kind runs one core per chain). Each reads, imports and counts the registry rows of its own chain only: a
+// wallet of the other chain is unknown (403 wallet_not_gate_governed, never a 503 for a partition this core does not have), its shard is not this core's Gate
+// shard, and a registration that names another chain is refused.
+func TestGateRegistryIsScopedToTheCoresChain(t *testing.T) {
+	g := gateWorld(t)
+	g.threeShards(t)
+	ctx := context.Background()
+	const otherWallet = "33333333-3333-4333-8333-333333333333"
+
+	// the second core: another chain, its own Gate wallet on its shard 1, the same database
+	cfg2 := *g.s.Cfg
+	cfg2.Chain = "evm-other"
+	cfg2.Gate = &GateConfig{Audience: gateAudience, Skew: 30 * time.Second, Wallets: map[string]GateWallet{
+		otherWallet: {ID: otherWallet, Partition: cfg2.PartitionKey(x402Asset, 1).String(), Asset: x402Asset}}}
+	s2 := New(g.s.Pool, &cfg2, nil, nil)
+	s2.Now = g.s.Now
+
+	// each core imports its own config; neither touches the other's rows
+	if _, err := g.s.ImportGateConfig(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := s2.ImportGateConfig(ctx, nil)
+	if err != nil || len(rep.Registered) != 1 || len(rep.Conflicts) != 0 {
+		t.Fatalf("second core import: %+v %v", rep, err)
+	}
+	var chain string
+	if err := g.s.Pool.QueryRow(ctx, `SELECT chain FROM gate_wallets WHERE wallet_id = $1`, otherWallet).Scan(&chain); err != nil || chain != "evm-other" {
+		t.Fatalf("the other core's wallet is recorded for chain %q (%v)", chain, err)
+	}
+
+	// the first core does not see it: not found, and its shard 1 is Vault's
+	g.s.gateReg.drop()
+	if _, found, err := g.s.GateWallet(ctx, otherWallet); err != nil || found {
+		t.Errorf("a wallet of another chain is known here: found=%v err=%v", found, err)
+	}
+	if g.s.GateShard(1) {
+		t.Error("shard 1 of the other chain's wallet counts as Gate's on this chain")
+	}
+	if !g.s.GateShard(0) {
+		t.Error("this chain's own Gate shard 0 is not Gate's")
+	}
+	// and the second does not see the first's
+	if _, found, _ := s2.GateWallet(ctx, gateWallet); found {
+		t.Error("the first chain's wallet is known to the second core")
+	}
+	if s2.GateShard(0) {
+		t.Error("shard 0 of the first chain counts as Gate's on the second")
+	}
+
+	// a call for the other chain's wallet is a 403, not stored, never retry_later
+	var req GateRequest
+	if err := json.Unmarshal(g.body(t, g.cred("77777777-7777-4777-8777-777777777777", 100, func(c *gatecred.Credential) { c.WalletID = otherWallet }), g.typed(t, 100, 2)), &req); err != nil {
+		t.Fatal(err)
+	}
+	req.WalletID = otherWallet
+	st, b := g.s.GateSign(asClient(ctx, LegacyGateClient), req, nil)
+	var rf GateRefusal
+	_ = json.Unmarshal(b, &rf)
+	if st != 403 || rf.Code != string(gatecred.WalletNotGateGoverned) {
+		t.Errorf("another chain's wallet: %d %s", st, b)
+	}
+
+	// a registration for another chain is refused
+	err = InTx(ctx, g.s.Pool, func(tx pgx.Tx) error {
+		_, e := g.s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: "44444444-4444-4444-8444-444444444444", Name: "x", Chain: "evm-other",
+			Partition: g.s.Cfg.PartitionKey(x402Asset, 1).String(), Client: LegacyGateClient}, "test")
+		return e
+	})
+	if err == nil || !errors.Is(err, ErrInvalid) {
+		t.Errorf("a registration for another chain: %v", err)
 	}
 }

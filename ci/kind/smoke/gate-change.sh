@@ -34,7 +34,13 @@ API=https://qv-core.qv.svc:8443/console/v1
 kw() { go run ./ci/kind/tools/kindwd -core "127.0.0.1:$P_CORE" -kc "127.0.0.1:$P_KC" -ca "$S/ca-business.crt" -secrets "$S" -rpc http://127.0.0.1:1 -btc http://127.0.0.1:1 "$@"; }
 
 echo "-- the draft, edited"
-[ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] || bad "draft: $(head -c 400 "$d/draft.json")"
+# gate.sh has just applied a setting to the zone and the checkers report it on their own clock: a draft read before they all agree is built from the version
+# some of them still hold (CI: version 2 in force, 3 applied, next 4). The console says so with consistent=false; an operator waits for true, and so does this case.
+for _ in $(seq 1 40); do
+  [ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] && jq -e '.consistent == true' "$d/draft.json" > /dev/null && break
+  sleep 3
+done
+jq -e '.consistent == true' "$d/draft.json" > /dev/null || bad "the zone's checkers did not agree on the setting in force: $(head -c 400 "$d/draft.json")"
 V="$(jq -r .version "$d/draft.json")"; NEXT="$(jq -r .next_version "$d/draft.json")"
 [ "$V" -ge 1 ] && [ "$NEXT" = "$((V + 1))" ] || bad "draft versions: $(jq -c '{version,next_version}' "$d/draft.json")"
 OLD="$(jq -r --arg w "$WALLET" '.setting.wallets[] | select(.wallet_id==$w) | .limits | to_entries[0] | .value.per_payment' "$d/draft.json")"

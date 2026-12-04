@@ -137,6 +137,9 @@ func (s *Service) RegisterGateWallet(ctx context.Context, tx pgx.Tx, w GateWalle
 		if !s.Cfg.isHotPartitionOf(w.Partition, k.Asset) {
 			return false, fmt.Errorf("%w: partition %q is not a hot shard of this chain", ErrInvalid, w.Partition)
 		}
+		if w.Chain != s.Cfg.Chain {
+			return false, fmt.Errorf("%w: chain %q is not the chain this core serves (%q): a core registers wallets of its own chain only", ErrInvalid, w.Chain, s.Cfg.Chain)
+		}
 		if s.Cfg.Family != FamilyEVM {
 			return false, fmt.Errorf("%w: only the evm family serves the signing API", ErrInvalid)
 		}
@@ -144,7 +147,7 @@ func (s *Service) RegisterGateWallet(ctx context.Context, tx pgx.Tx, w GateWalle
 			return false, fmt.Errorf("%w: %s has no x402 section, and EIP-3009 is the only kind this version serves", ErrInvalid, k.Asset)
 		}
 		var have []string
-		rows, err := tx.Query(ctx, `SELECT partition FROM gate_wallets`)
+		rows, err := tx.Query(ctx, `SELECT partition FROM gate_wallets WHERE chain = $1`, s.ownChain())
 		if err != nil {
 			return false, err
 		}
@@ -361,7 +364,9 @@ func (c *gateRegistryCache) drop() {
 
 func (s *Service) loadGateRegistry(ctx context.Context) (*gateRegistry, error) {
 	r := &gateRegistry{at: s.Now(), wallets: map[string]GateWalletReg{}, clients: map[string]GateClientReg{}, shards: map[int]bool{}}
-	rows, err := s.Pool.Query(ctx, `SELECT wallet_id, org, name, chain, partition, address, status, gate_client, created_at, created_by FROM gate_wallets`)
+	// Only this core's own chain: cores of other chains share the database (kind runs one core per chain), and a wallet of another chain is unknown here (403
+	// wallet_not_gate_governed), never a partition this core cannot read (503), and its shard index says nothing about this chain's shards.
+	rows, err := s.Pool.Query(ctx, `SELECT wallet_id, org, name, chain, partition, address, status, gate_client, created_at, created_by FROM gate_wallets WHERE chain = $1`, s.ownChain())
 	if err != nil {
 		return nil, err
 	}
@@ -516,4 +521,12 @@ func (s *Service) GateShard(i int) bool {
 		return true
 	}
 	return r.shards[i]
+}
+
+// ownChain is the chain this core serves (the registry rows it reads and counts are the ones of this chain).
+func (s *Service) ownChain() string {
+	if s.Cfg == nil {
+		return ""
+	}
+	return s.Cfg.Chain
 }
