@@ -9,9 +9,14 @@ package zoneread
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
 
 // Fresh is how young a heartbeat must be for the checker to count as up.
@@ -51,4 +56,64 @@ func Load(ctx context.Context, pool *pgxpool.Pool) (map[string]Row, error) {
 		out[r.Name] = r
 	}
 	return out, rows.Err()
+}
+
+// InForce is the Gate setting in force across the named checkers: the lowest version reported by a live checker that has one, and the row it came from (the setting the zone
+// would act on is the least advanced one). ok is false when no live checker reports a setting.
+func InForce(rows map[string]Row, checkers []string) (version int64, from Row, ok bool) {
+	for _, n := range checkers {
+		r, has := rows[n]
+		if !has || !r.Up() || r.Setting == nil || len(r.Gate) == 0 {
+			continue
+		}
+		if !ok || *r.Setting < version {
+			version, from, ok = *r.Setting, r, true
+		}
+	}
+	return
+}
+
+// ErrBaseUnknown is a base for a proposal that cannot be told: the zone does not agree with the core's own record of the last applied change.
+// ErrZoneSilent is the gateway not reporting a setting yet (a wait, not a disagreement).
+var ErrZoneSilent = errors.New("zoneread: the gateway does not report a setting")
+
+var ErrBaseUnknown = errors.New("zoneread: the setting in force cannot be told: the zone and the last applied change disagree, or the zone does not report")
+
+// GateBase is the setting a new proposal and an approver's diff are measured against, and it is NOT taken from the rows that a worker can write (the cosigners' rows of zone_status: the
+// worker writes them, and InForce picks the lowest). It is, in this order:
+//  1. the payload of the last APPLIED gate_setting change (the core's own record, written only through the approval and the zone's marker), provided the GATEWAY's report (a row the
+//     worker cannot write) says that version is in force; another version is ErrBaseUnknown;
+//  2. when no change was ever applied (the zone started from its bootstrap setting), the gateway's own published setting.
+//
+// The gateway must be up. A cosigner that lags or lies changes nothing here.
+func GateBase(ctx context.Context, pool *pgxpool.Pool) (gateway.PublicGateSetting, error) {
+	var zero gateway.PublicGateSetting
+	rows, err := Load(ctx, pool)
+	if err != nil {
+		return zero, err
+	}
+	gw, ok := rows["gateway"]
+	if !ok || !gw.Up() || gw.Setting == nil || len(gw.Gate) == 0 {
+		return zero, ErrZoneSilent
+	}
+	var payload []byte
+	err = pool.QueryRow(ctx, `SELECT payload::text FROM change_requests WHERE kind = 'gate_setting' AND status = 'applied' ORDER BY (payload ->> 'version')::bigint DESC LIMIT 1`).Scan(&payload)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		var pub gateway.PublicGateSetting
+		if err := json.Unmarshal(gw.Gate, &pub); err != nil {
+			return zero, err
+		}
+		return pub, nil
+	case err != nil:
+		return zero, err
+	}
+	var p gateway.GatePayload
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return zero, err
+	}
+	if *gw.Setting != p.Version {
+		return zero, fmt.Errorf("%w: the gateway has version %d in force, the last applied change is version %d", ErrBaseUnknown, *gw.Setting, p.Version)
+	}
+	return gateway.PublicOfFile(p.Version, p.Setting), nil
 }

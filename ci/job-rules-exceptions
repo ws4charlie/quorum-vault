@@ -26,3 +26,4 @@ deploy/helm/	ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	-	same
 deploy/helm/	ci/kind/smoke/gate-cert.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
 deploy/helm/	ci/kind/smoke/dkg-flow.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
 ci/kind/	ci/prepush.sh	1	ci/kind/values_test.sh	-	local pre-push check only (the kind workflow runs it in CI): the smoke runner's release-values compare, no cluster
+deploy/helm/	ci/kind/smoke/gate-onboarding.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane

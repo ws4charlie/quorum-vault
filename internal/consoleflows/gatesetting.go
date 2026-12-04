@@ -90,25 +90,48 @@ type proposed struct {
 	Hash     string `json:"hash"`
 }
 
+// settingWiring says how the gate_setting steps are named and keyed in the flow that holds them (the kind gate_setting: propose / await_approval / await_apply and the change key
+// flow-<id>; gate_onboarding holds them under its own names with a suffix on the key) and where the next setting comes from (the kind: its params; the onboarding: the setting in force
+// with the new Gate added).
+type settingWiring struct {
+	propose, approval, apply string
+	keySuffix                string
+	next                     func(ctx context.Context, in *flow.In) (gateway.GateSettingFile, error)
+}
+
+func (w settingWiring) key(in *flow.In) string { return changeKey(in) + w.keySuffix }
+
+func defaultSettingWiring() settingWiring {
+	return settingWiring{propose: "propose", approval: "await_approval", apply: "await_apply", next: func(_ context.Context, in *flow.In) (gateway.GateSettingFile, error) {
+		var p Params
+		err := json.Unmarshal(in.Params, &p)
+		return p.Setting, err
+	}}
+}
+
 func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
+	return proposeW(ctx, svc, in, defaultSettingWiring())
+}
+
+func proposeW(ctx context.Context, svc *custody.Service, in *flow.In, w settingWiring) (json.RawMessage, error) {
 	ctx = custody.WithActor(ctx, in.RequestedBy)
-	if c, err := svc.ChangeByKey(ctx, in.RequestedBy, changeKey(in)); err == nil { // a second run (after a crash): the change is already there
+	if c, err := svc.ChangeByKey(ctx, in.RequestedBy, w.key(in)); err == nil { // a second run (after a crash): the change is already there
 		var p gateway.GatePayload
 		_ = json.Unmarshal(c.Payload, &p)
 		return json.Marshal(proposed{ChangeID: c.ID, Version: p.Version, Hash: hex.EncodeToString(c.Hash[:])})
 	} else if !errors.Is(err, custody.ErrNotFound) {
 		return nil, err
 	}
-	var p Params
-	if err := json.Unmarshal(in.Params, &p); err != nil {
+	setting, err := w.next(ctx, in)
+	if err != nil {
 		return nil, err
 	}
 	v, err := svc.NextGateVersion(ctx)
 	if err != nil {
 		return nil, err
 	}
-	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: p.Setting})
-	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in),
+	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: setting})
+	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: w.key(in),
 		Guard: func(ctx context.Context, tx pgx.Tx) error { return flowStillActive(ctx, tx, in.FlowID) }})
 	var ic *custody.InvalidChange
 	if errors.As(err, &ic) {
@@ -143,16 +166,22 @@ func flowStillActive(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
 	return nil
 }
 
-func proposal(in *flow.In) (proposed, error) {
+func proposal(in *flow.In) (proposed, error) { return proposalOf(in, "propose") }
+
+func proposalOf(in *flow.In, step string) (proposed, error) {
 	var p proposed
-	if err := json.Unmarshal(in.Results["propose"], &p); err != nil || p.ChangeID == "" {
-		return p, fmt.Errorf("the propose step has no change")
+	if err := json.Unmarshal(in.Results[step], &p); err != nil || p.ChangeID == "" {
+		return p, fmt.Errorf("the %s step has no change", step)
 	}
 	return p, nil
 }
 
 func awaitApproval(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	p, err := proposal(in)
+	return awaitApprovalW(ctx, svc, in, "propose")
+}
+
+func awaitApprovalW(ctx context.Context, svc *custody.Service, in *flow.In, proposeStep string) (json.RawMessage, error) {
+	p, err := proposalOf(in, proposeStep)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +199,11 @@ func awaitApproval(ctx context.Context, svc *custody.Service, in *flow.In) (json
 }
 
 func awaitApply(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	p, err := proposal(in)
+	return awaitApplyW(ctx, svc, in, "propose")
+}
+
+func awaitApplyW(ctx context.Context, svc *custody.Service, in *flow.In, proposeStep string) (json.RawMessage, error) {
+	p, err := proposalOf(in, proposeStep)
 	if err != nil {
 		return nil, err
 	}

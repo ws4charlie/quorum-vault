@@ -3,6 +3,7 @@ package console
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
@@ -106,9 +108,9 @@ func TestZoneHeartbeatBoundary(t *testing.T) {
 	}
 }
 
-// Guard: the version in force is the lowest across the checkers that are up, and consistent is false on a mismatch, a missing report or a checker that is not
-// up. A stale checker's version is shown but never decides.
-func TestZoneVersionInForceIsTheLowest(t *testing.T) {
+// Guard: the read-only views show the GATEWAY's setting (the cosigners' rows are worker-writable, so the lowest checker no longer decides), and `consistent` is false, with each checker's
+// version shown, on a mismatch, a missing report or a checker that is not up.
+func TestZoneSettingViewIsTheGatewaysAndFlagsDisagreement(t *testing.T) {
 	g, pool := zoneRig(t, nil)
 	zoneRow1(t, pool, "gateway", 1, ip(3), gj(3))
 	zoneRow1(t, pool, "cosigner-b", 1, ip(2), gj(2))
@@ -122,7 +124,7 @@ func TestZoneVersionInForceIsTheLowest(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &gs) != nil {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
-	if gs.Version != 2 || gs.Consistent || gs.Audience != "aud-1" || gs.MaxTTLSeconds != 600 || len(gs.Keys) != 1 || strings.Join(gs.Signers, ",") != "op1,op2" || len(gs.Wallets) != 1 || len(gs.Checkers) != 3 {
+	if gs.Version != 3 || gs.Consistent || gs.Audience != "aud-1" || gs.MaxTTLSeconds != 600 || len(gs.Keys) != 1 || strings.Join(gs.Signers, ",") != "op1,op2" || len(gs.Wallets) != 1 || len(gs.Checkers) != 3 {
 		t.Errorf("setting: %+v", gs)
 	}
 	// every checker up and on the same version: consistent
@@ -228,8 +230,12 @@ func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 	}
 	// importer -> who may import it (a directory prefix, or an exact file)
 	importRules := map[string]func(rel string) bool{
-		"/internal/console/zoneread": func(rel string) bool { return filepath.ToSlash(filepath.Dir(rel)) == "internal/console" },
-		"/internal/zonestatus":       func(rel string) bool { return rel == "cmd/qv-worker/main.go" },
+		// the console's handlers, and the one flow step that proposes the NEXT setting from the one in force (V13b gate_onboarding: it only writes a proposal that two operators approve and
+		// the signing zone verifies; nothing is decided from what it reads)
+		"/internal/console/zoneread": func(rel string) bool {
+			return filepath.ToSlash(filepath.Dir(rel)) == "internal/console" || rel == "internal/consoleflows/gateonboarding.go"
+		},
+		"/internal/zonestatus": func(rel string) bool { return rel == "cmd/qv-worker/main.go" },
 	}
 	var hits, bad []string
 	found := 0
@@ -282,5 +288,76 @@ func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 	}
 	if len(bad) != 0 {
 		t.Errorf("only the console may import zoneread and only cmd/qv-worker internal/zonestatus: %v", bad)
+	}
+}
+
+// Guard (V13b fix2): a planted cosigner row (the worker may write those) changes neither the draft nor the settings views: the base is the core's record confirmed by the gateway; when the
+// gateway disagrees with the record the draft says so (base_confirmed false) and shows the gateway's setting, never a cosigner's.
+func TestPlantedCosignerRowDoesNotChangeTheDraftOrTheViews(t *testing.T) {
+	g, pool := zoneRig(t, nil)
+	zoneRow1(t, pool, "gateway", 1, ip(3), gj(3))
+	zoneRow1(t, pool, "cosigner-b", 1, ip(3), gj(3))
+	zoneRow1(t, pool, "cosigner-c", 1, ip(3), gj(3))
+	tok := g.consoleToken("v", viewer, nil)
+	draft := func() gateDraft {
+		w := g.get(g.h, "/console/v1/gate-settings/draft", tok)
+		var d gateDraft
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &d) != nil {
+			t.Fatalf("draft: %d %s", w.Code, w.Body)
+		}
+		return d
+	}
+	before := draft()
+	if before.Version != 3 || !before.BaseConfirmed || len(before.Setting.Wallets) != 1 {
+		t.Fatalf("the draft: %+v", before)
+	}
+	// planted: a low-version cosigner with an empty setting
+	empty := `{"version":1,"audience":"evil","keys":[],"wallets":[],"signers":[]}`
+	if _, err := pool.Exec(context.Background(), `UPDATE zone_status SET setting_version = 1, gate_setting = $1::jsonb WHERE name = 'cosigner-b'`, empty); err != nil {
+		t.Fatal(err)
+	}
+	after := draft()
+	if after.Version != 3 || after.Setting.Audience != before.Setting.Audience || len(after.Setting.Wallets) != 1 || !after.BaseConfirmed {
+		t.Errorf("a planted cosigner row changed the draft: %+v", after)
+	}
+	w := g.get(g.h, "/console/v1/gate-settings", tok)
+	var gs gateSettingView
+	json.Unmarshal(w.Body.Bytes(), &gs)
+	if gs.Version != 3 || gs.Audience != before.Setting.Audience || len(gs.Wallets) != 1 || gs.Consistent {
+		t.Errorf("a planted cosigner row changed the settings view (or hid its disagreement): %+v", gs)
+	}
+	// a change applied by the core at version 2 while the gateway reports 3: the base is unconfirmed, the gateway's setting is shown
+	if _, err := pool.Exec(context.Background(), `UPDATE zone_status SET setting_version = 3, gate_setting = $1::jsonb WHERE name = 'cosigner-b'`, gj(3)); err != nil {
+		t.Fatal(err)
+	}
+	insertAppliedGateChange(t, pool, 2)
+	d := draft()
+	if d.BaseConfirmed || d.BaseNote == "" || d.Version != 3 || len(d.Setting.Wallets) != 1 {
+		t.Errorf("the gateway disagrees with the last applied change: %+v", d)
+	}
+}
+
+// insertAppliedGateChange makes a gate_setting change of the given version that is `applied`, as the owner (the state machine and the zone's marker are bypassed on purpose: the test is of the reader).
+func insertAppliedGateChange(t *testing.T, pool *pgxpool.Pool, version int) {
+	t.Helper()
+	ctx := context.Background()
+	id := "00000000-0000-4000-8000-0000000000d1"
+	now := time.Now().Truncate(time.Second)
+	payload := fmt.Sprintf(`{"version":%d,"setting":{"audience":"aud-1","wallets":[]}}`, version)
+	canon, err := change.Canonical(change.Header{ID: id, Org: "o", Kind: "gate_setting", RequestedBy: "r", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, []byte(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := change.Hash(canon)
+	for _, q := range []string{
+		fmt.Sprintf(`INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+			VALUES ('%s', 'o', 'gate_setting', '%s', decode('%x', 'hex'), decode('%x', 'hex'), 'r', to_timestamp(%d), to_timestamp(%d), 'k', '\x02')`, id, payload, canon, h[:], now.Unix(), now.Add(time.Hour).Unix()),
+		`ALTER TABLE change_requests DISABLE TRIGGER USER`,
+		`UPDATE change_requests SET status = 'applied' WHERE id = '` + id + `'`,
+		`ALTER TABLE change_requests ENABLE TRIGGER USER`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
 	}
 }

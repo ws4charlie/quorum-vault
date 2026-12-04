@@ -113,60 +113,75 @@ func (s *Service) RegisterGateClient(ctx context.Context, tx pgx.Tx, name, by st
 	return true, auditEvent(ctx, tx, "gate-client:"+name, "gate.client_registered", map[string]any{"actor": by, "client": name, "org": s.Org()})
 }
 
-// RegisterGateWallet registers a Gate wallet in tx, bound to a registered client of the same org. The validation lives here, for the importer, the admin tool and
-// the later onboarding flow alike: the id is a UUIDv4 in lower case, the name 1-64 of [a-z0-9-], the partition a hot partition of this chain, the address (optional) lower-case hex.
-// A wallet that exists (by id) is left as it is (false).
-func (s *Service) RegisterGateWallet(ctx context.Context, tx pgx.Tx, w GateWalletReg, by string) (bool, error) {
+// gateQuerier is what the validation reads with: a transaction or the pool.
+type gateQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// ValidateGateWallet is the validation of RegisterGateWallet without the write: the id, name, address and client shapes, and (with a config) that the partition is a hot shard of this chain with an
+// x402 section and fits Gate. The onboarding flow's worker calls it before the database function that registers.
+func (s *Service) ValidateGateWallet(ctx context.Context, q gateQuerier, w GateWalletReg, by string) error {
 	switch {
 	case !reGateWallet.MatchString(w.ID):
-		return false, fmt.Errorf("%w: wallet_id %q is not a lower-case UUIDv4", ErrInvalid, w.ID)
+		return fmt.Errorf("%w: wallet_id %q is not a lower-case UUIDv4", ErrInvalid, w.ID)
 	case !reGateName.MatchString(w.Name):
-		return false, fmt.Errorf("%w: name %q is 1-64 characters of [a-z0-9-], starting with a letter or digit", ErrInvalid, w.Name)
+		return fmt.Errorf("%w: name %q is 1-64 characters of [a-z0-9-], starting with a letter or digit", ErrInvalid, w.Name)
 	case by == "":
-		return false, fmt.Errorf("%w: created_by is required", ErrInvalid)
+		return fmt.Errorf("%w: created_by is required", ErrInvalid)
 	case w.Address != nil && !reGateAddr.MatchString(*w.Address):
-		return false, fmt.Errorf("%w: address must be lower-case 0x hex of 20 bytes", ErrInvalid)
+		return fmt.Errorf("%w: address must be lower-case 0x hex of 20 bytes", ErrInvalid)
 	case !IsGateCertName(w.Client):
-		return false, fmt.Errorf("%w: gate_client %q is not a Gate client certificate name", ErrInvalid, w.Client)
+		return fmt.Errorf("%w: gate_client %q is not a Gate client certificate name", ErrInvalid, w.Client)
 	}
 	k, err := partition.Parse(w.Partition)
 	if err != nil {
-		return false, fmt.Errorf("%w: partition: %v", ErrInvalid, err)
+		return fmt.Errorf("%w: partition: %v", ErrInvalid, err)
 	}
 	if s.Cfg != nil {
 		if !s.Cfg.isHotPartitionOf(w.Partition, k.Asset) {
-			return false, fmt.Errorf("%w: partition %q is not a hot shard of this chain", ErrInvalid, w.Partition)
+			return fmt.Errorf("%w: partition %q is not a hot shard of this chain", ErrInvalid, w.Partition)
 		}
 		if w.Chain != s.Cfg.Chain {
-			return false, fmt.Errorf("%w: chain %q is not the chain this core serves (%q): a core registers wallets of its own chain only", ErrInvalid, w.Chain, s.Cfg.Chain)
+			return fmt.Errorf("%w: chain %q is not the chain this core serves (%q): a core registers wallets of its own chain only", ErrInvalid, w.Chain, s.Cfg.Chain)
 		}
 		if s.Cfg.Family != FamilyEVM {
-			return false, fmt.Errorf("%w: only the evm family serves the signing API", ErrInvalid)
+			return fmt.Errorf("%w: only the evm family serves the signing API", ErrInvalid)
 		}
 		if _, ok := s.Cfg.EVM.X402[k.Asset]; !ok { // the check buildGate makes for the config's wallets
-			return false, fmt.Errorf("%w: %s has no x402 section, and EIP-3009 is the only kind this version serves", ErrInvalid, k.Asset)
+			return fmt.Errorf("%w: %s has no x402 section, and EIP-3009 is the only kind this version serves", ErrInvalid, k.Asset)
 		}
 		var have []string
-		rows, err := tx.Query(ctx, `SELECT partition FROM gate_wallets WHERE chain = $1`, s.ownChain())
+		rows, err := q.Query(ctx, `SELECT partition FROM gate_wallets WHERE chain = $1`, s.ownChain())
 		if err != nil {
-			return false, err
+			return err
 		}
 		for rows.Next() {
 			var p string
 			if err := rows.Scan(&p); err != nil {
 				rows.Close()
-				return false, err
+				return err
 			}
 			have = append(have, p)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return false, err
+			return err
 		}
 		if err := s.Cfg.checkShardFitsGate(k.Shard, have); err != nil {
-			return false, fmt.Errorf("%w: %v", ErrInvalid, err)
+			return fmt.Errorf("%w: %v", ErrInvalid, err)
 		}
 	}
+	return nil
+}
+
+// RegisterGateWallet registers a Gate wallet in tx, bound to a registered client of the same org. The validation lives here, for the importer, the admin tool and
+// the later onboarding flow alike: the id is a UUIDv4 in lower case, the name 1-64 of [a-z0-9-], the partition a hot partition of this chain, the address (optional) lower-case hex.
+// A wallet that exists (by id) is left as it is (false).
+func (s *Service) RegisterGateWallet(ctx context.Context, tx pgx.Tx, w GateWalletReg, by string) (bool, error) {
+	if err := s.ValidateGateWallet(ctx, tx, w, by); err != nil {
+		return false, err
+	}
+
 	tag, err := tx.Exec(ctx, `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, address, gate_client, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (wallet_id) DO NOTHING`, w.ID, s.Org(), w.Name, w.Chain, w.Partition, w.Address, w.Client, by)
 	if err != nil {

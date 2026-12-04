@@ -125,5 +125,7 @@ func keysetResult(k *pb.KeysetStatus, p Payload) (Result, bool, error) {
 	if !known || k.Scheme != w || !k.Resolved || k.Generation < 1 || len(k.PublicKey) == 0 {
 		return Result{}, true, fmt.Errorf("party A has keyset %s, but not as this request made it (scheme %v, resolved %v, generation %d, public key %d bytes)", k.KeysetId, k.Scheme, k.Resolved, k.Generation, len(k.PublicKey))
 	}
-	return Result{KeysetID: k.KeysetId, PublicKey: hex.EncodeToString(k.PublicKey), Generation: int(k.Generation)}, true, nil
+	pub := hex.EncodeToString(k.PublicKey)
+	return Result{KeysetID: k.KeysetId, PublicKey: pub, Generation: int(k.Generation),
+		Health: &KeysetHealth{PublicKey: pub, Generation: int(k.Generation), Resolved: k.Resolved, Scheme: p.Scheme}}, true, nil
 }

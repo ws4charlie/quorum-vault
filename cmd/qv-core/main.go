@@ -267,6 +267,9 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.DKG(nil)); err != nil { // the core checks the params; the worker proposes and follows the ceremony
 			return err
 		}
+		if err := flowReg.Register(consoleflows.GateOnboarding(&consoleflows.OnboardingDeps{Svc: svc, IDPAssisted: consoleflows.IDPAssistedFor(auth.EnvironmentFromEnv())})); err != nil { // the core checks the params, the chain and the limits; the worker runs the steps
+			return err
+		}
 		if err := flowReg.Register(consoleflows.GateCert(nil)); err != nil { // the core checks the params (the CSR included); the worker issues
 			return err
 		}

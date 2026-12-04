@@ -46,7 +46,18 @@ type Result struct {
 	PublicKey  string            `json:"public_key"` // hex
 	Generation int               `json:"generation"`
 	Scheme     string            `json:"scheme"`
-	Addresses  map[string]string `json:"addresses,omitempty"` // by chain family
+	Addresses  map[string]string `json:"addresses,omitempty"` // by chain family: the runner's word, re-derived by whoever relies on it (VerifyResult)
+	// Health is what party A reported for the keyset right after the ceremony (its Health call, which the runner's pin may make): the independent read VerifyResult compares the
+	// public key with. nil when party A could not be asked.
+	Health *KeysetHealth `json:"health,omitempty"`
+}
+
+// KeysetHealth is party A's own view of a keyset.
+type KeysetHealth struct {
+	PublicKey  string `json:"public_key"` // hex, as A reports it
+	Generation int    `json:"generation"`
+	Resolved   bool   `json:"resolved"`
+	Scheme     string `json:"scheme"`
 }
 
 // Executor runs one request on the parties.
@@ -196,6 +207,13 @@ func (r *Runner) handle(ctx context.Context, p Pending) error {
 	res.Scheme = payload.Scheme
 	if res.Addresses == nil {
 		res.Addresses = AddressesOf(payload.Scheme, res.PublicKey)
+	}
+	// the independent read: party A's own report of the keyset, for whoever relies on the result (VerifyResult). A failure to ask is not a failure of the ceremony: the result goes
+	// without it and the reader refuses what it cannot cross-check.
+	if hr, found, herr := r.Exec.Keyset(ctx, payload); herr == nil && found {
+		res.Health = hr.Health
+	} else if herr != nil {
+		r.Log.Error("ALERT party A's keyset report could not be read after the ceremony", "keyset", payload.KeysetID, "error", trim(herr.Error(), 200))
 	}
 	if err := r.State.Put(Entry{Change: p.ID, Keyset: payload.KeysetID, State: "done", Result: &res, At: r.Now().UTC()}); err != nil {
 		r.Log.Error("the local record could not be written", "error", err.Error())

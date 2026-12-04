@@ -1080,3 +1080,75 @@ func TestCeremonyRunnerGrants(t *testing.T) {
 		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_dkg_changes`)
 	}
 }
+
+// The assisted-step confirmations (0050): the core writes them (a console-admin's call) and reads them, the worker reads them; neither changes or deletes one; no other service sees the
+// table; and the database itself refuses a confirmation of a step that is not assisted, whoever inserts it.
+func TestFlowConfirmationGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const f = "00000000-0000-4000-8000-0000000000f5"
+	for _, q := range []string{
+		`INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES ('` + f + `', 'o', 'noop', '{}', 'r', 'k', '\x01')`,
+		`INSERT INTO flow_steps (flow_id, seq, name, assisted) VALUES ('` + f + `', 1, 'ask', true), ('` + f + `', 2, 'plain', false)`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, w := as(t, pool, core), as(t, pool, worker)
+	allowed(t, c, "qv_core", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'admin')`)
+	allowed(t, c, "qv_core", `SELECT count(*) FROM flow_confirmations`)
+	allowed(t, w, "qv_worker", `SELECT count(*) FROM flow_confirmations`)
+	for _, x := range []struct {
+		c    *pgx.Conn
+		role string
+	}{{c, "qv_core"}, {w, "qv_worker"}} {
+		denied(t, x.c, x.role, `UPDATE flow_confirmations SET confirmed_by = 'someone else'`)
+		denied(t, x.c, x.role, `DELETE FROM flow_confirmations`)
+	}
+	denied(t, w, "qv_worker", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'x')`)
+	// not an assisted step: refused by the table's own trigger, for the core and for the owner
+	if _, err := c.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'plain', 'admin')`); err == nil || !strings.Contains(err.Error(), "not an assisted step") {
+		t.Errorf("the core confirmed a step that is not assisted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'plain', 'admin')`); err == nil || !strings.Contains(err.Error(), "not an assisted step") {
+		t.Errorf("the owner confirmed a step that is not assisted: %v", err)
+	}
+	for _, s := range []service{gateway, archive, relay} {
+		denied(t, as(t, pool, s), s.role, `SELECT count(*) FROM flow_confirmations`)
+	}
+}
+
+// The worker has NO door into the Gate registry (V13b fix1: the core registers, at the admin's confirmation) and cannot rewrite what its steps committed: it has no INSERT on the registry
+// tables, the old function gate_onboarding_register is gone, a done step's result cannot change, and an assisted step cannot be done without a confirmation (0050).
+func TestWorkerHasNoDoorIntoTheRegistryAndCannotRewriteDoneSteps(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	w := as(t, pool, worker)
+	const f = "00000000-0000-4000-8000-0000000000a1"
+	if _, err := pool.Exec(ctx, `INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash, status) VALUES ($1::uuid, 'org-1', 'gate_onboarding', '{}', 'carol', $1::text, '\x01', 'running')`, f); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO flow_steps (flow_id, seq, name, status, assisted, result) VALUES ($1::uuid, 1, 'plain', 'done', false, '{"a":1}'), ($1::uuid, 2, 'ask', 'running', true, NULL)`, f); err != nil {
+		t.Fatal(err)
+	}
+	denied(t, w, "qv_worker", `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at, org, status, registered_at, registered_by) VALUES ('spiffe://quorumvault/business/agentgate-x', 'epoch', 'epoch', 'epoch', 'o', 'active', now(), 'w')`)
+	denied(t, w, "qv_worker", `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('11111111-1111-4111-8111-111111111111', 'o', 'n', 'c', 'p', 'x', 'w')`)
+	if _, err := w.Exec(ctx, `SELECT gate_onboarding_register('`+f+`')`); err == nil {
+		t.Error("the old registration function still exists for the worker")
+	}
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET result = '{"a":2}' WHERE flow_id = $1 AND name = 'plain'`, f); err == nil || !strings.Contains(err.Error(), "its result cannot change") {
+		t.Errorf("the worker changed a done step's result: %v", err)
+	}
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET status = 'done', result = '{"forged":true}' WHERE flow_id = $1 AND name = 'ask'`, f); err == nil || !strings.Contains(err.Error(), "not done until a console-admin confirms") {
+		t.Errorf("the worker marked an assisted step done without a confirmation: %v", err)
+	}
+	// with the core's confirmation row the same move is allowed (the core writes it)
+	c := as(t, pool, core)
+	allowed(t, c, "qv_core", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'admin')`)
+	allowed(t, w, "qv_worker", `UPDATE flow_steps SET status = 'done', result = '{"ok":true}' WHERE flow_id = '`+f+`' AND name = 'ask'`)
+	// and it is frozen after
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET result = '{"ok":false}' WHERE flow_id = $1 AND name = 'ask'`, f); err == nil {
+		t.Error("a confirmed, done step's result changed")
+	}
+}
