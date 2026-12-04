@@ -17,7 +17,7 @@ CREATE VIEW zone_gate_changes WITH (security_barrier) AS
 
 -- The one write the gateway has: the marker of a change in that view, once. It cannot touch any other column or row.
 CREATE FUNCTION zone_gate_change_mark(p_id uuid, p_applied boolean, p_error text) RETURNS boolean
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE n int;
 BEGIN
     IF p_applied AND p_error IS NOT NULL THEN
@@ -89,8 +89,9 @@ BEGIN
     RETURN NEW;
 END $$;
 
--- The worker's flow proposes a change (as the person who started the flow), reads it and marks it applied (the trigger holds that rule); it moves nothing else.
-GRANT SELECT, INSERT ON change_requests TO qv_worker;
+-- The worker's flow reads a change and marks it applied (the trigger holds that rule); it moves nothing else. It proposes through change_propose (below), never by
+-- writing the table: a table INSERT would let a compromised worker write a row that is already `approved` or `applied`.
+GRANT SELECT ON change_requests TO qv_worker;
 GRANT UPDATE (status, updated_at) ON change_requests TO qv_worker;
 
 -- The version a new Gate setting change should carry: one above the highest the checkers report. Information for building a proposal; the zone checks the
@@ -99,3 +100,60 @@ CREATE FUNCTION gate_setting_next_version() RETURNS bigint LANGUAGE sql STABLE A
     SELECT coalesce(max(setting_version), 0) + 1 FROM zone_status WHERE name IN ('gateway', 'cosigner-b', 'cosigner-c')
 $$;
 GRANT EXECUTE ON FUNCTION gate_setting_next_version() TO qv_core, qv_worker;
+
+-- ---- a row is what its bytes say, and starts where every change starts ----
+-- The operators approve the SHA-256 of `canonical` and the zone applies `canonical`; the console shows `payload`. They must be the same thing, whoever inserts.
+-- change_canonical_fields reads the seven length-prefixed fields of a "qv-change-v1" statement (internal/change): id, org, kind, requested_by, created_at,
+-- expires_at, payload, as text.
+CREATE FUNCTION change_canonical_fields(c bytea) RETURNS text[] LANGUAGE plpgsql IMMUTABLE SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE pos int := 14; n int; out text[] := '{}'; i int;
+BEGIN
+    IF substring(c from 1 for 13) <> '\x71762d6368616e67652d76310a'::bytea THEN
+        RAISE EXCEPTION 'change_requests: not a change statement of this version';
+    END IF;
+    FOR i IN 1 .. 7 LOOP
+        IF length(c) < pos + 3 THEN RAISE EXCEPTION 'change_requests: the statement is cut short'; END IF;
+        n := (get_byte(c, pos - 1) << 24) | (get_byte(c, pos) << 16) | (get_byte(c, pos + 1) << 8) | get_byte(c, pos + 2);
+        pos := pos + 4;
+        IF n < 0 OR length(c) < pos - 1 + n THEN RAISE EXCEPTION 'change_requests: the statement is cut short'; END IF;
+        out := out || convert_from(substring(c from pos for n), 'UTF8');
+        pos := pos + n;
+    END LOOP;
+    IF length(c) <> pos - 1 THEN RAISE EXCEPTION 'change_requests: the statement has extra bytes'; END IF;
+    RETURN out;
+END $$;
+
+CREATE FUNCTION change_requests_insert_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE f text[];
+BEGIN
+    IF NEW.status <> 'pending' OR NEW.approvals <> '[]'::jsonb OR NEW.zone_applied_at IS NOT NULL OR NEW.apply_error IS NOT NULL THEN
+        RAISE EXCEPTION 'change_requests: a change starts pending, with no approvals and no zone markers';
+    END IF;
+    IF NEW.hash <> sha256(NEW.canonical) THEN
+        RAISE EXCEPTION 'change_requests: hash is not the SHA-256 of canonical';
+    END IF;
+    f := change_canonical_fields(NEW.canonical);
+    IF f[1] <> NEW.id::text OR f[2] <> NEW.org OR f[3] <> NEW.kind OR f[4] <> NEW.requested_by
+       OR f[5] <> extract(epoch FROM NEW.created_at)::bigint::text OR f[6] <> extract(epoch FROM NEW.expires_at)::bigint::text
+       OR f[7]::jsonb <> NEW.payload THEN
+        RAISE EXCEPTION 'change_requests: the row does not say what its canonical bytes say';
+    END IF;
+    RETURN NEW;
+END $$;
+GRANT EXECUTE ON FUNCTION change_canonical_fields(bytea) TO qv_core, qv_worker;
+CREATE TRIGGER change_requests_insert_guard BEFORE INSERT ON change_requests FOR EACH ROW EXECUTE FUNCTION change_requests_insert_guard();
+
+-- Proposing a change: the one way in for the worker (and the core's own path). It inserts the row the guard above allows and nothing else.
+CREATE FUNCTION change_propose(p_id uuid, p_org text, p_kind text, p_payload jsonb, p_canonical bytea, p_hash bytea, p_requested_by text, p_created timestamptz,
+                               p_expires timestamptz, p_key text, p_request_hash bytea) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE n int;
+BEGIN
+    INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+    VALUES (p_id, p_org, p_kind, p_payload, p_canonical, p_hash, p_requested_by, p_created, p_expires, p_key, p_request_hash)
+    ON CONFLICT (requested_by, idempotency_key) DO NOTHING;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    RETURN n = 1;
+END $$;
+REVOKE ALL ON FUNCTION change_propose(uuid, text, text, jsonb, bytea, bytea, text, timestamptz, timestamptz, text, bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION change_propose(uuid, text, text, jsonb, bytea, bytea, text, timestamptz, timestamptz, text, bytea) TO qv_core, qv_worker;

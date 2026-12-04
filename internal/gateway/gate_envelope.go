@@ -58,6 +58,14 @@ var ErrGateVersionStale = errors.New("gateway: gate change is not newer than the
 // topic to wait on, refuses it.
 var ErrGateVersionGap = errors.New("gateway: gate change is ahead of the zone's setting: an earlier version is missing")
 
+// ErrGateConfigDependent marks a refusal that depends on this checker's own configuration (a wallet's partition or an asset it does not have, no change_org, a
+// broken setting in its log), not on the change: a cosigner whose config is behind does not drop the message, it waits (one ALERT) until its config has caught up.
+// The gateway, which has no later message to wait for, treats it as a refusal.
+var ErrGateConfigDependent = errors.New("gateway: gate change depends on this checker's configuration")
+
+// MaxChangeWindow is the longest approval window the zone accepts: expires_at - created_at.
+const MaxChangeWindow = 7 * 24 * time.Hour
+
 // ChangeKindGateSetting is the kind of the console's change request that carries a Gate setting.
 const ChangeKindGateSetting = "gate_setting"
 
@@ -71,7 +79,7 @@ type GatePayload struct {
 func (c *Config) openGateEnvelope(env GateEnvelope) (GateChange, change.Fields, error) {
 	var zero GateChange
 	if c.ChangeOrg == "" {
-		return zero, change.Fields{}, errors.New("the zone's config has no change_org: change envelopes are off")
+		return zero, change.Fields{}, fmt.Errorf("%w: the zone's config has no change_org: change envelopes are off", ErrGateConfigDependent)
 	}
 	f, err := change.Parse(env.Canonical)
 	if err != nil {
@@ -88,6 +96,9 @@ func (c *Config) openGateEnvelope(env GateEnvelope) (GateChange, change.Fields, 
 	}
 	if !f.ExpiresAt.After(f.CreatedAt) {
 		return zero, f, errors.New("the change expires before it was created")
+	}
+	if f.ExpiresAt.Sub(f.CreatedAt) > MaxChangeWindow {
+		return zero, f, fmt.Errorf("the approval window is longer than %s", MaxChangeWindow)
 	}
 	var p GatePayload
 	if err := strictJSON(f.Payload, &p); err != nil {
@@ -117,15 +128,13 @@ func (c *Config) verifyGateEnvelope(env GateEnvelope, ch GateChange, f change.Fi
 	hash := sha256.Sum256(env.Canonical)
 	var sigs []OperatorSignature
 	for _, a := range env.Approvals {
-		name, ok := c.Operators.nameByIdentity(a.Actor)
-		if !ok {
-			continue // not an operator: counts for nothing
+		for _, name := range c.Operators.namesByIdentity(a.Actor) { // none: not an operator, counts for nothing
+			s := OperatorSignature{Operator: name, WebAuthn: a.WebAuthn}
+			if len(a.Signature) > 0 {
+				s.Signature = hex.EncodeToString(a.Signature)
+			}
+			sigs = append(sigs, s)
 		}
-		s := OperatorSignature{Operator: name, WebAuthn: a.WebAuthn}
-		if len(a.Signature) > 0 {
-			s.Signature = hex.EncodeToString(a.Signature)
-		}
-		sigs = append(sigs, s)
 	}
 	return c.Operators.VerifyHash(hash[:], sigs, VerifyOptions{RequestedBy: f.RequestedBy, Stream: StreamGate, Seq: ch.Version})
 }
@@ -148,20 +157,30 @@ func (c *Config) resolveGateEnvelopeRow(r GateChange) (GateChange, []string, err
 	return ch, ops, nil
 }
 
-// ApplyGateEnvelope checks a change envelope and records it, with its audit event, in one transaction. Besides the checks of every read (above) it refuses
-// a change whose approval window has ended, one whose version is not the next, and one the zone's rules for a setting refuse (the same as for a signed
-// version file). The same envelope applied twice is not an error.
+// ApplyGateEnvelope is the gateway's first apply of a change envelope: it checks the envelope and records it, with its audit event, in one transaction. Besides the
+// checks of every read (above) it refuses a change whose approval window has ended, one whose version is not the next, and one the zone's rules for a setting
+// refuse (the same as for a signed version file). The same envelope applied twice is not an error, and that is decided before the window: a retry after the window
+// is the same change, already held.
 func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnvelope, now time.Time, actor string) error {
-	refuse := func(err error) error { return fmt.Errorf("%w: %w", ErrGateChangeRefused, err) }
+	return g.applyGateEnvelope(ctx, cfg, env, now, actor, true)
+}
+
+// ApplyForwardedGateEnvelope is what a cosigner does with an envelope the gateway forwarded. The approval window bound the gateway's first apply; it does not bind
+// a cosigner, which may have been down past it: the hash, the approvals and the order (exactly the next version) protect the change just as well.
+func (g *Guard) ApplyForwardedGateEnvelope(ctx context.Context, cfg *Config, env GateEnvelope, now time.Time, actor string) error {
+	return g.applyGateEnvelope(ctx, cfg, env, now, actor, false)
+}
+
+func (g *Guard) applyGateEnvelope(ctx context.Context, cfg *Config, env GateEnvelope, now time.Time, actor string, first bool) error {
+	refuse := func(err error) error {
+		if errors.Is(err, ErrGateConfigDependent) {
+			return err
+		}
+		return fmt.Errorf("%w: %w", ErrGateChangeRefused, err)
+	}
 	ch, f, err := cfg.openGateEnvelope(env)
 	if err != nil {
 		return refuse(err)
-	}
-	if now.After(f.ExpiresAt) {
-		return refuse(fmt.Errorf("the approval window ended at %s", f.ExpiresAt.Format(time.RFC3339)))
-	}
-	if f.CreatedAt.After(now.Add(cfg.Operators.MaxAgeOrDefault())) {
-		return refuse(errors.New("the change is dated in the future"))
 	}
 	operators, err := cfg.verifyGateEnvelope(env, ch, f)
 	if err != nil {
@@ -181,10 +200,18 @@ func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnve
 	}
 	cur := cfg.foldGate(rows)
 	if cur.Broken != nil {
-		return refuse(fmt.Errorf("%w: %v", ErrGateSettingBroken, cur.Broken))
+		return fmt.Errorf("%w: %w: %v", ErrGateConfigDependent, ErrGateSettingBroken, cur.Broken)
 	}
 	if msg, done := cur.applied[ch.Version]; done && bytes.Equal(msg, GateChangeMessage(ch)) {
 		return nil // already applied
+	}
+	if first { // the window binds the first apply only
+		if now.After(f.ExpiresAt) {
+			return refuse(fmt.Errorf("the approval window ended at %s", f.ExpiresAt.Format(time.RFC3339)))
+		}
+		if f.CreatedAt.After(now.Add(cfg.Operators.MaxAgeOrDefault())) {
+			return refuse(errors.New("the change is dated in the future"))
+		}
 	}
 	if ch.Version <= cur.Version {
 		return fmt.Errorf("%w: %w: version %d, the zone holds %d", ErrGateChangeRefused, ErrGateVersionStale, ch.Version, cur.Version)
@@ -194,6 +221,9 @@ func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnve
 	}
 	next := cur.clone()
 	if err := next.apply(cfg, ch, true); err != nil {
+		if errors.Is(err, errGateConfigFit) {
+			return fmt.Errorf("%w: %w", ErrGateConfigDependent, err)
+		}
 		return refuse(err)
 	}
 	setting, _ := json.Marshal(ch.Setting)

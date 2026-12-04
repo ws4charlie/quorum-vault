@@ -194,13 +194,13 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 			return err
 		}
 		hash := change.Hash(canon)
-		tag, err := tx.Exec(ctx, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
-			VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (requested_by, idempotency_key) DO NOTHING`,
-			h.ID, h.Org, h.Kind, string(pj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, r.IdempotencyKey, rh[:])
-		if err != nil {
+		// through change_propose (migration 0046), which inserts only a pending change whose row says what its canonical bytes say
+		var inserted bool
+		if err := tx.QueryRow(ctx, `SELECT change_propose($1::uuid, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)`,
+			h.ID, h.Org, h.Kind, string(pj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, r.IdempotencyKey, rh[:]).Scan(&inserted); err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 { // the key was used before: the same request again, or another
+		if !inserted { // the key was used before: the same request again, or another
 			var prev []byte
 			if err := tx.QueryRow(ctx, `SELECT request_hash FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, r.RequestedBy, r.IdempotencyKey).Scan(&prev); err != nil {
 				return err

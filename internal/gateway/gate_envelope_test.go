@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -124,9 +126,9 @@ func TestGateEnvelopeApplyAndRefusals(t *testing.T) {
 			e := r.envelope(envOpt{kind: "noop", payload: map[string]string{"note": "x"}})
 			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
 		}(),
-		"a version that is not the next":    r.good(envOpt{version: 2}),
-		"an expired approval window":        r.good(envOpt{expires: r.clock().UTC().Truncate(time.Second).Add(-time.Second)}),
-		"approvals over a different change": r.signed(r.envelope(envOpt{}), r.edApproval(other), r.pkApproval(other, r.pk, "alice", webauthntest.Options{})),
+		"a version that is not the next":       r.good(envOpt{version: 2}),
+		"a window longer than the zone allows": r.good(envOpt{expires: r.clock().UTC().Truncate(time.Second).Add(MaxChangeWindow + time.Hour)}),
+		"approvals over a different change":    r.signed(r.envelope(envOpt{}), r.edApproval(other), r.pkApproval(other, r.pk, "alice", webauthntest.Options{})),
 		"a passkey assertion for another change": func() GateEnvelope {
 			e := r.envelope(envOpt{})
 			return r.signed(e, r.edApproval(e), r.pkApproval(other, r.pk, "alice", webauthntest.Options{}))
@@ -304,5 +306,108 @@ func TestGateEnvelopeAndVersionFilesShareOneSequence(t *testing.T) {
 	// a version file is refused when it carries an envelope
 	if err := r.guard.ApplyGateChange(ctx, r.cfg, GateChange{Version: 4, Envelope: &GateEnvelope{}}, r.clock(), "cli"); err == nil {
 		t.Error("ApplyGateChange took an envelope")
+	}
+}
+
+// Expiry binds the gateway's FIRST apply only: a retry after the window is the same change already held, and a cosigner that was down past the window still takes
+// it (hash, approvals and exactly-the-next-version protect it as well).
+func TestGateEnvelopeExpiryBindsOnlyTheFirstApply(t *testing.T) {
+	r := newEnvRig(t)
+	ctx := context.Background()
+	soon := r.clock().UTC().Truncate(time.Second).Add(time.Hour)
+	env := r.good(envOpt{expires: soon})
+	late := soon.Add(time.Minute)
+	if err := r.guard.ApplyGateEnvelope(ctx, r.cfg, env, late, "gateway"); err == nil || !errors.Is(err, ErrGateChangeRefused) {
+		t.Fatalf("the gateway's first apply after the window: %v", err)
+	}
+	if err := r.guard.ApplyGateEnvelope(ctx, r.cfg, env, r.clock(), "gateway"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.guard.ApplyGateEnvelope(ctx, r.cfg, env, late, "gateway"); err != nil {
+		t.Errorf("a retry after the window of a change the gateway holds: %v", err)
+	}
+	if err := r.cosGuard.ApplyForwardedGateEnvelope(ctx, r.cfg, env, late, "cosigner"); err != nil {
+		t.Errorf("a cosigner past the window: %v", err)
+	}
+	if s, err := r.cosGuard.EffectiveGate(ctx, r.cfg); err != nil || s.Version != 1 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	skip := r.good(envOpt{version: 3, expires: soon})
+	if err := r.cosGuard.ApplyForwardedGateEnvelope(ctx, r.cfg, skip, late, "cosigner"); !errors.Is(err, ErrGateVersionGap) {
+		t.Errorf("a gap past the window: %v", err)
+	}
+	forged := r.envelope(envOpt{version: 2, expires: soon})
+	forged.Approvals = env.Approvals
+	if err := r.cosGuard.ApplyForwardedGateEnvelope(ctx, r.cfg, forged, late, "cosigner"); err == nil {
+		t.Error("a cosigner took approvals over another change past the window")
+	}
+}
+
+// Rotation: a person's retired entry sorts before the entry that replaced it. The approval is tried against both; the new key's counts, once.
+func TestGateEnvelopeApprovalAfterARotation(t *testing.T) {
+	r := newEnvRig(t)
+	ctx := context.Background()
+	old := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	retired := passkeyFile(old, "alice")
+	retired.RetiredAfter = &RetiredAfter{Gate: 0}
+	edPub := r.cfg.Operators.Keys["op-ed"]
+	oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a-old": retired, "b-new": passkeyFile(r.pk, "alice"), "op-ed": edFile(edPub, "eve"), "op-3": passkeyFile(r.third, "carol")}, MinOperators: 2}).build(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cfg.Operators = oc
+	if got := oc.namesByIdentity("alice"); len(got) != 2 || got[0] != "a-old" {
+		t.Fatalf("names %v", got)
+	}
+	env := r.good(envOpt{})
+	if gw, cos := r.both(env); gw != nil || cos != nil {
+		t.Fatalf("an approval by the new key after a rotation: gateway %v, cosigner %v", gw, cos)
+	}
+	if s, err := r.guard.EffectiveGate(ctx, r.cfg); err != nil || s.Version != 1 || len(s.Signers) != 2 {
+		t.Fatalf("%+v %v", s, err)
+	}
+}
+
+// What depends on a checker's own configuration is not a verdict: a cosigner waits (the message stays uncommitted) instead of dropping the change; the gateway,
+// which has nothing to wait for, refuses it.
+func TestGateEnvelopeConfigDependentIsTransientAtACosigner(t *testing.T) {
+	r := newEnvRig(t)
+	ctx := context.Background()
+	log := slog.Default()
+	elsewhere := r.settingFile()
+	elsewhere.Wallets[0].Partition = "qv-us/evm-other/USDC/hot/omnibus/9"
+	env := r.good(envOpt{payload: GatePayload{Version: 1, Setting: elsewhere}})
+	msg, _ := json.Marshal(env)
+	if ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", msg, r.clock(), log) {
+		t.Error("a setting this cosigner's config does not fit was dropped")
+	}
+	if err := r.guard.ApplyGateEnvelope(ctx, r.cfg, env, r.clock(), "gateway"); !errors.Is(err, ErrGateConfigDependent) {
+		t.Errorf("the gateway: %v", err)
+	}
+	noOrg := *r.cfg
+	noOrg.ChangeOrg = ""
+	good, _ := json.Marshal(r.good(envOpt{}))
+	if ConsumeApply(ctx, r.cosGuard, &noOrg, "cosigner-b", good, r.clock(), log) {
+		t.Error("a missing change_org dropped the change")
+	}
+	var n int
+	if err := r.cosDB.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE type = $1`, EventGateChangeRefused).Scan(&n); err != nil || n != 0 {
+		t.Errorf("%d refusal events for configuration waits (%v)", n, err)
+	}
+	if !ConsumeApply(ctx, r.cosGuard, r.cfg, "cosigner-b", good, r.clock(), log) {
+		t.Error("the change did not apply with the right config")
+	}
+}
+
+// The largest change the core accepts (payload 64 KiB) fits the zone's forwarding limit with room for the approvals.
+func TestLargestChangeFitsTheApplyTopic(t *testing.T) {
+	big := GateEnvelope{Canonical: make([]byte, 64<<10+512)}
+	for i := 0; i < 4; i++ {
+		big.Approvals = append(big.Approvals, EnvelopeApproval{Actor: "someone-with-a-long-subject-0123456789", WebAuthn: &webauthn.Assertion{CredentialID: make([]byte, 1024), AuthenticatorData: make([]byte, 256),
+			ClientDataJSON: make([]byte, 2048), Signature: make([]byte, 512)}})
+	}
+	b, _ := json.Marshal(big)
+	if len(b) >= MaxApplyMessage {
+		t.Errorf("a 64 KiB change with 4 approvals is %d bytes, the limit is %d", len(b), MaxApplyMessage)
 	}
 }

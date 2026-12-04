@@ -163,3 +163,47 @@ func TestCosignerOrdersAndReplaysTheApplyTopic(t *testing.T) {
 		t.Errorf("%d rows, want 2 (%v)", n, err)
 	}
 }
+
+// An envelope too large to forward is refused BEFORE the gateway holds it, and the round goes on; one change's failed forward does not stop another's handling.
+func TestApplierRefusesOversizedAndGoesOn(t *testing.T) {
+	r := newEnvRig(t)
+	ctx := context.Background()
+	log := slog.Default()
+	huge := r.good(envOpt{})
+	for i := 0; i < 3000; i++ {
+		huge.Approvals = append(huge.Approvals, EnvelopeApproval{Actor: strings.Repeat("x", 100)})
+	}
+	good := r.good(envOpt{})
+	src := &fakeSource{pending: []PendingChange{{ID: "huge", Envelope: huge}, {ID: "good", Envelope: good}}}
+	fwd := &fakeForwarder{}
+	n, err := ApplyPending(ctx, src, r.guard, r.cfg, fwd, r.clock(), log)
+	if err != nil || n != 1 {
+		t.Fatalf("handed %d, err %v", n, err)
+	}
+	if !strings.Contains(src.marks["huge"], "bytes") || src.marks["good"] != "applied" {
+		t.Errorf("marks %v", src.marks)
+	}
+	var refusals int
+	if err := r.guardDB.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE type = $1`, EventGateChangeRefused).Scan(&refusals); err != nil || refusals != 1 {
+		t.Errorf("%d refusal events (%v)", refusals, err)
+	}
+	r2 := newEnvRig(t)
+	other := r2.settingFile()
+	other.SkewSeconds = 45
+	v1, v2 := r2.good(envOpt{}), r2.good(envOpt{version: 2, payload: GatePayload{Version: 2, Setting: other}})
+	src2 := &fakeSource{pending: []PendingChange{{ID: "v1", Envelope: v1}, {ID: "v2", Envelope: v2}}}
+	failing := &fakeForwarder{err: errors.New("kafka down")}
+	if n, err := ApplyPending(ctx, src2, r2.guard, r2.cfg, failing, r2.clock(), log); err == nil || n != 0 {
+		t.Fatalf("handed %d, err %v", n, err)
+	}
+	if s, _ := r2.guard.EffectiveGate(ctx, r2.cfg); s.Version != 2 {
+		t.Errorf("the second change was not applied after the first one's forward failed: version %d", s.Version)
+	}
+	if len(src2.marks) != 0 {
+		t.Errorf("marks %v although nothing was forwarded", src2.marks)
+	}
+	failing.err = nil
+	if n, err := ApplyPending(ctx, src2, r2.guard, r2.cfg, failing, r2.clock(), log); err != nil || n != 2 || len(failing.sent) != 2 {
+		t.Fatalf("handed %d, err %v, sent %d", n, err, len(failing.sent))
+	}
+}

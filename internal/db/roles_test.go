@@ -3,6 +3,7 @@ package db_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 	gateway_pkg "github.com/ws4charlie/quorum-vault/internal/gateway"
@@ -270,8 +272,7 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 		// change requests (0044): only the core creates, reads and moves them; nobody deletes one; the signed bytes never change
 		switch s {
 		case core:
-			allowed(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
-				VALUES ('00000000-0000-0000-0000-00000000c0de', 'o', 'noop', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k', '\x02')`)
+			allowed(t, c, s.role, changeInsertSQL("00000000-0000-0000-0000-00000000c0de", "noop", `{}`, nil))
 			allowed(t, c, s.role, `SELECT count(*) FROM change_requests`)
 			cid := `WHERE id = '00000000-0000-0000-0000-00000000c0de'`
 			refused := func(q, want string) {
@@ -312,8 +313,7 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 			allowed(t, c, s.role, `SELECT count(*) FROM change_requests`)
 			denied(t, c, s.role, `UPDATE change_requests SET payload = '{}'`)
 			denied(t, c, s.role, `DELETE FROM change_requests`)
-			allowed(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
-				VALUES (gen_random_uuid(), 'o', 'gate_setting', '{}', '\x01', decode(repeat('00', 32), 'hex'), 'r', now(), now() + interval '1 hour', 'k2', '\x02')`)
+			denied(t, c, s.role, changeInsertSQL("00000000-0000-0000-0000-00000000c0df", "gate_setting", `{"version":3}`, nil)) // the worker proposes through change_propose, never by writing the table
 		default:
 			denied(t, c, s.role, `SELECT count(*) FROM change_requests`)
 			denied(t, c, s.role, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
@@ -659,6 +659,24 @@ func TestFlowStateMachine(t *testing.T) {
 	}
 }
 
+// changeInsertSQL is an INSERT of a change whose row says what its canonical bytes say (the insert guard of 0046 refuses any other), with the given id, kind and
+// payload. extra adds columns and values (status and the like) for the tests that try to break the rule.
+func changeInsertSQL(id, kind, payload string, mutate func(canon []byte, hash []byte) ([]byte, []byte)) string {
+	now := time.Now().Truncate(time.Second)
+	exp := now.Add(time.Hour)
+	canon, err := change.Canonical(change.Header{ID: id, Org: "o", Kind: kind, RequestedBy: "r", CreatedAt: now, ExpiresAt: exp}, []byte(payload))
+	if err != nil {
+		panic(err)
+	}
+	h := change.Hash(canon)
+	hb := h[:]
+	if mutate != nil {
+		canon, hb = mutate(canon, hb)
+	}
+	return fmt.Sprintf(`INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
+		VALUES ('%s', 'o', '%s', '%s', decode('%x', 'hex'), decode('%x', 'hex'), 'r', to_timestamp(%d), to_timestamp(%d), '%s', '\x02')`, id, kind, payload, canon, hb, now.Unix(), exp.Unix(), id)
+}
+
 // The zone applier's rights (0046): the gateway reads approved gate_setting changes through a view and writes one marker through one function; a change is
 // `applied` only when the gateway and both cosigners report its version, whoever asks.
 func TestZoneApplierGrants(t *testing.T) {
@@ -666,8 +684,7 @@ func TestZoneApplierGrants(t *testing.T) {
 	ctx := context.Background()
 	gw, w, c := as(t, pool, gateway), as(t, pool, worker), as(t, pool, core)
 	ins := func(id, kind, status string) {
-		if _, err := pool.Exec(ctx, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, status, created_at, expires_at, idempotency_key, request_hash)
-			VALUES ($1::uuid, 'o', $2, '{"version": 3}', '\x00', decode(repeat('00', 32), 'hex'), 'u', 'pending', now(), now() + interval '1 day', $1::text, '\x00')`, id, kind); err != nil {
+		if _, err := pool.Exec(ctx, changeInsertSQL(id, kind, `{"version":3}`, nil)); err != nil {
 			t.Fatal(err)
 		}
 		if status != "pending" {
@@ -789,4 +806,79 @@ func TestZoneApplierGrants(t *testing.T) {
 	denied(t, w, "worker", `UPDATE change_requests SET payload = '{}'`)
 	denied(t, w, "worker", `UPDATE change_requests SET apply_error = 'x'`)
 	denied(t, w, "worker", `DELETE FROM change_requests`)
+}
+
+// Guard (0046): a change row starts pending with no approvals or markers, and says what its canonical bytes say; the worker cannot write the table at all and
+// proposes through change_propose.
+func TestChangeInsertGuardAndPropose(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	w, c := as(t, pool, worker), as(t, pool, core)
+	const id1, id2, id3 = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000a2", "00000000-0000-4000-8000-0000000000a3"
+	// the worker: no table INSERT, whatever the row
+	denied(t, w, "worker", changeInsertSQL(id1, "gate_setting", `{"version":3}`, nil))
+	// the guard binds every role, the owner included
+	bad := map[string]func(string) string{
+		"a change that starts applied": func(q string) string {
+			return strings.Replace(q, "idempotency_key, request_hash)", "idempotency_key, request_hash, status)", 1)
+		},
+		"zone markers set": func(q string) string {
+			return strings.Replace(q, "idempotency_key, request_hash)", "idempotency_key, request_hash, zone_applied_at)", 1)
+		},
+		"approvals already there": func(q string) string {
+			return strings.Replace(q, "idempotency_key, request_hash)", "idempotency_key, request_hash, approvals)", 1)
+		},
+	}
+	vals := map[string]string{"a change that starts applied": "'applied'", "zone markers set": "now()", "approvals already there": `'[{"actor":"x"}]'`}
+	for name, f := range bad {
+		q := f(changeInsertSQL(id1, "gate_setting", `{"version":3}`, nil))
+		q = strings.TrimSuffix(strings.TrimSpace(q), ")") + ", " + vals[name] + ")"
+		for who, conn := range map[string]*pgx.Conn{"core": c} {
+			if _, err := conn.Exec(ctx, q); err == nil {
+				t.Errorf("%s: %s was accepted", who, name)
+			}
+		}
+		if _, err := pool.Exec(ctx, q); err == nil {
+			t.Errorf("the owner: %s was accepted", name)
+		}
+	}
+	// a row that is not what its bytes say
+	flip := func(canon, hash []byte) ([]byte, []byte) {
+		canon[len(canon)-2] ^= 1
+		h := change.Hash(canon)
+		return canon, h[:]
+	} // bytes changed, hash kept in step
+	wrongHash := func(canon, hash []byte) ([]byte, []byte) { h := append([]byte{}, hash...); h[0] ^= 1; return canon, h }
+	for name, q := range map[string]string{
+		"a hash that is not the SHA-256 of the bytes": changeInsertSQL(id2, "gate_setting", `{"version":3}`, wrongHash),
+		"bytes that say another payload":              changeInsertSQL(id2, "gate_setting", `{"version":3}`, flip),
+		"a payload that differs from the bytes":       strings.Replace(changeInsertSQL(id2, "gate_setting", `{"version":3}`, nil), `'{"version":3}', decode`, `'{"version":4}', decode`, 1),
+		"a kind that differs from the bytes":          strings.Replace(changeInsertSQL(id2, "gate_setting", `{"version":3}`, nil), "'o', 'gate_setting',", "'o', 'noop',", 1),
+		"an org that differs from the bytes":          strings.Replace(changeInsertSQL(id2, "gate_setting", `{"version":3}`, nil), "VALUES ('"+id2+"', 'o',", "VALUES ('"+id2+"', 'p',", 1),
+		"an id that differs from the bytes":           strings.Replace(changeInsertSQL(id2, "gate_setting", `{"version":3}`, nil), "VALUES ('"+id2+"',", "VALUES ('"+id3+"',", 1),
+	} {
+		if _, err := c.Exec(ctx, q); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+	// the honest row, by the core's own table INSERT and by the worker's function
+	allowed(t, c, "core", changeInsertSQL(id2, "gate_setting", `{"version":3}`, nil))
+	now := time.Now().Truncate(time.Second)
+	canon, _ := change.Canonical(change.Header{ID: id3, Org: "o", Kind: "gate_setting", RequestedBy: "r", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, []byte(`{"version":4}`))
+	h := change.Hash(canon)
+	var ok bool
+	if err := w.QueryRow(ctx, `SELECT change_propose($1::uuid, 'o', 'gate_setting', '{"version":4}', $2, $3, 'r', $4, $5, 'key-3', '\x02')`, id3, canon, h[:], now, now.Add(time.Hour)).Scan(&ok); err != nil || !ok {
+		t.Fatalf("the worker's propose: %v %v", ok, err)
+	}
+	if err := w.QueryRow(ctx, `SELECT change_propose($1::uuid, 'o', 'gate_setting', '{"version":4}', $2, $3, 'r', $4, $5, 'key-3', '\x02')`, id3, canon, h[:], now, now.Add(time.Hour)).Scan(&ok); err != nil || ok {
+		t.Errorf("a second propose with the same key made another row: %v %v", ok, err)
+	}
+	// the function inserts nothing the guard refuses
+	if err := w.QueryRow(ctx, `SELECT change_propose($1::uuid, 'o', 'gate_setting', '{"version":9}', $2, $3, 'r', $4, $5, 'key-4', '\x02')`, "00000000-0000-4000-8000-0000000000a4", canon, h[:], now, now.Add(time.Hour)).Scan(&ok); err == nil {
+		t.Error("the propose function took a payload that is not the bytes'")
+	}
+	var st string
+	if err := pool.QueryRow(ctx, `SELECT status FROM change_requests WHERE id = $1`, id3).Scan(&st); err != nil || st != "pending" {
+		t.Errorf("the proposed change is %q (%v)", st, err)
+	}
 }

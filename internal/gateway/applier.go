@@ -115,46 +115,68 @@ func (g *Guard) RecordGateRefusal(ctx context.Context, actor, changeID, reason s
 // EventGateChangeRefused is the audit event of a refused change envelope.
 const EventGateChangeRefused = "gate.change_refused"
 
-// ApplyPending does one round of the gateway's applier. It returns how many changes it handed to the zone.
+// ApplyPending does one round of the gateway's applier. It returns how many changes it handed to the zone. One change's trouble does not stop the others: a
+// transient failure (the database, the forward) is logged and that change is tried again next round, and the round goes on (only the next version can apply, so a
+// change that has to wait for its predecessor is refused or applied in turn, never out of order); the first such error is returned at the end.
 func ApplyPending(ctx context.Context, src ApplierSource, g *Guard, cfg *Config, fwd ApplyForwarder, now time.Time, log *slog.Logger) (int, error) {
 	pending, err := src.Pending(ctx)
 	if err != nil {
 		return 0, err
 	}
 	handed := 0
+	var first error
+	later := func(id string, err error) {
+		log.Warn("zone applier: a change could not be handled this round; it is tried again", "change", id, "error", err.Error())
+		if first == nil {
+			first = fmt.Errorf("change %s: %w", id, err)
+		}
+	}
+	refuse := func(p PendingChange, reason string) error {
+		slog.Error("ALERT gate setting change refused by the zone: it is recorded and not retried", "change", p.ID, "reason", reason)
+		if rerr := g.RecordGateRefusal(ctx, "gateway", p.ID, reason); rerr != nil {
+			return rerr
+		}
+		_, merr := src.Mark(ctx, p.ID, false, reason)
+		return merr
+	}
 	for _, p := range pending {
+		// What the cosigners could not take is refused before the gateway holds it: an envelope too large to forward would leave the gateway on a version the
+		// cosigners can never get.
+		payload, merr := json.Marshal(p.Envelope)
+		if merr == nil && len(payload) > MaxApplyMessage {
+			if err := refuse(p, fmt.Sprintf("the change envelope is %d bytes, more than the %d the zone forwards", len(payload), MaxApplyMessage)); err != nil {
+				later(p.ID, err)
+			}
+			continue
+		}
+		if merr != nil {
+			later(p.ID, merr)
+			continue
+		}
 		err := g.ApplyGateEnvelope(ctx, cfg, p.Envelope, now, "gateway")
 		switch {
 		case err == nil:
-			// applied here (or already): hand it to the cosigners, then mark. A failure before the marker repeats the whole step next round (idempotent).
-			payload, merr := json.Marshal(p.Envelope)
-			if merr != nil {
-				return handed, merr
-			}
-			if len(payload) > MaxApplyMessage {
-				return handed, fmt.Errorf("change %s: envelope of %d bytes is too large to forward", p.ID, len(payload))
-			}
+			// applied here (or already: that is decided before the window, so a retry after the window is not refused): hand it to the cosigners, then mark.
+			// A failure before the marker repeats the whole step next round (idempotent).
 			if ferr := fwd.Forward(ctx, p.ID, payload); ferr != nil {
-				return handed, fmt.Errorf("change %s: forward to the cosigners: %w", p.ID, ferr)
+				later(p.ID, fmt.Errorf("forward to the cosigners: %w", ferr))
+				continue
 			}
 			if _, merr := src.Mark(ctx, p.ID, true, ""); merr != nil {
-				return handed, merr
+				later(p.ID, merr)
+				continue
 			}
 			handed++
-		case errors.Is(err, ErrGateChangeRefused):
+		case errors.Is(err, ErrGateChangeRefused) || errors.Is(err, ErrGateConfigDependent):
 			reason := strings.TrimPrefix(err.Error(), ErrGateChangeRefused.Error()+": ")
-			slog.Error("ALERT gate setting change refused by the zone: it is recorded and not retried", "change", p.ID, "reason", reason)
-			if rerr := g.RecordGateRefusal(ctx, "gateway", p.ID, reason); rerr != nil {
-				return handed, rerr
-			}
-			if _, merr := src.Mark(ctx, p.ID, false, reason); merr != nil {
-				return handed, merr
+			if rerr := refuse(p, reason); rerr != nil {
+				later(p.ID, rerr)
 			}
 		default:
-			return handed, fmt.Errorf("change %s: %w", p.ID, err) // transient: the next round tries again
+			later(p.ID, err) // transient
 		}
 	}
-	return handed, nil
+	return handed, first
 }
 
 // RunApplier runs ApplyPending every interval until ctx ends.
@@ -187,13 +209,21 @@ func ConsumeApply(ctx context.Context, g *Guard, cfg *Config, actor string, valu
 		log.Error("ALERT a message on the apply topic is not a change envelope; dropped", "error", err.Error())
 		return true
 	}
-	err := g.ApplyGateEnvelope(ctx, cfg, env, now, actor)
+	err := g.ApplyForwardedGateEnvelope(ctx, cfg, env, now, actor) // the approval window bound the gateway's first apply, not this one
 	switch {
 	case err == nil:
 		return true
 	case errors.Is(err, ErrGateVersionStale):
 		log.Info("gate change already in the zone; skipped", "error", err.Error())
 		return true
+	case errors.Is(err, ErrGateConfigDependent):
+		// this cosigner's own configuration does not take the change yet (a partition or asset it does not have, no change_org, a broken setting): not a verdict on the
+		// change. Wait without committing the message, with one ALERT, until the configuration has caught up.
+		if v, ok := gapAlerted.Load(actor + "/config"); !ok || v != err.Error() {
+			gapAlerted.Store(actor+"/config", err.Error())
+			log.Error("ALERT gate setting change does not fit this cosigner's configuration: waiting, not dropping it; fix the cosigner's config and restart it", "error", err.Error())
+		}
+		return false
 	case errors.Is(err, ErrGateVersionGap):
 		// ahead of this cosigner: an earlier version is missing. Wait for it (the topic is in order, so it can only have been skipped, refused or applied from a file); one
 		// ALERT per version, then a quiet retry.

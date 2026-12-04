@@ -422,6 +422,17 @@ func (s *GateSetting) apply(cfg *Config, c GateChange, strict bool) error {
 // gateWalletFits checks a wallet against this zone's config: its partition is a hot partition of an EVM chain here (credentials name EVM payments
 // only in version 1), and every limit is an asset of that chain.
 func (c *Config) gateWalletFits(w GateWallet) error {
+	err := c.gateWalletFitsInner(w)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errGateConfigFit, err)
+	}
+	return nil
+}
+
+// errGateConfigFit marks a setting that does not fit this zone's own configuration (see ErrGateConfigDependent).
+var errGateConfigFit = errors.New("the setting does not fit this zone's configuration")
+
+func (c *Config) gateWalletFitsInner(w GateWallet) error {
 	for _, cc := range c.Chains {
 		if cc.Family != "" && cc.Family != FamilyEVM {
 			continue

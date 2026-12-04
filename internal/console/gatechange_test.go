@@ -3,7 +3,9 @@ package console
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
 
@@ -72,5 +74,22 @@ func TestGateDiff(t *testing.T) {
 	}
 	if same := gateway.DiffGateSetting(gateway.PublicGateSetting{Audience: "b"}, gateway.GateSettingFile{Audience: "b"}); len(same.Changed) != 0 || len(same.AddedWallets) != 0 {
 		t.Errorf("nothing differs: %+v", same)
+	}
+}
+
+// The summary and the diff are made from the signed bytes, not from the payload column.
+func TestSignedPayloadIsReadFromTheCanonicalBytes(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	canon, err := change.Canonical(change.Header{ID: "00000000-0000-4000-8000-000000000001", Org: "o", Kind: "gate_setting", RequestedBy: "r", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}, []byte(`{"version":7,"setting":{"audience":"signed"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := `{"version":1,"setting":{"audience":"harmless"}}`
+	got := signedPayload(queueRow{canonical: canon, payload: &shown})
+	if string(got) != `{"setting":{"audience":"signed"},"version":7}` {
+		t.Errorf("the page would show %s", got)
+	}
+	if signedPayload(queueRow{payload: &shown}) != nil || signedPayload(queueRow{canonical: []byte("junk")}) != nil {
+		t.Error("a row with no readable bytes showed a payload")
 	}
 }

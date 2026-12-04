@@ -225,23 +225,23 @@ func (o *OperatorConfig) identityOf(name string) string {
 	return name
 }
 
-// nameByIdentity is the operator whose identity is id (the exact string): the zone maps an approval's actor (the identity provider's sub) to an operator
-// through it. Retired operators are included (they count only for the records they signed, which Verify decides).
-func (o *OperatorConfig) nameByIdentity(id string) (string, bool) {
+// namesByIdentity are the operators whose identity is id (the exact string), sorted: the zone maps an approval's actor (the identity provider's sub) to them. A
+// person can have several entries (a retired key and the key that replaced it, an Ed25519 key and a passkey); an approval is tried against each, and Verify counts
+// the person once. Retired operators are included (they count only for the records they signed, which Verify decides).
+func (o *OperatorConfig) namesByIdentity(id string) []string {
 	var names []string
 	for n := range o.Keys {
-		names = append(names, n)
-	}
-	for n := range o.Passkeys {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
 		if o.identityOf(n) == id {
-			return n, true
+			names = append(names, n)
 		}
 	}
-	return "", false
+	for n := range o.Passkeys {
+		if o.identityOf(n) == id {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // signers describes the operators named (the result of a verification) for the audit event.
