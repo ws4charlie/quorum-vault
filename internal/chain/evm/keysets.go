@@ -56,6 +56,14 @@ func activeOfShard(ctx context.Context, q queryer, shard partition.ShardID) (add
 func (a *Adapter) hotFor(ctx context.Context, q queryer, partitionID string) (common.Address, error) {
 	static, err := a.cfg.hot(partitionID)
 	if err != nil {
+		// Not in the configuration: a shard the core registered after the zone applied its record (V14b) has its generation 1 in the keyset registry, which is read live.
+		if shard, serr := shardOf(partitionID); serr == nil {
+			if addr, known, aerr := activeOfShard(ctx, q, shard); aerr != nil {
+				return common.Address{}, aerr
+			} else if known {
+				return addr, nil
+			}
+		}
 		return common.Address{}, err
 	}
 	shard, err := shardOf(partitionID)

@@ -674,7 +674,7 @@ func (s *Service) evmChecks(ctx context.Context, q booksQ, rr ReceiptReader, h, 
 	// generations that are not retired (the watch list) is compared with the one account. A drain moves money between two addresses of the same
 	// shard, so the sum does not change; a retired generation's address is checked on its own below (the books expect nothing there).
 	for _, sym := range c.AssetList {
-		for i := range c.HotShards {
+		for i := 0; i < c.shardCount(); i++ { // the registry's shards too (shardreg.go)
 			p := c.PartitionKey(sym, i).String()
 			posted, d, err := adjusted(hotAcct(p))
 			if err != nil {
@@ -717,7 +717,7 @@ func (s *Service) evmChecks(ctx context.Context, q booksQ, rr ReceiptReader, h, 
 	}
 	// Retired generations: the books expect nothing at their addresses. Anything that arrives there late is shown with where it is and why it
 	// matters, not hidden: the key is retired, so it is moved only by a recovery ceremony.
-	for i := range c.HotShards {
+	for i := 0; i < c.shardCount(); i++ {
 		ks, err := shardKeysets(ctx, q, c.shardIDOf(i))
 		if err != nil {
 			return nil, 0, false, lag, err
@@ -754,7 +754,7 @@ func (s *Service) evmChecks(ctx context.Context, q booksQ, rr ReceiptReader, h, 
 		adjs := map[coldKey]*big.Int{}
 		var keys []coldKey
 		for _, sym := range c.AssetList {
-			for i := range c.HotShards {
+			for i := 0; i < c.shardCount(); i++ {
 				p := c.PartitionKey(sym, i).String()
 				ca, err := c.EVM.ColdAddress(p, sym)
 				if err != nil {

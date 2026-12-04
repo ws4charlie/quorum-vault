@@ -400,6 +400,23 @@ func (s *Service) loadGateRegistry(ctx context.Context) (*gateRegistry, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	// the shards of the shard registry (shardreg.go) of use gate are Gate's, whatever wallets exist
+	srows, err := s.Pool.Query(ctx, `SELECT idx FROM shards WHERE org = $1 AND chain = $2 AND use = 'gate' AND status = 'active'`, s.Org(), s.ownChain())
+	if err != nil {
+		return nil, err
+	}
+	for srows.Next() {
+		var idx int
+		if err := srows.Scan(&idx); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		r.shards[idx] = true
+	}
+	srows.Close()
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
 	crows, err := s.Pool.Query(ctx, `SELECT name, org, status, registered_at, registered_by FROM gate_clients WHERE registered_at IS NOT NULL`)
 	if err != nil {
 		return nil, err
