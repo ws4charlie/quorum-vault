@@ -25,6 +25,8 @@ var (
 	ErrFinished            = errors.New("flow: the flow is finished")
 	ErrNotRequester        = errors.New("flow: only the person who started the flow, or a console-admin, can cancel it")
 	ErrIrreversible        = errors.New("flow: an irreversible step has started, so the flow can no longer be cancelled")
+	ErrStepNotAssisted     = errors.New("flow: the step is not an assisted step, so there is nothing to confirm")
+	ErrStepNotWaiting      = errors.New("flow: the step is not waiting for a confirmation (it has not started, or it is over)")
 )
 
 // Step is one row of flow_steps as the console shows it.
@@ -33,6 +35,7 @@ type StepRow struct {
 	Name         string          `json:"name"`
 	Status       string          `json:"status"`
 	Irreversible bool            `json:"irreversible"`
+	Assisted     bool            `json:"assisted"`
 	Attempt      int             `json:"attempt"`
 	StartedAt    *time.Time      `json:"started_at"`
 	FinishedAt   *time.Time      `json:"finished_at"`
@@ -130,7 +133,7 @@ func Create(ctx context.Context, pool *pgxpool.Pool, in CreateIn) (f *Flow, crea
 		return f, false, err
 	}
 	for i, s := range in.Kind.Steps {
-		if _, err := tx.Exec(ctx, `INSERT INTO flow_steps (flow_id, seq, name, irreversible) VALUES ($1, $2, $3, $4)`, id, i+1, s.Name, s.Irreversible); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO flow_steps (flow_id, seq, name, irreversible, assisted) VALUES ($1, $2, $3, $4, $5)`, id, i+1, s.Name, s.Irreversible, s.Assisted); err != nil {
 			return nil, false, err
 		}
 	}
@@ -144,7 +147,7 @@ func Create(ctx context.Context, pool *pgxpool.Pool, in CreateIn) (f *Flow, crea
 	return f, true, err
 }
 
-const stepCols = `seq, name, status, irreversible, attempt, started_at, finished_at, result, error_code, error_msg`
+const stepCols = `seq, name, status, irreversible, assisted, attempt, started_at, finished_at, result, error_code, error_msg`
 
 func loadSteps(ctx context.Context, q Querier, ids []uuid.UUID) (map[uuid.UUID][]StepRow, error) {
 	rows, err := q.Query(ctx, `SELECT flow_id, `+stepCols+` FROM flow_steps WHERE flow_id = ANY($1) ORDER BY flow_id, seq`, ids)
@@ -156,7 +159,7 @@ func loadSteps(ctx context.Context, q Querier, ids []uuid.UUID) (map[uuid.UUID][
 	for rows.Next() {
 		var id uuid.UUID
 		var s StepRow
-		if err := rows.Scan(&id, &s.Seq, &s.Name, &s.Status, &s.Irreversible, &s.Attempt, &s.StartedAt, &s.FinishedAt, &s.Result, &s.ErrorCode, &s.ErrorMsg); err != nil {
+		if err := rows.Scan(&id, &s.Seq, &s.Name, &s.Status, &s.Irreversible, &s.Assisted, &s.Attempt, &s.StartedAt, &s.FinishedAt, &s.Result, &s.ErrorCode, &s.ErrorMsg); err != nil {
 			return nil, err
 		}
 		out[id] = append(out[id], s)
@@ -347,4 +350,65 @@ func CancelBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string
 		return nil, err
 	}
 	return Get(ctx, pool, org, id)
+}
+
+// Confirm records that actor (a console-admin: the console's route holds that) confirms the assisted step of a flow. Only a step that declares itself assisted and is waiting
+// can be confirmed (a pending step has shown nothing yet to confirm; a done one needs nothing); the same confirmation again changes nothing. The audit event
+// console.flow.step_confirmed (flow_id, requested_by, step, actor) is written in the same transaction, and the flow is looked at again at once.
+func Confirm(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, step, actor string) (*Flow, error) {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	_, requestedBy, status, err := lock(ctx, tx, org, id)
+	if err != nil {
+		return nil, err
+	}
+	var st string
+	var assisted bool
+	if err := tx.QueryRow(ctx, `SELECT status, assisted FROM flow_steps WHERE flow_id = $1 AND name = $2`, id, step).Scan(&st, &assisted); errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrStepNotFound
+	} else if err != nil {
+		return nil, err
+	}
+	switch {
+	case !assisted:
+		return nil, ErrStepNotAssisted
+	case status != FlowRunning && status != FlowWaiting:
+		return nil, ErrStepNotWaiting
+	case st != StepWaiting && st != StepRunning:
+		return nil, ErrStepNotWaiting
+	}
+	tag, err := tx.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ($1, $2, $3) ON CONFLICT (flow_id, step) DO NOTHING`, id, step, actor)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 1 {
+		if err := Audit(ctx, tx, "console.flow.step_confirmed", id, requestedBy, actor, map[string]any{"step": step}); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE flows SET next_run_at = now() WHERE id = $1`, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return Get(ctx, pool, org, id)
+}
+
+// Confirmed is who confirmed the step of the flow and when; ok is false when nobody has.
+type Confirmed struct {
+	By string
+	At time.Time
+}
+
+// Confirmation reads the confirmation of an assisted step (for the step's own Run: in.Q, in.FlowID, in.Step).
+func Confirmation(ctx context.Context, q Querier, flowID uuid.UUID, step string) (c Confirmed, ok bool, err error) {
+	err = q.QueryRow(ctx, `SELECT confirmed_by, confirmed_at FROM flow_confirmations WHERE flow_id = $1 AND step = $2`, flowID, step).Scan(&c.By, &c.At)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, false, nil
+	}
+	return c, err == nil, err
 }

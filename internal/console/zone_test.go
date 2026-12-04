@@ -228,7 +228,11 @@ func TestOnlyConsoleHandlersReadZoneStatus(t *testing.T) {
 	}
 	// importer -> who may import it (a directory prefix, or an exact file)
 	importRules := map[string]func(rel string) bool{
-		"/internal/console/zoneread": func(rel string) bool { return filepath.ToSlash(filepath.Dir(rel)) == "internal/console" },
+		// the console's handlers, and the one flow step that proposes the NEXT setting from the one in force (V13b gate_onboarding: it only writes a proposal that two operators approve and
+		// the signing zone verifies; nothing is decided from what it reads)
+		"/internal/console/zoneread": func(rel string) bool {
+			return filepath.ToSlash(filepath.Dir(rel)) == "internal/console" || rel == "internal/consoleflows/gateonboarding.go"
+		},
 		"/internal/zonestatus":       func(rel string) bool { return rel == "cmd/qv-worker/main.go" },
 	}
 	var hits, bad []string

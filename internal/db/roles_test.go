@@ -1080,3 +1080,41 @@ func TestCeremonyRunnerGrants(t *testing.T) {
 		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_dkg_changes`)
 	}
 }
+
+// The assisted-step confirmations (0050): the core writes them (a console-admin's call) and reads them, the worker reads them; neither changes or deletes one; no other service sees the
+// table; and the database itself refuses a confirmation of a step that is not assisted, whoever inserts it.
+func TestFlowConfirmationGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const f = "00000000-0000-4000-8000-0000000000f5"
+	for _, q := range []string{
+		`INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash) VALUES ('` + f + `', 'o', 'noop', '{}', 'r', 'k', '\x01')`,
+		`INSERT INTO flow_steps (flow_id, seq, name, assisted) VALUES ('` + f + `', 1, 'ask', true), ('` + f + `', 2, 'plain', false)`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c, w := as(t, pool, core), as(t, pool, worker)
+	allowed(t, c, "qv_core", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'admin')`)
+	allowed(t, c, "qv_core", `SELECT count(*) FROM flow_confirmations`)
+	allowed(t, w, "qv_worker", `SELECT count(*) FROM flow_confirmations`)
+	for _, x := range []struct {
+		c    *pgx.Conn
+		role string
+	}{{c, "qv_core"}, {w, "qv_worker"}} {
+		denied(t, x.c, x.role, `UPDATE flow_confirmations SET confirmed_by = 'someone else'`)
+		denied(t, x.c, x.role, `DELETE FROM flow_confirmations`)
+	}
+	denied(t, w, "qv_worker", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'x')`)
+	// not an assisted step: refused by the table's own trigger, for the core and for the owner
+	if _, err := c.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'plain', 'admin')`); err == nil || !strings.Contains(err.Error(), "not an assisted step") {
+		t.Errorf("the core confirmed a step that is not assisted: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'plain', 'admin')`); err == nil || !strings.Contains(err.Error(), "not an assisted step") {
+		t.Errorf("the owner confirmed a step that is not assisted: %v", err)
+	}
+	for _, s := range []service{gateway, archive, relay} {
+		denied(t, as(t, pool, s), s.role, `SELECT count(*) FROM flow_confirmations`)
+	}
+}

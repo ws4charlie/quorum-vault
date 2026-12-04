@@ -487,6 +487,33 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/flows/{id}/steps/{name}/confirm:
+    post:
+      operationId: confirmFlowStep
+      summary: Confirm an assisted step
+      description: |
+        An assisted step (`"assisted": true` in the flow's steps) waits for a console-admin to say that something was done outside the Vault: the onboarding flow's `shard_apply` (the config
+        patch applied and the pods restarted) and, in production, its `idp` (the IdP client made by hand). The step's result while it waits (the previous step: `shard_patch`, `idp_spec`)
+        says what to do. This records WHO said it and writes the audit event `console.flow.step_confirmed` (flow_id, requested_by, step, actor); the step then looks again and
+        verifies what it can (`shard_apply`: this Vault's config knows the new partition at the verified address; it stays waiting until it does, and fails with `shard_mismatch` on another
+        address). The same confirmation again changes nothing. A step that is not assisted is 409 `step_not_assisted`; an assisted step that has not started waiting, or is over, is 409
+        `step_not_waiting`. Role: console-admin only.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: name, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The flow.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Flow" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /console/v1/changes/{id}/cancel:
     post:
       operationId: cancelChange
@@ -595,7 +622,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, idempotency_conflict, rate_limited, internal, unavailable, step_not_failed, flow_finished, flow_irreversible]
+          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, idempotency_conflict, rate_limited, internal, unavailable, step_not_failed, flow_finished, flow_irreversible, step_not_assisted, step_not_waiting]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
     ZoneChecker:
@@ -935,16 +962,17 @@ components:
       required: [kind]
       additionalProperties: false
       properties:
-        kind: { type: string, description: "A lowercase word: `gate_setting` (params `{setting}`: the whole next Gate setting; steps propose, await_approval, await_apply (irreversible), finish) and `noop` (dev and test environments only)." }
+        kind: { type: string, description: "A lowercase word: `gate_setting` (params `{setting}`: the whole next Gate setting; steps propose, await_approval, await_apply (irreversible), finish) and `dkg`, `gate_client`, `gate_cert`, `gate_onboarding` (V13b: params `{slug, chain, gate_kid, gate_public_key, name, delivery, limits, csr_pem, dkg[, await_funding]}`, console-admin only; steps validate, dkg_propose, dkg_await_approval, dkg_ceremony (irreversible), verify_key, shard_patch, shard_apply (assisted), register, setting_propose, setting_await_approval, setting_await_apply (irreversible), idp_spec, idp (assisted), cert, await_funding, finish) and `noop` (dev and test environments only)." }
         params: { type: object, description: "Checked by the kind; defaults to an empty object. No secret goes in it." }
     FlowStep:
       type: object
-      required: [seq, name, status, irreversible, attempt, started_at, finished_at, result, error_code, error_msg]
+      required: [seq, name, status, irreversible, assisted, attempt, started_at, finished_at, result, error_code, error_msg]
       properties:
         seq: { type: integer }
         name: { type: string }
         status: { type: string, enum: [pending, running, waiting, done, failed, skipped] }
         irreversible: { type: boolean, description: Once it has started the flow cannot be cancelled. }
+        assisted: { type: boolean, description: "The step waits for a console-admin to confirm that something was done outside the Vault (POST /flows/{id}/steps/{name}/confirm)." }
         attempt: { type: integer, description: How many times the step has been started (a retry or a crashed worker adds one). }
         started_at: { type: string, format: date-time, nullable: true }
         finished_at: { type: string, format: date-time, nullable: true }

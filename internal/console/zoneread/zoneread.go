@@ -52,3 +52,18 @@ func Load(ctx context.Context, pool *pgxpool.Pool) (map[string]Row, error) {
 	}
 	return out, rows.Err()
 }
+
+// InForce is the Gate setting in force across the named checkers: the lowest version reported by a live checker that has one, and the row it came from (the setting the zone
+// would act on is the least advanced one). ok is false when no live checker reports a setting.
+func InForce(rows map[string]Row, checkers []string) (version int64, from Row, ok bool) {
+	for _, n := range checkers {
+		r, has := rows[n]
+		if !has || !r.Up() || r.Setting == nil || len(r.Gate) == 0 {
+			continue
+		}
+		if !ok || *r.Setting < version {
+			version, from, ok = *r.Setting, r, true
+		}
+	}
+	return
+}

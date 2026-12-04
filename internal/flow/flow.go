@@ -105,7 +105,10 @@ type Func func(ctx context.Context, in *In) (json.RawMessage, error)
 type Step struct {
 	Name         string
 	Irreversible bool // once it has started, the flow can no longer be cancelled
-	Run          Func
+	// Assisted marks a step that waits for a console-admin to confirm that something was done outside the Vault (POST .../steps/{name}/confirm). The step reads the
+	// confirmation with Confirmation and must still verify what it can: the confirmation says an admin said so.
+	Assisted bool
+	Run      Func
 }
 
 // ParamError says which field of the params is wrong.

@@ -81,16 +81,7 @@ func zoneHealth(rows map[string]zoneread.Row) (*signingZone, *guardsVersion) {
 // one decides what is enforced everywhere), with the report that carries it (the gateway's when versions tie). A checker whose heartbeat is stale never decides it.
 // ok is false when no live checker reported a setting.
 func inForce(rows map[string]zoneread.Row) (version int64, from zoneread.Row, ok bool) {
-	for _, n := range zoneCheckers {
-		r, has := rows[n]
-		if !has || !r.Up() || r.Setting == nil || len(r.Gate) == 0 {
-			continue
-		}
-		if !ok || *r.Setting < version {
-			version, from, ok = *r.Setting, r, true
-		}
-	}
-	return
+	return zoneread.InForce(rows, zoneCheckers)
 }
 
 type gateSettingKey = gateway.PublicGateKey

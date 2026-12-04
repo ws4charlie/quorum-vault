@@ -229,6 +229,8 @@ func run(log *slog.Logger) error {
 	// The console's flows: each step is committed with its audit event in one transaction, and a flow resumes from its rows after any crash (internal/flow).
 	gateway.RegisterChangeKinds()
 	flowReg := flow.NewRegistry(auth.EnvironmentFromEnv())
+	var onbIDP *consoleflows.IDPDeps   // the Gate onboarding flow (V13b) uses the adapter and the issuer when this worker has them
+	var onbCert *consoleflows.CertDeps //
 	if *consoleOrg != "" {
 		svc.ChangeCfg = custody.ChangeSettings{Org: *consoleOrg, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL}
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil {
@@ -253,6 +255,7 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.GateClient(d)); err != nil {
 			return err
 		}
+		onbIDP = d
 		log.Info("gate_client flows on", "keycloak", *idpURL, "realm", *idpRealm, "k8s_secret_delivery", *idpK8sNS != "")
 	}
 	if *certURL != "" {
@@ -272,7 +275,8 @@ func run(log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("-gate-cert-openbao-url: %w", err)
 		}
-		if err := flowReg.Register(consoleflows.GateCert(&consoleflows.CertDeps{Svc: svc, Signer: signer, RequireRegistered: true, MinInterval: *certMinInterval, Log: log})); err != nil {
+		onbCert = &consoleflows.CertDeps{Svc: svc, Signer: signer, RequireRegistered: true, MinInterval: *certMinInterval, Log: log}
+		if err := flowReg.Register(consoleflows.GateCert(onbCert)); err != nil {
 			return err
 		}
 		// the worker renews its own periodic OpenBao token (at half its period before a sign call, and every 6 hours here), and says so when it cannot: an ALERT line and the metric
@@ -287,6 +291,11 @@ func run(log *slog.Logger) error {
 			fmt.Fprintf(w, "# HELP qv_gate_cert_token_expires_seconds Seconds until the worker's OpenBao token ends (-1 when unknown).\n# TYPE qv_gate_cert_token_expires_seconds gauge\nqv_gate_cert_token_expires_seconds %.0f\n", left)
 		})
 		log.Info("gate_cert flows on", "openbao", *certURL, "ttl", certTTL.String())
+	}
+	if *consoleOrg != "" && *dkgThreshold > 0 { // gate_onboarding composes the kinds above: it runs where the DKG flow does
+		if err := flowReg.Register(consoleflows.GateOnboarding(&consoleflows.OnboardingDeps{Svc: svc, IDP: onbIDP, Cert: onbCert, Audience: *idpAudience, Log: log})); err != nil {
+			return err
+		}
 	}
 	fe := &flow.Engine{Pool: pool, Reg: flowReg, Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
 		StopGrace: *stopTimeout, Unknown: flowMetrics.Unknown}

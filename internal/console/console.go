@@ -44,25 +44,26 @@ type rule struct {
 // consoleRules is what every route needs. A route without a rule does not start (handle panics), so a new route cannot be open by omission. The
 // route/OpenAPI test also reads it: every key must be a path of api/console-v1.openapi.yaml and the other way round.
 var consoleRules = map[string]rule{
-	"GET /console/v1/health":                         {Roles: allConsole},
-	"GET /console/v1/signatures":                     {Roles: allConsole},
-	"GET /console/v1/signatures/{credential_id}":     {Roles: allConsole},
-	"GET /console/v1/gate-settings":                  {Roles: allConsole},
-	"GET /console/v1/gate-settings/draft":            {Roles: allConsole},
-	"GET /console/v1/gate-settings/{wallet_id}":      {Roles: allConsole},
-	"GET /console/v1/gate-clients":                   {Roles: allConsole},
-	"GET /console/v1/gate-wallets":                   {Roles: allConsole},
-	"GET /console/v1/wallets":                        {Roles: allConsole},
-	"GET /console/v1/wallets/{id}":                   {Roles: allConsole},
-	"POST /console/v1/changes":                       {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
-	"GET /console/v1/approvals":                      {Roles: allConsole},
-	"GET /console/v1/approvals/{kind}/{id}":          {Roles: allConsole},
-	"POST /console/v1/changes/{id}/cancel":           {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
-	"POST /console/v1/flows":                         {Roles: flowWriters},
-	"GET /console/v1/flows":                          {Roles: allConsole},
-	"GET /console/v1/flows/{id}":                     {Roles: allConsole},
-	"POST /console/v1/flows/{id}/steps/{name}/retry": {Roles: flowWriters},
-	"POST /console/v1/flows/{id}/cancel":             {Roles: flowWriters},
+	"GET /console/v1/health":                           {Roles: allConsole},
+	"GET /console/v1/signatures":                       {Roles: allConsole},
+	"GET /console/v1/signatures/{credential_id}":       {Roles: allConsole},
+	"GET /console/v1/gate-settings":                    {Roles: allConsole},
+	"GET /console/v1/gate-settings/draft":              {Roles: allConsole},
+	"GET /console/v1/gate-settings/{wallet_id}":        {Roles: allConsole},
+	"GET /console/v1/gate-clients":                     {Roles: allConsole},
+	"GET /console/v1/gate-wallets":                     {Roles: allConsole},
+	"GET /console/v1/wallets":                          {Roles: allConsole},
+	"GET /console/v1/wallets/{id}":                     {Roles: allConsole},
+	"POST /console/v1/changes":                         {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
+	"GET /console/v1/approvals":                        {Roles: allConsole},
+	"GET /console/v1/approvals/{kind}/{id}":            {Roles: allConsole},
+	"POST /console/v1/changes/{id}/cancel":             {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
+	"POST /console/v1/flows":                           {Roles: flowWriters},
+	"GET /console/v1/flows":                            {Roles: allConsole},
+	"GET /console/v1/flows/{id}":                       {Roles: allConsole},
+	"POST /console/v1/flows/{id}/steps/{name}/retry":   {Roles: flowWriters},
+	"POST /console/v1/flows/{id}/steps/{name}/confirm": {Roles: []auth.Role{auth.ConsoleAdmin}}, // an assisted step: only a console-admin says that it was done
+	"POST /console/v1/flows/{id}/cancel":               {Roles: flowWriters},
 }
 
 // Config is what an operator sets.
@@ -194,6 +195,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /console/v1/flows", a.listFlows)
 	a.handle(mux, "GET /console/v1/flows/{id}", a.getFlow)
 	a.handle(mux, "POST /console/v1/flows/{id}/steps/{name}/retry", a.retryFlowStep)
+	a.handle(mux, "POST /console/v1/flows/{id}/steps/{name}/confirm", a.confirmFlowStep)
 	a.handle(mux, "POST /console/v1/flows/{id}/cancel", a.cancelFlow)
 	a.handle(mux, "POST /console/v1/changes", a.createChange)
 	a.handle(mux, "POST /console/v1/changes/{id}/cancel", a.cancelChange)
