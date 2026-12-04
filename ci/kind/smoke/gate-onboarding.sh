@@ -120,7 +120,8 @@ echo "-- 2. start the flow (console-admin)"
 code="$(con -o "$d/flow.json" -w '%{http_code}' -H "Idempotency-Key: onb-$RUN" -H 'Content-Type: application/json' -d "{\"kind\":\"gate_onboarding\",\"params\":$PARAMS}" "$API/flows")"
 [ "$code" = 201 ] || { bad "POST /flows: $code $(head -c 600 "$d/flow.json")"; exit 1; }
 FLOW="$(jq -r .id "$d/flow.json")"
-jq -e '[.steps[].name] | index("shard_apply") != null' "$d/flow.json" > /dev/null && jq -e '.steps | map(select(.assisted)) | map(.name) == ["shard_apply","idp"]' "$d/flow.json" > /dev/null || bad "the assisted steps of the flow: $(jq -c '[.steps[] | select(.assisted) | .name]' "$d/flow.json")"
+# dev and test: only shard_apply is assisted (the IdP adapter makes the client); in production idp is too
+jq -e '.steps | map(select(.assisted)) | map(.name) == ["shard_apply"]' "$d/flow.json" > /dev/null || bad "the assisted steps of the flow: $(jq -c '[.steps[] | select(.assisted) | .name]' "$d/flow.json")"
 jq -e '.steps | map(select(.irreversible)) | map(.name) == ["dkg_ceremony","setting_await_apply"]' "$d/flow.json" > /dev/null || bad "the irreversible steps of the flow: $(jq -c '[.steps[] | select(.irreversible) | .name]' "$d/flow.json")"
 # an operator cannot start it (console-admin only): not tried here (console-operator-1 would need a second login); the console's unit test holds it
 
