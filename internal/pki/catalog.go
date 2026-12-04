@@ -123,7 +123,7 @@ var Catalog = []Entry{
 	{Zone: ZoneSigning, Service: "mpc-party-b", DNS: []string{"mpc-party-b", "localhost"}, IPs: localIPs, Usage: Server | Client, Pinned: true, Clusters: []string{ClusterPartyB}},
 	{Zone: ZoneSigning, Service: "mpc-party-c", DNS: []string{"mpc-party-c", "localhost"}, IPs: localIPs, Usage: Server | Client, Pinned: true, Clusters: []string{ClusterPartyC}},
 	// the other pinned links
-	{Zone: ZoneSigning, Service: "ceremony", Usage: Client, Operator: true, Clusters: signingCore}, // the ceremony runner's caller certificate on party A's caller port (party A's caller_pins), for the DKG call; an operator identity with a role of its own, like ceremony-link
+	{Zone: ZoneSigning, Service: "ceremony", Usage: Client, Operator: true, Pinned: true, Clusters: signingCore}, // the ceremony runner's caller certificate on the parties' caller ports (their caller_pins, with caller_rpcs: DKG and Health), for the DKG call; an operator identity with a role of its own, like ceremony-link; Pinned: the parties pin its key, so a renewal keeps it (one-year lifetime, like gateway-party)
 	{Zone: ZoneSigning, Service: "gateway-party", Usage: Client, Pinned: true, Clusters: signingCore},        // the gateway's client certificate on the parties' caller ports (mpc.cert_file)
 	{Zone: ZoneSigning, Service: "cosigner-socket", Usage: Server | Client, Pinned: true, Clusters: partyBC}, // the cosigner's certificate on the unix socket its party pins (-socket-cert)
 	// the attestation release broker (docs/runbooks/tee-broker.md): its server certificate, which every party pins, and one caller certificate per party,

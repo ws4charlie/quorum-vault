@@ -5,7 +5,8 @@
 #   3. refusals and counting: a signature of a key nobody configured is a 400; one admin's signature alone does nothing (the flow waits, no keyset on the parties); the same signature again counts once
 #   4. a second admin signs offline (qv-party-admin sign) and uploads: the change is approved, the RUNNER (not the core, not the worker) runs the DKG on party A, the flow ends with the keyset's public key and addresses
 #   5. all three parties report the keyset with that public key; the flow starting again with the same Idempotency-Key makes nothing new; a restarted runner does nothing (generation unchanged)
-#   6. the runner's log holds no admin seed
+#   6. the runner's certificate is refused Sign, Node, Derive, Refresh, Unfreeze, AdminSet and RecoveryKey on A, B and C by the parties' per-pin allow-list (DKG and Health on A, Health on B and C); the gateway's is not
+#   7. the runner's log holds no admin seed
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 chart=deploy/helm/qv-business
@@ -119,7 +120,24 @@ sleep 15
 [ "$(st x "$PA_PORT" "$PA" | jq -r .generation)" = "$GEN" ] || bad "the restarted runner changed the keyset's generation"
 con -o "$d/ch.json" "$API/approvals/dkg_authorization/$CHG"; [ "$(jq -r .status "$d/ch.json")" = approved ] || bad "the change shows as $(jq -r .status "$d/ch.json") (the console shows applied as approved)"
 
-echo "-- 6. no seed in the runner's log"
+echo "-- 6. the runner's certificate is a pinned caller with an allow-list: DKG and Health on A, Health on B and C; the gateway's keeps everything"
+kn "$NS_SIGN" get secret qv-signing-ceremony-tls -o jsonpath='{.data.tls\.crt}' | base64 -d > "$d/cer.crt"
+kn "$NS_SIGN" get secret qv-signing-ceremony-tls -o jsonpath='{.data.tls\.key}' | base64 -d > "$d/cer.key"; chmod 600 "$d/cer.key"
+rpc() { # WHO(cert prefix) PORT PIN METHOD
+  "$d/kindctl" rpc -addr "127.0.0.1:$2" -cert "$d/$1.crt" -key "$d/$1.key" -pin "$3" -method "$4" 2>&1
+}
+cp "$d/gwp.crt" "$d/gw.crt"; cp "$d/gwp.key" "$d/gw.key"
+for x in "A $PA_PORT $PA" "B $PB_PORT $PB" "C $PC_PORT $PC"; do set -- $x
+  for m in Sign Node Derive Refresh Unfreeze AdminSet RecoveryKey; do
+    out="$(rpc cer "$2" "$3" "$m")"
+    grep -q "^PermissionDenied this caller certificate may not call $m" <<< "$out" || bad "the runner's certificate on party $1 $m: $out"
+  done
+  out="$(rpc cer "$2" "$3" Health)"; [ "${out%% *}" = OK ] || bad "the runner's certificate on party $1 Health: $out"
+done
+out="$(rpc cer "$PA_PORT" "$PA" DKG)"; grep -q 'may not call' <<< "$out" && bad "the runner's certificate was refused DKG on A by the allow-list: $out"
+out="$(rpc gw "$PA_PORT" "$PA" Sign)"; grep -q 'may not call' <<< "$out" && bad "the gateway's certificate was refused Sign on A by the allow-list: $out"
+
+echo "-- 7. no seed in the runner's log"
 for i in 0 1 2; do kn "$NS_SIGN" logs deploy/qv-signing-core-ceremony 2>&1 | grep -qF "$(tr -d '\n' < "$S/admin.seed.$i")" && bad "admin seed $i is in the runner's log"; done
 echo "dkg-flow: done in $((SECONDS - t0)) s"
 exit $rc

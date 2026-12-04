@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/mpc-party/api/admin"
 )
 
@@ -52,6 +53,8 @@ type Result struct {
 type Executor interface {
 	// DKG sends the request file (a v2 file with its signatures) through party A and returns what the parties report. An error means the ceremony did not complete: the file may be used up.
 	DKG(ctx context.Context, requestFile string, p Payload) (Result, error)
+	// Keyset asks party A whether the keyset exists (found) and returns what it reports. An error is a failure to ask, or a keyset that exists but is not what the request made.
+	Keyset(ctx context.Context, p Payload) (res Result, found bool, err error)
 }
 
 // Runner is the ceremony runner.
@@ -63,6 +66,9 @@ type Runner struct {
 	Now     func() time.Time
 	Log     *slog.Logger
 	WorkDir string // where a request file is written for the call (mode 0700, removed after)
+
+	mu      sync.Mutex
+	alerted map[string]string
 }
 
 // Once handles the pending changes one time. It never returns an error for a change it refused: that is recorded and logged. A database error is returned.
@@ -74,12 +80,30 @@ func (r *Runner) Once(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// One failing change never stops the round: it is logged (ALERT) and the next one is looked at. Only a lost database ends the round.
 	for _, p := range pend {
 		if err := r.handle(ctx, p); err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.Log.Error("ALERT dkg authorization could not be handled", "change", p.ID, "error", trim(err.Error(), 300))
 		}
 	}
 	return nil
+}
+
+// waiting logs one ALERT per change and reason, however often the change is looked at.
+func (r *Runner) waiting(id, reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.alerted == nil {
+		r.alerted = map[string]string{}
+	}
+	if r.alerted[id] == reason {
+		return
+	}
+	r.alerted[id] = reason
+	r.Log.Error("ALERT dkg authorization waits", "change", id, "reason", trim(reason, 400))
 }
 
 func (r *Runner) refuse(ctx context.Context, p Pending, reason string) error {
@@ -107,12 +131,37 @@ func (r *Runner) handle(ctx context.Context, p Pending) error {
 		case "refused":
 			_, err := r.Src.Mark(ctx, p.ID, false, nil, e.Reason)
 			return err
-		default: // "started": the call began and its end was not recorded
-			return r.refuse(ctx, p, "this runner started the ceremony and did not record its end: check the parties' status (qv-party-admin status) before anything else; a request is used once, so make a new change")
+		default: // "started": the call began and its end was not recorded: ask party A whether the key was made
+			res, found, err := r.Exec.Keyset(ctx, Payload{KeysetID: e.Keyset, Scheme: r.schemeOf(p)})
+			switch {
+			case err != nil && !found: // could not ask: look again next round, change nothing
+				r.waiting(p.ID, "the ceremony was started and its end is not recorded; party A could not be asked: "+trim(err.Error(), 200))
+				return nil
+			case err != nil: // the keyset exists but not as this request made it
+				return r.refuse(ctx, p, "this runner started the ceremony and did not record its end; "+trim(err.Error(), 250))
+			case !found:
+				return r.refuse(ctx, p, "this runner started the ceremony and did not record its end, and party A has no such keyset: a request is used once, so make a new change")
+			}
+			res.Scheme = r.schemeOf(p)
+			if res.Addresses == nil {
+				res.Addresses = AddressesOf(res.Scheme, res.PublicKey)
+			}
+			if err := r.State.Put(Entry{Change: p.ID, Keyset: e.Keyset, State: "done", Result: &res, At: r.Now().UTC()}); err != nil {
+				r.Log.Error("the local record could not be written", "error", err.Error())
+			}
+			raw, _ := json.Marshal(res)
+			r.Log.Info("dkg ceremony found done after a crash", "change", p.ID, "keyset", res.KeysetID, "generation", res.Generation)
+			_, err = r.Src.Mark(ctx, p.ID, true, raw, "")
+			return err
 		}
 	}
 	pol := r.Policy()
 	payload, req, err := AuthorizedRequest(p.Canonical, p.Approvals, pol, r.Now())
+	var we *WaitError
+	if errors.As(err, &we) {
+		r.waiting(p.ID, we.Reason) // not runnable yet: the change stays as it is
+		return nil
+	}
 	if err != nil {
 		return r.refuse(ctx, p, "the runner refuses the request: "+err.Error())
 	}
@@ -171,6 +220,16 @@ func scrub(s string) string {
 	s = rePEM.ReplaceAllString(s, "[removed]")
 	s = reKV.ReplaceAllString(s, "[removed]")
 	return reLongHx.ReplaceAllString(s, "[removed]")
+}
+
+// schemeOf is the scheme named in the canonical of the change (for the recovery of a started ceremony).
+func (r *Runner) schemeOf(p Pending) string {
+	if f, err := change.Parse(p.Canonical); err == nil {
+		if pl, err := ParsePayload(f.Payload); err == nil {
+			return pl.Scheme
+		}
+	}
+	return ""
 }
 
 func trim(s string, n int) string {
@@ -285,7 +344,7 @@ type PGSource struct{ Pool *pgxpool.Pool }
 
 // Pending implements Source.
 func (s PGSource) Pending(ctx context.Context) ([]Pending, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, approvals FROM zone_dkg_changes ORDER BY expires_at, id LIMIT 10`)
+	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, approvals FROM zone_dkg_changes ORDER BY expires_at, id LIMIT 100`)
 	if err != nil {
 		return nil, err
 	}

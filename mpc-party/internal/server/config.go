@@ -33,6 +33,9 @@ type Config struct {
 	// Pins are lowercase hex SHA-256 of the leaf certificate's public key (SPKI); renewal with the same key keeps them.
 	PeerPins   []string `json:"peer_pins"`   // the other party's certificate (exactly the cert it presents)
 	CallerPins []string `json:"caller_pins"` // certificates allowed on the caller port
+	// CallerRPCs narrows a pin of caller_pins to the RPCs it may call (DKG, Node, Derive, Sign, Refresh, Health, Unfreeze, AdminSet, RecoveryKey): pin -> RPC names.
+	// A pin without an entry may call all of them (the gateway). The ceremony runner's pin is {DKG, Health} on A and {Health} on B and C.
+	CallerRPCs map[string][]string `json:"caller_rpcs,omitempty"`
 
 	// 2-of-3 (E23-2). Links: A dials B and C, B dials C. A and B list where C listens and which certificate it presents
 	// (both or neither); C lists, separately, the certificate of A and the certificate of B (it learns who is calling from
@@ -326,6 +329,9 @@ func (c *Config) Validate() error {
 	}
 	if len(c.CallerPins) == 0 {
 		errs = append(errs, errors.New("caller_pins: at least one pin is required"))
+	}
+	if _, err := parseCallerRPCs(c.CallerRPCs, c.CallerPins); err != nil {
+		errs = append(errs, err)
 	}
 	for _, p := range append(append(append(append(append(append([]string{}, c.PeerPins...), c.CallerPins...), c.PeerCPins...), c.PeerAPins...), c.PeerBPins...), c.Authorizer.CosignerPins...) {
 		if _, err := ParsePin(p); err != nil {

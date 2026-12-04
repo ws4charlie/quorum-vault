@@ -22,11 +22,31 @@ GRANT USAGE ON SCHEMA public TO qv_ceremony;
 REVOKE UPDATE ON change_requests FROM qv_core;
 GRANT UPDATE (status, approvals, updated_at) ON change_requests TO qv_core;
 
+-- A change starts with no zone marker at all, the result included: a row the core (or anyone with INSERT) seeds with a zone_result would sit in the runner's queue with a marker
+-- the marker function refuses to write over. The insert guard of 0046, with zone_result added.
+CREATE OR REPLACE FUNCTION change_requests_insert_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE f text[];
+BEGIN
+    IF NEW.status <> 'pending' OR NEW.approvals <> '[]'::jsonb OR NEW.zone_applied_at IS NOT NULL OR NEW.apply_error IS NOT NULL OR NEW.zone_result IS NOT NULL THEN
+        RAISE EXCEPTION 'change_requests: a change starts pending, with no approvals and no zone markers';
+    END IF;
+    IF NEW.hash <> sha256(NEW.canonical) THEN
+        RAISE EXCEPTION 'change_requests: hash is not the SHA-256 of canonical';
+    END IF;
+    f := change_canonical_fields(NEW.canonical);
+    IF f[1] <> NEW.id::text OR f[2] <> NEW.org OR f[3] <> NEW.kind OR f[4] <> NEW.requested_by
+       OR f[5] <> extract(epoch FROM NEW.created_at)::bigint::text OR f[6] <> extract(epoch FROM NEW.expires_at)::bigint::text
+       OR f[7]::jsonb <> NEW.payload THEN
+        RAISE EXCEPTION 'change_requests: the row does not say what its canonical bytes say';
+    END IF;
+    RETURN NEW;
+END $$;
+
 -- What the runner may read: approved dkg_authorization changes that nobody has marked yet. It sees no other kind, status or column.
 CREATE VIEW zone_dkg_changes WITH (security_barrier) AS
     SELECT id, org, canonical, hash, approvals, expires_at
     FROM change_requests
-    WHERE kind = 'dkg_authorization' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
+    WHERE kind = 'dkg_authorization' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL AND zone_result IS NULL;
 GRANT SELECT ON zone_dkg_changes TO qv_ceremony;
 
 -- The one write the runner has: the marker of a change in that view, once. A success carries the public result; a refusal carries its reason. Nothing else of any row changes.

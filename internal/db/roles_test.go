@@ -971,6 +971,16 @@ func TestCeremonyRunnerGrants(t *testing.T) {
 	ins(d, "gate_setting", "", "approved")
 	ins(e, "dkg_authorization", "ks-e", "approved")
 	ins(f, "dkg_authorization", "ks-f", "approved")
+	// a change starts with no marker at all: a row seeded with a zone_result (which would sit in the runner's queue, unmarkable) is refused at insert, for the owner too
+	seeded := changeInsertSQL("00000000-0000-4000-8000-0000000000c2", "dkg_authorization", fmt.Sprintf(`{"keyset_id":"ks-seed","scheme":"ecdsa-2of3","domain":"d","issued_unix":1,"expires_unix":3601,"nonce":"%s"}`, strings.Repeat("ef", 16)), nil)
+	seeded = strings.Replace(seeded, "idempotency_key, request_hash)", "idempotency_key, request_hash, zone_result)", 1)
+	seeded = strings.Replace(seeded, `'\x02')`, `'\x02', '{"keyset_id":"ks-seed","public_key":"00"}')`, 1)
+	if !strings.Contains(seeded, `"ks-seed","public_key"`) {
+		t.Fatalf("the seeding statement was not built: %s", seeded)
+	}
+	if _, err := pool.Exec(ctx, seeded); err == nil {
+		t.Error("a dkg_authorization change was inserted with a zone_result")
+	}
 	// a keyset id is spent for good
 	if _, err := pool.Exec(ctx, changeInsertSQL("00000000-0000-4000-8000-0000000000c1", "dkg_authorization", fmt.Sprintf(`{"keyset_id":"ks-a","scheme":"ecdsa-2of3","domain":"d","issued_unix":1,"expires_unix":3601,"nonce":"%s"}`, strings.Repeat("cd", 16)), nil)); err == nil {
 		t.Error("a second dkg_authorization change with a used keyset id")

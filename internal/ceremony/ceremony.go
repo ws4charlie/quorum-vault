@@ -194,8 +194,24 @@ type Signature struct {
 	Signature []byte // 64 bytes
 }
 
-// SignaturesOf reads the party-admin approvals out of a change's approvals JSON (other approvals are ignored). A key appears once: the first signature of a key counts.
+// SignaturesOf reads the party-admin approvals out of a change's approvals JSON (other approvals are ignored). A key appears once: the first signature of a key counts. It is
+// for COUNTING (the core, the flow); the runner uses allSignaturesOf, which does not let a bad first signature hide a good second one.
 func SignaturesOf(approvals []byte) []Signature {
+	seen := map[string]bool{}
+	var out []Signature
+	for _, s := range allSignaturesOf(approvals) {
+		k := hex.EncodeToString(s.PublicKey)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+// allSignaturesOf is every well-formed party-admin entry of the approvals, in order, a key as often as it appears (the exact same entry once).
+func allSignaturesOf(approvals []byte) []Signature {
 	var list []struct {
 		Actor     string `json:"actor"`
 		Scheme    string `json:"scheme"`
@@ -212,14 +228,24 @@ func SignaturesOf(approvals []byte) []Signature {
 			continue
 		}
 		k, err := hex.DecodeString(pub)
-		if err != nil || len(k) != ed25519.PublicKeySize || len(a.Signature) != ed25519.SignatureSize || seen[pub] {
+		if err != nil || len(k) != ed25519.PublicKeySize || len(a.Signature) != ed25519.SignatureSize {
 			continue
 		}
-		seen[pub] = true
+		id := pub + hex.EncodeToString(a.Signature)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
 		out = append(out, Signature{PublicKey: k, Signature: a.Signature})
 	}
 	return out
 }
+
+// WaitError is a request that cannot be run YET and may become runnable: too few valid signatures, or not yet valid. The runner leaves the change unmarked (one ALERT) and looks
+// again; it marks a change refused only for a reason that holds for good (expired, another domain, a window the parties refuse, a payload the kind refuses).
+type WaitError struct{ Reason string }
+
+func (e *WaitError) Error() string { return e.Reason }
 
 // AuthorizedRequest is the request file with its signatures, checked by the runner. It refuses, in this order: a canonical that is not a dkg_authorization change; a payload the
 // kind refuses; a request whose signatures do not verify for the message rebuilt from the payload (a payload altered after signing, or a bad signature); a key that is not in
@@ -241,15 +267,53 @@ func AuthorizedRequest(canonical, approvals []byte, policy admin.Policy, now tim
 	if err != nil {
 		return p, r, err
 	}
-	for _, s := range SignaturesOf(approvals) {
-		r.Signatures = append(r.Signatures, admin.FileSignature{PublicKey: hex.EncodeToString(s.PublicKey), Signature: hex.EncodeToString(s.Signature)})
+	// what holds for good, whoever signed: the window and the domain
+	issued, expires := time.Unix(p.IssuedUnix, 0), time.Unix(p.ExpiresUnix, 0)
+	switch {
+	case now.After(expires):
+		return p, r, fmt.Errorf("expired at %s (%s ago)", expires.UTC().Format(time.RFC3339), now.Sub(expires).Round(time.Second))
+	case p.Domain != policy.Domain:
+		return p, r, fmt.Errorf("domain %q: the parties are configured for %q", p.Domain, policy.Domain)
+	case policy.MaxValidity > 0 && expires.Sub(issued) > policy.MaxValidity:
+		return p, r, fmt.Errorf("valid for %s, the parties accept at most %s", expires.Sub(issued), policy.MaxValidity)
+	case issued.After(now.Add(policy.Skew)):
+		return p, r, &WaitError{Reason: fmt.Sprintf("the request is issued in the future (%s ahead; the parties tolerate %s)", issued.Sub(now).Round(time.Second), policy.Skew)}
 	}
-	if len(r.Signatures) == 0 {
-		return p, r, errors.New("no admin signature")
+	// the signatures, one by one: one that is not by a configured key or does not verify over the rebuilt request is dropped, never the reason to refuse the change
+	msg, err := r.Message()
+	if err != nil {
+		return p, r, err
 	}
-	// the file as a reader would parse it: the body hash recomputed, every signature verified for the rebuilt message
+	known := map[string]bool{}
+	for _, k := range policy.Keys {
+		known[string(k)] = true
+	}
+	valid := map[string]bool{}
+	var dropped []string
+	for _, sg := range allSignaturesOf(approvals) {
+		key := hex.EncodeToString(sg.PublicKey)
+		switch {
+		case !known[string(sg.PublicKey)]:
+			dropped = append(dropped, key[:8]+": not a configured admin key")
+		case !ed25519.Verify(sg.PublicKey, msg, sg.Signature):
+			dropped = append(dropped, key[:8]+": does not verify for the request of this change (the payload was altered after signing, or the signature is wrong)")
+		case valid[key]:
+		default:
+			valid[key] = true
+			r.Signatures = append(r.Signatures, admin.FileSignature{PublicKey: key, Signature: hex.EncodeToString(sg.Signature)})
+		}
+	}
+	need := max(policy.Threshold, 1)
+	if len(valid) < need {
+		reason := fmt.Sprintf("%d valid signature(s), %d needed (admin_threshold)", len(valid), need)
+		if len(dropped) > 0 {
+			reason += "; dropped: " + strings.Join(dropped, "; ")
+		}
+		return p, r, &WaitError{Reason: reason}
+	}
+	// the file as a reader would parse it, and the policy check the parties make
 	if _, err := admin.ParseRequest(r.JSON()); err != nil {
-		return p, r, fmt.Errorf("a signature does not verify for the request of this change (the payload was altered after signing, or the signature is wrong): %v", err)
+		return p, r, fmt.Errorf("the request file does not parse: %v", err)
 	}
 	if err := r.Check(policy, now); err != nil {
 		return p, r, err

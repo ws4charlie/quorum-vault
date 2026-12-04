@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -153,10 +154,10 @@ func TestAuthorizedRequestRefusals(t *testing.T) {
 		now                  time.Time
 		want                 string
 	}{
-		"fewer than M":                   {canonicalOf(t, p), approvals(p, a.keys[0]), pol, now, "1 signature(s), 2 needed"},
-		"no signature":                   {canonicalOf(t, p), []byte("[]"), pol, now, "no admin signature"},
+		"fewer than M":                   {canonicalOf(t, p), approvals(p, a.keys[0]), pol, now, "1 valid signature(s), 2 needed"},
+		"no signature":                   {canonicalOf(t, p), []byte("[]"), pol, now, "0 valid signature(s), 2 needed"},
 		"an unknown admin key":           {canonicalOf(t, p), approvals(p, a.keys[0], outsider), pol, now, "not a configured admin key"},
-		"a duplicate counted once":       {canonicalOf(t, p), approvals(p, a.keys[0], a.keys[0]), pol, now, "1 signature(s), 2 needed"},
+		"a duplicate counted once":       {canonicalOf(t, p), approvals(p, a.keys[0], a.keys[0]), pol, now, "1 valid signature(s), 2 needed"},
 		"expired":                        {canonicalOf(t, p), approvals(p, a.keys[0], a.keys[1]), pol, t0.Add(31 * time.Minute), "expired"},
 		"another domain":                 {canonicalOf(t, p), approvals(p, a.keys[0], a.keys[1]), a.policy(2, "staging"), now, "domain"},
 		"longer than the parties accept": {canonicalOf(t, p), approvals(p, a.keys[0], a.keys[1]), func() admin.Policy { q := pol; q.MaxValidity = 10 * time.Minute; return q }(), now, "the parties accept at most"},
@@ -172,17 +173,29 @@ func TestAuthorizedRequestRefusals(t *testing.T) {
 	} {
 		q := p
 		mut(&q)
+		want := "does not verify"
+		if name == "the domain altered" {
+			want = "domain" // a reason that holds for good, whoever signed
+		}
 		cases[name] = struct {
 			canonical, approvals []byte
 			pol                  admin.Policy
 			now                  time.Time
 			want                 string
-		}{canonicalOf(t, q), signed, pol, now, "does not verify"}
+		}{canonicalOf(t, q), signed, pol, now, want}
 	}
+	// what may still become valid is a WaitError; what holds for good is a plain refusal
+	waits := map[string]bool{"fewer than M": true, "no signature": true, "an unknown admin key": true, "a duplicate counted once": true,
+		"the keyset altered": true, "the scheme altered": true, "the nonce altered": true, "the window altered": true}
 	for name, c := range cases {
 		_, _, err := AuthorizedRequest(c.canonical, c.approvals, c.pol, c.now)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v (want containing %q)", name, err, c.want)
+			continue
+		}
+		var we *WaitError
+		if isWait := errors.As(err, &we); isWait != waits[name] {
+			t.Errorf("%s: wait=%v, want %v (%v)", name, isWait, waits[name], err)
 		}
 	}
 	// not this kind of change

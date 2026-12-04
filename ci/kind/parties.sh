@@ -54,7 +54,7 @@ Y
 }
 { common; cat <<Y
 role: A
-callerPins: ["$GW", "$CER"]
+callerPins: ["$GW", { pin: "$CER", name: ceremony, rpcs: [DKG, Health] }]
 peers: { b: { address: "$addr_b", pins: ["$PB"] }, c: { address: "$addr_c", pins: ["$PC"] } }
 network:
   callerIngress: { from: [ $GWSEL, $CERSEL ] }
@@ -73,7 +73,7 @@ for r in B C; do
   fi
   { common; cat <<Y
 role: $r
-callerPins: ["$GW", "$CER"]
+callerPins: ["$GW", { pin: "$CER", name: ceremony, rpcs: [Health] }]
 $peers
 cosigner:
   config: { chains: [], approvers: [] }

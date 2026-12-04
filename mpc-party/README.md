@@ -227,6 +227,7 @@ duration, outcome, kind); no secrets.
 
 ## Production authorizers, freeze, cosigner
 
+- `caller_rpcs`: optional, pin -> list of RPC names (`DKG`, `Node`, `Derive`, `Sign`, `Refresh`, `Health`, `Unfreeze`, `AdminSet`, `RecoveryKey`); a pin of `caller_pins` that has an entry may call only those (anything else: PermissionDenied before the handler, logged as `caller_refused`); a pin without one may call everything the port serves. The ceremony runner is `["DKG","Health"]` on A and `["Health"]` on B and C.
 - `authorizer.type`: `pinned-caller` on party A (its pinned caller, the gateway, already decided), `cosigner` on party B
   (`socket`, `timeout_ms`: asks `qv-cosigner` over a unix socket and refuses when it is down or slow), `deny-all`, and in
   `-tags devauth` builds only `dev-allow-all`.
