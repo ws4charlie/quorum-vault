@@ -651,3 +651,135 @@ func TestFlowStateMachine(t *testing.T) {
 		}
 	}
 }
+
+// The zone applier's rights (0046): the gateway reads approved gate_setting changes through a view and writes one marker through one function; a change is
+// `applied` only when the gateway and both cosigners report its version, whoever asks.
+func TestZoneApplierGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	gw, w, c := as(t, pool, gateway), as(t, pool, worker), as(t, pool, core)
+	ins := func(id, kind, status string) {
+		if _, err := pool.Exec(ctx, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, status, created_at, expires_at, idempotency_key, request_hash)
+			VALUES ($1::uuid, 'o', $2, '{"version": 3}', '\x00', decode(repeat('00', 32), 'hex'), 'u', 'pending', now(), now() + interval '1 day', $1::text, '\x00')`, id, kind); err != nil {
+			t.Fatal(err)
+		}
+		if status != "pending" {
+			if _, err := pool.Exec(ctx, `UPDATE change_requests SET status = $2 WHERE id = $1`, id, status); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	const a, b, d, e = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b", "00000000-0000-4000-8000-00000000000d", "00000000-0000-4000-8000-00000000000e"
+	ins(a, "gate_setting", "approved")
+	ins(b, "gate_setting", "pending")
+	ins(d, "noop", "approved")
+	ins(e, "gate_setting", "approved")
+	// the gateway sees only approved, unmarked gate_setting changes, and only the view's columns
+	rows, err := gw.Query(ctx, `SELECT id::text FROM zone_gate_changes ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		seen = append(seen, id)
+	}
+	rows.Close()
+	if len(seen) != 2 || seen[0] != a || seen[1] != e {
+		t.Errorf("the gateway sees %v, want the two approved gate_setting changes", seen)
+	}
+	denied(t, gw, "gateway", `SELECT * FROM change_requests`)
+	denied(t, gw, "gateway", `SELECT id FROM change_requests`)
+	denied(t, gw, "gateway", `UPDATE change_requests SET status = 'applied'`)
+	denied(t, gw, "gateway", `UPDATE change_requests SET apply_error = 'x'`)
+	denied(t, gw, "gateway", `INSERT INTO change_requests (id) VALUES (gen_random_uuid())`)
+	denied(t, gw, "gateway", `DELETE FROM change_requests`)
+	if _, err := gw.Exec(ctx, `SELECT canonical, kind FROM zone_gate_changes`); err == nil {
+		t.Error("the view shows the change's kind (it is not a column of it)")
+	}
+	for _, other := range []service{relay, archive} {
+		denied(t, as(t, pool, other), other.role, `SELECT * FROM zone_gate_changes`)
+	}
+	// the marker: only an approved gate_setting change, once, applied or refused with a reason
+	var ok bool
+	mark := func(id string, applied bool, errText any) bool {
+		t.Helper()
+		var r bool
+		if err := gw.QueryRow(ctx, `SELECT zone_gate_change_mark($1, $2, $3)`, id, applied, errText).Scan(&r); err != nil {
+			return false
+		}
+		return r
+	}
+	for name, id := range map[string]string{"a pending change": b, "another kind": d} {
+		if mark(id, true, nil) {
+			t.Errorf("marked %s", name)
+		}
+	}
+	if _, err := gw.Exec(ctx, `SELECT zone_gate_change_mark($1, true, 'both')`, a); err == nil {
+		t.Error("a change both applied and refused")
+	}
+	if _, err := gw.Exec(ctx, `SELECT zone_gate_change_mark($1, false, NULL)`, a); err == nil {
+		t.Error("a refusal without a reason")
+	}
+	if !mark(a, true, nil) {
+		t.Fatal("the gateway could not mark an approved gate_setting change")
+	}
+	if mark(a, true, nil) || mark(a, false, "late") {
+		t.Error("a change was marked twice")
+	}
+	if !mark(e, false, "version 7 is not the next") {
+		t.Fatal("a refusal was not recorded")
+	}
+	if err := pool.QueryRow(ctx, `SELECT apply_error IS NOT NULL FROM change_requests WHERE id = $1`, e).Scan(&ok); err != nil || !ok {
+		t.Errorf("the refusal reason is not stored: %v %v", ok, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) = 0 FROM zone_gate_changes`).Scan(&ok); err != nil || !ok {
+		t.Error("a marked change is still offered to the gateway")
+	}
+	// `applied` needs the zone: neither the worker nor the core nor the owner can say it on their own word
+	for who, conn := range map[string]*pgx.Conn{"worker": w, "core": c} {
+		if _, err := conn.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, a); err == nil {
+			t.Errorf("%s marked a change applied with no zone report", who)
+		}
+	}
+	for _, name := range []string{"gateway", "cosigner-b"} {
+		if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ($1, now(), 3)`, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, a); err == nil {
+		t.Error("applied with the gateway and one cosigner reporting")
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version) VALUES ('cosigner-c', now(), 2)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, a); err == nil {
+		t.Error("applied while a cosigner is on an older version")
+	}
+	if err := w.QueryRow(ctx, `SELECT gate_change_in_force($1)`, a).Scan(&ok); err != nil || ok {
+		t.Errorf("in force before the third checker: %v %v", ok, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE zone_status SET setting_version = 3 WHERE name = 'cosigner-c'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.QueryRow(ctx, `SELECT gate_change_in_force($1)`, a).Scan(&ok); err != nil || !ok {
+		t.Errorf("not in force with all three at the version: %v %v", ok, err)
+	}
+	// the worker reads the gateway's row only through that function's use of it; it still cannot write it
+	if tag, err := w.Exec(ctx, `UPDATE zone_status SET setting_version = 99 WHERE name = 'gateway'`); err != nil || tag.RowsAffected() != 0 {
+		t.Errorf("the worker changed the gateway's zone_status row: %v %d", err, tag.RowsAffected())
+	}
+	// an unmarked change (not handed to the zone) can never be applied
+	pool.Exec(ctx, `UPDATE change_requests SET apply_error = NULL WHERE false`)
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, e); err == nil {
+		t.Error("a change the zone refused was marked applied")
+	}
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, a); err != nil {
+		t.Errorf("the worker could not mark a change the whole zone reports: %v", err)
+	}
+	// and nothing else of it
+	denied(t, w, "worker", `UPDATE change_requests SET payload = '{}'`)
+	denied(t, w, "worker", `UPDATE change_requests SET apply_error = 'x'`)
+	denied(t, w, "worker", `DELETE FROM change_requests`)
+}
