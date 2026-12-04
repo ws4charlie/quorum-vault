@@ -14,7 +14,7 @@ spec:
         checksum/config: {{ include (print $.Template.BasePath "/configmaps.yaml") . | sha256sum }}
     spec:
       serviceAccountName: {{ include "qv.fullname" (dict "ctx" . "c" "worker") }}
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ and .Values.idp.keycloak.enabled .Values.idp.delivery.k8sSecret.enabled }}   {{- /* the pod token only for k8s_secret delivery: see templates/idp.yaml for what it may do */}}
       hostNetwork: false
       hostPID: false
       hostIPC: false
@@ -50,10 +50,24 @@ spec:
             {{- if .Values.custody.autoApprover.enabled }}
             - { name: approver, mountPath: /etc/qv/approver, readOnly: true }
             {{- end }}
+            {{- if .Values.idp.keycloak.enabled }}
+            - { name: idp-credentials, mountPath: /etc/qv/idp, readOnly: true }
+            {{- if .Values.oidc.caSecret }}
+            - { name: oidc-ca, mountPath: /etc/qv/oidc, readOnly: true }
+            {{- end }}
+            {{- end }}
       volumes:
         {{- include "qv.secretVolume" (dict "name" "tls" "secret" .Values.tls.worker.secretName "trust" .Values.tls.trust.business) | nindent 8 }}
         {{- include "qv.custodyVolume" (dict "ctx" .) | nindent 8 }}
         {{- if .Values.custody.autoApprover.enabled }}
         - name: approver
           secret: { secretName: {{ .Values.custody.autoApprover.secretName }}, defaultMode: 288 }
+        {{- end }}
+        {{- if .Values.idp.keycloak.enabled }}
+        - name: idp-credentials
+          secret: { secretName: {{ .Values.idp.keycloak.credentialsSecret }}, defaultMode: 288 }
+        {{- if .Values.oidc.caSecret }}
+        - name: oidc-ca
+          secret: { secretName: {{ .Values.oidc.caSecret }}, defaultMode: 292 }
+        {{- end }}
         {{- end }}

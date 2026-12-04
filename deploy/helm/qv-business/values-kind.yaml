@@ -40,6 +40,9 @@ approval:                        # off, like production; `--set approval.enabled
   replicas: 1
   ingress: { host: approval.localtest.me, tlsSecret: qv-approval-tls }
   resources: { requests: { cpu: 25m, memory: 16Mi }, limits: { cpu: 250m, memory: 64Mi } }
+idp:                             # the worker's IdP adapter (flow kind gate_client, dev and test only) and k8s_secret delivery into Gate's namespace (ci/kind/smoke/gate-client.sh)
+  keycloak: { enabled: true, url: "https://keycloak.localhost:8443", realm: quorumvault, credentialsSecret: qv-idp-admin }
+  delivery: { k8sSecret: { enabled: true, namespace: qv-gate-delivery, name: gate-credentials } }
 migration: { enableLogin: true }
 podDisruptionBudgets: { enabled: false }
 topologySpread: { enabled: false }
@@ -50,5 +53,7 @@ network:
   idp:     { peers: [{ podSelector: { matchLabels: { app: keycloak } } }], ports: [8443] }
   chain:   { peers: [{ podSelector: { matchLabels: { app: chain-stub } } }], ports: [8545, 18443, 8899] }
   archive: { peers: [{ podSelector: { matchLabels: { app: seaweedfs } } }], ports: [8333] }
+  # the API server: kind's node containers (docker networks) and the Service range; the worker writes one Secret through it (idp.delivery.k8sSecret)
+  kubeApi: { peers: [{ ipBlock: { cidr: 172.16.0.0/12 } }, { ipBlock: { cidr: 10.96.0.0/12 } }], ports: [443, 6443] }
   # the signing "cluster" is another namespace in kind
   signingLink: { from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: qv-signing } } }] }

@@ -231,6 +231,7 @@ services:
       QV_TEST_PASSWORD_CAROL: ${QV_TEST_PASSWORD_CAROL:-}
       QV_TEST_PASSWORD_OPS: ${QV_TEST_PASSWORD_OPS:-}
       QV_KEYCLOAK_GUARDIAN_SECRET: ${QV_KEYCLOAK_GUARDIAN_SECRET:-}
+      QV_KEYCLOAK_IDP_ADMIN_SECRET: ${QV_KEYCLOAK_IDP_ADMIN_SECRET:-}
       # https only, with a certificate of the business authority (name keycloak, 127.0.0.1): the core refuses an http issuer in production, and the
       # tests now run against the https one. The management port (health) stays plain http, inside the container.
       KC_HOSTNAME: https://127.0.0.1:${QV_KEYCLOAK_PORT:-8180}

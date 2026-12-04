@@ -8,7 +8,7 @@ ENV_FILE="$ROOT/.env"
 [ -e "$ENV_FILE" ] || "$ROOT/scripts/dev-env.sh" >/dev/null
 rand() { if command -v openssl >/dev/null; then openssl rand -hex 16; else head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'; fi; }
 added=""
-for v in QV_KEYCLOAK_ADMIN_PASSWORD QV_TEST_PASSWORD_ALICE QV_TEST_PASSWORD_BOB QV_TEST_PASSWORD_CAROL QV_TEST_PASSWORD_OPS QV_KEYCLOAK_GUARDIAN_SECRET; do
+for v in QV_KEYCLOAK_ADMIN_PASSWORD QV_TEST_PASSWORD_ALICE QV_TEST_PASSWORD_BOB QV_TEST_PASSWORD_CAROL QV_TEST_PASSWORD_OPS QV_KEYCLOAK_GUARDIAN_SECRET QV_KEYCLOAK_IDP_ADMIN_SECRET; do
   if ! grep -q "^$v=" "$ENV_FILE"; then
     printf '%s=%s\n' "$v" "$(rand)" >>"$ENV_FILE"
     added="$added $v"

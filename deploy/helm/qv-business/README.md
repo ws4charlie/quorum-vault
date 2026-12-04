@@ -63,6 +63,20 @@ The Secret is made outside the chart (External Secrets, sealed secrets, the kind
 
 Database access: each service's DSN names its own role (`qv_core`, `qv_worker`, `qv_relay`) and the files of its own certificate; there is no password. Key files are mounted mode 0440 with `fsGroup` 65532, so only the image's user reads them.
 
+## IdP adapter (the worker; dev and test only)
+
+`idp.keycloak.enabled: true` lets the worker run the flow kind `gate_client` (V11): it makes a Gate's OAuth client in Keycloak and delivers the secret. The chart refuses to render it with `worker.env`
+empty (production) until the onboarding flow uses the step. `docs/runbooks/agentgate-client.md` has the design; the settings:
+
+| Setting | Meaning |
+|---|---|
+| `idp.keycloak.url`, `.realm` | Keycloak's base URL (the same Keycloak as `oidc.issuer`) and the realm of the Gate clients. The worker also gets `QV_IDP_AUDIENCE` from `oidc.audience` and the CA of `oidc.caSecret`. |
+| `idp.keycloak.credentialsSecret` | An existing Secret with `client_id` and `client_secret` of the adapter's own service-account client, mounted at `/etc/qv/idp`. That client's service account holds `manage-clients`, `manage-users` and `view-realm` of the `realm-management` client and nothing else; never the admin password. |
+| `idp.delivery.k8sSecret.enabled`, `.namespace`, `.name` | k8s_secret delivery. The chart makes a Role and RoleBinding **in Gate's namespace** for the worker's service account: `create` of Secrets, and `get`/`update` of the one named Secret (`resourceNames`). The pod token is mounted for the worker only with this on. |
+| `network.kubeApi.peers`, `.ports` | The API server's addresses for the worker's egress. No default: an empty list would allow every destination, so the chart refuses to render k8s_secret delivery without it. |
+
+Sealed delivery needs no setting: the key comes with the flow.
+
 ## Migration
 
 Two Helm hooks, `pre-install` and `pre-upgrade`, run before the Deployments are created or changed:

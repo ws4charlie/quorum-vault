@@ -61,6 +61,21 @@ QV_KAFKA_BROKERS: {{ .Values.kafka.brokers | quote }}
 {{- if .Values.console.enabled }}
 QV_CONSOLE_ORG: {{ required "console.org is required when console.enabled" .Values.console.org | quote }}
 {{- end }}
+{{- if .Values.idp.keycloak.enabled }}
+{{- if not (has $env (list "dev" "test")) }}{{ fail "idp.keycloak.enabled is for dev and test only (worker.env dev or test) until the onboarding flow (V13) uses the adapter" }}{{ end }}
+QV_IDP_KEYCLOAK_URL: {{ required "idp.keycloak.url is required when idp.keycloak.enabled" .Values.idp.keycloak.url | quote }}
+QV_IDP_REALM: {{ .Values.idp.keycloak.realm | quote }}
+QV_IDP_CREDENTIALS_DIR: /etc/qv/idp
+QV_IDP_AUDIENCE: {{ .Values.oidc.audience | quote }}
+{{- if .Values.oidc.caSecret }}
+QV_IDP_CA_FILE: /etc/qv/oidc/ca.crt
+{{- end }}
+{{- if .Values.idp.delivery.k8sSecret.enabled }}
+QV_IDP_K8S_NAMESPACE: {{ required "idp.delivery.k8sSecret.namespace is required" .Values.idp.delivery.k8sSecret.namespace | quote }}
+QV_IDP_K8S_TARGET: {{ required "idp.delivery.k8sSecret.name is required" .Values.idp.delivery.k8sSecret.name | quote }}
+{{- end }}
+{{- else if .Values.idp.delivery.k8sSecret.enabled }}{{ fail "idp.delivery.k8sSecret.enabled needs idp.keycloak.enabled" }}
+{{- end }}
 {{- if .Values.custody.autoApprover.enabled }}
 QV_AUTO_APPROVER_KEY_FILE: /etc/qv/approver/{{ .Values.custody.autoApprover.key }}
 {{- end }}

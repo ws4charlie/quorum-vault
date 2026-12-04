@@ -57,6 +57,47 @@ In the identity provider, a confidential client for AgentGate (client-credential
 
 Rows of `gate_requests` are removed by the worker's x402 pass after the credential's `expires_at` + skew + 1 day. The x402 authorizations themselves stay, with their books ([x402-hot-wallet](x402-hot-wallet.md)).
 
+## Making a Gate's OAuth client with the Vault, and receiving its secret (V11)
+
+Today the client in section 2 is made by hand (or by `ci/kind/gate.sh`, which uses the IdP's admin password). The Vault's worker can make it instead, with an adapter that holds **no admin
+password**: the flow kind `gate_client` (dev and test only until the onboarding flow uses its step) runs `internal/idp`'s Keycloak adapter.
+
+**What the adapter makes.** A confidential client `agentgate-<slug>` (the slug is the one of the certificate name `business/agentgate-<slug>`, 1-32 of `[a-z0-9-]`) with client
+credentials only (no browser, password or implicit flow), a service account that holds the realm role `gate` and no other role (the realm's default roles `default-roles-*`, `offline_access`
+and `uma_authorization` are taken off it), full scope off with the scope mapped to `gate` alone, and two mappers: the `roles` claim (the realm roles of the service account) and the audience the
+core expects (`QV_OIDC_AUDIENCE`). Its token carries `roles: ["gate"]`, `aud` with `qv-core` and no `realm_access` or `resource_access`. Running the flow again changes nothing and never makes a
+second client. A client of that id whose service account holds another role (realm or client), or that has a scope or mapper the adapter did not put there, is **refused** with the reason, never changed:
+remove the extra or use another slug.
+
+**The adapter's own credential.** The worker holds one service-account client of the realm (dev realm: `qv-idp-admin`), mounted from a Secret as the files `client_id` and `client_secret`
+(`idp.keycloak.credentialsSecret`; never a flag, an env value, a log line or an audit field). Its service account has exactly three roles of the `realm-management` client and nothing else:
+
+| Role | Why |
+|---|---|
+| `manage-clients` | create and update the Gate's client, read and regenerate its secret, its mappers and scope mapping |
+| `manage-users` | read the client's service-account user and change its realm role mappings (Keycloak has no narrower right for that) |
+| `view-realm` | read the realm's roles: the role `gate` must exist |
+
+It cannot create realm roles (that needs `manage-realm`): create the realm role `gate` once. In a customer's realm, make the client with these three roles, give the worker its secret, and set
+`idp.keycloak.*` in the chart (`deploy/helm/qv-business/README.md`, "IdP adapter").
+
+**Receiving the secret (C8).** The flow's params choose the mode:
+
+- `{"delivery": {"mode": "k8s_secret"}}`: the worker writes the Secret `idp.delivery.k8sSecret.name` in Gate's namespace (`.namespace`) with the keys `client_id` and `client_secret`. Its Role in that
+  namespace is `create` of Secrets (Kubernetes cannot limit a create by name) and `get`/`update` of that one named Secret; nothing else. It refuses to overwrite a Secret that holds another client
+  (one Secret per Gate). Dev and kind by default.
+- `{"delivery": {"mode": "sealed", "sealed_public_key": "<base64>"}}`: Gate makes a key pair with `go run ./cmd/qv-seal keygen -out gate-seal.key`, which prints the public key to put in the
+  params and keeps the private key. The worker seals `{client_id, client_secret}` to it (a NaCl sealed box: X25519 and XSalsa20-Poly1305, `internal/idp/seal.go`) and stores only the
+  ciphertext in the step result (`GET /console/v1/flows/{id}`, `steps[0].result.delivery.sealed`). Gate opens it on its side:
+  `qv-seal open -key gate-seal.key -in blob.txt -out client_secret`. Another key cannot.
+
+The flow record keeps `client_id`, the roles, and `delivery: {mode, delivered: true, at, target}`; the audit trail has `idp.client_ensured` (client_id, roles, mode, created, changed) and
+`idp.secret_delivered` (client_id, mode, target). The secret is in neither, nor in a log, an error or a console answer (tests grep for it). To rotate, the adapter has `RotateGateSecret`
+(no flow yet): the old secret stops at once.
+
+The core still has to list the client: `oidc.serviceClients` (section 3) names every client id statically, so a new `agentgate-<slug>` needs a chart value and a restart until the per-Gate flow
+(V13) makes that dynamic.
+
 ## Several Gates, and the registry
 
 Every Gate has its own client certificate and its own wallets. The certificate name is `business/agentgate-<slug>` (the slug is 1-32 of `[a-z0-9-]`); the older `business/agentgate` is one more client. The registry in the database (tables `gate_clients` and `gate_wallets`) says which clients exist and which wallets each may use, and the signing API reads it on every call: a call is served only when its certificate is a registered, active client, its token has the `gate` role, and the wallet in the request is an active wallet bound to that client. A client that asks for another client's wallet, an unregistered client and a disabled wallet or client are all refused with 403 (`client_not_authorized`, or `wallet_not_gate_governed`, which is also what a wallet of another client looks like), and the refusal is not stored.

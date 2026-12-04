@@ -39,6 +39,13 @@ func CheckPolicy(objs []Obj, opt PolicyOptions) []string {
 	var v []string
 	add := func(f string, a ...any) { v = append(v, fmt.Sprintf(f, a...)) }
 	hasDeny := false
+	// the worker's pod token is for one thing: k8s_secret delivery, whose Role (templates/idp.yaml) a chart test holds to one named Secret; without that Role no pod has a token but the archiver's
+	workerRole := false
+	for _, o := range objs {
+		if o.Kind == "Role" && o.Component() == "worker" {
+			workerRole = true
+		}
+	}
 	for _, o := range objs {
 		id := o.Kind + "/" + o.Metadata.Name
 		// no Secret object, no key material anywhere in the output
@@ -93,8 +100,8 @@ func CheckPolicy(objs []Obj, opt PolicyOptions) []string {
 		}
 		if pod.AutomountServiceAccountToken == nil {
 			add("%s: automountServiceAccountToken must be set explicitly", id)
-		} else if *pod.AutomountServiceAccountToken && o.Component() != "archiver" {
-			add("%s: automountServiceAccountToken true (only the archiver's workload identity may)", id)
+		} else if *pod.AutomountServiceAccountToken && o.Component() != "archiver" && !(o.Component() == "worker" && workerRole) {
+			add("%s: automountServiceAccountToken true (only the archiver's workload identity, and the worker with its Secret-delivery Role, may)", id)
 		}
 		for _, c := range containers(pod) {
 			cid := id + "/" + c.Name

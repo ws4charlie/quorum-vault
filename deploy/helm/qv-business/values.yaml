@@ -147,6 +147,19 @@ console:
   origins: ""
   approvalOrigin: ""
   changeTTL: ""
+# The worker's identity-provider adapter and secret delivery (V11; docs/runbooks/agentgate-client.md). Off. DEV AND TEST ONLY until the onboarding flow (V13) uses the step:
+# the chart refuses to render it with worker.env empty (production).
+idp:
+  keycloak:
+    enabled: false
+    url: ""                          # Keycloak's base URL, scheme://host[:port] (the same Keycloak as oidc.issuer)
+    realm: quorumvault               # the realm of the Gate clients and of the adapter's own client
+    credentialsSecret: qv-idp-admin  # an existing Secret with the keys client_id and client_secret of the adapter's service-account client: its service account holds the realm-management roles manage-clients, manage-users and view-realm, nothing else (README, "IdP adapter")
+  delivery:
+    k8sSecret:                       # k8s_secret delivery: the worker writes ONE Secret in Gate's namespace
+      enabled: false
+      namespace: ""                  # Gate's namespace (a Role and RoleBinding are made THERE: create of Secrets, and get/update of the one named Secret)
+      name: gate-credentials         # the one Secret (keys client_id, client_secret)
 podDisruptionBudgets: { enabled: true }                         # core, worker, relay: minAvailable 1 (archiver has one replica: none)
 topologySpread: { enabled: true }                               # spread replicas over nodes (soft)
 
@@ -201,6 +214,8 @@ network:
   # Outside the cluster: the identity provider, the chain nodes, the archive store. NetworkPolicy matches addresses, not names: replace with the provider's
   # addresses or a private endpoint. The default allows public addresses only (not the cluster's private ranges).
   idp:     { peers: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }], ports: [443] }
+  # The Kubernetes API server, for k8s_secret delivery only (idp.delivery.k8sSecret.enabled): there is no default, name its addresses.
+  kubeApi: { peers: [], ports: [443, 6443] }
   chain:   { peers: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }], ports: [443] }
   archive: { peers: [{ ipBlock: { cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16] } }], ports: [443] }
   # Who may reach the core: the ingress controller (any pod of this namespace may too: service callers in the cluster).

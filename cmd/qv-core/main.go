@@ -247,6 +247,11 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil { // the core only checks params; the worker runs the steps
 			return err
 		}
+		if env := auth.EnvironmentFromEnv(); env == auth.Dev || env == auth.Test { // the Gate client flow: dev and test only; the core checks its params, the worker runs it
+			if err := flowReg.Register(consoleflows.GateClient(nil)); err != nil {
+				return err
+			}
+		}
 		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Env: auth.EnvironmentFromEnv(), Service: svc, Flows: flowReg,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
 			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID), Wallets: console.WalletsFromConfig(cfg, chainID)})

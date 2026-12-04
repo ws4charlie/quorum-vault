@@ -76,6 +76,20 @@ type In struct {
 	Now         time.Time
 	Results     map[string]json.RawMessage // the stored results of the steps already done, by name
 	Q           Querier                    // read-only use: the engine, not the step, writes the flow's rows
+	// Events are audit events the step asks for with In.Audit: the engine writes them in the transaction that stores the step's result (done), so an event and
+	// the step it describes stand or fall together. A step that waits or fails writes none.
+	Events []Event
+}
+
+// Event is an audit event a step asks for.
+type Event struct {
+	Type   string
+	Fields map[string]any // never a secret: the audit trail is read by many people
+}
+
+// Audit asks for an audit event of type typ (with the flow's id and requester added) to be written when the step is committed as done.
+func (in *In) Audit(typ string, fields map[string]any) {
+	in.Events = append(in.Events, Event{Type: typ, Fields: fields})
 }
 
 // Func runs one step. The rule for every step of every kind: it is idempotent, and it honours ctx (it stops when ctx ends: the step's time limit, or a worker

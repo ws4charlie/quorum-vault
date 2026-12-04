@@ -1,0 +1,32 @@
+{{- if and .Values.idp.keycloak.enabled .Values.idp.delivery.k8sSecret.enabled }}
+{{- /* k8s_secret delivery (C8): the worker writes ONE named Secret in Gate's namespace. The Role is in THAT namespace and holds nothing else there:
+       - create of Secrets: Kubernetes cannot limit a create by name (resourceNames never matches a create), so this is the one right that is not name-bound; it is bound to
+         Gate's namespace, and the worker's code creates only the configured name;
+       - get and update of the one Secret named below (resourceNames): the only Secret the worker can read or change.
+       No list, watch, delete or patch, no other resource, no other namespace, no cluster role. The worker's service account token is mounted only for this (worker.yaml). */}}
+{{- $k := .Values.idp.delivery.k8sSecret }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "qv.fullname" (dict "ctx" . "c" "worker") }}-gate-secret
+  namespace: {{ required "idp.delivery.k8sSecret.namespace is required" $k.namespace | quote }}
+  labels: {{- include "qv.labels" (dict "ctx" . "c" "worker") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: [{{ $k.name | quote }}]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "qv.fullname" (dict "ctx" . "c" "worker") }}-gate-secret
+  namespace: {{ $k.namespace | quote }}
+  labels: {{- include "qv.labels" (dict "ctx" . "c" "worker") | nindent 4 }}
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ include "qv.fullname" (dict "ctx" . "c" "worker") }}-gate-secret }
+subjects:
+  - { kind: ServiceAccount, name: {{ include "qv.fullname" (dict "ctx" . "c" "worker") }}, namespace: {{ .Release.Namespace | quote }} }
+{{- end }}
