@@ -55,6 +55,10 @@ type ChangeSettings struct {
 	Org        string        // the org of this Vault (console.org): every change carries it
 	Production bool          // the registry refuses dev-only kinds (noop)
 	TTL        time.Duration // how long a change can be approved; whole seconds, at least one minute; 0: DefaultChangeTTL
+	// GateSettingApprovals is how many approvals a gate_setting change needs before it is `approved`: the zone's min_operators (config operators.min_operators of
+	// the gateway and the cosigners). They approve as zone OPERATORS, not as the approvers of withdrawals, so the withdrawal tiers do not apply. 0: 2. A change
+	// approved with fewer than the zone's minimum would be refused by the zone for good, so this must not be lower than it.
+	GateSettingApprovals int
 }
 
 // ChangeApproval is one approval of a change. Scheme is "ed25519" or "webauthn". The assertion is stored for the zone and never shown by the console.
@@ -135,6 +139,14 @@ func (s *Service) ChangeApprovalsRequired() int {
 		return 2
 	}
 	return n
+}
+
+// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, else ChangeApprovalsRequired.
+func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
+	if kind == "gate_setting" {
+		return max(s.ChangeCfg.GateSettingApprovals, 2)
+	}
+	return s.ChangeApprovalsRequired()
 }
 
 // ChangeRequest is a proposal.
@@ -283,7 +295,7 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		}
 		ap.At = s.Now().UTC().Truncate(time.Second)
 		c.Approvals = append(c.Approvals, ap)
-		if len(c.Approvals) >= s.ChangeApprovalsRequired() {
+		if len(c.Approvals) >= s.ChangeApprovalsRequiredFor(c.Kind) {
 			c.Status = ChangeApproved
 		}
 		b, err := json.Marshal(c.Approvals)

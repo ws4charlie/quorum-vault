@@ -155,7 +155,7 @@ func (a *API) changeItem(c custody.Change, ret string) ApprovalItem {
 	exp := c.ExpiresAt
 	sum := change.Summarize(c.Kind, c.Payload)
 	it := ApprovalItem{Kind: c.Kind, ID: c.ID, Summary: ItemSummary{Text: sum.Text, Fields: sum.Fields}, RequestedBy: c.RequestedBy, RequestedAt: c.CreatedAt, ExpiresAt: &exp,
-		ApprovalsRequired: a.d.Service.ChangeApprovalsRequired(), Approvals: []ItemApprove{}, ApprovalURL: a.approvalURL(c.Kind, c.ID, ret), Status: itemStatus(c.EffectiveStatus(a.d.Now()))}
+		ApprovalsRequired: a.d.Service.ChangeApprovalsRequiredFor(c.Kind), Approvals: []ItemApprove{}, ApprovalURL: a.approvalURL(c.Kind, c.ID, ret), Status: itemStatus(c.EffectiveStatus(a.d.Now()))}
 	for _, ap := range c.Approvals {
 		at := ap.At
 		it.Approvals = append(it.Approvals, ItemApprove{Approver: ap.Actor, At: &at, Scheme: ap.Scheme})
@@ -379,7 +379,7 @@ func (a *API) rowItem(x queueRow, ret string) (ApprovalItem, error) {
 	}
 	sum := change.Summarize(x.kind, p)
 	it.Summary = ItemSummary{Text: sum.Text, Fields: sum.Fields}
-	it.ApprovalsRequired = a.d.Service.ChangeApprovalsRequired()
+	it.ApprovalsRequired = a.d.Service.ChangeApprovalsRequiredFor(x.kind)
 	return it, nil
 }
 

@@ -24,8 +24,11 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
 	"github.com/ws4charlie/quorum-vault/internal/console"
+	"github.com/ws4charlie/quorum-vault/internal/consoleflows"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db"
+	"github.com/ws4charlie/quorum-vault/internal/flow"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 	"github.com/ws4charlie/quorum-vault/internal/weborigin"
@@ -41,6 +44,7 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
+	gateway.RegisterChangeKinds() // the change kinds that need the zone's parser (gate_setting)
 	cfgPath := flag.String("config", "", "custody config file (required)")
 	addr := flag.String("addr", envOr("QV_HTTP_ADDR", "127.0.0.1:8080"), "listen address (env QV_HTTP_ADDR)")
 	dsn := flag.String("dsn", os.Getenv("DATABASE_URL"), "business database DSN (env DATABASE_URL)")
@@ -72,6 +76,7 @@ func run(log *slog.Logger) error {
 	consoleWalletEvery := flag.Duration("console-wallet-balances-interval", envDuration("QV_CONSOLE_WALLET_BALANCES_INTERVAL", console.DefaultWalletPollEvery, &envErrs), "how often the worker polls the wallet balances (the worker's -wallet-balances-interval, the same value): the console marks a wallet stale when its newest balance is older than three of these (env QV_CONSOLE_WALLET_BALANCES_INTERVAL)")
 	consoleReconcile := flag.Duration("console-reconcile-interval", envDuration("QV_CONSOLE_RECONCILE_INTERVAL", 5*time.Minute, &envErrs), "how often one core replica runs a reconcile for the console's health answer; 0 turns it off and health shows null (env QV_CONSOLE_RECONCILE_INTERVAL)")
 	approvalPageOrigin := flag.String("approval-page-origin", os.Getenv("QV_APPROVAL_PAGE_ORIGIN"), "the exact origin (scheme://host[:port]) of the approval page: where the console's approval_url points; required when -console is on (env QV_APPROVAL_PAGE_ORIGIN)")
+	gateApprovals := flag.Int("change-gate-approvals", envInt("QV_CHANGE_GATE_APPROVALS", 2, &envErrs), "how many zone operators must approve a gate_setting change: the zone's operators.min_operators, never lower (env QV_CHANGE_GATE_APPROVALS)")
 	changeTTL := flag.Duration("change-ttl", envDuration("QV_CHANGE_TTL", custody.DefaultChangeTTL, &envErrs), "how long a change request can be approved before it expires, at least 1m (env QV_CHANGE_TTL)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
@@ -150,6 +155,9 @@ func run(log *slog.Logger) error {
 		if *changeTTL < time.Minute {
 			return errors.New("-change-ttl (QV_CHANGE_TTL) must be at least 1m")
 		}
+		if *gateApprovals < 2 {
+			return errors.New("-change-gate-approvals (QV_CHANGE_GATE_APPROVALS) must be at least 2: a gate setting needs two zone operators")
+		}
 		if err := weborigin.Check(strings.TrimSpace(*approvalPageOrigin), auth.EnvironmentFromEnv() != auth.Production); err != nil {
 			return fmt.Errorf("-approval-page-origin (QV_APPROVAL_PAGE_ORIGIN) is required when -console is on, an exact origin of the approval page: %w", err)
 		}
@@ -204,7 +212,7 @@ func run(log *slog.Logger) error {
 	}
 	defer backend.Close()
 	svc := custody.New(pool, cfg, backend.Adapter, backend.Reader)
-	svc.ChangeCfg = custody.ChangeSettings{Org: consoleCfg.Org, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL}
+	svc.ChangeCfg = custody.ChangeSettings{Org: consoleCfg.Org, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL, GateSettingApprovals: *gateApprovals}
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
 	}
@@ -225,7 +233,11 @@ func run(log *slog.Logger) error {
 		if cfg.EVM.ChainID != 0 && (cfg.Family == "" || cfg.Family == custody.FamilyEVM) {
 			chainID = fmt.Sprintf("eip155:%d", cfg.EVM.ChainID)
 		}
-		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Env: auth.EnvironmentFromEnv(), Service: svc,
+		flowReg := flow.NewRegistry(auth.EnvironmentFromEnv())
+		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil { // the core only checks params; the worker runs the steps
+			return err
+		}
+		capi, err := console.New(consoleCfg, console.Deps{Authn: consoleAuthn, Pool: pool, Log: log, ChainID: chainID, Env: auth.EnvironmentFromEnv(), Service: svc, Flows: flowReg,
 			Workflow:  func(c context.Context) error { _, err := tc.CheckHealth(c, &client.CheckHealthRequest{}); return err },
 			Reconcile: svc.Reconcile, AssetDecimals: gateAssetDecimals(cfg, chainID), Wallets: console.WalletsFromConfig(cfg, chainID)})
 		if err != nil {

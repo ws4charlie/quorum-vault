@@ -92,3 +92,10 @@ END $$;
 -- The worker's flow reads a change and marks it applied (the trigger holds the rule); it moves nothing else.
 GRANT SELECT ON change_requests TO qv_worker;
 GRANT UPDATE (status, updated_at) ON change_requests TO qv_worker;
+
+-- The version a new Gate setting change should carry: one above the highest the checkers report. Information for building a proposal; the zone checks the
+-- version itself (it must be exactly the next one) whatever this says.
+CREATE FUNCTION gate_setting_next_version() RETURNS bigint LANGUAGE sql STABLE AS $$
+    SELECT coalesce(max(setting_version), 0) + 1 FROM zone_status WHERE name IN ('gateway', 'cosigner-b', 'cosigner-c')
+$$;
+GRANT EXECUTE ON FUNCTION gate_setting_next_version() TO qv_core, qv_worker;
