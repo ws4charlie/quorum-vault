@@ -162,3 +162,22 @@ func DiffGateSetting(cur PublicGateSetting, next GateSettingFile) GateDiff {
 	sort.Slice(d.Changed, func(i, j int) bool { return d.Changed[i].WalletID < d.Changed[j].WalletID })
 	return d
 }
+
+// SettingFileOf writes the public view of a setting back as the document operators edit.
+func SettingFileOf(p PublicGateSetting) GateSettingFile {
+	f := GateSettingFile{Audience: p.Audience, SkewSeconds: p.SkewSeconds, MaxTTLSeconds: p.MaxTTLSeconds, Wallets: []GateWalletFile{}}
+	for _, k := range p.Keys {
+		f.Keys = append(f.Keys, GateKeyFile{KID: k.KID, PublicKey: k.PublicKey, NotBefore: k.NotBefore, NotAfter: k.NotAfter})
+	}
+	for _, w := range p.Wallets {
+		wf := GateWalletFile{WalletID: w.WalletID, Partition: w.Partition}
+		if len(w.Limits) > 0 {
+			wf.Limits = map[string]GateLimitFile{}
+			for asset, l := range w.Limits {
+				wf.Limits[asset] = GateLimitFile{PerPayment: l.PerPayment, PerHour: l.PerHour, PerDay: l.PerDay}
+			}
+		}
+		f.Wallets = append(f.Wallets, wf)
+	}
+	return f
+}

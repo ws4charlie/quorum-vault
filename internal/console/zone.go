@@ -257,3 +257,45 @@ func noSetting(rows map[string]zoneread.Row) *Error {
 	}
 	return &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "the signing zone has not reported a gate setting yet"}
 }
+
+// gateDraft is GET /console/v1/gate-settings/draft: the setting in force written as a document an operator can edit and propose (the params of a gate_setting
+// flow, or the payload's `setting` of a gate_setting change). `version` is the version in force (0: none), `next_version` the one a new change carries. The
+// setting is rebuilt from what the checkers report publicly: the keys' retirements are not in that report, so `retired` is empty; a kid listed in `keys` is
+// kept as it is.
+type gateDraft struct {
+	Version     int64                   `json:"version"`
+	NextVersion int64                   `json:"next_version"`
+	Consistent  bool                    `json:"consistent"`
+	Setting     gateway.GateSettingFile `json:"setting"`
+}
+
+func (a *API) getGateDraft(w http.ResponseWriter, r *http.Request) {
+	if _, e := Query(r, false); e != nil {
+		WriteError(w, e)
+		return
+	}
+	rows, err := zoneread.Load(r.Context(), a.d.Pool)
+	if err != nil {
+		a.internal(w, "gate draft", err)
+		return
+	}
+	v, from, ok := inForce(rows)
+	out := gateDraft{Version: v, NextVersion: v + 1, Setting: gateway.GateSettingFile{Wallets: []gateway.GateWalletFile{}}}
+	if ok {
+		var pub gateway.PublicGateSetting
+		if err := json.Unmarshal(from.Gate, &pub); err != nil {
+			a.internal(w, "gate setting report", err)
+			return
+		}
+		_, g := zoneHealth(rows)
+		out.Consistent = g.Consistent
+		out.Setting = gateway.SettingFileOf(pub)
+	}
+	// the next version is above every checker's: a checker ahead of the one in force must not be overwritten
+	for _, row := range rows {
+		if row.Setting != nil && *row.Setting >= out.NextVersion {
+			out.NextVersion = *row.Setting + 1
+		}
+	}
+	WriteJSON(w, http.StatusOK, out)
+}

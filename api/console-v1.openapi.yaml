@@ -122,6 +122,27 @@ paths:
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds; the setting in force is not known now. }
+  /console/v1/gate-settings/draft:
+    get:
+      operationId: getGateDraft
+      summary: The Gate setting in force as a document to edit and propose
+      description: |
+        The setting in force written as the document a gate_setting change carries (`setting`: audience, keys, skew_seconds, max_ttl_seconds, wallets with
+        their limits), with `version` (in force; 0 when none) and `next_version` (what a new change carries: above every checker's). It is built from what the
+        signing zone reports publicly, so `retired` is empty. Propose the edited document with `POST /changes` (kind `gate_setting`, payload `{version, setting}`) or
+        start a flow of kind `gate_setting` with params `{setting}` (the flow picks the version itself). Operators approve with their passkeys on the approval page;
+        the gateway and every cosigner verify the approvals themselves and apply it; the change is `applied` when all of them report the version.
+      responses:
+        "200":
+          description: The draft.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GateDraft" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /console/v1/gate-settings/{wallet_id}:
     get:
       operationId: getGateWalletSetting
@@ -728,6 +749,60 @@ components:
           type: string
           enum: [pending, approved, rejected, expired]
           description: "`approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9)."
+        diff:
+          allOf: [ { $ref: "#/components/schemas/GateDiff" } ]
+          description: "For a `gate_setting` change on `GET /approvals/{kind}/{id}` only: what it changes against the setting in force."
+    GateDraft:
+      type: object
+      required: [version, next_version, consistent, setting]
+      properties:
+        version: { type: integer, format: int64 }
+        next_version: { type: integer, format: int64 }
+        consistent: { type: boolean }
+        setting:
+          type: object
+          description: The zone's `GateSettingFile`; the same document a gate_setting change's payload and a gate_setting flow's params carry.
+          required: [audience, wallets]
+          properties:
+            audience: { type: string }
+            keys: { type: array, items: { type: object, required: [kid, public_key], properties: { kid: { type: string }, public_key: { type: string }, not_before: { type: integer }, not_after: { type: integer } } } }
+            retired: { type: array, items: { type: string } }
+            skew_seconds: { type: integer }
+            max_ttl_seconds: { type: integer }
+            wallets:
+              type: array
+              items:
+                type: object
+                required: [wallet_id, partition]
+                properties:
+                  wallet_id: { type: string, format: uuid }
+                  partition: { type: string }
+                  limits: { type: object, additionalProperties: { type: object, required: [per_payment, per_hour, per_day], properties: { per_payment: { type: string }, per_hour: { type: string }, per_day: { type: string } } } }
+    GateDiff:
+      type: object
+      description: What a gate_setting change would change against the setting in force.
+      required: [added_wallets, removed_wallets, changed_wallets, added_keys, removed_keys, retired]
+      properties:
+        added_wallets: { type: array, items: { type: string } }
+        removed_wallets: { type: array, items: { type: string } }
+        changed_wallets:
+          type: array
+          items:
+            type: object
+            required: [wallet_id, limits]
+            properties:
+              wallet_id: { type: string }
+              partition_from: { type: string }
+              partition_to: { type: string }
+              limits:
+                type: object
+                description: Per asset, [from, to] as per_payment/per_hour/per_day; an empty string is none.
+                additionalProperties: { type: array, items: { type: string } }
+        added_keys: { type: array, items: { type: string } }
+        removed_keys: { type: array, items: { type: string } }
+        retired: { type: array, items: { type: string } }
+        audience_from: { type: string }
+        audience_to: { type: string }
     FlowStatus:
       type: string
       enum: [running, waiting, succeeded, failed, cancelled]
@@ -739,7 +814,7 @@ components:
       required: [kind]
       additionalProperties: false
       properties:
-        kind: { type: string, description: "A lowercase word. Only `noop` exists in this version, in dev and test environments." }
+        kind: { type: string, description: "A lowercase word: `gate_setting` (params `{setting}`: the whole next Gate setting; steps propose, await_approval, await_apply (irreversible), finish) and `noop` (dev and test environments only)." }
         params: { type: object, description: "Checked by the kind; defaults to an empty object. No secret goes in it." }
     FlowStep:
       type: object

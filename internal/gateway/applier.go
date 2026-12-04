@@ -26,7 +26,7 @@ import (
 //   - Each COSIGNER reads that topic (only the gateway's link principal may write it, only the cosigners' read it: deploy/redpanda/acl.sh), verifies the
 //     envelope on its own and applies it to its own guard database. It trusts nothing about the message but the bytes it can verify, so a forged or
 //     altered message is refused like any other.
-//   - The change becomes `applied` on the business side only when the gateway and both cosigners report the version through zone_status, which they write
+//   - The change becomes `applied` on the business side only when the gateway and both cosigners report the version through their status reports, which they write
 //     themselves (zonestatus.go). The gateway's word alone is never enough.
 
 // ApplyTopic carries the gate setting envelopes from the gateway to the cosigners.

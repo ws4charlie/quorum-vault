@@ -15,7 +15,9 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
@@ -51,6 +53,9 @@ type ApprovalItem struct {
 	Approvals         []ItemApprove `json:"approvals"`
 	ApprovalURL       string        `json:"approval_url"`
 	Status            string        `json:"status"`
+	// Diff is, for a gate_setting change on GET /approvals/{kind}/{id}, what the proposed setting changes against the one in force, per wallet and key. It
+	// is for the people who approve; what they sign is the change's hash, which binds the whole proposed setting.
+	Diff *gateway.GateDiff `json:"diff,omitempty"`
 }
 
 // ItemSummary is the item in words: one line, the fields behind it as strings, and for a withdrawal the amount as a money object when the asset is known.
@@ -348,7 +353,26 @@ func (a *API) getApproval(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "approval item", err)
 		return
 	}
+	if it.Kind == gateway.ChangeKindGateSetting && rows[0].payload != nil {
+		it.Diff = a.gateDiff([]byte(*rows[0].payload), r)
+	}
 	WriteJSON(w, http.StatusOK, it)
+}
+
+// gateDiff compares a gate_setting payload with the setting the checkers report in force (nothing in force: everything is added). nil when the payload is unreadable.
+func (a *API) gateDiff(payload []byte, r *http.Request) *gateway.GateDiff {
+	var p gateway.GatePayload
+	if json.Unmarshal(payload, &p) != nil {
+		return nil
+	}
+	var cur gateway.PublicGateSetting
+	if rows, err := zoneread.Load(r.Context(), a.d.Pool); err == nil {
+		if _, from, ok := inForce(rows); ok {
+			_ = json.Unmarshal(from.Gate, &cur)
+		}
+	}
+	d := gateway.DiffGateSetting(cur, p.Setting)
+	return &d
 }
 
 // queueByID finds one item by kind and id: the list's own query narrowed by both, so one place decides what an item is.
