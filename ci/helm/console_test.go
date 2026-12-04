@@ -137,3 +137,72 @@ func renderText(t *testing.T, values string, args ...string) string {
 	}
 	return text
 }
+
+// V9.2 fix1: the approval page's own origin (approval.ingress.host) goes through the same exact-origin check as the list: a value the core would refuse at start
+// (and crash-loop on) does not render. A valid host still renders.
+func TestApprovalIngressHostMustBeAnExactOrigin(t *testing.T) {
+	on := []string{"--set", "approval.enabled=true", "--set", "ingress.public.host=core.example.test"}
+	for name, host := range map[string]string{
+		"upper case":          "Approve.Example.test",
+		"a trailing dot":      "approve.example.test.",
+		"an explicit default": "approve.example.test:443",
+		"a port":              "approve.example.test:8443",
+		"a scheme":            "https://approve.example.test",
+		"a path":              "approve.example.test/page",
+		"a wildcard":          "*.example.test",
+	} {
+		args := append(append([]string{}, on...), "--set", "approval.ingress.host="+host)
+		if _, err := Render("values-kind.yaml", args...); err == nil {
+			t.Errorf("%s (%q) rendered", name, host) // values.schema.json refuses most of these first
+		}
+		// and the template's own check holds without the schema (a chart used as a subchart, or rendered with the schema off)
+		if _, err := Render("values-kind.yaml", append(args, "--skip-schema-validation")...); err == nil || !strings.Contains(err.Error(), "approval.ingress.host") {
+			t.Errorf("%s (%q): the template itself does not refuse it: %v", name, host, err)
+		}
+	}
+	text := renderText(t, "values-kind.yaml", append(append([]string{}, on...), "--set", "approval.ingress.host=approve.example.test")...)
+	if !strings.Contains(text, `QV_APPROVAL_ORIGINS: "https://approve.example.test"`) {
+		t.Error("a valid host does not render its origin")
+	}
+}
+
+// V9.2 fix1: a console.approvalPageOrigins entry may not be the core's own public or passthrough origin (the page must be another origin than the API).
+func TestApprovalPageOriginsRefuseTheCoresOwnOrigin(t *testing.T) {
+	for name, args := range map[string][]string{
+		"the public origin":      {"--set-json", `console.approvalPageOrigins=["https://core.example.test"]`, "--set", "ingress.public.host=core.example.test"},
+		"the passthrough origin": {"--set-json", `console.approvalPageOrigins=["https://internal.example.test"]`, "--set", "ingress.public.host=core.example.test", "--set", "ingress.passthrough.enabled=true", "--set", "ingress.passthrough.host=internal.example.test"},
+	} {
+		if _, err := Render("values-kind.yaml", args...); err == nil || !strings.Contains(err.Error(), "the core's own origin") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	renderText(t, "values-kind.yaml", "--set-json", `console.approvalPageOrigins=["https://page.example.test"]`, "--set", "ingress.public.host=core.example.test") // another origin renders
+}
+
+// V9.2 fix1: with the console on and no approval Deployment, the checker still refuses a bad origin in the core's QV_APPROVAL_ORIGINS (the path CheckApproval used to skip).
+func TestCheckApprovalRefusesABadOriginWithTheConsoleOn(t *testing.T) {
+	good := renderText(t, "values-kind.yaml", "--set-json", `console.approvalPageOrigins=["http://localhost:8090"]`)
+	for name, c := range map[string]struct{ to, want string }{
+		"upper case":        {`https://Approve.example.test`, "not an exact origin"},
+		"a trailing dot":    {`https://approve.example.test.`, "not an exact origin"},
+		"a default port":    {`https://approve.example.test:443`, "not an exact origin"},
+		"a path":            {`https://approve.example.test/x`, "not an exact origin"},
+		"non-loopback http": {`http://approve.example.test`, "not an exact origin"},
+	} {
+		const from = `QV_APPROVAL_ORIGINS: "http://localhost:8090"`
+		if !strings.Contains(good, from) {
+			t.Fatalf("stale: %q not rendered", from)
+		}
+		objs, err := Parse(strings.Replace(good, from, `QV_APPROVAL_ORIGINS: "`+c.to+`"`, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !anyContains(CheckApproval(objs, 8090), c.want) {
+			t.Errorf("%s: no violation; got %v", name, CheckApproval(objs, 8090))
+		}
+	}
+	objs, _ := Parse(good)
+	if m := CheckApproval(objs, 8090); len(m) > 0 {
+		t.Errorf("the good render is refused: %v", m)
+	}
+}

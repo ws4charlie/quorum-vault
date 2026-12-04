@@ -2,6 +2,8 @@ package helmcheck
 
 import (
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -92,8 +94,21 @@ func CheckApproval(objs []Obj, approvalPort int) []string {
 		}
 	}
 	if dep == nil {
-		if coreOrigins != "" && !consoleOn { // with the console on, console.approvalPageOrigins may name a page run elsewhere
+		if coreOrigins != "" && !consoleOn {
 			add("the core lists approval origins %q but no approval page is deployed", coreOrigins)
+		}
+		if consoleOn { // console.approvalPageOrigins may name a page run elsewhere, but each entry is still an exact origin the core accepts at start
+			env := ""
+			for _, d := range data {
+				if v, ok := d["QV_ENV"]; ok {
+					env = fmt.Sprint(v)
+				}
+			}
+			for _, o := range strings.Split(coreOrigins, ",") {
+				if o != "" && !exactOrigin(o, env == "dev" || env == "test") {
+					add("the core lists approval origin %q: not an exact origin it accepts at start (https, or http on loopback with QV_ENV dev or test; lowercase, no path, trailing dot or default port)", o)
+				}
+			}
 		}
 		if len(approvalHosts) > 0 {
 			add("an approval Ingress without an approval Deployment")
@@ -188,4 +203,23 @@ func prefixed(p string, l []string) []string {
 		out = append(out, p+x)
 	}
 	return out
+}
+
+var (
+	reHTTPS = regexp.MustCompile(`^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?$`)
+	reHTTP  = regexp.MustCompile(`^http://(localhost|127\.0\.0\.1|\[::1\])(:[1-9][0-9]{0,4})?$`)
+)
+
+// exactOrigin is the origin rule of internal/weborigin as far as the chart's values can reach it (this module cannot import the Vault's internal package).
+func exactOrigin(o string, loopbackHTTP bool) bool {
+	port := ""
+	if i := strings.LastIndex(o, ":"); i > len("https://") && !strings.HasSuffix(o, "]") {
+		port = o[i+1:]
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n > 65535 || (strings.HasPrefix(o, "https://") && n == 443) || (strings.HasPrefix(o, "http://") && n == 80) {
+			return false
+		}
+	}
+	return reHTTPS.MatchString(o) || (loopbackHTTP && reHTTP.MatchString(o))
 }
