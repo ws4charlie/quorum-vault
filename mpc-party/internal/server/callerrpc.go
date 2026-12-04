@@ -20,21 +20,24 @@ import (
 // not (the plain form of caller_pins, the gateway) may call everything the port serves, as before. The check runs before the handler, on the certificate the TLS
 // layer already verified against caller_pins.
 
-// callerRPCNames are the RPCs of the caller service: the only names caller_rpcs may list.
+// callerMethods maps each RPC name caller_rpcs may list to its full gRPC method path. Matching is on the full path, so a method of the same name on another service is never allowed.
+var callerMethods = map[string]string{
+	"DKG": pb.MpcParty_DKG_FullMethodName, "Node": pb.MpcParty_Node_FullMethodName, "Derive": pb.MpcParty_Derive_FullMethodName, "Sign": pb.MpcParty_Sign_FullMethodName,
+	"Refresh": pb.MpcParty_Refresh_FullMethodName, "Health": pb.MpcParty_Health_FullMethodName, "Unfreeze": pb.MpcParty_Unfreeze_FullMethodName,
+	"AdminSet": pb.MpcParty_AdminSet_FullMethodName, "RecoveryKey": pb.MpcParty_RecoveryKey_FullMethodName,
+}
+
 func callerRPCNames() map[string]bool {
 	m := map[string]bool{}
-	for _, md := range pb.MpcParty_ServiceDesc.Methods {
-		m[md.MethodName] = true
-	}
-	for _, sd := range pb.MpcParty_ServiceDesc.Streams {
-		m[sd.StreamName] = true
+	for n := range callerMethods {
+		m[n] = true
 	}
 	return m
 }
 
 // parseCallerRPCs checks caller_rpcs against caller_pins and the service's method names.
 func parseCallerRPCs(rules map[string][]string, callerPins []string) (map[Pin]map[string]bool, error) {
-	out := map[Pin]map[string]bool{}
+	out := map[Pin]map[string]bool{} // pin -> allowed FULL method paths
 	if len(rules) == 0 {
 		return out, nil
 	}
@@ -52,6 +55,9 @@ func parseCallerRPCs(rules map[string][]string, callerPins []string) (map[Pin]ma
 		if err != nil {
 			return nil, fmt.Errorf("caller_rpcs: %w", err)
 		}
+		if _, dup := out[p]; dup {
+			return nil, fmt.Errorf("caller_rpcs: %s appears twice (two spellings of one pin): refused", k)
+		}
 		if !listed[p] {
 			return nil, fmt.Errorf("caller_rpcs: %s is not one of caller_pins", k)
 		}
@@ -68,7 +74,7 @@ func parseCallerRPCs(rules map[string][]string, callerPins []string) (map[Pin]ma
 				sort.Strings(names)
 				return nil, fmt.Errorf("caller_rpcs: %s: unknown RPC %q (one of %s)", k, r, strings.Join(names, ", "))
 			}
-			set[r] = true
+			set[callerMethods[r]] = true
 		}
 		out[p] = set
 	}
@@ -93,10 +99,10 @@ func (s *Server) callerAllowed(ctx context.Context, method string, rules map[Pin
 	if !restricted {
 		return nil
 	}
-	name := method[strings.LastIndex(method, "/")+1:]
-	if allowed[name] {
+	if allowed[method] { // the full path, "/qv.mpcparty.v1.MpcParty/Sign"
 		return nil
 	}
+	name := method[strings.LastIndex(method, "/")+1:]
 	s.log.Warn("caller_refused", "role", s.cfg.Role, "pin", pin.String(), "rpc", name, "reason", "not in caller_rpcs for this pin")
 	return status.Errorf(codes.PermissionDenied, "this caller certificate may not call %s on this party", name)
 }

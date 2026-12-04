@@ -1484,10 +1484,13 @@ func TestPartyCallerPinsWithRPCs(t *testing.T) {
 		t.Errorf("a plain pin got caller_rpcs: %v", c["caller_rpcs"])
 	}
 	for name, v := range map[string]string{
-		"no rpcs":     `[{"pin":"` + cer + `","name":"ceremony"}]`,
-		"empty rpcs":  `[{"pin":"` + cer + `","rpcs":[]}]`,
-		"unknown rpc": `[{"pin":"` + cer + `","rpcs":["Dkg"]}]`,
-		"no pin":      `[{"rpcs":["Health"]}]`,
+		"no rpcs":                          `[{"pin":"` + cer + `","name":"ceremony"}]`,
+		"empty rpcs":                       `[{"pin":"` + cer + `","rpcs":[]}]`,
+		"unknown rpc":                      `[{"pin":"` + cer + `","rpcs":["Dkg"]}]`,
+		"no pin":                           `[{"rpcs":["Health"]}]`,
+		"duplicate plain pins":             `["` + gw + `","` + gw + `"]`,
+		"duplicate, plain then restricted": `["` + cer + `",{"pin":"` + cer + `","rpcs":["Health"]}]`,
+		"duplicate, restricted twice":      `[{"pin":"` + cer + `","rpcs":["Health"]},{"pin":"` + strings.ToUpper(cer) + `","rpcs":["DKG"]}]`,
 	} {
 		if _, err := partyRender(false, "A", "--set-json", "callerPins="+v); err == nil {
 			t.Errorf("%s: the chart rendered", name)

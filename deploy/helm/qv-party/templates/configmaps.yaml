@@ -8,8 +8,11 @@
 {{- if not $v.callerPins }}{{ fail "callerPins is required: the certificates allowed on the caller port" }}{{ end -}}
 {{- if not $v.adminKeys }}{{ fail "adminKeys is required: the operators' Ed25519 public keys" }}{{ end -}}
 {{- /* callerPins: a plain pin (all RPCs, the gateway) or {pin, name, rpcs}: the RPCs that pin may call (config caller_rpcs) */ -}}
-{{- $pins := list -}}{{- $rpcs := dict -}}
+{{- $pins := list -}}{{- $rpcs := dict -}}{{- $seen := dict -}}
 {{- range $p := $v.callerPins -}}
+{{- $pin := "" -}}{{- if kindIs "string" $p -}}{{- $pin = lower $p -}}{{- else if $p.pin -}}{{- $pin = lower $p.pin -}}{{- end -}}
+{{- if and $pin (hasKey $seen $pin) }}{{ fail (printf "callerPins: duplicate pin %s" $pin) }}{{ end -}}
+{{- $_ := set $seen $pin true -}}
 {{- if kindIs "string" $p -}}{{- $pins = append $pins $p -}}
 {{- else -}}
 {{- if not $p.pin }}{{ fail "callerPins: an entry with rpcs needs a pin" }}{{ end -}}

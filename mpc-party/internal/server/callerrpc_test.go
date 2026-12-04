@@ -101,6 +101,11 @@ func TestCallerRPCsConfigChecks(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	// two spellings of one pin: which entry wins would depend on map order, so the party refuses to start
+	c.CallerRPCs = map[string][]string{env.CertCaller.Pin: {"Health"}, strings.ToUpper(env.CertCaller.Pin): {"Sign"}}
+	if err := c.Validate(); err == nil {
+		t.Error("two spellings of one pin: accepted")
+	}
 	c.CallerRPCs = map[string][]string{env.CertCaller.Pin: {"Health"}}
 	if err := c.Validate(); err != nil {
 		t.Errorf("a valid list: %v", err)
