@@ -577,3 +577,31 @@ func TestGateRegistryIsScopedToTheCoresChain(t *testing.T) {
 		t.Errorf("a registration for another chain: %v", err)
 	}
 }
+
+// Guard (V12): the core's TLS layer admits a per-Gate certificate name only when the Gate registry holds it as an active client: a name no one registered, a disabled client, a
+// name that is not a Gate's, and the legacy name (which stays on the static allow-list) are not admitted by the registry; a registered one is, without a config edit.
+func TestGateCertPeerAllowedFollowsTheRegistry(t *testing.T) {
+	g := gateWorld(t)
+	ctx := context.Background()
+	reg, ghost := clientName(t, "registered"), clientName(t, "ghost")
+	g.inTx(t, func(tx pgx.Tx) error { _, err := g.s.RegisterGateClient(ctx, tx, reg, "test"); return err })
+	if !g.s.GateCertPeerAllowed(reg) {
+		t.Error("a registered, active Gate client is not admitted")
+	}
+	if g.s.GateCertPeerAllowed(ghost) {
+		t.Error("an unregistered slug is admitted")
+	}
+	for _, n := range []string{LegacyGateClient, "spiffe://quorumvault/business/guardian", "spiffe://quorumvault/business/admin", "spiffe://quorumvault/signing/agentgate-registered", "spiffe://quorumvault/business/agentgate-Registered", ""} {
+		if g.s.GateCertPeerAllowed(n) {
+			t.Errorf("%q is admitted", n)
+		}
+	}
+	g.inTx(t, func(tx pgx.Tx) error { return g.s.SetGateClientStatus(ctx, tx, reg, "disabled", "test") })
+	if g.s.GateCertPeerAllowed(reg) {
+		t.Error("a disabled client is admitted")
+	}
+	g.inTx(t, func(tx pgx.Tx) error { return g.s.SetGateClientStatus(ctx, tx, reg, "active", "test") })
+	if !g.s.GateCertPeerAllowed(reg) {
+		t.Error("re-enabling does not admit it again")
+	}
+}

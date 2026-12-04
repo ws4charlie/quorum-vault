@@ -52,6 +52,15 @@ func ParseAllow(list string) (Allow, error) {
 // CheckPeer verifies a connection's peer: the chain (Go has done it already for servers; clients call VerifyServer), then the name: exactly one
 // spiffe URI SAN, of the zone the CA belongs to, on the allow-list. It returns the peer's name.
 func CheckPeer(leaf *x509.Certificate, zone string, allow Allow) (string, error) {
+	return CheckPeerOr(leaf, zone, allow, nil)
+}
+
+// AllowFunc admits a name that is not on the static list: it is asked only for a name of the right zone that the allow-list does not hold, after the chain has been verified. The
+// core uses it for the per-Gate names business/agentgate-<slug>: a name the Gate registry holds as an active client is allowed without a config edit.
+type AllowFunc func(name string) bool
+
+// CheckPeerOr is CheckPeer with a second way in: a name that is not on allow passes when extra says so.
+func CheckPeerOr(leaf *x509.Certificate, zone string, allow Allow, extra AllowFunc) (string, error) {
 	z, _, err := nameOf(leaf)
 	if err != nil {
 		return "", err
@@ -60,7 +69,7 @@ func CheckPeer(leaf *x509.Certificate, zone string, allow Allow) (string, error)
 		return "", fmt.Errorf("peer %s is of the %s zone, not %s", leaf.URIs[0], z, zone)
 	}
 	id := leaf.URIs[0].String()
-	if !allow.has(id) {
+	if !allow.has(id) && !(extra != nil && extra(id)) {
 		return "", fmt.Errorf("peer %s is not allowed on this endpoint", id)
 	}
 	return id, nil
@@ -70,6 +79,11 @@ func CheckPeer(leaf *x509.Certificate, zone string, allow Allow) (string, error)
 // allow-list. With OptionalClient a caller without a certificate is let through at this level (the application decides what such a caller may do);
 // one that shows a certificate must pass the chain and the allow-list.
 func (s *Source) ServerConfig(ca ClientAuth, allow Allow) *tls.Config {
+	return s.ServerConfigOr(ca, allow, nil)
+}
+
+// ServerConfigOr is ServerConfig with an AllowFunc for names that are not on the static list.
+func (s *Source) ServerConfigOr(ca ClientAuth, allow Allow, extra AllowFunc) *tls.Config {
 	mode := tls.RequireAndVerifyClientCert
 	if ca == OptionalClient {
 		mode = tls.VerifyClientCertIfGiven
@@ -88,7 +102,7 @@ func (s *Source) ServerConfig(ca ClientAuth, allow Allow) *tls.Config {
 					}
 					return errors.New("a client certificate is required")
 				}
-				_, err := CheckPeer(cs.PeerCertificates[0], s.cfg.Zone, allow)
+				_, err := CheckPeerOr(cs.PeerCertificates[0], s.cfg.Zone, allow, extra)
 				return err
 			},
 		}

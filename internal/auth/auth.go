@@ -316,12 +316,18 @@ func New(cfg Config, env Environment, devActorHeader bool) (*Authenticator, erro
 type serviceCert struct {
 	zone  string
 	allow pki.Allow
+	extra pki.AllowFunc
 }
 
 // RequireServiceCert makes every service caller (a client-credentials token) present a TLS client certificate of the zone whose name is on
 // allow. People keep coming with a bearer token alone. A stolen service token is then useless without the certificate's key.
 func (a *Authenticator) RequireServiceCert(zone string, allow pki.Allow) {
 	a.svcCert = &serviceCert{zone: zone, allow: allow}
+}
+
+// RequireServiceCertOr is RequireServiceCert with names the static list does not hold: extra is asked for each (the core passes the Gate registry's per-Gate names).
+func (a *Authenticator) RequireServiceCertOr(zone string, allow pki.Allow, extra pki.AllowFunc) {
+	a.svcCert = &serviceCert{zone: zone, allow: allow, extra: extra}
 }
 
 // DevHeader reports whether X-Actor is accepted.
@@ -365,7 +371,7 @@ func (a *Authenticator) Authenticate(r *http.Request) (*Principal, *Failure) {
 			// The certificate's name is recorded for every caller that shows one, person or service, so a route can confine a certificate (AgentGate's)
 			// whatever token comes with it. A service's certificate must pass; a person's that does not pass names nobody (the TLS handshake already
 			// checked the chain and the allow-list).
-			id, err := pki.CheckPeer(r.TLS.PeerCertificates[0], a.svcCert.zone, a.svcCert.allow)
+			id, err := pki.CheckPeerOr(r.TLS.PeerCertificates[0], a.svcCert.zone, a.svcCert.allow, a.svcCert.extra)
 			if err != nil && p.Service {
 				return nil, &Failure{Status: http.StatusForbidden, Message: "service certificate refused: " + err.Error()}
 			}

@@ -908,3 +908,29 @@ func TestGateRegistryGrants(t *testing.T) {
 	}
 	_ = ctx
 }
+
+// The Gate certificate flow's rights (0048): the worker writes the issuance rows (public material, no update, no delete) and the end of a certificate on gate_clients (two
+// columns); the core reads the issuances; nobody else sees them; a private key cannot be stored.
+func TestGateCertIssuanceGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	const cl = "spiffe://quorumvault/business/agentgate-g"
+	c, w := as(t, pool, core), as(t, pool, worker)
+	allowed(t, c, "core", `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at, org, status, registered_at, registered_by) VALUES ('`+cl+`', 'epoch', 'epoch', 'epoch', 'o', 'active', now(), 'x')`)
+	ins := func(id, pemText string) string {
+		return `INSERT INTO gate_cert_issuances (flow_id, client, serial, cert_not_before, cert_not_after, cert_pem, ca_pem, csr_sha256, requested_by) VALUES ('` + id + `', '` + cl + `', '01', now(), now() + interval '1 day', '` + pemText + `', 'ca', '\x` + strings.Repeat("ab", 32) + `', 'u')`
+	}
+	allowed(t, w, "worker", ins("11111111-1111-4111-8111-111111111111", "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"))
+	if _, err := w.Exec(context.Background(), ins("22222222-2222-4222-8222-222222222222", "-----BEGIN PRIVATE KEY-----\nAAAA")); err == nil { // the check constraint: a private key cannot be stored
+		t.Error("worker stored a private key in gate_cert_issuances")
+	}
+	denied(t, w, "worker", `UPDATE gate_cert_issuances SET serial = 'x'`)
+	denied(t, w, "worker", `DELETE FROM gate_cert_issuances`)
+	allowed(t, w, "worker", `UPDATE gate_clients SET cert_not_after = now() WHERE name = '`+cl+`'`)
+	denied(t, w, "worker", `UPDATE gate_clients SET status = 'disabled' WHERE name = '`+cl+`'`)
+	denied(t, w, "worker", `UPDATE gate_clients SET last_call_at = now() WHERE name = '`+cl+`'`)
+	allowed(t, c, "core", `SELECT count(*) FROM gate_cert_issuances`)
+	denied(t, c, "core", `INSERT INTO gate_cert_issuances (flow_id, client, serial, cert_not_before, cert_not_after, cert_pem, ca_pem, csr_sha256, requested_by) VALUES ('33333333-3333-4333-8333-333333333333', '`+cl+`', '01', now(), now() + interval '1 day', '-----BEGIN CERTIFICATE-----', 'ca', '\x`+strings.Repeat("ab", 32)+`', 'u')`)
+	for _, s := range []service{relay, archive, gateway} {
+		denied(t, as(t, pool, s), s.role, `SELECT count(*) FROM gate_cert_issuances`)
+	}
+}

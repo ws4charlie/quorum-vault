@@ -32,8 +32,11 @@ func Mount(zone string) string {
 const (
 	RoleBusinessCluster = "business-cluster"
 	RoleAgentGate       = "agentgate"
-	RoleAdminBusiness   = "admin-business"
-	RoleAdminSigning    = "admin-signing"
+	// RoleGateClient signs the CSRs of the per-Gate client certificates business/agentgate-<slug> (V12): the one role with a glob, because the names are made at run time. Only
+	// the worker's narrow token (policy: sign on this role) may use it.
+	RoleGateClient    = "gate-client"
+	RoleAdminBusiness = "admin-business"
+	RoleAdminSigning  = "admin-signing"
 	// CloudNativePG's replication client certificate (CN streaming_replica) has roles of its own: whoever can sign `admin` must not be able to sign it, nor the reverse
 	RoleReplicationBusiness = "postgres-replication-business"
 	RoleReplicationSigning  = "postgres-replication-signing"
@@ -44,6 +47,8 @@ const (
 	PinnedTTL  = "8760h"
 	DefaultTTL = "72h"
 	RoleMaxTTL = "720h" // MaxLeafTTL
+	// GateClientTTL is the lifetime of a Gate client certificate (30 days) and the role's maximum: see internal/pki/csr.go.
+	GateClientTTL = "720h"
 )
 
 // PlanRole is one OpenBao PKI role.
@@ -51,12 +56,13 @@ type PlanRole struct {
 	Name           string   `json:"name"`
 	Zone           string   `json:"zone"`
 	Mount          string   `json:"mount"`
-	Cluster        string   `json:"cluster,omitempty"` // the cluster whose cert-manager may use it; empty for the operator roles
-	AllowedURISANs []string `json:"allowedUriSans"`    // exactly the URI SANs of its names
-	AllowedDomains []string `json:"allowedDomains"`    // CNs and DNS names a production certificate may carry
-	DevDomains     []string `json:"devDomains"`        // loopback names, added only in dev, CI and kind
-	AllowIPSans    bool     `json:"allowIpSans"`       // some name of the role carries an IP address in production; otherwise the role refuses IP SANs (dev adds loopback)
-	ServerFlag     bool     `json:"serverFlag"`        // the union of its names' usages: the flag is the role's, not the request's
+	Cluster        string   `json:"cluster,omitempty"`   // the cluster whose cert-manager may use it; empty for the operator roles
+	AllowedURISANs []string `json:"allowedUriSans"`      // exactly the URI SANs of its names
+	AllowedDomains []string `json:"allowedDomains"`      // CNs and DNS names a production certificate may carry
+	DevDomains     []string `json:"devDomains"`          // loopback names, added only in dev, CI and kind
+	AllowGlob      bool     `json:"allowGlob,omitempty"` // allowedDomains and allowedUriSans hold ONE glob (the Gate client role); every other role lists exact names
+	AllowIPSans    bool     `json:"allowIpSans"`         // some name of the role carries an IP address in production; otherwise the role refuses IP SANs (dev adds loopback)
+	ServerFlag     bool     `json:"serverFlag"`          // the union of its names' usages: the flag is the role's, not the request's
 	ClientFlag     bool     `json:"clientFlag"`
 	TTL            string   `json:"ttl"`
 	MaxTTL         string   `json:"maxTtl"`
@@ -162,6 +168,11 @@ func Plan() PlanDoc {
 		entries = append(entries, PlanEntry{Zone: e.Zone, Service: e.Service, URI: ID(e.Zone, e.Service), CN: cn, DNS: nz(e.DNS), IPs: nz(e.IPs),
 			Role: first, Mount: Mount(e.Zone), TTL: ttl, Pinned: e.Pinned})
 	}
+	// the Gate client role: not a catalog identity (the names do not exist until a Gate is registered), so it is added here, with its glob. Client use only; 30 days at most.
+	gc := PlanRole{Name: RoleGateClient, Zone: ZoneBusiness, Mount: Mount(ZoneBusiness), AllowedURISANs: []string{ID(ZoneBusiness, "agentgate-*")}, AllowedDomains: []string{"agentgate-*"},
+		DevDomains: []string{}, AllowGlob: true, ClientFlag: true, TTL: GateClientTTL, MaxTTL: GateClientTTL}
+	order = append(order, gc.Name)
+	roles[gc.Name] = &gc
 	doc := PlanDoc{GeneratedFrom: "internal/pki/catalog.go (go generate ./internal/pki): do not edit", Mounts: []string{MountBusiness, MountSigning}, Entries: entries}
 	for _, n := range order {
 		r := roles[n]

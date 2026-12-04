@@ -188,7 +188,7 @@ apply_roles() {
     local body name mount
     name="$(jq -r .name <<<"$r")"; mount="$(jq -r .mount <<<"$r")"
     body="$(jq -c --argjson dev "$([ "$QV_BAO_DEV" = 1 ] && echo true || echo false)" --argjson extra "$extra" '{
-        allow_any_name:false, enforce_hostnames:false, allow_bare_domains:true, allow_subdomains:false, allow_glob_domains:false,
+        allow_any_name:false, enforce_hostnames:false, allow_bare_domains:true, allow_subdomains:false, allow_glob_domains:(.allowGlob // false),
         allow_localhost:false, allow_wildcard_certificates:false, require_cn:true, use_csr_common_name:false, use_csr_sans:false,
         allow_ip_sans: (.allowIpSans or ($dev and ((.devDomains | map(test("^[0-9a-fA-F:.]+$")) | any)))),
         allowed_domains: (.allowedDomains + (if $dev then .devDomains + $extra else [] end)),

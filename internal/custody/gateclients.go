@@ -135,9 +135,12 @@ func (r GateClientRow) LifetimeDays() float64 {
 	return r.CertNotAfter.Sub(r.CertNotBefore).Hours() / 24
 }
 
-// GateClients lists the stored clients that called within GateClientMaxIdle of now, by name.
+// GateClients lists the stored clients that called within GateClientMaxIdle of now, by name, and the registered active clients whose issued certificate (the gate_cert flow
+// records it) has not ended more than GateClientMaxIdle ago: a Gate that has a certificate and has not called yet still alerts.
 func GateClients(ctx context.Context, pool *pgxpool.Pool, now time.Time) ([]GateClientRow, error) {
-	rows, err := pool.Query(ctx, `SELECT name, cert_not_before, cert_not_after, last_call_at FROM gate_clients WHERE last_call_at > $1 ORDER BY name`, now.Add(-GateClientMaxIdle))
+	cut := now.Add(-GateClientMaxIdle)
+	rows, err := pool.Query(ctx, `SELECT name, cert_not_before, cert_not_after, last_call_at FROM gate_clients
+		WHERE last_call_at > $1 OR (registered_at IS NOT NULL AND status = 'active' AND cert_not_after > $1) ORDER BY name`, cut)
 	if err != nil {
 		return nil, err
 	}

@@ -91,7 +91,7 @@ func TestConsoleApprovalPageOrigins(t *testing.T) {
 		t.Errorf("approval host and the list: QV_APPROVAL_ORIGINS = %q", got)
 	}
 	// ignored while the console is off
-	if got := origins(renderText(t, "values-kind.yaml", set(`["http://localhost:8090"]`, "--set", "console.enabled=false")...)); got != "(none)" {
+	if got := origins(renderText(t, "values-kind.yaml", set(`["http://localhost:8090"]`, "--set", "console.enabled=false", "--set", "gateCert.enabled=false")...)); got != "(none)" {
 		t.Errorf("console off: QV_APPROVAL_ORIGINS = %q", got)
 	}
 

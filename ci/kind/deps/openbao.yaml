@@ -88,7 +88,7 @@ spec:
     - metadata: { name: data }
       spec: { accessModes: [ReadWriteOnce], resources: { requests: { storage: 256Mi } } }
 ---
-# Only cert-manager may reach OpenBao over the network (the lane's installer uses a port-forward, which this policy does not touch). Before the lane initialises it
+# Only cert-manager, and the business worker (the gate_cert flow signs a Gate's CSR with its narrow token: role gate-client only), may reach OpenBao over the network (the lane's installer uses a port-forward, which this policy does not touch). Before the lane initialises it
 # an uninitialised OpenBao would hand its root token to whoever calls sys/init first; this keeps every other pod of the cluster away from it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -98,4 +98,6 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: cert-manager } } }]
+      ports: [{ port: 8200 }]
+    - from: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: qv } }, podSelector: { matchLabels: { app.kubernetes.io/component: worker } } }]
       ports: [{ port: 8200 }]
