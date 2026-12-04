@@ -2,7 +2,9 @@ package custody
 
 import (
 	"context"
+
 	"fmt"
+	"github.com/google/uuid"
 	"math/big"
 	"sort"
 	"strings"
@@ -73,27 +75,36 @@ func (s *Service) GateTokenSymbols() []string {
 	return out
 }
 
-// OnboardGate registers the Gate client business/agentgate-<slug> (if it is new) and its wallet, bound to it, in ONE transaction: both rows and their audit events, or neither. A client
-// or wallet that is already registered is left as it is, so a second run (a crash after the commit, a retry) changes nothing. The validation is RegisterGateClient's and
-// RegisterGateWallet's.
-func (s *Service) OnboardGate(ctx context.Context, slug string, w GateWalletReg, by string) (clientNew, walletNew bool, err error) {
+// OnboardGate registers the Gate client business/agentgate-<slug> (if it is new) and its wallet for the onboarding flow, in ONE transaction: both rows and their audit events, or neither.
+// The registry is written by the core only; the worker's step reaches it through the database function gate_onboarding_register (migration 0050), which takes every value from the
+// flow's own rows (the slug, name and chain from its params, the address from the verify_key step's result, the partition from the shard patch) and none from the caller. This
+// checks the config's rules first (ValidateGateWallet: the partition is a hot shard of this chain with an x402 section, and the shard fits Gate) for the values the function will
+// use, which the caller passes only to be checked. A client or wallet that is already registered is left as it is, so a second run changes nothing.
+func (s *Service) OnboardGate(ctx context.Context, flowID uuid.UUID, slug string, w GateWalletReg, by string) (clientNew, walletNew bool, err error) {
 	name, err := GateClientName(slug)
 	if err != nil {
 		return false, false, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
 	w.Client = name
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
+	if err := s.ValidateGateWallet(ctx, s.Pool, w, by); err != nil {
 		return false, false, err
 	}
-	defer tx.Rollback(ctx)
-	if clientNew, err = s.RegisterGateClient(ctx, tx, name, by); err != nil {
+	var out struct {
+		Client    string `json:"client"`
+		WalletID  string `json:"wallet_id"`
+		Partition string `json:"partition"`
+		Address   string `json:"address"`
+		ClientNew bool   `json:"client_new"`
+		WalletNew bool   `json:"wallet_new"`
+	}
+	if err := s.Pool.QueryRow(ctx, `SELECT gate_onboarding_register($1)`, flowID).Scan(&out); err != nil {
 		return false, false, err
 	}
-	if walletNew, err = s.RegisterGateWallet(ctx, tx, w, by); err != nil {
-		return false, false, err
+	// the function's values are the flow's; they must be the ones this process validated
+	if out.Client != name || out.WalletID != w.ID || out.Partition != w.Partition || w.Address == nil || out.Address != *w.Address {
+		return false, false, fmt.Errorf("custody: the registry function registered %s/%s on %s at %s, not what the flow validated", out.Client, out.WalletID, out.Partition, out.Address)
 	}
-	return clientNew, walletNew, tx.Commit(ctx)
+	return out.ClientNew, out.WalletNew, nil
 }
 
 // HotShardAddress is the address of hot shard i in this process's config ("" when there is no such shard).

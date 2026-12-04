@@ -467,7 +467,7 @@ func onboardingRegister(ctx context.Context, svc *custody.Service, in *flow.In) 
 	}
 	addr := v.Address
 	w := custody.GateWalletReg{ID: onboardingWalletID(in), Name: p.Name, Chain: p.Chain, Partition: sh.Partition, Address: &addr}
-	cn, wn, err := svc.OnboardGate(ctx, p.Slug, w, in.RequestedBy)
+	cn, wn, err := svc.OnboardGate(ctx, in.FlowID, p.Slug, w, in.RequestedBy)
 	if err != nil {
 		if errors.Is(err, custody.ErrInvalid) {
 			return nil, &flow.StepError{Code: "register_refused", Message: err.Error()}

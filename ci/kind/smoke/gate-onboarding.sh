@@ -74,7 +74,7 @@ stepst() { jq -r --arg n "$1" '.steps[] | select(.name==$n) | .status' "$d/f.jso
 await_step() { # NAME STATUS [TRIES]: waits (3 s apart) until the step has the status; stops early when the flow failed
   local i; for i in $(seq 1 "${3:-60}"); do getflow; [ "$(stepst "$1")" = "$2" ] && return 0; [ "$(jq -r .status "$d/f.json")" = failed ] && return 1; sleep 3; done; return 1
 }
-failed_why() { jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
+failed_why() { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
 
 echo "-- Gate's credential key, a CSR whose key stays here, a sealing key"
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
@@ -131,7 +131,7 @@ for r in b c; do
   ns="$NS_B"; [ "$r" = c ] && ns="$NS_C"
   hm upgrade --install "qv-party-$r" $partychart -n "$ns" --set role="$(echo $r | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$ns") -f "$WORK/party-$r.yaml" -f "$NEW/cosigner-config.yaml" --wait --timeout 6m > /dev/null & pids+=("$!")
 done
-wait_all "${pids[@]}"
+wait_all "${pids[@]}" || { bad "applying the patch (helm upgrades)"; kn "$NS_SIGN" get pods; kn "$NS_SIGN" logs deploy/qv-signing-core-gateway --tail=20 2>&1 | cut -c1-400; exit 1; }
 kn "$NS_BIZ" create secret generic qv-custody-config --from-file=config.json="$NEW/custody.json" --dry-run=client -o yaml | k apply -f - > /dev/null
 kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null
 for x in core worker relay; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=240s > /dev/null; done

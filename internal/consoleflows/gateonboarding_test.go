@@ -32,13 +32,18 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/pki"
+	"github.com/ws4charlie/quorum-vault/internal/pki/pkitest"
 )
 
 const onbOrg = "org-1"
 
 type onbRig struct {
-	pool   *pgxpool.Pool
-	svc    *custody.Service
+	pool   *pgxpool.Pool    // the owner: set-up, the zone's markers, reads of rows
+	core   *pgxpool.Pool    // qv_core, with its own certificate: what the console's API does (create, confirm, cancel, the admins' signatures, the operators' approvals)
+	worker *pgxpool.Pool    // qv_worker: what the flow engine and the steps run as, so a grant the steps need but the worker lacks fails here
+	svc    *custody.Service // the core's
+	wsvc   *custody.Service // the worker's
 	reg    *flow.Registry
 	e      *flow.Engine
 	d      *OnboardingDeps
@@ -60,22 +65,34 @@ func newOnbRig(t *testing.T) *onbRig {
 	hot0 := common.HexToAddress("0x00000000000000000000000000000000000000a0")
 	cfg := &custody.Config{Family: custody.FamilyEVM, Entity: "qv-us", Chain: "evm-kind", Native: "ETH", HotShards: []common.Address{hot0},
 		EVM: evm.Config{X402: map[string]evm.X402Token{"USDC": {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: big.NewInt(usdcCap)}}}}
-	svc := custody.New(pool, cfg, nil, nil)
-	r := &onbRig{pool: pool, svc: svc, logs: &syncBuf{}}
+	rolePool := func(cert, role string) *pgxpool.Pool {
+		p, err := pgxpool.New(context.Background(), pkitest.WithCert(dbtest.ServiceDSN(t, dbtest.DSN(pool), role), pki.ZoneBusiness, cert, pki.ZoneBusiness))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	corePool, workerPool := rolePool("core", dbtest.RoleCore), rolePool("worker", dbtest.RoleWorker)
+	svc := custody.New(corePool, cfg, nil, nil)
+	wsvc := custody.New(workerPool, cfg, nil, nil) // the same config: a restart with the new config is a change of this one value
+	r := &onbRig{pool: pool, core: corePool, worker: workerPool, svc: svc, wsvc: wsvc, logs: &syncBuf{}}
 	var pubs [][]byte
 	for i := 0; i < 3; i++ {
 		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 		r.admins, pubs = append(r.admins, priv), append(pubs, pub)
 	}
-	svc.ChangeCfg = custody.ChangeSettings{Org: onbOrg, Production: true, TTL: time.Hour, GateSettingApprovals: 2, DKG: custody.DKGSettings{AdminKeys: pubs, Threshold: 2, Domain: "prod", MaxWindow: time.Hour}}
+	for _, x := range []*custody.Service{svc, wsvc} {
+		x.ChangeCfg = custody.ChangeSettings{Org: onbOrg, Production: true, TTL: time.Hour, GateSettingApprovals: 2, DKG: custody.DKGSettings{AdminKeys: pubs, Threshold: 2, Domain: "prod", MaxWindow: time.Hour}}
+	}
 	_, signer := newBao(t)
-	r.d = &OnboardingDeps{Svc: svc, Cert: &CertDeps{Svc: svc, Signer: signer, RequireRegistered: true, MinInterval: -1}, Audience: "qv-core",
+	r.d = &OnboardingDeps{Svc: wsvc, Cert: &CertDeps{Svc: wsvc, Signer: signer, RequireRegistered: true, MinInterval: -1}, Audience: "qv-core",
 		Log: slog.New(slog.NewTextHandler(r.logs, nil))}
 	r.reg = flow.NewRegistry(auth.Production)
 	if err := r.reg.Register(GateOnboarding(r.d)); err != nil {
 		t.Fatal(err)
 	}
-	r.e = &flow.Engine{Pool: pool, Reg: r.reg, Log: slog.New(slog.NewTextHandler(r.logs, nil)), Poll: 10 * time.Millisecond, WaitPoll: 10 * time.Millisecond}
+	r.e = &flow.Engine{Pool: workerPool, Reg: r.reg, Log: slog.New(slog.NewTextHandler(r.logs, nil)), Poll: 10 * time.Millisecond, WaitPoll: 10 * time.Millisecond}
 	r.key, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	r.gate, _, _ = ed25519.GenerateKey(rand.Reader)
 	r.dkgKey, _ = crypto.GenerateKey()
@@ -117,7 +134,7 @@ func (r *onbRig) start(t *testing.T, by, key string, params json.RawMessage) (*f
 	if err != nil {
 		return nil, err
 	}
-	f, _, err := flow.Create(context.Background(), r.pool, flow.CreateIn{Org: onbOrg, RequestedBy: by, Key: key, Kind: k, Params: p})
+	f, _, err := flow.Create(context.Background(), r.core, flow.CreateIn{Org: onbOrg, RequestedBy: by, Key: key, Kind: k, Params: p})
 	return f, err
 }
 
@@ -264,9 +281,14 @@ func (r *onbRig) assertNoSecret(t *testing.T, extra ...string) {
 }
 
 // runToFinish drives a whole onboarding, confirming the assisted steps.
-func (r *onbRig) runToFinish(t *testing.T) *flow.Flow {
+func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow {
 	t.Helper()
 	ctx := context.Background()
+	hook := func(f *flow.Flow) {
+		for _, h := range at {
+			h(f)
+		}
+	}
 	f, err := r.start(t, "carol", "onb-1", r.params(t, nil))
 	if err != nil {
 		t.Fatal(err)
@@ -277,11 +299,12 @@ func (r *onbRig) runToFinish(t *testing.T) *flow.Flow {
 	if s := stepOf(f, "shard_patch"); s.Status != flow.StepDone || !strings.Contains(string(s.Result), r.address()) {
 		t.Fatalf("shard_patch: %s %s", s.Status, s.Result)
 	}
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
 	r.applyConfig()
 	f = r.until(t, f.ID, waitingAt("setting_await_approval"))
+	hook(f)
 	scid := r.changeID(t, f, "setting_propose")
 	for _, a := range []string{"bob", "dave"} {
 		if _, err := r.svc.AddChangeApproval(ctx, scid, custody.ChangeApproval{Actor: a, Signature: make([]byte, 64)}); err != nil {
@@ -294,7 +317,8 @@ func (r *onbRig) runToFinish(t *testing.T) *flow.Flow {
 	}
 	r.zone(t, 2)
 	f = r.until(t, f.ID, waitingAt("idp"))
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "idp", "admin-1"); err != nil {
+	hook(f)
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "idp", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
 	return r.until(t, f.ID, status(flow.FlowSucceeded))
@@ -443,16 +467,16 @@ func TestAssistedConfirmGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	// a step that has not started has nothing to confirm; a step that is not assisted cannot be confirmed
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
 		t.Errorf("an assisted step that has not started: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "validate", "admin-1"); !errors.Is(err, flow.ErrStepNotAssisted) {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "validate", "admin-1"); !errors.Is(err, flow.ErrStepNotAssisted) {
 		t.Errorf("a step that is not assisted: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "no_such_step", "admin-1"); !errors.Is(err, flow.ErrStepNotFound) {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "no_such_step", "admin-1"); !errors.Is(err, flow.ErrStepNotFound) {
 		t.Errorf("no such step: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.pool, "other-org", f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrNotFound) {
+	if _, err := flow.Confirm(ctx, r.core, "other-org", f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrNotFound) {
 		t.Errorf("another org's flow: %v", err)
 	}
 	// the database holds "only assisted steps" whatever the code does
@@ -463,10 +487,10 @@ func TestAssistedConfirmGuards(t *testing.T) {
 	r.mark(t, cid, r.ceremonyResult(keyset, nil))
 	f = r.until(t, f.ID, waitingAt("shard_apply"))
 	// confirmed, but this process's config does not know the shard: stays waiting
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil { // the same again: one row, one event
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil { // the same again: one row, one event
 		t.Fatal(err)
 	}
 	for i := 0; i < 30; i++ {
@@ -489,7 +513,7 @@ func TestAssistedConfirmGuards(t *testing.T) {
 		t.Errorf("shard_apply: %s", stepsOf(f))
 	}
 	// a confirmed step that is over cannot be confirmed again
-	if _, err := flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
+	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
 		t.Errorf("a failed flow's step: %v", err)
 	}
 }
@@ -503,7 +527,7 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		f, _ := r.start(t, "carol", "onb-x1", r.params(t, nil))
 		f = r.until(t, f.ID, waitingAt("dkg_await_approval"))
 		cid := r.changeID(t, f, "dkg_propose")
-		g, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "carol", false)
+		g, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "carol", false)
 		if err != nil || g.Status != flow.FlowCancelled {
 			t.Fatalf("cancel: %v %v", g, err)
 		}
@@ -517,7 +541,7 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 	t.Run("cancelled before it proposed", func(t *testing.T) {
 		r := newOnbRig(t)
 		f, _ := r.start(t, "carol", "onb-x0", r.params(t, nil))
-		if g, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "carol", false); err != nil || g.Status != flow.FlowCancelled {
+		if g, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "carol", false); err != nil || g.Status != flow.FlowCancelled {
 			t.Fatalf("cancel: %v %v", g, err)
 		}
 	})
@@ -525,10 +549,10 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		r := newOnbRig(t)
 		f, _ := r.start(t, "carol", "onb-x5", r.params(t, nil))
 		f = r.until(t, f.ID, waitingAt("dkg_await_approval"))
-		if _, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "mallory", false); !errors.Is(err, flow.ErrNotRequester) {
+		if _, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "mallory", false); !errors.Is(err, flow.ErrNotRequester) {
 			t.Errorf("another person: %v", err)
 		}
-		if g, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "mallory", true); err != nil || g.Status != flow.FlowCancelled {
+		if g, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "mallory", true); err != nil || g.Status != flow.FlowCancelled {
 			t.Errorf("an admin: %v %v", g, err)
 		}
 	})
@@ -536,7 +560,7 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		r := newOnbRig(t)
 		f, _ := r.start(t, "carol", "onb-x2", r.params(t, nil))
 		f, cid, _ := r.toCeremony(t, f)
-		if _, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
+		if _, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
 			t.Errorf("cancel after the ceremony step started: %v", err)
 		}
 		if c, _ := r.svc.GetChange(ctx, cid); c.Status != custody.ChangeApproved {
@@ -551,7 +575,7 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		cid := r.changeID(t, f, "dkg_propose")
 		r.sign(t, cid, r.admins[0])
 		r.sign(t, cid, r.admins[1])
-		if _, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
+		if _, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
 			t.Errorf("cancel with an approved DKG change: %v", err)
 		}
 	})
@@ -561,13 +585,13 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		f, cid, keyset := r.toCeremony(t, f)
 		r.mark(t, cid, r.ceremonyResult(keyset, nil))
 		f = r.until(t, f.ID, waitingAt("shard_apply"))
-		flow.Confirm(ctx, r.pool, onbOrg, f.ID, "shard_apply", "admin-1")
+		flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1")
 		r.applyConfig()
 		f = r.until(t, f.ID, waitingAt("setting_await_approval"))
 		scid := r.changeID(t, f, "setting_propose")
 		r.svc.AddChangeApproval(ctx, scid, custody.ChangeApproval{Actor: "bob", Signature: make([]byte, 64)})
 		r.svc.AddChangeApproval(ctx, scid, custody.ChangeApproval{Actor: "dave", Signature: make([]byte, 64)})
-		if _, err := flow.CancelBy(ctx, r.pool, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
+		if _, err := flow.CancelBy(ctx, r.core, r.reg, onbOrg, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
 			t.Errorf("cancel after approval of the setting: %v", err)
 		}
 	})
@@ -589,32 +613,45 @@ func (r *onbRig) sign2(changeID string, k ed25519.PrivateKey) error {
 func TestGateOnboardingEveryStepIsIdempotent(t *testing.T) {
 	r := newOnbRig(t)
 	ctx := context.Background()
-	f := r.runToFinish(t)
 	k, _ := r.reg.Get("gate_onboarding")
-	results := map[string]json.RawMessage{}
-	for _, s := range f.Steps {
-		results[s.Name] = s.Result
-	}
 	count := func(q string) (n int) { r.pool.QueryRow(ctx, q).Scan(&n); return }
-	before := [4]int{count(`SELECT count(*) FROM change_requests`), count(`SELECT count(*) FROM gate_wallets`), count(`SELECT count(*) FROM gate_cert_issuances`), count(`SELECT count(*) FROM gate_clients`)}
-	for _, s := range k.Steps {
-		if s.Name == "finish" || s.Name == "await_funding" {
-			continue
+	rows := func() [5]int {
+		return [5]int{count(`SELECT count(*) FROM change_requests`), count(`SELECT count(*) FROM gate_wallets`), count(`SELECT count(*) FROM gate_cert_issuances`), count(`SELECT count(*) FROM gate_clients`),
+			count(`SELECT count(*) FROM flow_confirmations`)}
+	}
+	again := func(f *flow.Flow) {
+		results := map[string]json.RawMessage{}
+		for _, s := range f.Steps {
+			if s.Status == flow.StepDone {
+				results[s.Name] = s.Result
+			}
 		}
-		in := &flow.In{FlowID: f.ID, Org: onbOrg, Kind: "gate_onboarding", RequestedBy: "carol", Params: f.Params, Step: s.Name, Attempt: 2, StartedAt: time.Now(), Now: time.Now(), Results: results, Q: r.pool}
-		got, err := s.Run(ctx, in)
-		if errors.Is(err, flow.ErrNotYet) || err != nil {
-			t.Errorf("step %s run again: %v", s.Name, err)
-			continue
+		before := rows()
+		ran := 0
+		for _, s := range k.Steps {
+			if _, done := results[s.Name]; !done || s.Name == "finish" || s.Name == "await_funding" {
+				continue
+			}
+			in := &flow.In{FlowID: f.ID, Org: onbOrg, Kind: "gate_onboarding", RequestedBy: "carol", Params: f.Params, Step: s.Name, Attempt: 2, StartedAt: time.Now(), Now: time.Now(), Results: results, Q: r.worker}
+			got, err := s.Run(ctx, in)
+			ran++
+			if err != nil {
+				t.Errorf("step %s run again (flow at %v): %v", s.Name, *f.CurrentStep, err)
+				continue
+			}
+			if !sameJSON(got, results[s.Name]) {
+				t.Errorf("step %s run again gave another result:\n  %s\n  %s", s.Name, got, results[s.Name])
+			}
 		}
-		if !sameJSON(got, results[s.Name]) {
-			t.Errorf("step %s run again gave another result:\n  %s\n  %s", s.Name, got, results[s.Name])
+		if after := rows(); before != after {
+			t.Errorf("rows (changes, wallets, issuances, clients, confirmations) went from %v to %v by running the done steps again (flow at %v)", before, after, *f.CurrentStep)
+		}
+		if ran < 4 {
+			t.Errorf("only %d steps were run again", ran)
 		}
 	}
-	after := [4]int{count(`SELECT count(*) FROM change_requests`), count(`SELECT count(*) FROM gate_wallets`), count(`SELECT count(*) FROM gate_cert_issuances`), count(`SELECT count(*) FROM gate_clients`)}
-	if before != after {
-		t.Errorf("rows (changes, wallets, issuances, clients) went from %v to %v by running the steps again", before, after)
-	}
+	// at two points of the flow, with a different set of steps done each time: after the changes and the registry, and after the setting, the IdP and the certificate
+	r.runToFinish(t, again, again)
 }
 
 func sameJSON(a, b json.RawMessage) bool {
@@ -679,7 +716,7 @@ func TestGateOnboardingParamsAndSlug(t *testing.T) {
 	if g, _ := flow.Get(context.Background(), r.pool, onbOrg, f1.ID); stepOf(g, "validate").Status != flow.StepDone {
 		t.Errorf("the older onboarding was stopped by the newer: %s", stepsOf(g))
 	}
-	flow.CancelBy(context.Background(), r.pool, r.reg, onbOrg, f1.ID, "carol", true)
+	flow.CancelBy(context.Background(), r.core, r.reg, onbOrg, f1.ID, "carol", true)
 	tx, _ := r.pool.Begin(context.Background())
 	takenName, _ := custody.GateClientName("taken")
 	r.svc.RegisterGateClient(context.Background(), tx, takenName, "ops")
