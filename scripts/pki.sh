@@ -22,7 +22,7 @@ tee_ca() {
   if [ ! -x "$bin" ] || [ -n "$(find "$QV_ROOT/mpc-party/internal/attest" -newer "$bin" -name '*.go' 2>/dev/null | head -1)" ]; then
     # built only with -tags teesim, so no production binary contains it; production verifies against the vendor's root
     # go -C: the runner wrapper starts in the repository root whatever the caller's directory is
-    "${run[@]}" go -C "$QV_ROOT/mpc-party" build -tags teesim -o "$bin" ./internal/attest/cmd/qv-attest-ca
+    ${run[@]+"${run[@]}"} go -C "$QV_ROOT/mpc-party" build -tags teesim -o "$bin" ./internal/attest/cmd/qv-attest-ca
   fi
   "$bin" -dir "$QV_PKI_DIR/tee"
 }

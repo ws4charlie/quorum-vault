@@ -13,7 +13,8 @@ chart=deploy/helm/qv-business; sigchart=deploy/helm/qv-signing-core
 RUN="$(date +%s)"
 d="$WORK/dkg-flow-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 PFS=()
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml"; rm -rf "$d"; if [ -n "${CEREMONY_ON:-}" ]; then hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set ceremony.enabled=false --wait --timeout 6m > /dev/null 2>&1; fi' EXIT
+REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core")"   # the releases as the case found it: rolled back to at the end
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml"; rm -rf "$d"; rel_rollback "$REL0"' EXIT
 t0=$SECONDS
 for i in 0 1 2; do [ -s "$S/admin.seed.$i" ] || { bad "no $S/admin.seed.$i (the lane's admin seeds)"; exit 1; }; done
 KEYS=()

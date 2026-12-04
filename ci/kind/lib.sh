@@ -140,6 +140,24 @@ kind_kubeadm_patches() {
 }
 # kube-system's own workloads with the small profile (up.sh, kubectl set resources --requests: limits stay), as kind/name:container=cpu
 KIND_SMALL_SYSTEM="deployment/coredns:coredns=10m daemonset/kindnet:kindnet-cni=10m"
+# Putting Helm releases back: a smoke case that changes a release records its revision first and rolls back to it when it ends (the runner fails a case that leaves other values, smoke/values-lib.sh).
+#   REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core")"     before the case changes anything
+#   rel_rollback "$REL0"                                                     in the case's EXIT trap, after its overlay files are removed
+# The rollback is `helm rollback <release> <revision>`: the release gets the recorded revision's values and manifest back exactly (a new revision with the old content), which a re-install
+# with "the values the case thinks it started from" does not guarantee (--reuse-values and --set leave explicit values that were defaults before).
+rel_revs() { # NAMESPACE/RELEASE ... -> one "NAMESPACE/RELEASE REVISION" line each
+  local r
+  for r in "$@"; do printf '%s %s\n' "$r" "$(helm --kube-context "$CTX" history "${r##*/}" -n "${r%%/*}" --max 1 -o json 2>/dev/null | jq -r '.[0].revision // empty')"; done
+}
+rel_rollback() { # the lines rel_revs printed
+  local r rev cur rc=0
+  while read -r r rev; do
+    [ -n "$r" ] && [ -n "$rev" ] || continue
+    cur="$(rel_revs "$r" | awk '{print $2}')"
+    [ "$cur" = "$rev" ] || helm --kube-context "$CTX" rollback "${r##*/}" "$rev" -n "${r%%/*}" --wait --timeout 6m > /dev/null 2>&1 || { echo "rel_rollback: could not put $r back to revision $rev" >&2; rc=1; }
+  done <<< "$1"
+  return $rc
+}
 # The values files of qv-business in the lane, as helm flags: values-kind.yaml, then the overlays other lane steps registered in the work dir
 # ($WORK/values-business-*.yaml; gate.sh writes values-business-gate.yaml for AgentGate). Every later upgrade of the chart (smoke/upgrade.sh, gate.sh)
 # uses it, so it installs what the cluster runs and not values-kind.yaml alone.

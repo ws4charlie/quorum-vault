@@ -26,6 +26,8 @@ jobs:
           helm version
       - name: keep mode guards (no cluster)
         run: ci/kind/keep_test.sh
+      - name: release-values guard of the smoke runner (no cluster)
+        run: ci/kind/values_test.sh
       - name: console guards (no cluster)
         run: ci/kind/console_test.sh
       - name: Keycloak's name guards (no cluster)

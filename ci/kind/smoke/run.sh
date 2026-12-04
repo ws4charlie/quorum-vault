@@ -16,12 +16,22 @@ fi
 logs="${QV_KIND_SMOKE_LOGS:-}"
 if [ -z "$logs" ]; then logs="$(. "$here/../lib.sh" && echo "$WORK/smoke-logs")"; fi
 mkdir -p "$logs"
+# Around every case the Helm releases' values are recorded and compared (values-lib.sh): a case leaves the lane as it found it, or lists the change in values-changes with a reason.
+. "$here/values-lib.sh"
+snap() ( . "$here/../lib.sh"; . "$here/values-lib.sh"; values_snapshot "$1" )
 cases=("$@"); [ ${#cases[@]} -gt 0 ] || cases=(install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record zone gate-sepolia teesim)
 fail=()
 for c in "${cases[@]}"; do
   echo "=== $c"
   t=$SECONDS
-  if "$here/$c.sh" 2>&1 | tee "$logs/$c.log"; then echo "--- $c: ok ($((SECONDS - t)) s)"; else echo "--- $c: FAILED ($((SECONDS - t)) s)"; fail+=("$c"); fi
+  have_snap=0; snap "$logs/$c.values.before" 2> "$logs/$c.values.err" && have_snap=1
+  if "$here/$c.sh" 2>&1 | tee "$logs/$c.log"; then ok=1; else ok=0; fi
+  if [ "$have_snap" = 1 ]; then
+    if snap "$logs/$c.values.after" > /dev/null 2>&1; then
+      if ! msg="$(values_diff "$logs/$c.values.before" "$logs/$c.values.after" "$c" "$here/values-changes")"; then echo "$msg" | tee -a "$logs/$c.log"; ok=0; fi
+    else echo "values: could not read the releases after case $c" | tee -a "$logs/$c.log"; ok=0; fi
+  else echo "values: could not read the releases before case $c (is the lane up?)" | tee -a "$logs/$c.log"; ok=0; fi
+  if [ "$ok" = 1 ]; then echo "--- $c: ok ($((SECONDS - t)) s)"; else echo "--- $c: FAILED ($((SECONDS - t)) s)"; fail+=("$c"); fi
 done
 [ ${#fail[@]} -eq 0 ] && { echo "smoke: all ok"; exit 0; }
 for c in "${fail[@]}"; do

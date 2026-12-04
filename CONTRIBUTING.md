@@ -24,6 +24,7 @@ make dev-env && make setup && make mpc-build
 |---|---|
 | `make test-short` | Unit and integration tests, fast |
 | `make test` | Every package; fails instead of skipping if Postgres or SoftHSM is missing |
+| `make test-db` | The tests that need Postgres, with the CI set-up (OpenBao PKI, both Postgres servers on free ports) and `QV_REQUIRE_DB=1`: a test that cannot get a database fails, and so does a skip that names one. **A change that touches the database (a migration, a role or grant, a service that reads or writes it) runs this before it is pushed**; plain `go test` skips those tests without a database and says `ok` (a broken roles test once passed that way in 0.2 s). `ci/prepush.sh` does not run them |
 | `make test-e2e-all` | Every CI group at once, in parallel lanes, about ten minutes with 8 lanes. Needs Docker, `make softhsm mpc-build` once, and leaves the ports of `make setup` alone |
 | `make test-e2e-all GROUPS=e2e-btc-cold,test` | Some groups (`evm`, `btc` and `sol` stand for all of theirs); `LANES=4` changes the lane count. It needs about 5.5 GB of free memory in the Docker VM (a Solana validator is ~1.6 GB) and refuses to start with a message when there is less; `QV_E2E_FORCE=1` overrides |
 
