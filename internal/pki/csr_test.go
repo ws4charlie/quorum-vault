@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -53,6 +55,9 @@ type fakeBao struct {
 	mode   string
 	asked  []map[string]any
 	status int
+	mu     sync.Mutex
+	renews int
+	period int // lease_duration the fake answers to renew-self
 }
 
 func newFakeBao(t *testing.T) (*fakeBao, string) {
@@ -63,12 +68,23 @@ func newFakeBao(t *testing.T) (*fakeBao, string) {
 	ca, _ := x509.ParseCertificate(der)
 	f := &fakeBao{ca: ca, caKey: k}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if r.Header.Get("X-Vault-Token") != "gate-cert-token" {
 			w.WriteHeader(403)
 			return
 		}
 		if f.status != 0 {
 			w.WriteHeader(f.status)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/auth/token/renew-self") {
+			f.renews++
+			p := f.period
+			if p == 0 {
+				p = 720 * 3600
+			}
+			json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"lease_duration": p, "renewable": true}})
 			return
 		}
 		var req map[string]any
@@ -103,6 +119,16 @@ func newFakeBao(t *testing.T) (*fakeBao, string) {
 			csr.PublicKey = &p256(t).PublicKey
 		case "evil-ip":
 			c.IPAddresses = []net.IP{net.ParseIP("10.0.0.1")}
+		case "evil-cn":
+			c.Subject.CommonName = "core"
+		case "evil-org":
+			c.Subject.Organization = []string{"x"}
+		case "evil-future":
+			c.NotBefore = time.Now().Add(48 * time.Hour)
+		case "evil-othername":
+			// an otherName SAN next to the URI: Go's parser would drop it, the check reads the extension
+			c.ExtraExtensions = []pkix.Extension{{Id: []int{2, 5, 29, 17}, Value: sanWithOtherName(u.String())}}
+			c.URIs = nil
 		}
 		der, _ := x509.CreateCertificate(rand.Reader, c, f.ca, csr.PublicKey, f.caKey)
 		json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"certificate": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), "serial_number": "aa:bb:cc",
@@ -238,7 +264,7 @@ func TestCheckCSRRefusals(t *testing.T) {
 // Guard: OpenBao's answer is not trusted. A certificate with an extra name, a CA flag, a longer life, a server usage or another key than the request's is refused. And the
 // request's names are the Vault's: when the code does not send the URI SAN, the certificate comes back without it and is refused (the mutation check of this guard).
 func TestIssuedCertificateIsCheckedAgainstTheRequest(t *testing.T) {
-	for _, mode := range []string{"evil-san", "evil-ip", "evil-ca", "evil-ttl", "evil-usage", "evil-key"} {
+	for _, mode := range []string{"evil-san", "evil-ip", "evil-ca", "evil-ttl", "evil-usage", "evil-key", "evil-cn", "evil-org", "evil-future", "evil-othername"} {
 		f, tok := newFakeBao(t)
 		f.mode = mode
 		s := signer(t, f, tok, 24*time.Hour)
@@ -269,12 +295,16 @@ func TestCSRSignerOpenBaoAnswers(t *testing.T) {
 	}
 	f.status = 403
 	var rf *CSRRefused
-	if _, _, _, _, err := s.IssueFromCSR(context.Background(), csr, gateID, 0); !errors.As(err, &rf) {
+	// the worker's own token refused (expired, revoked): ErrAuth, not a refusal of the CSR
+	if _, _, _, _, err := s.IssueFromCSR(context.Background(), csr, gateID, 0); !errors.Is(err, ErrAuth) || errors.As(err, &rf) {
 		t.Errorf("403: %v", err)
+	}
+	if st := s.Status(); st.OK {
+		t.Error("the token is reported ok after a refusal")
 	}
 	f.status = 0
 	os.WriteFile(tok, []byte("wrong"), 0o600)
-	if _, _, _, _, err := s.IssueFromCSR(context.Background(), csr, gateID, 0); !errors.As(err, &rf) {
+	if _, _, _, _, err := s.IssueFromCSR(context.Background(), csr, gateID, 0); !errors.Is(err, ErrAuth) {
 		t.Errorf("a wrong token: %v", err)
 	}
 	if _, err := NewCSRSigner("http://openbao:8200", tok, nil, time.Hour, false); err == nil {
@@ -287,5 +317,61 @@ func TestCSRSignerOpenBaoAnswers(t *testing.T) {
 	}
 	if _, err := NewCSRSigner("https://openbao:8200", tok, nil, 720*time.Hour, false); err != nil {
 		t.Errorf("30 days: %v", err)
+	}
+}
+
+// sanWithOtherName is a SAN extension value with an otherName GeneralName ([0]) and the URI.
+func sanWithOtherName(uri string) []byte {
+	other := []byte{0xa0, 0x0e, 0x06, 0x03, 0x2a, 0x03, 0x04, 0xa0, 0x07, 0x0c, 0x05, 'h', 'e', 'l', 'l', 'o'}
+	u := append([]byte{0x86, byte(len(uri))}, []byte(uri)...)
+	body := append(other, u...)
+	return append([]byte{0x30, byte(len(body))}, body...)
+}
+
+// Guard (V12 fix1): the worker renews its own periodic token itself: at the first sign call, again only after half the period, by RunRenewal on a timer, and a refusal is
+// ErrAuth with the state and the ALERT line that say so.
+func TestTokenIsRenewedByTheWorker(t *testing.T) {
+	f, tok := newFakeBao(t)
+	f.period = 3600 // one hour
+	s := signer(t, f, tok, 24*time.Hour)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	csr := csrFor(t, p256(t), &x509.CertificateRequest{})
+	if _, _, _, _, err := s.IssueFromCSR(context.Background(), csr, gateID, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f.renews != 1 || !s.Status().OK || !s.Status().Expires.After(now.Add(59*time.Minute)) {
+		t.Fatalf("after the first call: %d renewals, %+v", f.renews, s.Status())
+	}
+	now = now.Add(20 * time.Minute) // less than half the period: no renewal
+	s.IssueFromCSR(context.Background(), csr, gateID, 0)
+	if f.renews != 1 {
+		t.Errorf("renewed before half the period: %d", f.renews)
+	}
+	now = now.Add(15 * time.Minute) // 35 min: past half
+	s.IssueFromCSR(context.Background(), csr, gateID, 0)
+	if f.renews != 2 {
+		t.Errorf("not renewed after half the period: %d", f.renews)
+	}
+	// the loop renews on its own, and a refusal is an ALERT line
+	var logs strings.Builder
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { s.RunRenewal(ctx, 20*time.Millisecond, slog.New(slog.NewTextHandler(&logs, nil))); close(done) }()
+	time.Sleep(150 * time.Millisecond)
+	f.mu.Lock()
+	f.status = 403
+	f.mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	<-done
+	f.mu.Lock()
+	n := f.renews
+	f.mu.Unlock()
+	if n < 4 {
+		t.Errorf("the loop renewed %d times", n)
+	}
+	if !strings.Contains(logs.String(), "ALERT") || s.Status().OK {
+		t.Errorf("a refused renewal: status %+v, log %q", s.Status(), logs.String())
 	}
 }

@@ -16,6 +16,5 @@ CREATE TABLE gate_cert_issuances (
 CREATE INDEX gate_cert_issuances_client ON gate_cert_issuances (client, issued_at DESC);
 GRANT SELECT, INSERT ON gate_cert_issuances TO qv_worker;
 GRANT SELECT ON gate_cert_issuances TO qv_core;
--- the flow records the end of the certificate it issued against the client, so the expiry alert and metric (which read gate_clients) work before Gate's first call. The two
--- columns only: the registry columns stay the core's (gate_clients_guard), and the core's own observations keep using GREATEST.
-GRANT UPDATE (cert_not_before, cert_not_after) ON gate_clients TO qv_worker;
+-- The worker has NO write on gate_clients: an issued certificate is recorded here and nowhere else. The expiry alert and the metric read what the core has SEEN in use; an issued
+-- certificate counts only for a client the core has not seen yet (custody.GateClients), so a certificate that someone else asked for can never hide the expiry of the one a Gate uses.

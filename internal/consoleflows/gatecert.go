@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/custody"
@@ -20,11 +21,13 @@ import (
 //	params  {"slug": "<1-32 of [a-z0-9-]>", "csr_pem": "<a PEM CERTIFICATE REQUEST, ECDSA P-256, no SANs>"}
 //	validate  the Gate client business/agentgate-<slug> is registered and active (V10), unless the flow is part of onboarding (V13 passes RequireRegistered false)
 //	issue     OpenBao signs the CSR (role gate-client, internal/pki/csr.go); idempotent by flow id (a rerun finds the certificate of the first run)
-//	record    the certificate's end is recorded on the client (gate_clients), so the expiry alert and metric work before Gate's first call; audit console.cert.issued
+//	record    audit console.cert.issued. The issued certificate is recorded in gate_cert_issuances (the issue step) and NOWHERE ELSE: the expiry alert and metric use the certificate the
+//	          core has seen in use, and an issued one only for a client not seen yet (custody.GateClients), so a certificate someone else asked for never hides a Gate's real expiry
 //
-// Starters: console-operator and console-admin, with no approval in v1 (B9): a certificate is useless without Gate's private key, which only Gate holds, and the Vault
-// signs only the identity of a client it already registered. The old certificate stays valid until it expires: there is no revocation in v1. The result holds the
-// certificate and the issuing CA chain (public) and no private material: the CSR is public key and signature only, and the private key never reaches the Vault.
+// Starters: console-admin (the console's kind rule, console.kindRoles), with no approval in v1 (B9). What the Vault signs is the identity of a client it already registered,
+// for whatever key the starter's CSR carries: whoever starts the flow can get a valid certificate for any registered Gate with a key of their own. What that certificate
+// cannot do alone: a payment still needs Gate's credential, signed with Gate's credential key and verified by the signing zone against the gate setting. The old certificate
+// stays valid until it expires: there is no revocation in v1. The result holds the certificate and the issuing CA chain (public) and no private material.
 
 // GateCertParams are the params of the kind.
 type GateCertParams struct {
@@ -62,6 +65,9 @@ type CertDeps struct {
 	Svc     *custody.Service
 	Signer  *pki.CSRSigner
 	MaxWait time.Duration // how long a transient OpenBao failure is waited out (default 10 minutes)
+	// MinInterval: a new gate_cert for a Gate is refused while another for it is running, or one was issued less than this ago (default 10 minutes; negative turns it off: tests).
+	MinInterval time.Duration
+	Log         *slog.Logger
 	// RequireRegistered: the Gate client must be registered and active (the default for renewals and for now); V13's onboarding flow, which registers the client itself, sets false
 	// for the validate step.
 	RequireRegistered bool
@@ -98,7 +104,7 @@ func GateCertSteps(d *CertDeps) []flow.Step {
 			if err := configured(); err != nil {
 				return nil, err
 			}
-			id, _, err := identity(in)
+			id, p, err := identity(in)
 			if err != nil {
 				return nil, err
 			}
@@ -110,6 +116,9 @@ func GateCertSteps(d *CertDeps) []flow.Step {
 				if !ok {
 					return nil, &flow.StepError{Code: "client_not_registered", Message: "no registered, active Gate client " + id + ": register the Gate first"}
 				}
+			}
+			if err := d.rateLimit(ctx, in, id, p.Slug); err != nil {
+				return nil, err
 			}
 			return json.Marshal(map[string]string{"client": id})
 		}},
@@ -128,9 +137,14 @@ func GateCertSteps(d *CertDeps) []flow.Step {
 			if iss == nil { // the first run
 				cert, chain, serial, notAfter, err := d.Signer.IssueFromCSR(ctx, []byte(p.CSRPEM), id, 0)
 				if err != nil {
-					return nil, certFailure(err, in, d.MaxWait)
+					return nil, d.certFailure(err, in)
 				}
 				c, _ := certNotBefore(cert)
+				// logged BEFORE it is stored: a crash between the signing and the store leaves a certificate that OpenBao holds and the Vault does not; its serial is here to find it
+				// (the rerun issues another one; the first stays valid until it expires, as there is no revocation in v1)
+				if d.Log != nil {
+					d.Log.Info("gate certificate signed, storing it", "client", id, "serial", serial, "not_after", notAfter.Format(time.RFC3339), "flow", in.FlowID.String())
+				}
 				if iss, err = d.Svc.StoreGateCertIssuance(ctx, custody.GateCertIssuance{FlowID: in.FlowID, Client: id, Serial: serial, NotBefore: c, NotAfter: notAfter, CertPEM: string(cert), CAPEM: string(chain)}, []byte(p.CSRPEM), in.RequestedBy); err != nil {
 					return nil, err
 				}
@@ -138,31 +152,18 @@ func GateCertSteps(d *CertDeps) []flow.Step {
 			return json.Marshal(GateCertResult{Client: iss.Client, CertPEM: iss.CertPEM, CAChain: iss.CAPEM, Serial: iss.Serial, NotBefore: iss.NotBefore.UTC().Format(time.RFC3339), NotAfter: iss.NotAfter.UTC().Format(time.RFC3339)})
 		}},
 		{Name: "record", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
-			if err := configured(); err != nil {
-				return nil, err
-			}
 			var res GateCertResult
 			if err := json.Unmarshal(in.Results["issue"], &res); err != nil || res.Client == "" {
 				return nil, fmt.Errorf("the issue step has no certificate")
 			}
-			nb, _ := time.Parse(time.RFC3339, res.NotBefore)
-			na, _ := time.Parse(time.RFC3339, res.NotAfter)
-			if err := d.Svc.RecordGateCertEnd(ctx, res.Client, nb, na); err != nil {
-				if errors.Is(err, custody.ErrNotFound) {
-					if d.RequireRegistered {
-						return nil, &flow.StepError{Code: "client_not_registered", Message: "the Gate client is not registered: the certificate end cannot be recorded"}
-					}
-					return json.RawMessage(`{"recorded":false}`), nil // onboarding: the registration comes later and the core observes the certificate at the first call
-				}
-				return nil, err
-			}
 			in.Audit("console.cert.issued", map[string]any{"name": res.Client, "serial": res.Serial, "not_after": res.NotAfter})
-			return json.RawMessage(`{"recorded":true}`), nil
+			return json.RawMessage(`{"audited":true}`), nil
 		}},
 	}
 }
 
-func certFailure(err error, in *flow.In, maxWait time.Duration) error {
+func (d *CertDeps) certFailure(err error, in *flow.In) error {
+	maxWait := d.MaxWait
 	if maxWait == 0 {
 		maxWait = 10 * time.Minute
 	}
@@ -173,10 +174,40 @@ func certFailure(err error, in *flow.In, maxWait time.Duration) error {
 			return &flow.StepError{Code: "pki_unavailable", Message: "the certificate issuer could not be reached for " + maxWait.String()}
 		}
 		return flow.ErrNotYet
+	case errors.Is(err, pki.ErrAuth):
+		// the worker's own OpenBao token was refused: not the request's fault, and not a refusal of the CSR. The flow fails with a code of its own (the step can be retried once
+		// the token is renewed or replaced) and an ALERT line says what to do.
+		if d.Log != nil {
+			d.Log.Error("ALERT the worker's OpenBao token for Gate certificates was refused: renew or replace it (docs/runbooks/agentgate-client.md), then retry the flow's step", "flow", in.FlowID.String(), "error", err.Error())
+		}
+		return &flow.StepError{Code: "pki_auth", Message: "the certificate issuer refused the Vault's own credential: the operator must renew or replace the worker's OpenBao token, then retry this step"}
 	case errors.As(err, &rf):
 		return &flow.StepError{Code: "cert_refused", Message: rf.Reason}
 	}
 	return err
+}
+
+// rateLimit refuses a second gate_cert for a Gate while another for the same slug is running (the older one goes first), or while one was issued less than MinInterval ago.
+func (d *CertDeps) rateLimit(ctx context.Context, in *flow.In, client, slug string) error {
+	min := d.MinInterval
+	if min < 0 {
+		return nil
+	}
+	if min == 0 {
+		min = 10 * time.Minute
+	}
+	var running, recent int
+	if err := d.Svc.Pool.QueryRow(ctx, `SELECT count(*) FROM flows WHERE kind = 'gate_cert' AND params->>'slug' = $1 AND status IN ('running', 'waiting') AND id <> $2
+		AND created_at < (SELECT created_at FROM flows WHERE id = $2)`, slug, in.FlowID).Scan(&running); err != nil {
+		return err
+	}
+	if err := d.Svc.Pool.QueryRow(ctx, `SELECT count(*) FROM gate_cert_issuances WHERE client = $1 AND flow_id <> $2 AND issued_at > now() - make_interval(secs => $3)`, client, in.FlowID, min.Seconds()).Scan(&recent); err != nil {
+		return err
+	}
+	if running > 0 || recent > 0 {
+		return &flow.StepError{Code: "cert_rate_limited", Message: fmt.Sprintf("a certificate for this Gate is being issued or was issued less than %s ago: wait and start the flow again", min)}
+	}
+	return nil
 }
 
 // GateCert is the kind gate_cert. d is nil in the core, which only checks params.

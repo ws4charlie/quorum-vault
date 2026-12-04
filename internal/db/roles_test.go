@@ -909,8 +909,7 @@ func TestGateRegistryGrants(t *testing.T) {
 	_ = ctx
 }
 
-// The Gate certificate flow's rights (0048): the worker writes the issuance rows (public material, no update, no delete) and the end of a certificate on gate_clients (two
-// columns); the core reads the issuances; nobody else sees them; a private key cannot be stored.
+// The Gate certificate flow's rights (0048): the worker writes the issuance rows (public material, no update, no delete) and nothing on gate_clients; the core reads the issuances; nobody else sees them; a private key cannot be stored.
 func TestGateCertIssuanceGrants(t *testing.T) {
 	pool := dbtest.New(t)
 	const cl = "spiffe://quorumvault/business/agentgate-g"
@@ -925,7 +924,8 @@ func TestGateCertIssuanceGrants(t *testing.T) {
 	}
 	denied(t, w, "worker", `UPDATE gate_cert_issuances SET serial = 'x'`)
 	denied(t, w, "worker", `DELETE FROM gate_cert_issuances`)
-	allowed(t, w, "worker", `UPDATE gate_clients SET cert_not_after = now() WHERE name = '`+cl+`'`)
+	denied(t, w, "worker", `UPDATE gate_clients SET cert_not_after = now() WHERE name = '`+cl+`'`) // an issued certificate is recorded in gate_cert_issuances and nowhere else
+	denied(t, w, "worker", `UPDATE gate_clients SET cert_not_before = now() WHERE name = '`+cl+`'`)
 	denied(t, w, "worker", `UPDATE gate_clients SET status = 'disabled' WHERE name = '`+cl+`'`)
 	denied(t, w, "worker", `UPDATE gate_clients SET last_call_at = now() WHERE name = '`+cl+`'`)
 	allowed(t, c, "core", `SELECT count(*) FROM gate_cert_issuances`)

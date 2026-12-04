@@ -170,6 +170,8 @@ gateCert:
   tokenSecret: qv-gate-cert-signer   # an existing Secret with the key `token`
   caSecret: ""                   # an existing Secret with the key `ca.crt` of the CA that signed OpenBao's certificate; empty for a public one
   ttl: 720h                      # the Gate certificate's lifetime (1h-720h, the role's maximum): 30 days, renewed at two thirds
+  minInterval: 10m               # a new gate_cert for a Gate is refused while another for it runs or one was issued less than this ago
+  # tokenSecret's token must be PERIODIC and renewable (the worker renews it itself; deploy/openbao/prod/policies/gate-cert-signer.hcl)
 podDisruptionBudgets: { enabled: true }                         # core, worker, relay: minAvailable 1 (archiver has one replica: none)
 topologySpread: { enabled: true }                               # spread replicas over nodes (soft)
 

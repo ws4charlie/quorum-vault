@@ -9,6 +9,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -38,7 +39,8 @@ type bao struct {
 	*httptest.Server
 	mu    sync.Mutex
 	calls int
-	fail  int // answer 503 this many times
+	fail  int  // answer 503 this many times
+	deny  bool // the worker's token is refused (403 everywhere)
 }
 
 func newBao(t *testing.T) (*bao, *pki.CSRSigner) {
@@ -51,7 +53,19 @@ func newBao(t *testing.T) (*bao, *pki.CSRSigner) {
 	b.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b.mu.Lock()
 		defer b.mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/auth/token/renew-self") {
+			if b.deny {
+				w.WriteHeader(403)
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]any{"auth": map[string]any{"lease_duration": 720 * 3600, "renewable": true}})
+			return
+		}
 		b.calls++
+		if b.deny {
+			w.WriteHeader(403)
+			return
+		}
 		if b.fail > 0 {
 			b.fail--
 			w.WriteHeader(503)
@@ -95,7 +109,7 @@ func newCertRig(t *testing.T) *certRig {
 	svc.ChangeCfg = custody.ChangeSettings{Org: certOrg, Production: true, TTL: time.Hour}
 	b, signer := newBao(t)
 	reg := flow.NewRegistry(auth.Production)
-	if err := reg.Register(GateCert(&CertDeps{Svc: svc, Signer: signer, RequireRegistered: true})); err != nil {
+	if err := reg.Register(GateCert(&CertDeps{Svc: svc, Signer: signer, RequireRegistered: true, MinInterval: -1})); err != nil {
 		t.Fatal(err)
 	}
 	k, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -179,10 +193,10 @@ func TestGateCertFlowIssuesRecordsAndAudits(t *testing.T) {
 	if !r.key.PublicKey.Equal(c.PublicKey) {
 		t.Error("the certificate is for another key")
 	}
-	// recorded on the client: the end is there before any call, and the daily check sees the client
+	// the issued certificate is in gate_cert_issuances and NOT on the client's row: the expiry check shows it only because the core has not seen the client yet
 	var na time.Time
-	if err := r.pool.QueryRow(ctx, `SELECT cert_not_after FROM gate_clients WHERE name = $1`, name).Scan(&na); err != nil || !na.Equal(c.NotAfter.Truncate(time.Microsecond)) && na.Sub(c.NotAfter).Abs() > time.Second {
-		t.Fatalf("cert_not_after %v vs %v (%v)", na, c.NotAfter, err)
+	if err := r.pool.QueryRow(ctx, `SELECT cert_not_after FROM gate_clients WHERE name = $1`, name).Scan(&na); err != nil || na.After(time.Unix(0, 0)) {
+		t.Fatalf("the flow wrote the client's observed certificate: %v (%v)", na, err)
 	}
 	rows, err := custody.GateClients(ctx, r.pool, time.Now())
 	if err != nil || len(rows) != 1 || rows[0].Name != name || rows[0].DaysLeft(time.Now()) < 29 {
@@ -216,7 +230,7 @@ func TestGateCertIssueStepIsIdempotentByFlowID(t *testing.T) {
 	ctx := context.Background()
 	r.register(t, "acme")
 	f := r.start(t, "acme", r.csr(t), "k2")
-	steps := GateCertSteps(&CertDeps{Svc: r.svc, Signer: mustSigner(t, r), RequireRegistered: true})
+	steps := GateCertSteps(&CertDeps{Svc: r.svc, Signer: mustSigner(t, r), RequireRegistered: true, MinInterval: -1})
 	in := &flow.In{FlowID: f.ID, Org: certOrg, RequestedBy: "carol", Params: f.Params, Step: "issue", Now: time.Now(), StartedAt: time.Now()}
 	a, err := steps[1].Run(ctx, in)
 	if err != nil {
@@ -279,11 +293,10 @@ func TestGateCertFlowRefusals(t *testing.T) {
 	}
 }
 
-// Guard: a transient OpenBao failure is waited out, and a renewal (a second flow for the same client) moves the recorded end forward, never back.
-func TestGateCertFlowWaitsOutOpenBaoAndRenewalMovesTheEndForward(t *testing.T) {
+// Guard: a transient OpenBao failure is waited out.
+func TestGateCertFlowWaitsOutOpenBao(t *testing.T) {
 	r := newCertRig(t)
-	ctx := context.Background()
-	name := r.register(t, "acme")
+	r.register(t, "acme")
 	r.bao.fail = 2
 	f := r.start(t, "acme", r.csr(t), "k5")
 	got := r.until(t, f.ID, func(f *flow.Flow) bool { return f.Status == flow.FlowWaiting || f.Status == flow.FlowFailed })
@@ -293,22 +306,91 @@ func TestGateCertFlowWaitsOutOpenBaoAndRenewalMovesTheEndForward(t *testing.T) {
 	if got = r.until(t, f.ID, done); got.Status != flow.FlowSucceeded {
 		t.Fatalf("the flow did not recover: %+v", got.Steps)
 	}
-	var first time.Time
-	r.pool.QueryRow(ctx, `SELECT cert_not_after FROM gate_clients WHERE name=$1`, name).Scan(&first)
-	time.Sleep(1100 * time.Millisecond) // certificate times are whole seconds
-	r.until(t, r.start(t, "acme", r.csr(t), "k6").ID, done)
-	var second time.Time
-	r.pool.QueryRow(ctx, `SELECT cert_not_after FROM gate_clients WHERE name=$1`, name).Scan(&second)
-	if !second.After(first) {
-		t.Errorf("the renewal did not move the end forward: %v -> %v", first, second)
+}
+
+// Guard (V12 fix1, P2-1): a certificate someone else had issued for the client never moves the expiry alert of the certificate the core has SEEN. Before the first call the newest
+// issued one is what alerts; once a certificate has been seen, the seen one decides, however many are issued.
+func TestIssuedCertificatesNeverMaskTheSeenCertificatesExpiry(t *testing.T) {
+	r := newCertRig(t)
+	ctx := context.Background()
+	name := r.register(t, "acme")
+	now := time.Now()
+	issue := func(flowID, serial string, na time.Time) {
+		if _, err := r.pool.Exec(ctx, `INSERT INTO gate_cert_issuances (flow_id, client, serial, cert_not_before, cert_not_after, cert_pem, ca_pem, csr_sha256, requested_by)
+			VALUES ($1, $2, $3, $4, $5, '-----BEGIN CERTIFICATE-----', 'ca', decode(repeat('ab', 32), 'hex'), 'u')`, flowID, name, serial, na.Add(-30*24*time.Hour), na); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// an older certificate never moves it back
-	if err := r.svc.RecordGateCertEnd(ctx, name, first.Add(-time.Hour), first); err != nil {
+	days := func() int {
+		rows, err := custody.GateClients(ctx, r.pool, now)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("rows %+v %v", rows, err)
+		}
+		return rows[0].DaysLeft(now)
+	}
+	// before any call: the issued certificate alerts (this one ends in 3 days); a newer one (30 days) is the newest and replaces it
+	issue("11111111-1111-4111-8111-111111111111", "01", now.Add(3*24*time.Hour+time.Hour))
+	if d := days(); d != 3 {
+		t.Fatalf("before the first call: %d days left, want 3", d)
+	}
+	issue("22222222-2222-4222-8222-222222222222", "02", now.Add(30*24*time.Hour+time.Hour))
+	if d := days(); d != 30 {
+		t.Fatalf("the newest issued certificate does not decide before the first call: %d", d)
+	}
+	// the core sees the certificate Gate really uses: it ends in 2 days. From now on only that one decides
+	if err := custody.UpsertGateClient(ctx, r.pool, name, now.Add(-28*24*time.Hour), now.Add(2*24*time.Hour+time.Hour), now); err != nil {
 		t.Fatal(err)
 	}
-	var third time.Time
-	r.pool.QueryRow(ctx, `SELECT cert_not_after FROM gate_clients WHERE name=$1`, name).Scan(&third)
-	if !third.Equal(second) {
-		t.Errorf("an older end moved it back: %v -> %v", second, third)
+	if d := days(); d != 2 {
+		t.Fatalf("the seen certificate does not decide: %d days left, want 2", d)
+	}
+	// an operator has another certificate issued for the client (30 days): the alert does not move
+	issue("33333333-3333-4333-8333-333333333333", "03", now.Add(30*24*time.Hour+2*time.Hour))
+	if d := days(); d != 2 {
+		t.Fatalf("an extra issued certificate moved the alert: %d days left, want 2", d)
+	}
+	var checks []string
+	if got, err := custody.NewGateCertChecker().Check(ctx, r.pool, now, slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	} else {
+		checks = got
+	}
+	if len(checks) != 1 {
+		t.Errorf("the daily check does not alert for the seen certificate that ends in 2 days: %v", checks)
+	}
+}
+
+// Guard (V12 fix1): the worker's own OpenBao token being refused is a flow failure of its own (pki_auth), not cert_refused, and it is not stored as an issuance; a second gate_cert for
+// the same Gate while one runs, or right after one was issued, is refused.
+func TestGateCertFlowAuthFailureAndRateLimit(t *testing.T) {
+	r := newCertRig(t)
+	ctx := context.Background()
+	r.register(t, "acme")
+	r.bao.deny = true
+	f := r.until(t, r.start(t, "acme", r.csr(t), "k7").ID, done)
+	st := f.Steps[1]
+	if f.Status != flow.FlowFailed || st.ErrorCode == nil || *st.ErrorCode != "pki_auth" {
+		t.Fatalf("a refused token: %s %+v", f.Status, st)
+	}
+	var n int
+	r.pool.QueryRow(ctx, `SELECT count(*) FROM gate_cert_issuances`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d issuances after a refused token", n)
+	}
+	// the rate limit: with it on (default 10 minutes), the first issues, an immediate second is refused at validate
+	r.bao.deny = false
+	k, _ := r.reg.Get("gate_cert")
+	_ = k
+	limited := flow.NewRegistry(auth.Production)
+	signer := mustSigner(t, r)
+	limited.Register(GateCert(&CertDeps{Svc: r.svc, Signer: signer, RequireRegistered: true}))
+	r.e = &flow.Engine{Pool: r.pool, Reg: limited, Poll: 10 * time.Millisecond, WaitPoll: 10 * time.Millisecond}
+	r.reg = limited
+	if f = r.until(t, r.start(t, "acme", r.csr(t), "k8").ID, done); f.Status != flow.FlowSucceeded {
+		t.Fatalf("the first flow: %+v", f.Steps)
+	}
+	f = r.until(t, r.start(t, "acme", r.csr(t), "k9").ID, done)
+	if f.Status != flow.FlowFailed || f.Steps[0].ErrorCode == nil || *f.Steps[0].ErrorCode != "cert_rate_limited" {
+		t.Fatalf("a second flow right after: %s %+v", f.Status, f.Steps[0])
 	}
 }

@@ -128,19 +128,28 @@ a SAN, a CA flag, a private key in the text) is a 400 at once. When the flow has
 - **What the certificate is:** subject CN `agentgate-<slug>`, one URI SAN `spiffe://quorumvault/business/agentgate-<slug>`, client authentication only, your key, **30 days**
   (`gateCert.ttl`, from the Vault's configuration, never from the request; the role's maximum is also 30 days). Renew at **two thirds, about day 20**: run the flow again with a new CSR (a new
   key is better than the same one). Why 30 days and not the 72 hours of the catalog's default: a renewal is a person's request through a flow, not a controller's automatic renewal,
-  so a 72-hour certificate would be expired over a weekend; 30 days leaves about 10 days to notice and renew. The alert and the metric (`qv_gate_cert_days_left`, the daily check) see the
-  new certificate's end as soon as the flow has recorded it, before the Gate's first call.
+  so a 72-hour certificate would be expired over a weekend; 30 days leaves about 10 days to notice and renew. The alert and the metric (`qv_gate_cert_days_left`, the daily check) use the certificate the **core has seen in use**; an issued certificate counts only for a Gate the core has not
+  seen yet (so it alerts before the first call), and once one has been seen, certificates issued for the client never move the alert (an operator cannot silence a real expiry by having another certificate issued).
 - **The old certificate stays valid until it expires.** There is **no revocation in v1**: to cut a Gate off, disable its client (`qv-gate client-status`, or the registry's status): the
-  TLS layer admits a per-Gate name only while the registry holds it active, so a disabled client's certificate stops working within seconds, wherever it is.
-- **No approval in v1:** a certificate is useless without the Gate's private key, which only the Gate holds, and the Vault signs only the identity of a client it already registered
-  (decision to confirm, B9).
+  TLS layer admits a per-Gate name only while the registry holds it active, so a disabled client's certificate stops working within seconds, wherever it is. While the database cannot be read, the core serves the last registry snapshot for up to **5 minutes**: a Gate disabled just before an outage stays admitted for up to that long.
+- **Who may start it, and no approval in v1:** only a **console-admin** (an operator gets 403; V13's onboarding flow, run by an operator, calls the issue step itself and is not blocked; one rule, `kindRoles` in the console). There is no change request or second approver in v1 (decision to confirm, B9). What the Vault signs is the identity of a client it already registered **for whatever key the starter's CSR carries**: whoever starts the flow can get a valid certificate for any registered Gate with a key of their own. What that certificate cannot do alone is pay: a payment still needs Gate's credential, signed with Gate's credential key and verified by the signing zone against the gate setting. A second `gate_cert` for a Gate is refused while another runs or one was issued less than 10 minutes ago (`gateCert.minInterval`).
 - **The core needs no config edit for it.** The per-Gate names are not on the service allow-list (`business/guardian,business/worker`, the legacy `business/agentgate`): the core's TLS
   layer and its service-certificate check ask the Gate registry for every name `business/agentgate-<slug>` and admit it only for a registered, active client of this org. V10's binding
   checks still apply: a Gate's token and certificate reach only its own wallets. (The token side still lists the OAuth client statically: `oidc.serviceClients`, section 3.)
-- **Who signs, with what.** The worker holds **no CA key**. Its credential is an OpenBao token whose policy is `update` on `pki-business/sign/gate-client` and nothing else, mounted as the file
-  `gateCert.tokenSecret`/`token`; the role allows only URI SANs of the shape `spiffe://quorumvault/business/agentgate-*`, client use, 30 days
-  (`deploy/openbao/pki-plan.json`, made from `internal/pki/openbao.go`). The worker also checks OpenBao's answer (exactly that one SAN, not a CA, client use only, your key, the lifetime).
-  In kind and CI this is the lane's OpenBao (tested). In production the token must come from the ceremony and be renewed by the platform: the production path has **never run**.
+- **Who signs, with what.** The worker holds **no CA key**. Its credential is an OpenBao **periodic, renewable token** whose policy is `update` on `pki-business/sign/gate-client` and `update`
+  on `auth/token/renew-self` (`deploy/openbao/prod/policies/gate-cert-signer.hcl`), mounted as the file `gateCert.tokenSecret`/`token`. The worker renews it itself, at half its period
+  before a sign call and every 6 hours, so it does not end while the worker runs. If it is refused anyway (revoked, OpenBao rebuilt, the file stale) the flow step fails with
+  **`pki_auth`** (not `cert_refused`; retry the step after fixing the token), the worker logs an **ALERT** line and the metric `qv_gate_cert_token_ok` is 0
+  (`qv_gate_cert_token_expires_seconds` says when it ends). **What the operator must provide in production:** the policy loaded in the ceremony; a token made with
+  `bao token create -policy=qv-gate-cert-signer -no-default-policy -orphan -period=720h`; its value in the Secret `gateCert.tokenSecret` (key `token`); an alert on `qv_gate_cert_token_ok == 0`;
+  and a new token if the worker was down for longer than the period. The production path has **never run**; the kind lane tests it with its own OpenBao.
+- **What the role limits, and what does.** The role allows URI SANs matching `spiffe://quorumvault/business/agentgate-*`, client use only, 30 days at most. OpenBao's glob `*` also matches `/`
+  and `.`, and its role has no regular expression, so the role alone does **not** stop a compromised worker token from getting `agentgate-a/b` or `agentgate-x.evil.com` signed. What stops such
+  a certificate is the **core**: the name must pass `IsGateCertName` (slug `[a-z0-9-]`, one path part) and be a registered, active client, both in the TLS handshake and in the service-certificate
+  check (the kind case signs both names with the worker's token and shows the core refusing them). A compromised worker token can therefore mint certificates only for names the registry
+  already holds (and cannot make a Gate's key). Registered clients are the real boundary.
+- **A certificate signed but not stored.** The worker logs the serial **before** it stores the certificate (`gate certificate signed, storing it`). After a crash between the two, OpenBao holds a
+  certificate the Vault does not; its serial is in that log line, and the rerun issues another one. The first stays valid until it expires (no revocation in v1).
 
 ## Several Gates, and the registry
 

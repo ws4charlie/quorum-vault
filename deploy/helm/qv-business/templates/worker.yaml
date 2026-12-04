@@ -40,6 +40,8 @@ spec:
             {{- if .Values.gateCert.enabled }}
             - -gate-cert-ttl
             - {{ .Values.gateCert.ttl | quote }}
+            - -gate-cert-min-interval
+            - {{ .Values.gateCert.minInterval | quote }}
             {{- end }}
           envFrom:
             - configMapRef: { name: {{ include "qv.cmName" (dict "ctx" . "c" "worker-env" "data" (include "qv.env.worker" .)) }} }

@@ -111,12 +111,12 @@ kind_operator_secrets() {
   done < <(jq -c '.entries[] | select(.operator)' "$QV_KIND_ROOT/deploy/helm/qv-certs/catalog.json")
 }
 
-# The worker's credential for the gate_cert flow (V12): a token whose policy is `update` on pki-business/sign/gate-client only (deploy/openbao/prod/policies/gate-cert-signer.hcl),
+# The worker's credential for the gate_cert flow (V12): a PERIODIC, renewable token (the worker renews it itself) whose policy is `update` on pki-business/sign/gate-client and renew-self only (deploy/openbao/prod/policies/gate-cert-signer.hcl),
 # mounted as the file `token`; and OpenBao's own CA for the worker to check it by. Run inside bao_in_cluster (lib-openbao.sh's bao). A new token each run; the old one expires.
 kind_gate_cert_token() {
   local tok
   bao PUT "sys/policies/acl/qv-gate-cert-signer" "$(jq -n --arg p "$(cat "$QV_KIND_ROOT/deploy/openbao/prod/policies/gate-cert-signer.hcl")" '{policy:$p}')" >/dev/null
-  tok="$(bao POST auth/token/create '{"policies":["qv-gate-cert-signer"],"no_default_policy":true,"no_parent":true,"ttl":"720h","explicit_max_ttl":"720h","renewable":false,"display_name":"qv-gate-cert-signer"}' | jq -r .auth.client_token)"
+  tok="$(bao POST auth/token/create '{"policies":["qv-gate-cert-signer"],"no_default_policy":true,"no_parent":true,"period":"720h","renewable":true,"display_name":"qv-gate-cert-signer"}' | jq -r .auth.client_token)"
   [ -n "$tok" ] && [ "$tok" != null ] || { echo "install.sh: OpenBao gave no token for the gate_cert flow" >&2; return 1; }
   kn "$NS_BIZ" create secret generic qv-gate-cert-signer --from-literal=token="$tok" --dry-run=client -o yaml | k apply -f - >/dev/null
   kn "$NS_BIZ" create secret generic qv-openbao-ca --from-file=ca.crt="$S/bao-tls.crt" --dry-run=client -o yaml | k apply -f - >/dev/null

@@ -3,7 +3,6 @@ package custody
 import (
 	"context"
 	"crypto/sha256"
-	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,22 +44,6 @@ func (s *Service) StoreGateCertIssuance(ctx context.Context, g GateCertIssuance,
 		return nil, err
 	}
 	return s.GateCertIssuanceOf(ctx, g.FlowID)
-}
-
-// RecordGateCertEnd notes the certificate the flow issued on the client's row, so the expiry alert and metric see it before Gate's first call. The later end wins, as for the
-// core's own observations (UpsertGateClient): a renewal moves it forward and an older certificate never moves it back. The client must be registered.
-func (s *Service) RecordGateCertEnd(ctx context.Context, client string, notBefore, notAfter time.Time) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE gate_clients SET
-			cert_not_before = CASE WHEN $3 > cert_not_after THEN $2 ELSE cert_not_before END,
-			cert_not_after  = GREATEST(cert_not_after, $3)
-		WHERE name = $1 AND registered_at IS NOT NULL`, client, notBefore, notAfter)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("%w: gate client %s", ErrNotFound, client)
-	}
-	return nil
 }
 
 // GateCertPeerAllowed is the core's pki.AllowFunc for per-Gate names: a certificate name business/agentgate-<slug> that the Gate registry holds as an active client of this org.

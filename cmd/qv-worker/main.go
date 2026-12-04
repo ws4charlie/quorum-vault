@@ -14,6 +14,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -79,6 +80,7 @@ func run(log *slog.Logger) error {
 	certToken := flag.String("gate-cert-token-file", os.Getenv("QV_GATE_CERT_TOKEN_FILE"), "a mounted file with the OpenBao token of the worker: its policy is `update` on pki-business/sign/gate-client and nothing else; the worker holds no CA key (env QV_GATE_CERT_TOKEN_FILE)")
 	certCA := flag.String("gate-cert-ca-file", os.Getenv("QV_GATE_CERT_CA_FILE"), "the CA that signed OpenBao's own certificate (env QV_GATE_CERT_CA_FILE)")
 	certTTL := flag.Duration("gate-cert-ttl", 720*time.Hour, "the lifetime of a Gate client certificate, from 1h to 720h (the role's maximum): 30 days, renewed at two thirds (about day 20); never taken from a request")
+	certMinInterval := flag.Duration("gate-cert-min-interval", 10*time.Minute, "a new gate_cert flow for a Gate is refused while another for it runs or one was issued less than this ago; negative turns it off")
 	flowClaimers := flag.Int("flow-claimers", flow.DefaultClaimers, "how many flows this worker runs at once")
 	flowLease := flag.Duration("flow-lease", flow.DefaultLease, "how long a worker may hold a flow before another takes it over (a step is limited to four fifths of it)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
@@ -259,9 +261,20 @@ func run(log *slog.Logger) error {
 		if err != nil {
 			return fmt.Errorf("-gate-cert-openbao-url: %w", err)
 		}
-		if err := flowReg.Register(consoleflows.GateCert(&consoleflows.CertDeps{Svc: svc, Signer: signer, RequireRegistered: true})); err != nil {
+		if err := flowReg.Register(consoleflows.GateCert(&consoleflows.CertDeps{Svc: svc, Signer: signer, RequireRegistered: true, MinInterval: *certMinInterval, Log: log})); err != nil {
 			return err
 		}
+		// the worker renews its own periodic OpenBao token (at half its period before a sign call, and every 6 hours here), and says so when it cannot: an ALERT line and the metric
+		go signer.RunRenewal(ctx, 0, log)
+		reg.AddWriter(func(w io.Writer) {
+			st := signer.Status()
+			ok, left := 0, -1.0
+			if st.OK {
+				ok, left = 1, time.Until(st.Expires).Seconds()
+			}
+			fmt.Fprintf(w, "# HELP qv_gate_cert_token_ok 1 when the worker's OpenBao token for Gate certificates was renewed or used successfully last time.\n# TYPE qv_gate_cert_token_ok gauge\nqv_gate_cert_token_ok %d\n", ok)
+			fmt.Fprintf(w, "# HELP qv_gate_cert_token_expires_seconds Seconds until the worker's OpenBao token ends (-1 when unknown).\n# TYPE qv_gate_cert_token_expires_seconds gauge\nqv_gate_cert_token_expires_seconds %.0f\n", left)
+		})
 		log.Info("gate_cert flows on", "openbao", *certURL, "ttl", certTTL.String())
 	}
 	fe := &flow.Engine{Pool: pool, Reg: flowReg, Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,

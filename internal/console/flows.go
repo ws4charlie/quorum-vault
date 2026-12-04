@@ -66,6 +66,10 @@ func (a *API) flowError(w http.ResponseWriter, what string, err error) {
 	}
 }
 
+// kindRoles are the kinds whose START needs a narrower role than the route's (console-operator or console-admin): one entry per kind, so the human can relax a rule in one place.
+// gate_cert (a certificate for a registered Gate, V12) is for console-admin only. V13's onboarding flow is another kind and calls the issue step itself, so it is not blocked.
+var kindRoles = map[string][]auth.Role{"gate_cert": {auth.ConsoleAdmin}}
+
 // createFlow is POST /console/v1/flows. The same Idempotency-Key from the same person with the same body returns the flow it made (200 instead of 201);
 // with another body it is 409 idempotency_conflict.
 func (a *API) createFlow(w http.ResponseWriter, r *http.Request) {
@@ -101,6 +105,16 @@ func (a *API) createFlow(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		WriteError(w, BadRequest("kind", "unknown kind "+body.Kind+" (it may not be available in this environment)"))
 		return
+	}
+	if need, ok := kindRoles[body.Kind]; ok {
+		has := false
+		for _, r := range need {
+			has = has || p.Has(r)
+		}
+		if !has {
+			WriteError(w, &Error{Status: http.StatusForbidden, Code: CodeForbidden, Message: "starting a " + body.Kind + " flow needs the role console-admin"})
+			return
+		}
 	}
 	params, err := k.Validate(body.Params)
 	if err != nil {

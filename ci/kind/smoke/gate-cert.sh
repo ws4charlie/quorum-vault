@@ -9,6 +9,8 @@
 #   5. the signing API with the NEW certificate and a token of the client (gate_client flow): the TLS layer takes it (the name came from the registry, no config edit) and the request
 #      reaches the registry's binding check (403 wallet_not_gate_governed: the wallet is the legacy client's), which is where V10's checks keep their hold
 #   6. a certificate for a slug nobody registered (signed straight from OpenBao) is refused at the TLS layer; the legacy business/agentgate certificate still pays (gate case)
+#   7. names the role's glob lets through (agentgate-a/b, agentgate-x.evil.com): OpenBao signs them for the worker's token, and the CORE refuses their certificates at the TLS layer
+#   Also: only a console-admin starts gate_cert (an operator gets 403); the worker's OpenBao token is periodic and renews itself; a second gate_cert for the Gate right after the first is refused
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 chart=deploy/helm/qv-business   # its values: lib.sh biz_values (values-kind.yaml and the lane's overlays)
@@ -33,7 +35,7 @@ for f in tls.crt tls.key ca.crt; do kn "$NS_BIZ" get secret qv-core-tls -o jsonp
 DSN="postgres://qv_core@localhost:$P_DB/quorumvault?sslmode=verify-full&sslrootcert=$d/core-ca.crt&sslcert=$d/core-tls.crt&sslkey=$d/core-tls.key"
 QV_ENV=dev go run ./cmd/qv-gate -config "$G/custody.json" -dsn "$DSN" -org tenant-kind-smoke register-client -slug "$SLUG" || { bad "register-client"; exit 1; }
 
-echo "-- console login (console-operator-1)"
+echo "-- console login (console-operator-1: refused for gate_cert; console-admin-1: starts it)"
 CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
 ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console.log" 2>&1 || { cat "$d/console.log"; bad "console.sh failed"; exit 1; }
 pf_start "$NS_BIZ" svc/keycloak 8443; PFS+=("$PF_PID"); P_KC="$PF_PORT"
@@ -41,7 +43,7 @@ pf_start "$NS_BIZ" svc/qv-business-core 8443; PFS+=("$PF_PID"); P_CORE="$PF_PORT
 R1="$CR"; . "$(dirname "${BASH_SOURCE[0]}")/console-lib.sh"
 pwfile console-operator-1
 login console-operator-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || { bad "could not log in as console-operator-1"; exit 1; }
-jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
+jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"; cp "$d/auth.h" "$d/auth-op.h"
 con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
 API=https://qv-core.qv.svc:8443/console/v1
 flow() { # BODY KEY -> $d/flow-<key>.json, http code in $FCODE; waits for succeeded|failed when created
@@ -60,6 +62,13 @@ body() { jq -nc --arg s "$1" --rawfile c "$2" '{kind:"gate_cert", params:{slug:$
 echo "-- 1. Gate's key and CSR, made here (the Vault never sees the key)"
 openssl ecparam -name prime256v1 -genkey -noout -out "$d/gate-tls.key" 2>/dev/null && chmod 600 "$d/gate-tls.key"
 openssl req -new -key "$d/gate-tls.key" -subj "/CN=gate" -out "$d/ok.csr" 2>/dev/null || { bad "openssl req"; exit 1; }
+# an operator may not start gate_cert (a console-admin only); then the admin logs in for the rest (gate_client is the operator's)
+flow "$(body "$SLUG" "$d/ok.csr")" op
+[ "$FCODE" = 403 ] || bad "a console-operator started gate_cert: $FCODE $(head -c 200 "$d/flow-op.json")"
+cp "$d/auth.h" "$d/auth-operator.h"
+pwfile console-admin-1
+login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || { bad "could not log in as console-admin-1"; exit 1; }
+jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
 
 echo "-- 2. refusals"
 openssl req -new -key "$d/gate-tls.key" -subj "/CN=gate" -addext "subjectAltName=DNS:qv-core" -out "$d/dns.csr" 2>/dev/null
@@ -117,6 +126,13 @@ kn "$NS_BIZ" logs deploy/qv-business-worker --since=10m > "$d/worker.log" 2>&1
 flow "$(body "$SLUG" "$d/ok.csr")" a
 [ "$FCODE" = 200 ] && [ "$(jq -r .id "$d/flow-a.json")" = "$FLOW_A" ] || bad "the same Idempotency-Key did not return the same flow ($FCODE)"
 grep -q "PRIVATE KEY" "$d/worker.log" && bad "private key material in the worker's log"
+# a second gate_cert for the same Gate right after: refused (rate limit, default 10 minutes)
+openssl req -new -key "$d/gate-tls.key" -subj "/CN=gate" -out "$d/second.csr" 2>/dev/null
+flow "$(body "$SLUG" "$d/second.csr")" second
+jq -e '.status == "failed" and .steps[0].error_code == "cert_rate_limited"' "$d/flow-second.json" > /dev/null || bad "a second gate_cert right after the first: $(jq -c '{status, steps: [.steps[] | {name,status,error_code}]}' "$d/flow-second.json")"
+# the worker's OpenBao token is periodic and renewable, and the policy lets it renew itself
+c="$(bao -X POST -d '{}' "https://openbao:8200/v1/auth/token/renew-self")"
+{ [ "$c" = 200 ] && jq -e '.auth.renewable == true and .auth.lease_duration >= 2592000' "$d/bao.out" > /dev/null; } || bad "the worker's OpenBao token is not a periodic renewable token that can renew itself (HTTP $c): $(head -c 200 "$d/bao.out")"
 
 echo "-- 5. the signing API with the new certificate and a token of the client"
 go build -o "$d/qv-seal" ./cmd/qv-seal || { bad "build qv-seal"; exit 1; }
@@ -152,5 +168,19 @@ jq -r .data.certificate "$d/bao.out" > "$d/ghost.crt"
 mkdir -p "$d/out3"; cp "$d/out2"/* "$d/out3/"; cp "$d/ghost.crt" "$d/out3/tls.crt"; chmod 600 "$d/out3"/*
 start_pod "$d/out3"
 r="$(pay -refuse tls-refused)" && echo "unregistered slug: $r" || bad "a certificate for an unregistered slug was not refused at the TLS layer: $r"
+echo "-- 7. names the role's glob lets through: the core refuses their certificates"
+# the role's allowed_uri_sans is a glob: OpenBao's * matches / and . too, so it signs these for the worker's token; what keeps them out is the core (IsGateCertName and the registry)
+odd=0
+for name in "agentgate-a/b" "agentgate-x.evil.com"; do
+  case "$name" in *"/"*) n="agentgate-a-b"; uri="spiffe://quorumvault/business/$name" ;; *) n="$name"; uri="spiffe://quorumvault/business/$name" ;; esac
+  c="$(jq -nc --rawfile c "$d/ghost.csr" --arg cn "$n" --arg u "$uri" '{csr:$c, common_name:$cn, uri_sans:$u, ttl:"1h", format:"pem"}' | bao -d @- "https://openbao:8200/v1/pki-business/sign/gate-client")"
+  if [ "$c" = 200 ] && [ "$(jq -r .data.certificate "$d/bao.out" | head -c 10)" = "-----BEGIN" ]; then
+    echo "OpenBao signed $name for the worker's token (the glob); the core must refuse it"
+    jq -r .data.certificate "$d/bao.out" > "$d/odd$odd.crt"; mkdir -p "$d/out-odd$odd"; cp "$d/out2"/* "$d/out-odd$odd/"; cp "$d/odd$odd.crt" "$d/out-odd$odd/tls.crt"; chmod 600 "$d/out-odd$odd"/*
+    start_pod "$d/out-odd$odd"
+    r="$(pay -refuse tls-refused)" && echo "$name: refused by the core ($r)" || bad "the core did not refuse the certificate for $name: $r"
+  else echo "OpenBao refused $name itself (HTTP $c)"; fi
+  odd=$((odd + 1))
+done
 echo "gate-cert case: $((SECONDS - t0)) s"
 exit $rc
