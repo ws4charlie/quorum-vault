@@ -26,8 +26,8 @@ QV_OIDC_SERVICE_CLIENTS: {{ . | quote }}
 {{- if .Values.oidc.caSecret }}
 QV_OIDC_CA_FILE: /etc/qv/oidc/ca.crt
 {{- end }}
-{{- if .Values.approval.enabled }}
-QV_APPROVAL_ORIGINS: {{ include "qv.approvalOrigin" . | quote }}
+{{- with include "qv.approvalOrigins" . }}
+QV_APPROVAL_ORIGINS: {{ . | quote }}
 {{- end }}
 {{- if .Values.console.enabled }}
 QV_CONSOLE: "1"

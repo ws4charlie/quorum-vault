@@ -57,3 +57,83 @@ func TestKindServesTheConsole(t *testing.T) {
 		}
 	}
 }
+
+// V9.2: console.approvalPageOrigins puts further approval-page origins into the core's QV_APPROVAL_ORIGINS (a page run elsewhere, e.g. http://localhost:8090), with or
+// without approval.enabled, joined with the page's own origin without duplicates. The rules are the core's (internal/weborigin): exact origins, http only on loopback and
+// only with core.env dev or test.
+func TestConsoleApprovalPageOrigins(t *testing.T) {
+	origins := func(text string) string {
+		for _, l := range strings.Split(text, "\n") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(l), ": "); ok && k == "QV_APPROVAL_ORIGINS" {
+				return strings.Trim(v, `"`)
+			}
+		}
+		return "(none)"
+	}
+	// kind's values: console on, approval page off, core.env dev
+	set := func(list string, more ...string) []string {
+		return append([]string{"--set-json", "console.approvalPageOrigins=" + list}, more...)
+	}
+	on, err := Render("values-kind.yaml", set(`["http://localhost:8090"]`)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := origins(on); got != "http://localhost:8090" {
+		t.Errorf("console on, approval off, one loopback http origin, dev: QV_APPROVAL_ORIGINS = %q", got)
+	}
+	if got := origins(renderText(t, "values-kind.yaml")); got != "(none)" {
+		t.Errorf("without the value: QV_APPROVAL_ORIGINS = %q", got)
+	}
+	// the page's own origin first, the list after it, duplicates dropped
+	both := renderText(t, "values-kind.yaml", set(`["http://localhost:8090","https://approve.example.test","https://other.example.test","http://localhost:8090"]`,
+		"--set", "approval.enabled=true", "--set", "approval.ingress.host=approve.example.test", "--set", "ingress.public.host=core.example.test")...)
+	if got := origins(both); got != "https://approve.example.test,http://localhost:8090,https://other.example.test" {
+		t.Errorf("approval host and the list: QV_APPROVAL_ORIGINS = %q", got)
+	}
+	// ignored while the console is off
+	if got := origins(renderText(t, "values-kind.yaml", set(`["http://localhost:8090"]`, "--set", "console.enabled=false")...)); got != "(none)" {
+		t.Errorf("console off: QV_APPROVAL_ORIGINS = %q", got)
+	}
+
+	bad := map[string]struct {
+		list string
+		env  string
+		want string
+	}{
+		"http loopback in production":   {`["http://localhost:8090"]`, "", "allowed only with core.env dev or test"},
+		"http 127.0.0.1 in production":  {`["http://127.0.0.1:8090"]`, "", "allowed only with core.env dev or test"},
+		"a non-loopback http origin":    {`["http://approve.example.test"]`, "dev", "must be exactly scheme://host"},
+		"http on a lookalike host":      {`["http://localhost.evil.test"]`, "dev", "must be exactly scheme://host"},
+		"a path":                        {`["https://approve.example.test/page"]`, "", "must be exactly scheme://host"},
+		"a trailing slash":              {`["https://approve.example.test/"]`, "", "must be exactly scheme://host"},
+		"a query":                       {`["https://approve.example.test?x=1"]`, "", "must be exactly scheme://host"},
+		"a trailing dot":                {`["https://approve.example.test."]`, "", "must be exactly scheme://host"},
+		"userinfo":                      {`["https://u@approve.example.test"]`, "", "must be exactly scheme://host"},
+		"a wildcard":                    {`["https://*.example.test"]`, "", "must be exactly scheme://host"},
+		"upper case":                    {`["https://Approve.example.test"]`, "", "must be exactly scheme://host"},
+		"the default port":              {`["https://approve.example.test:443"]`, "", "default"},
+		"a port out of range":           {`["https://approve.example.test:70000"]`, "", "out of range"},
+		"a leading-zero port":           {`["https://approve.example.test:0443"]`, "", "must be exactly scheme://host"},
+		"http default port on loopback": {`["http://localhost:80"]`, "dev", "default"},
+		"no scheme":                     {`["approve.example.test"]`, "", "must be exactly scheme://host"},
+	}
+	for name, c := range bad {
+		_, err := Render("values-kind.yaml", set(c.list, "--set", "core.env="+c.env)...)
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: want a render failure containing %q, got %v", name, c.want, err)
+		}
+	}
+	// the rules also hold with the approval page on, and a good https origin renders in production
+	if got := origins(renderText(t, "values-kind.yaml", set(`["https://page.example.test"]`, "--set", "core.env=")...)); got != "https://page.example.test" {
+		t.Errorf("https in production: %q", got)
+	}
+}
+
+func renderText(t *testing.T, values string, args ...string) string {
+	t.Helper()
+	text, err := Render(values, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
+}

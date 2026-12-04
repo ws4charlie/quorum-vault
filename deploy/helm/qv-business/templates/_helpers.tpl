@@ -58,6 +58,32 @@ https://{{ $h }}
 {{- end -}}
 {{- end -}}
 
+{{/* The origins the core's QV_APPROVAL_ORIGINS lists (the browser origins that may call the approval routes): the approval page's own origin when approval.enabled, then
+     console.approvalPageOrigins when the console is on (a page run somewhere else, e.g. http://localhost:8090 on a developer's machine), without duplicates. Each entry is an
+     exact origin as the browser writes it (internal/weborigin.Check): lowercase scheme://host[:port], no path, query, fragment, userinfo, wildcard, trailing dot or default port.
+     http only for localhost, 127.0.0.1 or [::1], and only when core.env is dev or test (the core refuses it at start otherwise). */}}
+{{- define "qv.approvalOrigins" -}}
+{{- $env := default "" .Values.core.env -}}
+{{- $list := list -}}
+{{- if .Values.approval.enabled }}{{ $list = append $list (include "qv.approvalOrigin" .) }}{{ end -}}
+{{- if .Values.console.enabled -}}
+{{- range $o := (default (list) .Values.console.approvalPageOrigins) -}}
+{{- $o = toString $o -}}
+{{- $https := regexMatch "^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[1-9][0-9]{0,4})?$" $o -}}
+{{- $http := regexMatch "^http://(localhost|127\\.0\\.0\\.1|\\[::1\\])(:[1-9][0-9]{0,4})?$" $o -}}
+{{- if not (or $https $http) }}{{ fail (printf "console.approvalPageOrigins entry %q must be exactly scheme://host[:port], lowercase, with no path, query, fragment, userinfo, wildcard, trailing dot or leading-zero port; http only on localhost, 127.0.0.1 or [::1]" $o) }}{{ end -}}
+{{- $port := regexFind ":[0-9]+$" (trimPrefix "http://" (trimPrefix "https://" $o)) -}}
+{{- if $port -}}
+{{- $n := int (trimPrefix ":" $port) -}}
+{{- if or (gt $n 65535) (and $https (eq $n 443)) (and $http (eq $n 80)) }}{{ fail (printf "console.approvalPageOrigins entry %q: the port is out of range or the scheme's default (write the origin without it)" $o) }}{{ end -}}
+{{- end -}}
+{{- if and $http (not (has $env (list "dev" "test"))) }}{{ fail (printf "console.approvalPageOrigins entry %q is http: allowed only with core.env dev or test (production uses https)" $o) }}{{ end -}}
+{{- if not (has $o $list) }}{{ $list = append $list $o }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $list -}}
+{{- end -}}
+
 {{- define "qv.podSecurityContext" -}}
 runAsNonRoot: true
 runAsUser: {{ .Values.runAsUser }}

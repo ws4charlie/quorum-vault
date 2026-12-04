@@ -82,14 +82,17 @@ func CheckApproval(objs []Obj, approvalPort int) []string {
 			}
 		}
 	}
-	coreOrigins := ""
+	coreOrigins, consoleOn := "", false
 	for _, d := range data {
 		if s, ok := d["QV_APPROVAL_ORIGINS"]; ok {
 			coreOrigins = fmt.Sprint(s)
 		}
+		if s, ok := d["QV_CONSOLE"]; ok && fmt.Sprint(s) == "1" {
+			consoleOn = true
+		}
 	}
 	if dep == nil {
-		if coreOrigins != "" {
+		if coreOrigins != "" && !consoleOn { // with the console on, console.approvalPageOrigins may name a page run elsewhere
 			add("the core lists approval origins %q but no approval page is deployed", coreOrigins)
 		}
 		if len(approvalHosts) > 0 {
@@ -105,7 +108,7 @@ func CheckApproval(objs []Obj, approvalPort int) []string {
 		if contains(coreHosts, h) {
 			add("the approval page's host %s is also a core host: it must be a different origin", h)
 		}
-		if coreOrigins != "https://"+h {
+		if strings.Split(coreOrigins, ",")[0] != "https://"+h { // the page's own origin first; console.approvalPageOrigins (console on) follow
 			add("the core's -approval-origins is %q, the approval Ingress is https://%s: they must be the same value", coreOrigins, h)
 		}
 	}

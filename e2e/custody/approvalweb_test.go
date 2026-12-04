@@ -172,6 +172,7 @@ func TestApprovalPageInARealBrowser(t *testing.T) {
 	// Two origins of the page, both allowed by the core's CORS; only the first is in the zone's approver entry (it is the one the passkey is enrolled on).
 	portA, portB := freePort(t), freePort(t)
 	originA, originB := fmt.Sprintf("http://localhost:%d", portA), fmt.Sprintf("http://localhost:%d", portB)
+	t.Setenv("QV_ENV", "test") // http://localhost origins of the page are allowed only in dev and test
 	t.Setenv("QV_APPROVAL_ORIGINS", originA+","+originB)
 	s, _ := funded(t, opts{approvalWeb: true, approvalTimeout: "8m"}, "c-web", 8)
 	proxy := startCoreProxy(t, s.apiURL)

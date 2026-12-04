@@ -85,3 +85,50 @@ func TestApprovalCORSOffByDefaultAndStrictList(t *testing.T) {
 		}
 	}
 }
+
+// V9.2: the core agrees with the chart (console.approvalPageOrigins): an http origin is accepted only on loopback and only in dev or test, an origin must be exact (no
+// trailing dot, path, default port), and production takes https only. A bad value stops the start (approvalCORS panics on QV_APPROVAL_ORIGINS).
+func TestApprovalOriginsFollowTheOriginRule(t *testing.T) {
+	reset := func() {
+		corsMu.Lock()
+		corsOrigins = nil
+		corsMu.Unlock()
+	}
+	t.Cleanup(reset)
+	for _, c := range []struct {
+		env, origin string
+		ok          bool
+	}{
+		{"dev", "http://localhost:8090", true},
+		{"test", "http://127.0.0.1:8090", true},
+		{"dev", "http://[::1]:8090", true},
+		{"", "http://localhost:8090", false},
+		{"production", "http://127.0.0.1:8090", false},
+		{"dev", "http://approve.example.test", false},
+		{"dev", "http://localhost.evil.test", false},
+		{"dev", "http://localhost:80", false},
+		{"", "https://approve.example.test", true},
+		{"", "https://approve.example.test.", false},
+		{"", "https://approve.example.test:443", false},
+		{"", "https://Approve.example.test", false},
+	} {
+		reset()
+		t.Setenv("QV_ENV", c.env)
+		err := AllowApprovalOrigins(c.origin)
+		if (err == nil) != c.ok {
+			t.Errorf("QV_ENV=%q %q: err=%v, want ok=%v", c.env, c.origin, err, c.ok)
+		}
+	}
+	// the start fails (not widens) on a bad value in the environment
+	reset()
+	t.Setenv("QV_ENV", "")
+	t.Setenv("QV_APPROVAL_ORIGINS", "http://localhost:8090")
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("approvalCORS accepted an http origin in production")
+			}
+		}()
+		approvalCORS(http.NotFoundHandler())
+	}()
+}
