@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 
@@ -211,5 +213,47 @@ func TestSettingBaseIsNotTheCosignersRows(t *testing.T) {
 	}
 	if _, err := zoneread.GateBase(ctx, r.pool); !errors.Is(err, zoneread.ErrBaseUnknown) {
 		t.Errorf("a gateway that disagrees with the last applied change: %v", err)
+	}
+}
+
+// Guard (V13b fix2): dkg_propose adopts a change found by the flow's key only when it is the one the flow would make. A change seeded first (same requester and key) with another keyset,
+// scheme or window is NOT adopted: the step fails dkg_preseeded with an ALERT, and nothing the flow does later uses it.
+func TestDKGProposeRefusesAPreseededChange(t *testing.T) {
+	for name, payload := range map[string]func(r *onbRig, flowID string) ceremony.Payload{
+		"another keyset": func(r *onbRig, id string) ceremony.Payload {
+			p, _ := ceremony.NewPayload("ks-evil", "ecdsa-2of3", "", "prod", r.svc.Now(), time.Hour, func(b []byte) error { copy(b, "0123456789abcdef"); return nil })
+			return p
+		},
+		"another scheme": func(r *onbRig, id string) ceremony.Payload {
+			p, _ := ceremony.NewPayload(ceremony.MintKeysetID(id), "ed25519-2of3", "", "prod", r.svc.Now(), time.Hour, func(b []byte) error { copy(b, "0123456789abcdef"); return nil })
+			return p
+		},
+		"another window": func(r *onbRig, id string) ceremony.Payload {
+			p, _ := ceremony.NewPayload(ceremony.MintKeysetID(id), "ecdsa-2of3", "", "prod", r.svc.Now(), 10*time.Minute, func(b []byte) error { copy(b, "0123456789abcdef"); return nil })
+			return p
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newOnbRig(t)
+			ctx := context.Background()
+			old := slog.Default() // the step logs through the default logger
+			slog.SetDefault(slog.New(slog.NewTextHandler(r.logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(old) })
+			f, err := r.start(t, "carol", "onb-seed", r.params(t, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := json.Marshal(payload(r, f.ID.String()))
+			if _, _, err := r.svc.CreateChange(custody.WithActor(ctx, "carol"), custody.ChangeRequest{Kind: ceremony.ChangeKind, Payload: raw, RequestedBy: "carol", IdempotencyKey: "flow-" + f.ID.String() + onbDKGSuffix}); err != nil {
+				t.Fatal(err)
+			}
+			f = r.until(t, f.ID, status(flow.FlowFailed))
+			if s := stepOf(f, "dkg_propose"); s.ErrorCode == nil || *s.ErrorCode != "dkg_preseeded" {
+				t.Fatalf("dkg_propose: %s", stepsOf(f))
+			}
+			if !strings.Contains(r.logs.String(), "ALERT dkg_propose") {
+				t.Error("no ALERT")
+			}
+		})
 	}
 }

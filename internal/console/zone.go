@@ -2,6 +2,7 @@ package console
 
 import (
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"sort"
@@ -84,6 +85,16 @@ func inForce(rows map[string]zoneread.Row) (version int64, from zoneread.Row, ok
 	return zoneread.InForce(rows, zoneCheckers)
 }
 
+// gatewayBase is the setting the read-only views show: the GATEWAY's report (a row the worker cannot write), not the lowest of the checkers (the cosigners' rows are worker-writable). The views'
+// `consistent` flag (and each checker's version) says when the cosigners do not agree with it.
+func gatewayBase(rows map[string]zoneread.Row) (version int64, from zoneread.Row, ok bool) {
+	gw, has := rows["gateway"]
+	if !has || !gw.Up() || gw.Setting == nil || len(gw.Gate) == 0 {
+		return 0, zoneread.Row{}, false
+	}
+	return *gw.Setting, gw, true
+}
+
 type gateSettingKey = gateway.PublicGateKey
 
 type gateSettingView struct {
@@ -113,7 +124,7 @@ func (a *API) getGateSettings(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "gate settings", err)
 		return
 	}
-	v, from, ok := inForce(rows)
+	v, from, ok := gatewayBase(rows)
 	if !ok {
 		WriteError(w, noSetting(rows))
 		return
@@ -164,7 +175,7 @@ func (a *API) getGateWalletSetting(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "gate wallet setting", err)
 		return
 	}
-	v, from, ok := inForce(rows)
+	v, from, ok := gatewayBase(rows)
 	if !ok {
 		WriteError(w, noSetting(rows))
 		return
@@ -258,6 +269,10 @@ type gateDraft struct {
 	NextVersion int64                   `json:"next_version"`
 	Consistent  bool                    `json:"consistent"`
 	Setting     gateway.GateSettingFile `json:"setting"`
+	// BaseConfirmed: the setting is the core's record of the last applied change and the gateway agrees. false: the gateway's published setting is shown because the zone and the record
+	// disagree (or the gateway is silent); BaseNote says why.
+	BaseConfirmed bool   `json:"base_confirmed"`
+	BaseNote      string `json:"base_note,omitempty"`
 }
 
 func (a *API) getGateDraft(w http.ResponseWriter, r *http.Request) {
@@ -270,18 +285,31 @@ func (a *API) getGateDraft(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "gate draft", err)
 		return
 	}
-	v, from, ok := inForce(rows)
-	out := gateDraft{Version: v, NextVersion: v + 1, Setting: gateway.GateSettingFile{Wallets: []gateway.GateWalletFile{}}}
-	if ok {
-		var pub gateway.PublicGateSetting
-		if err := json.Unmarshal(from.Gate, &pub); err != nil {
-			a.internal(w, "gate setting report", err)
-			return
+	out := gateDraft{Setting: gateway.GateSettingFile{Wallets: []gateway.GateWalletFile{}}, BaseConfirmed: true}
+	// the base is the core's record of the last applied change, confirmed by the gateway (zoneread.GateBase); never the lowest checker (the cosigners' rows are worker-writable). When the gateway
+	// and the record disagree (a setting applied outside the console, as the lane's gate.sh does) the draft shows the GATEWAY's published setting and says the base is unconfirmed, so an
+	// operator can still propose the change that brings the record up to date; the diff the approvers see is then left out.
+	pub, err := zoneread.GateBase(r.Context(), a.d.Pool)
+	switch {
+	case err == nil:
+	case errors.Is(err, zoneread.ErrBaseUnknown):
+		out.BaseConfirmed, out.BaseNote = false, err.Error()
+		if _, from, ok := gatewayBase(rows); ok {
+			_ = json.Unmarshal(from.Gate, &pub)
 		}
+	case errors.Is(err, zoneread.ErrZoneSilent):
+		pub = gateway.PublicGateSetting{}
+		out.BaseConfirmed = false
+	default:
+		a.internal(w, "gate draft base", err)
+		return
+	}
+	if pub.Version > 0 || len(pub.Wallets) > 0 || pub.Audience != "" {
 		_, g := zoneHealth(rows)
 		out.Consistent = g.Consistent
 		out.Setting = gateway.SettingFileOf(pub)
 	}
+	out.Version, out.NextVersion = pub.Version, pub.Version+1
 	// the next version is above every checker's: a checker ahead of the one in force must not be overwritten
 	for _, row := range rows {
 		if row.Setting != nil && *row.Setting >= out.NextVersion {

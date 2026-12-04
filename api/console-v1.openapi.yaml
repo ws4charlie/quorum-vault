@@ -129,7 +129,9 @@ paths:
       description: |
         The setting in force written as the document a gate_setting change carries (`setting`: audience, keys, skew_seconds, max_ttl_seconds, wallets with
         their limits), with `version` (in force; 0 when none) and `next_version` (what a new change carries: above every checker's). It is built from what the
-        signing zone reports publicly, so `retired` is empty. Propose the edited document with `POST /changes` (kind `gate_setting`, payload `{version, setting}`) or
+        signing zone reports publicly, so `retired` is empty. The base is the core's record of the last applied change, confirmed by the GATEWAY's report (never the lowest checker: the
+        cosigners' rows are worker-writable); `base_confirmed` is false, with `base_note`, when the gateway and the record disagree (a setting applied outside the console) or the gateway is
+        silent: the gateway's published setting is then shown so that the change that brings the record up to date can be proposed. Propose the edited document with `POST /changes` (kind `gate_setting`, payload `{version, setting}`) or
         start a flow of kind `gate_setting` with params `{setting}` (the flow picks the version itself). Operators approve with their passkeys on the approval page;
         the gateway and every cosigner verify the approvals themselves and apply it; the change is `applied` when all of them report the version.
       responses:
@@ -909,11 +911,13 @@ components:
         created_by: { type: string }
     GateDraft:
       type: object
-      required: [version, next_version, consistent, setting]
+      required: [version, next_version, consistent, setting, base_confirmed]
       properties:
         version: { type: integer, format: int64 }
         next_version: { type: integer, format: int64 }
         consistent: { type: boolean }
+        base_confirmed: { type: boolean, description: "The setting is the core's record of the last applied change and the gateway agrees." }
+        base_note: { type: string, description: Why the base is not confirmed (only then). }
         setting:
           type: object
           description: The zone's `GateSettingFile`; the same document a gate_setting change's payload and a gate_setting flow's params carry.

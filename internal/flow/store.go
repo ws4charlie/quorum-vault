@@ -355,12 +355,12 @@ func CancelBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string
 // Confirm records that actor (a console-admin: the console's route holds that) confirms the assisted step of a flow. Only a step that declares itself assisted and is waiting
 // can be confirmed (a pending step has shown nothing yet to confirm; a done one needs nothing); the same confirmation again changes nothing. The audit event
 // console.flow.step_confirmed (flow_id, requested_by, step, actor) is written in the same transaction, and the flow is looked at again at once.
-func Confirm(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, step, actor string) (*Flow, error) {
-	return ConfirmBy(ctx, pool, nil, org, id, step, actor)
-}
-
-// ConfirmBy is Confirm for a flow whose kind (reg) may do something at the confirmation (Step.OnConfirm, run in the same transaction, before the confirmation is recorded).
+// ConfirmBy is the only way to confirm: the registry (reg) is REQUIRED, because the kind's Step.OnConfirm (run in the same transaction, before the confirmation is recorded) is what a
+// confirmation authorizes; a confirmation that skipped it would record an admin's word without the core's checks (a nil registry is refused).
 func ConfirmBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string, id uuid.UUID, step, actor string) (*Flow, error) {
+	if reg == nil {
+		return nil, errors.New("flow: confirming needs the kind registry (the kind's OnConfirm decides what the confirmation authorizes)")
+	}
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -389,7 +389,7 @@ func ConfirmBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org strin
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM flow_confirmations WHERE flow_id = $1 AND step = $2)`, id, step).Scan(&already); err != nil {
 		return nil, err
 	}
-	if reg != nil && !already { // the first confirmation does what it authorizes; the same again changes nothing
+	if !already { // the first confirmation does what it authorizes; the same again changes nothing
 		if k, ok := reg.Get(kind); ok {
 			for _, ks := range k.Steps {
 				if ks.Name != step || ks.OnConfirm == nil {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -77,6 +78,19 @@ func (w dkgWiring) proposal(in *flow.In) (dkgProposed, error) {
 	return p, nil
 }
 
+// dkgPayloadIsExpected: the payload of a change found by the flow's key is what the flow would have proposed.
+func dkgPayloadIsExpected(p ceremony.Payload, in *flow.In, fp DKGParams, d custody.DKGSettings) bool {
+	window := time.Hour
+	if fp.WindowSeconds != 0 {
+		window = time.Duration(fp.WindowSeconds) * time.Second
+	}
+	if d.MaxWindow > 0 && window > d.MaxWindow {
+		window = d.MaxWindow
+	}
+	return p.KeysetID == ceremony.MintKeysetID(in.FlowID.String()) && p.Scheme == fp.Scheme && p.Curve == fp.Curve && p.Domain == d.Domain &&
+		p.ExpiresUnix-p.IssuedUnix == int64(window/time.Second)
+}
+
 // dkgOwnParams reads the params of the kind dkg.
 func dkgOwnParams(in *flow.In) (DKGParams, error) {
 	var fp DKGParams
@@ -93,7 +107,14 @@ func dkgSteps(svc *custody.Service, w dkgWiring) []flow.Step {
 			}
 			ctx = custody.WithActor(ctx, in.RequestedBy)
 			if c, err := svc.ChangeByKey(ctx, in.RequestedBy, w.key(in)); err == nil { // a second run: the change is already there
-				p, _ := ceremony.ParsePayload(c.Payload)
+				p, perr := ceremony.ParsePayload(c.Payload)
+				// a change found by key is adopted only if it is the one this flow would make: someone with the core's reach could have seeded it first (same requester and key) with other
+				// parameters. Keyset, scheme, curve and domain are recomputed; the window must be the one asked for (the nonce and the issue time are random and are not compared).
+				fp, ferr := w.params(in)
+				if perr != nil || ferr != nil || !dkgPayloadIsExpected(p, in, fp, svc.ChangeCfg.DKG) {
+					slog.Error("ALERT dkg_propose found a change with this flow's key that is not the one the flow would make", "flow", in.FlowID.String(), "change", c.ID, "requested_by", in.RequestedBy)
+					return nil, &flow.StepError{Code: "dkg_preseeded", Message: "a change with this flow's key already exists with other parameters than the flow's: it is not adopted"}
+				}
 				return json.Marshal(dkgProposed{ChangeID: c.ID, KeysetID: p.KeysetID, ExpiresUnix: p.ExpiresUnix, SignaturesRequired: svc.ChangeApprovalsRequiredFor(ceremony.ChangeKind)})
 			} else if !errors.Is(err, custody.ErrNotFound) {
 				return nil, err
