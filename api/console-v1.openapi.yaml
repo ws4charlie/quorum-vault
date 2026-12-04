@@ -492,7 +492,10 @@ paths:
       description: |
         The person who requested a change withdraws it while it is still `pending`: it becomes `cancelled` (audit event `change.cancelled`), and an approval on it is
         refused by the core as no longer awaiting approval. Anyone else gets 403 `forbidden`. A change that is already approved is 409 `change_approved`; one that is
-        not pending (rejected, expired, cancelled) is 409 `change_not_pending`. Roles: console-operator, console-admin.
+        not pending (rejected, expired, cancelled) is 409 `change_not_pending`; a pending change past its expiry is marked `expired` and gets the same 409. Only the requester may
+        withdraw: an admin who is not the requester gets 403 (a console-admin may cancel a *flow*, not another person's change). If the change belongs to a flow
+        (a `gate_setting` flow proposed it), withdrawing it here makes that flow fail at `await_approval` with the step error `change_cancelled`; cancel the flow
+        instead to stop it cleanly. Roles: console-operator, console-admin.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -835,7 +838,10 @@ components:
         status:
           type: string
           enum: [pending, approved, rejected, expired]
-          description: "`approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9)."
+          description: |
+            `approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9).
+            A change that its requester withdrew (stored status `cancelled`, V9.1) is shown as `rejected`: the item has these four statuses only (the V6 contract),
+            and a withdrawn proposal is settled like a rejected one.
         diff:
           allOf: [ { $ref: "#/components/schemas/GateDiff" } ]
           description: "For a `gate_setting` change on `GET /approvals/{kind}/{id}` only: what it changes against the setting in force."

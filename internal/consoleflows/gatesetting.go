@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/jackc/pgx/v5"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
@@ -106,7 +108,8 @@ func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMe
 		return nil, err
 	}
 	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: p.Setting})
-	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in)})
+	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in),
+		Guard: func(ctx context.Context, tx pgx.Tx) error { return flowStillActive(ctx, tx, in.FlowID) }})
 	var ic *custody.InvalidChange
 	if errors.As(err, &ic) {
 		return nil, &flow.StepError{Code: "invalid_setting", Message: ic.Msg}
@@ -115,6 +118,29 @@ func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMe
 		return nil, err
 	}
 	return json.Marshal(proposed{ChangeID: c.ID, Version: v, Hash: hex.EncodeToString(c.Hash[:])})
+}
+
+// proposeHook is a test hook: it runs inside propose's transaction after the flow row is locked and before the change is inserted.
+var proposeHook func()
+
+// ErrFlowNotActive is what propose returns when its flow was cancelled (or ended) while it ran: nothing is stored.
+var ErrFlowNotActive = errors.New("consoleflows: the flow is no longer running, so its change is not proposed")
+
+// flowStillActive takes the flow row FOR SHARE and checks it is running or waiting, in the transaction that inserts the change. Cancel takes the same row FOR UPDATE, so the
+// two serialize: a cancel that comes first makes this fail (no change), one that comes after finds the change and withdraws it. Without the lock a cancel could run between
+// "no change yet" and the insert and leave a cancelled flow with a pending change.
+func flowStillActive(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var st string
+	if err := tx.QueryRow(ctx, `SELECT status FROM flows WHERE id = $1 FOR SHARE`, id).Scan(&st); err != nil {
+		return err
+	}
+	if proposeHook != nil {
+		proposeHook()
+	}
+	if st != flow.FlowRunning && st != flow.FlowWaiting {
+		return ErrFlowNotActive
+	}
+	return nil
 }
 
 func proposal(in *flow.In) (proposed, error) {

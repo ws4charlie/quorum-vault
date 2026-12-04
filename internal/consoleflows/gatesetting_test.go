@@ -369,3 +369,81 @@ func TestCancelWhenTheChangeAlreadyExpired(t *testing.T) {
 		t.Errorf("change.cancelled events: %d", n)
 	}
 }
+
+func (r *rig) changesOfFlow(t *testing.T, f *flow.Flow) []string {
+	t.Helper()
+	rows, err := r.pool.Query(context.Background(), `SELECT status FROM change_requests WHERE idempotency_key = $1`, "flow-"+f.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// V9.1 fix1, the cancel comes first: the flow is cancelled before propose stores its change; propose then stores nothing.
+func TestProposeAfterTheFlowWasCancelledStoresNothing(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.start(t, "carol", "race-a")
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := propose(ctx, r.svc, &flow.In{FlowID: f.ID, RequestedBy: "carol", Params: f.Params}); !errors.Is(err, ErrFlowNotActive) {
+		t.Fatalf("propose of a cancelled flow: %v", err)
+	}
+	if got := r.changesOfFlow(t, f); len(got) != 0 {
+		t.Errorf("a cancelled flow has changes: %v", got)
+	}
+}
+
+// V9.1 fix1, the cancel lands while propose is between its check and its insert: the cancel waits for propose's transaction, then finds the change and withdraws it.
+// No pending change is left behind.
+func TestCancelDuringProposeWithdrawsTheChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.start(t, "carol", "race-b")
+	reached, release := make(chan struct{}), make(chan struct{})
+	proposeHook = func() { close(reached); <-release }
+	t.Cleanup(func() { proposeHook = nil })
+	proposed := make(chan error, 1)
+	go func() {
+		_, err := propose(ctx, r.svc, &flow.In{FlowID: f.ID, RequestedBy: "carol", Params: f.Params})
+		proposed <- err
+	}()
+	select {
+	case <-reached: // propose holds the flow row and has not inserted yet
+	case err := <-proposed:
+		t.Fatalf("propose never took the flow's lock before inserting (%v)", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("propose did not reach its lock")
+	}
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false)
+		cancelled <- err
+	}()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("the cancel did not wait for propose's transaction: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	if err := <-proposed; err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if err := <-cancelled; err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	got := r.changesOfFlow(t, f)
+	if len(got) != 1 || got[0] != custody.ChangeCancelled {
+		t.Errorf("changes of the cancelled flow: %v, want one cancelled", got)
+	}
+}

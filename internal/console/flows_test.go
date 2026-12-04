@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
@@ -395,4 +396,37 @@ func TestCancelRoute(t *testing.T) {
 	g.hold.Store(false)
 	g.run(t, e, f.ID.String(), flow.FlowSucceeded)
 	errCode(t, g.post("/console/v1/flows/"+f.ID.String()+"/cancel", tok, "", ``), 409, CodeFlowFinished)
+}
+
+// V9.1 fix1: for a kind that withdraws what it proposed (OnCancel), only the flow's requester or a console-admin may cancel it, through the HTTP route.
+func TestCancelRouteOfAKindThatWithdraws(t *testing.T) {
+	g := newFlowRig(t, auth.Test)
+	k := flowtest.Kind("withdraws", flowtest.Step{Name: "a", Fn: func(context.Context, *flow.In) (json.RawMessage, error) { return nil, flow.ErrNotYet }})
+	withdrawn := 0
+	k.OnCancel = func(context.Context, pgx.Tx, flow.CancelCtx) error { withdrawn++; return nil }
+	if err := g.reg.Register(k); err != nil {
+		t.Fatal(err)
+	}
+	owner := g.consoleToken("owner", operator, nil)
+	other := g.consoleToken("other", operator, nil)
+	adm := g.consoleToken("root", admin, nil)
+	e := g.engine()
+	g.hold.Store(true)
+	defer g.hold.Store(false)
+	f := decodeFlow(t, g.post("/console/v1/flows", owner, "kw1", `{"kind":"withdraws"}`))
+	g.run(t, e, f.ID.String(), flow.FlowWaiting)
+	path := "/console/v1/flows/" + f.ID.String() + "/cancel"
+	errCode(t, g.post(path, other, "", ``), 403, CodeForbidden) // another operator
+	if g2 := decodeFlow(t, g.get(g.h, "/console/v1/flows/"+f.ID.String(), owner)); g2.Status == flow.FlowCancelled || withdrawn != 0 {
+		t.Fatalf("a refused cancel changed something: %s, withdrawn %d", g2.Status, withdrawn)
+	}
+	if w := g.post(path, adm, "", ``); w.Code != 200 || decodeFlow(t, w).Status != flow.FlowCancelled || withdrawn != 1 { // the admin override
+		t.Fatalf("admin cancel: %d %s (withdrawn %d)", w.Code, w.Body.String(), withdrawn)
+	}
+	// the requester cancels their own
+	f2 := decodeFlow(t, g.post("/console/v1/flows", owner, "kw2", `{"kind":"withdraws"}`))
+	g.run(t, e, f2.ID.String(), flow.FlowWaiting)
+	if w := g.post("/console/v1/flows/"+f2.ID.String()+"/cancel", owner, "", ``); w.Code != 200 || withdrawn != 2 {
+		t.Fatalf("requester cancel: %d %s (withdrawn %d)", w.Code, w.Body.String(), withdrawn)
+	}
 }

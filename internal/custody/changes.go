@@ -159,6 +159,9 @@ type ChangeRequest struct {
 	Payload        []byte // JSON
 	RequestedBy    string // the token's sub
 	IdempotencyKey string
+	// Guard, when set, runs first in the transaction that stores the change; an error rolls everything back. A caller whose proposal depends on something that can
+	// change under it (a flow that may be cancelled) takes its lock there, so the check and the insert are one atomic step.
+	Guard func(ctx context.Context, tx pgx.Tx) error
 }
 
 // InvalidChange is a refusal of a proposal that names the field at fault ("kind" or "payload"). It unwraps to ErrInvalid.
@@ -191,6 +194,11 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 	created := false
 	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		created = false
+		if r.Guard != nil {
+			if err := r.Guard(ctx, tx); err != nil {
+				return err
+			}
+		}
 		now := s.Now().UTC().Truncate(time.Second)
 		h := change.Header{ID: uuid.NewString(), Org: s.ChangeCfg.Org, Kind: r.Kind, RequestedBy: r.RequestedBy, CreatedAt: now, ExpiresAt: now.Add(s.changeTTL())}
 		canon, err := change.Canonical(h, pj)
@@ -270,6 +278,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
 			out = c
 			return err
+		}
+		if c.Status == ChangeRejected || c.Status == ChangeCancelled { // a settled change takes no approval, not even a repeat of an earlier one
+			return ErrChangeNotPending
 		}
 		replaced := false
 		for i, a := range c.Approvals {
@@ -392,30 +403,30 @@ func (s *Service) expireIfLate(ctx context.Context, tx pgx.Tx, c *Change) (bool,
 // cancelChangeIn withdraws a pending change in the caller's transaction: pending -> cancelled with its audit event (change.cancelled: change_id, flow_id when a
 // flow withdraws it, requested_by, the actor). A pending change past its expiry becomes expired instead (as every other move does) and is left so. An approved or
 // applied change is ErrChangeApproved (the operators' approvals exist, and the zone may be applying it); a rejected, expired or cancelled one is left as it is.
-// It reports whether this call cancelled it.
-func (s *Service) cancelChangeIn(ctx context.Context, tx pgx.Tx, id, actor, flowID string) (bool, error) {
+// It reports whether this call cancelled it, and whether the change was late (so it was marked expired here).
+func (s *Service) cancelChangeIn(ctx context.Context, tx pgx.Tx, id, actor, flowID string) (did, late bool, err error) {
 	c, err := s.lockChange(ctx, tx, id)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if late, err := s.expireIfLate(ctx, tx, &c); err != nil || late {
-		return false, err
+		return false, late, err
 	}
 	switch c.Status {
 	case ChangePending:
 	case ChangeApproved, ChangeApplied:
-		return false, ErrChangeApproved
+		return false, false, ErrChangeApproved
 	default:
-		return false, nil
+		return false, false, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='cancelled', updated_at=now() WHERE id=$1 AND status='pending'`, id); err != nil {
-		return false, err
+		return false, false, err
 	}
 	ev := map[string]any{"actor": actor, "change": id, "change_id": id, "requested_by": c.RequestedBy}
 	if flowID != "" {
 		ev["flow_id"] = flowID
 	}
-	return true, auditEvent(ctx, tx, id, "change.cancelled", ev)
+	return true, false, auditEvent(ctx, tx, id, "change.cancelled", ev)
 }
 
 // WithdrawFlowChange is what cancelling a flow does to the change the flow proposed (found by the flow's key, requestedBy and key as the flow made them): in the
@@ -429,7 +440,7 @@ func (s *Service) WithdrawFlowChange(ctx context.Context, tx pgx.Tx, requestedBy
 	if err != nil {
 		return err
 	}
-	_, err = s.cancelChangeIn(ctx, tx, id, actor, flowID)
+	_, _, err = s.cancelChangeIn(ctx, tx, id, actor, flowID)
 	return err
 }
 
@@ -440,7 +451,9 @@ func (s *Service) CancelChange(ctx context.Context, id, actor string) (Change, e
 		return Change{}, fmt.Errorf("%w: need an actor", ErrInvalid)
 	}
 	var out Change
+	var notPending bool
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		notPending = false
 		c, err := s.lockChange(ctx, tx, id)
 		if err != nil {
 			return err
@@ -449,15 +462,24 @@ func (s *Service) CancelChange(ctx context.Context, id, actor string) (Change, e
 		if c.RequestedBy != actor {
 			return ErrNotRequester
 		}
-		did, err := s.cancelChangeIn(ctx, tx, id, actor, "")
+		did, late, err := s.cancelChangeIn(ctx, tx, id, actor, "")
 		if err != nil {
 			return err
 		}
+		if late { // marked expired (with its audit event) in this transaction: commit that, then refuse
+			out.Status = ChangeExpired
+			notPending = true
+			return nil
+		}
 		if !did {
-			return ErrChangeNotPending
+			notPending = true
+			return nil
 		}
 		out.Status = ChangeCancelled
 		return nil
 	})
+	if err == nil && notPending {
+		return out, ErrChangeNotPending
+	}
 	return out, err
 }
