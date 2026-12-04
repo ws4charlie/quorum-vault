@@ -18,7 +18,8 @@ RUN="$(date +%s)"   # a slug per run: the Gate client in Keycloak is made for on
 GNS=agentgate POD=kind-gate-cert-smoke img=nginx:1.27-alpine SLUG="kc$RUN" GHOST=kindghost
 d="$WORK/gate-cert-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 PFS=()
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-cert-out kind-cert-key >/dev/null 2>&1; rm -f "$WORK/values-business-zgate-cert.yaml"; rm -rf "$d"' EXIT
+REL0="$(rel_revs "$NS_BIZ/qv-business")"   # the release as the case found it: rolled back to at the end
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-cert-out kind-cert-key >/dev/null 2>&1; rm -f "$WORK/values-business-zgate-cert.yaml"; rel_rollback "$REL0"; rm -rf "$d"' EXIT
 t0=$SECONDS
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
 KID="kind-cert-$RUN"

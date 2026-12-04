@@ -16,7 +16,8 @@ S="$WORK/secrets"; d="$WORK/gate-client-smoke"; rm -rf "$d"; mkdir -p "$d"; chmo
 chart=deploy/helm/qv-business   # its values: lib.sh biz_values (values-kind.yaml and the lane's overlays)
 GNS=qv-gate-delivery SECRET=gate-credentials SLUG=kindflow SLUG2=kindflow2 SLUG3=kindflow3
 PFS=()
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; rm -f "$WORK/values-business-zgate-client.yaml"; rm -rf "$d"' EXIT
+REL0="$(rel_revs "$NS_BIZ/qv-business")"   # the release as the case found it: rolled back to at the end
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; rm -f "$WORK/values-business-zgate-client.yaml"; rel_rollback "$REL0"; rm -rf "$d"' EXIT
 t0=$SECONDS
 
 echo "-- the core takes the new client as a service client (chart overlay), then console login (console-operator-1)"
