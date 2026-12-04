@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
@@ -421,4 +423,53 @@ func TestApprovalOriginIsRequired(t *testing.T) {
 	if _, err := New(Config{Org: tOrg, ApprovalOrigin: "http://localhost:8090", Limits: DefaultLimits}, Deps{Authn: cauth, Pool: deadPool(t)}); err == nil {
 		t.Error("http accepted in production")
 	}
+}
+
+// V9.1: the requester withdraws a pending change; nobody else can; a settled change cannot be withdrawn again; the item shows it settled (the item's four statuses fold cancelled into rejected, as before).
+func TestCancelChange(t *testing.T) {
+	c := changeRig(t, false)
+	it := c.propose(t, "alice", "kc1", "withdraw me")
+	path := "/console/v1/changes/" + it.ID + "/cancel"
+	// another operator: 403, the change is still pending
+	wantError(t, c.post(path, c.consoleToken("mallory", operator, nil), "", nil), 403, CodeForbidden)
+	if got, _ := c.svc.GetChange(context.Background(), it.ID); got.Status != custody.ChangePending {
+		t.Fatalf("change %s after a refused cancel", got.Status)
+	}
+	// a viewer: the route's roles refuse it
+	wantError(t, c.post(path, c.consoleToken("alice", []string{"console-viewer"}, nil), "", nil), 403, CodeForbidden)
+	// the requester: 200, cancelled
+	w := c.post(path, c.consoleToken("alice", operator, nil), "", nil)
+	var got ApprovalItem
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if w.Code != 200 || got.ID != it.ID || got.Status != StatusRejected {
+		t.Fatalf("cancel: %d %s", w.Code, w.Body)
+	}
+	// the core now refuses an approval
+	if _, err := c.svc.AddChangeApproval(context.Background(), it.ID, custody.ChangeApproval{Actor: "bob", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrChangeNotPending) {
+		t.Errorf("approval after the cancel: %v", err)
+	}
+	// again: not pending; an unknown id: 404
+	wantError(t, c.post(path, c.consoleToken("alice", operator, nil), "", nil), 409, "change_not_pending")
+	wantError(t, c.post("/console/v1/changes/"+uuid.NewString()+"/cancel", c.consoleToken("alice", operator, nil), "", nil), 404, CodeNotFound)
+}
+
+// V9.1 fix1: an approved change cannot be withdrawn (409 change_approved); an admin who is not the requester cannot withdraw another person's change (403).
+func TestCancelChangeRefusals(t *testing.T) {
+	c := changeRig(t, false)
+	ctx := context.Background()
+	it := c.propose(t, "alice", "kc2", "approved one")
+	path := "/console/v1/changes/" + it.ID + "/cancel"
+	wantError(t, c.post(path, c.consoleToken("root", []string{"console-admin"}, nil), "", nil), 403, CodeForbidden)
+	if got, _ := c.svc.GetChange(ctx, it.ID); got.Status != custody.ChangePending {
+		t.Fatalf("an admin's cancel changed the change to %s", got.Status)
+	}
+	for _, a := range []string{"bob", "carol", "dave"} { // the console rig's noop change needs three approvers
+		if _, err := c.svc.AddChangeApproval(ctx, it.ID, custody.ChangeApproval{Actor: a, Signature: make([]byte, 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := c.svc.GetChange(ctx, it.ID); got.Status != custody.ChangeApproved {
+		t.Fatalf("setup: change is %s", got.Status)
+	}
+	wantError(t, c.post(path, c.consoleToken("alice", operator, nil), "", nil), 409, "change_approved")
 }

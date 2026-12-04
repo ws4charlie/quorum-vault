@@ -57,6 +57,7 @@ var consoleRules = map[string]rule{
 	"POST /console/v1/changes":                       {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
 	"GET /console/v1/approvals":                      {Roles: allConsole},
 	"GET /console/v1/approvals/{kind}/{id}":          {Roles: allConsole},
+	"POST /console/v1/changes/{id}/cancel":           {Roles: []auth.Role{auth.ConsoleOperator, auth.ConsoleAdmin}},
 	"POST /console/v1/flows":                         {Roles: flowWriters},
 	"GET /console/v1/flows":                          {Roles: allConsole},
 	"GET /console/v1/flows/{id}":                     {Roles: allConsole},
@@ -195,6 +196,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /console/v1/flows/{id}/steps/{name}/retry", a.retryFlowStep)
 	a.handle(mux, "POST /console/v1/flows/{id}/cancel", a.cancelFlow)
 	a.handle(mux, "POST /console/v1/changes", a.createChange)
+	a.handle(mux, "POST /console/v1/changes/{id}/cancel", a.cancelChange)
 	a.handle(mux, "GET /console/v1/approvals", a.listApprovals)
 	a.handle(mux, "GET /console/v1/approvals/{kind}/{id}", a.getApproval)
 	mux.HandleFunc(Prefix, func(w http.ResponseWriter, r *http.Request) {

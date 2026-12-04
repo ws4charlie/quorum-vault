@@ -105,6 +105,19 @@ type Kind struct {
 	// Validate checks the params and returns them in canonical form (what is stored, and what the idempotency check compares); a *ParamError names the field.
 	Validate func(params json.RawMessage) (json.RawMessage, error)
 	Steps    []Step
+	// OnCancel, when set, runs inside the cancel transaction of a flow of this kind (after the checks, before the flow is marked cancelled): what the flow
+	// proposed to the outside world and can still withdraw is withdrawn there, atomically with the cancel. An error aborts the cancel (ErrIrreversible: a
+	// withdrawal that is no longer possible).
+	OnCancel func(ctx context.Context, tx pgx.Tx, c CancelCtx) error
+}
+
+// CancelCtx is what OnCancel is given.
+type CancelCtx struct {
+	FlowID      uuid.UUID
+	Org         string
+	RequestedBy string
+	Actor       string // who cancels
+	Admin       bool   // the actor is a console-admin
 }
 
 var reName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)

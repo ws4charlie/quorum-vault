@@ -364,3 +364,48 @@ func TestChangeRoutesCheckTheOrgClaim(t *testing.T) {
 		t.Errorf("no org claim: %d", got)
 	}
 }
+
+// V9.1 fix1: withdrawing a pending change that is past its expiry commits the expiry (status and audit event) and then refuses with not-pending.
+func TestCancelChangePastExpiryCommitsExpired(t *testing.T) {
+	ctx := context.Background()
+	s := changeSvc(t, false)
+	now := time.Now()
+	s.Now = func() time.Time { return now }
+	c := mkChange(t, s, "alice", "kx")
+	now = c.ExpiresAt.Add(time.Second)
+	if _, err := s.CancelChange(ctx, c.ID, "alice"); !errors.Is(err, ErrChangeNotPending) {
+		t.Fatalf("cancel of a late change: %v", err)
+	}
+	got, _ := s.GetChange(ctx, c.ID)
+	if got.Status != ChangeExpired {
+		t.Fatalf("status %s, want expired committed", got.Status)
+	}
+	var n int
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'change'=$1 AND payload->>'type'='change.expired'`, c.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("change.expired events %d %v", n, err)
+	}
+}
+
+// V9.1 fix1: an approver who approved before the change was withdrawn (or rejected) and approves again gets the not-pending refusal, not a silent replacement.
+func TestRepeatApprovalOfACancelledOrRejectedChangeIsRefused(t *testing.T) {
+	ctx := context.Background()
+	s := changeSvc(t, false)
+	for _, how := range []string{"cancel", "reject"} {
+		c := mkChange(t, s, "alice", "kr-"+how)
+		if _, err := s.AddChangeApproval(ctx, c.ID, ChangeApproval{Actor: "bob", Signature: make([]byte, 64)}); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		if how == "cancel" {
+			_, err = s.CancelChange(ctx, c.ID, "alice")
+		} else {
+			_, err = s.RejectChange(ctx, c.ID, "carol", "no")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.AddChangeApproval(ctx, c.ID, ChangeApproval{Actor: "bob", Signature: make([]byte, 64)}); !errors.Is(err, ErrChangeNotPending) {
+			t.Errorf("%s: a repeat approval: %v", how, err)
+		}
+	}
+}

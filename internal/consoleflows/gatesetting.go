@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
@@ -26,7 +29,10 @@ import (
 //	                approved, the flow cannot be cancelled from the console.
 //	finish          nothing left to do; the result says which version is in force.
 //
-// Cancelling the flow before approval does not withdraw the change request: it stays pending until it expires or is rejected.
+// Cancelling the flow before approval WITHDRAWS the change request (V9.1): in the cancel's own transaction a pending change becomes cancelled (audit
+// change.cancelled with change_id, flow_id, requested_by), so no operator can approve it any more (the core answers 409 "no longer awaiting approval"). Who
+// may cancel: the flow's requester, or a console-admin (anyone else: 403). A change the operators have approved is not withdrawn and the cancel is refused
+// (409 flow_irreversible), as it is once await_apply has started; a change already rejected, expired or cancelled is left as it is and the flow cancels.
 
 // Params is the params of the kind.
 type Params struct {
@@ -47,6 +53,13 @@ func GateSetting(svc *custody.Service) flow.Kind {
 				return nil, &flow.ParamError{Field: "params.setting", Message: err.Error()}
 			}
 			return json.Marshal(p)
+		},
+		OnCancel: func(ctx context.Context, tx pgx.Tx, c flow.CancelCtx) error {
+			err := svc.WithdrawFlowChange(ctx, tx, c.RequestedBy, "flow-"+c.FlowID.String(), c.FlowID.String(), c.Actor)
+			if errors.Is(err, custody.ErrChangeApproved) {
+				return flow.ErrIrreversible // the operators have approved it: no longer withdrawable
+			}
+			return err
 		},
 		Steps: []flow.Step{
 			{Name: "propose", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return propose(ctx, svc, in) }},
@@ -95,7 +108,8 @@ func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMe
 		return nil, err
 	}
 	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: p.Setting})
-	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in)})
+	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in),
+		Guard: func(ctx context.Context, tx pgx.Tx) error { return flowStillActive(ctx, tx, in.FlowID) }})
 	var ic *custody.InvalidChange
 	if errors.As(err, &ic) {
 		return nil, &flow.StepError{Code: "invalid_setting", Message: ic.Msg}
@@ -104,6 +118,29 @@ func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMe
 		return nil, err
 	}
 	return json.Marshal(proposed{ChangeID: c.ID, Version: v, Hash: hex.EncodeToString(c.Hash[:])})
+}
+
+// proposeHook is a test hook: it runs inside propose's transaction after the flow row is locked and before the change is inserted.
+var proposeHook func()
+
+// ErrFlowNotActive is what propose returns when its flow was cancelled (or ended) while it ran: nothing is stored.
+var ErrFlowNotActive = errors.New("consoleflows: the flow is no longer running, so its change is not proposed")
+
+// flowStillActive takes the flow row FOR SHARE and checks it is running or waiting, in the transaction that inserts the change. Cancel takes the same row FOR UPDATE, so the
+// two serialize: a cancel that comes first makes this fail (no change), one that comes after finds the change and withdraws it. Without the lock a cancel could run between
+// "no change yet" and the insert and leave a cancelled flow with a pending change.
+func flowStillActive(ctx context.Context, tx pgx.Tx, id uuid.UUID) error {
+	var st string
+	if err := tx.QueryRow(ctx, `SELECT status FROM flows WHERE id = $1 FOR SHARE`, id).Scan(&st); err != nil {
+		return err
+	}
+	if proposeHook != nil {
+		proposeHook()
+	}
+	if st != flow.FlowRunning && st != flow.FlowWaiting {
+		return ErrFlowNotActive
+	}
+	return nil
 }
 
 func proposal(in *flow.In) (proposed, error) {
