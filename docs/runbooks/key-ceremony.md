@@ -55,6 +55,17 @@ At least **M admins** (each signs on their own machine) and a **cluster operator
 
 `qv-rekey dkg -admin-auth req.json` takes the same file (a request for `dkg` of the keyset it prints, with the scheme and curve it will use; it refuses a file for another scheme).
 
+## DKG authorized from the console (V13a)
+
+The console can start a DKG without anyone holding a request file in the Vault: a flow of kind `dkg` (`POST /console/v1/flows`, params `{"scheme": "ecdsa-2of3" | "ed25519-2of3" | "hd", "curve": ..., "window_seconds": 60..86400}`) proposes a change `dkg_authorization`. Its payload is the v2 request: keyset (made by the Vault, `ks-` and 12 hex), scheme, curve, domain, issue and expiry, nonce.
+
+1. `GET /v2/changes/{id}/party-request` (operator or admin token) gives the exact request file. Each party admin signs it offline: `qv-party-admin sign -key ADMIN.key -in FILE`.
+2. The signature goes to `POST /v2/changes/{id}/party-signatures` with `{"admin_pubkey": HEX, "signature": HEX}` (public data). The core only stores and counts: a key that is not one of the configured admin keys, a signature that does not verify, or one after the window is refused; the same key twice counts once. At M distinct keys the change is `approved`. That is informational: the core cannot run the ceremony.
+3. The **ceremony runner** (`qv-ceremony`, Deployment `ceremony` of `qv-signing-core`, off by default) pulls approved changes through the narrow view `zone_dkg_changes`, rebuilds the request from the payload, verifies it itself (the same code as `qv-party-admin verify -live`), runs `qv-party-admin dkg -live` against party A and reports the keyset, public key and addresses, or the refusal, through the function `zone_dkg_change_mark`. Only then can the core mark the change `applied`; the flow ends with the public key and address. A request is run once: the runner keeps a record on its volume and refuses a request it has seen (a crash after the start is not retried; make a new flow).
+4. The runner holds a caller certificate (`signing/ceremony`, pinned in the parties' `callerPins`) and **no signing key**. The parties do not scope callers per call, so the pin can also call the parties' other caller methods; every admin action still needs M admin signatures.
+
+Limits to know: the parties cap a request's validity (`admin_max_validity_seconds`, default one hour): `dkg.maxWindow` of the business chart and `ceremony.adminMaxValidity` of the signing chart must match it, and the flow refuses a longer window (`window_too_long`). The admin keys are bare public keys; "the requester may not sign" holds only for keys listed in `dkg.identities` (KEYHEX=SUB). There is no passkey for party admins in v1: their authority is the Ed25519 key.
+
 ## Refresh
 
 Same steps with `-op refresh`; the keyset must exist, be unfrozen and be at the same generation on every party. All parties must be online. The result is `OK refresh: keyset ID generation N+1`; the public key must be unchanged. The parties run their own self-test and keep the old shares unless it passed. After: every party shows generation N+1; export the new generation's backup.

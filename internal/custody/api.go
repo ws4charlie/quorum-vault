@@ -96,6 +96,8 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /v2/changes/{id}/intent", a.changeIntent)
 	a.handle(mux, "POST /v2/changes/{id}/approvals", a.changeApprove)
 	a.handle(mux, "POST /v2/changes/{id}/rejections", a.changeReject)
+	a.handle(mux, "POST /v2/changes/{id}/party-signatures", a.changePartySignature)
+	a.handle(mux, "GET /v2/changes/{id}/party-request", a.changePartyRequest)
 	return approvalCORS(mux)
 }
 

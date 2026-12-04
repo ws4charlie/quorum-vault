@@ -6,6 +6,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	sdklog "go.temporal.io/sdk/log"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
 	"github.com/ws4charlie/quorum-vault/internal/console"
 	"github.com/ws4charlie/quorum-vault/internal/consoleflows"
@@ -45,6 +47,7 @@ func main() {
 
 func run(log *slog.Logger) error {
 	gateway.RegisterChangeKinds() // the change kinds that need the zone's parser (gate_setting)
+	ceremony.RegisterChangeKinds()
 	cfgPath := flag.String("config", "", "custody config file (required)")
 	addr := flag.String("addr", envOr("QV_HTTP_ADDR", "127.0.0.1:8080"), "listen address (env QV_HTTP_ADDR)")
 	dsn := flag.String("dsn", os.Getenv("DATABASE_URL"), "business database DSN (env DATABASE_URL)")
@@ -77,6 +80,12 @@ func run(log *slog.Logger) error {
 	consoleReconcile := flag.Duration("console-reconcile-interval", envDuration("QV_CONSOLE_RECONCILE_INTERVAL", 5*time.Minute, &envErrs), "how often one core replica runs a reconcile for the console's health answer; 0 turns it off and health shows null (env QV_CONSOLE_RECONCILE_INTERVAL)")
 	approvalPageOrigin := flag.String("approval-page-origin", os.Getenv("QV_APPROVAL_PAGE_ORIGIN"), "the exact origin (scheme://host[:port]) of the approval page: where the console's approval_url points; required when -console is on (env QV_APPROVAL_PAGE_ORIGIN)")
 	gateApprovals := flag.Int("change-gate-approvals", envInt("QV_CHANGE_GATE_APPROVALS", 2, &envErrs), "how many zone operators must approve a gate_setting change: the zone's operators.min_operators, never lower (env QV_CHANGE_GATE_APPROVALS)")
+	var dkgKeys, dkgIdents flagList
+	flag.Var(&dkgKeys, "dkg-admin-key", "a party admin public key (64 hex) of the parties' admin_keys, repeat per key (env QV_DKG_ADMIN_KEYS, comma separated): the core counts the admins' signatures of a dkg_authorization change against this set; empty turns the feature off. The runner and the parties check against their own configuration")
+	dkgThreshold := flag.Int("dkg-threshold", envInt("QV_DKG_THRESHOLD", 0, &envErrs), "the parties' admin_threshold: how many distinct admin keys approve a dkg_authorization change (env QV_DKG_THRESHOLD)")
+	dkgDomain := flag.String("dkg-domain", os.Getenv("QV_DKG_DOMAIN"), "the parties' admin_domain, signed into every DKG request (env QV_DKG_DOMAIN)")
+	dkgWindow := flag.Duration("dkg-max-window", envDuration("QV_DKG_MAX_WINDOW", time.Hour, &envErrs), "the longest request window the core makes: the parties' admin_max_validity_seconds (default 1h) refuse a longer one (env QV_DKG_MAX_WINDOW)")
+	flag.Var(&dkgIdents, "dkg-admin-identity", "KEYHEX=SUB: the person an admin key belongs to, so a requester cannot sign their own request (repeat; env QV_DKG_ADMIN_IDENTITIES, comma separated)")
 	changeTTL := flag.Duration("change-ttl", envDuration("QV_CHANGE_TTL", custody.DefaultChangeTTL, &envErrs), "how long a change request can be approved before it expires, at least 1m (env QV_CHANGE_TTL)")
 	flag.Func("approval-origins", "comma separated origins (scheme://host[:port]) of the approval page that may call the approval routes from a browser; off when empty (env QV_APPROVAL_ORIGINS)", custody.AllowApprovalOrigins)
 	flag.Parse()
@@ -216,6 +225,11 @@ func run(log *slog.Logger) error {
 	svc := custody.New(pool, cfg, backend.Adapter, backend.Reader)
 	gatePeer = svc.GateCertPeerAllowed
 	svc.ChangeCfg = custody.ChangeSettings{Org: consoleCfg.Org, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL, GateSettingApprovals: *gateApprovals}
+	dkg, err := dkgSettings(dkgKeys, dkgIdents, *dkgThreshold, *dkgDomain, *dkgWindow)
+	if err != nil {
+		return err
+	}
+	svc.ChangeCfg.DKG = dkg
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
 	}
@@ -248,6 +262,9 @@ func run(log *slog.Logger) error {
 		}
 		flowReg := flow.NewRegistry(auth.EnvironmentFromEnv())
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil { // the core only checks params; the worker runs the steps
+			return err
+		}
+		if err := flowReg.Register(consoleflows.DKG(nil)); err != nil { // the core checks the params; the worker proposes and follows the ceremony
 			return err
 		}
 		if err := flowReg.Register(consoleflows.GateCert(nil)); err != nil { // the core checks the params (the CSR included); the worker issues
@@ -391,4 +408,44 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+type flagList []string
+
+func (l *flagList) String() string     { return strings.Join(*l, ",") }
+func (l *flagList) Set(v string) error { *l = append(*l, v); return nil }
+
+// dkgSettings builds the party admin set and the ceremony settings from the flags and, when none are given, from QV_DKG_ADMIN_KEYS and QV_DKG_ADMIN_IDENTITIES.
+func dkgSettings(keys, idents flagList, threshold int, domain string, window time.Duration) (custody.DKGSettings, error) {
+	if len(keys) == 0 && os.Getenv("QV_DKG_ADMIN_KEYS") != "" {
+		keys = strings.Split(os.Getenv("QV_DKG_ADMIN_KEYS"), ",")
+	}
+	if len(idents) == 0 && os.Getenv("QV_DKG_ADMIN_IDENTITIES") != "" {
+		idents = strings.Split(os.Getenv("QV_DKG_ADMIN_IDENTITIES"), ",")
+	}
+	d := custody.DKGSettings{Threshold: threshold, Domain: domain, MaxWindow: window, Identities: map[string]string{}}
+	for _, k := range keys {
+		b, err := hex.DecodeString(strings.TrimSpace(k))
+		if err != nil || len(b) != 32 {
+			return d, fmt.Errorf("-dkg-admin-key %q: want 64 hex characters", k)
+		}
+		d.AdminKeys = append(d.AdminKeys, b)
+	}
+	for _, kv := range idents {
+		k, sub, ok := strings.Cut(strings.TrimSpace(kv), "=")
+		if !ok || len(k) != 64 || sub == "" {
+			return d, fmt.Errorf("-dkg-admin-identity %q: want KEYHEX=SUB", kv)
+		}
+		d.Identities[strings.ToLower(k)] = sub
+	}
+	if len(d.AdminKeys) > 0 && (threshold < 1 || threshold > len(d.AdminKeys)) {
+		return d, errors.New("-dkg-threshold must be from 1 to the number of -dkg-admin-key")
+	}
+	if len(d.AdminKeys) == 0 && threshold > 0 {
+		return d, errors.New("-dkg-threshold is set without -dkg-admin-key")
+	}
+	if window < ceremony.MinWindow || window > ceremony.MaxWindow {
+		return d, errors.New("-dkg-max-window must be from 1m to 24h")
+	}
+	return d, nil
 }

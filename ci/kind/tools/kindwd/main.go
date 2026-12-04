@@ -7,6 +7,8 @@
 //	kindwd [common flags] settle -asset A -id I -to ADDR -amount N      waits for `confirmed` (mining on Bitcoin), checks the payout is exactly N, Reconcile is clean
 //	kindwd [common flags] approve-change -id CHANGE -user bob|carol -passkey FILE   a zone operator approves a console change: reads its hash, answers it with the
 //	                                                 passkey (software authenticator, simulated) and posts the assertion as the realm user
+//	kindwd [common flags] v2 -user U -method M -path /v2/... [-data FILE]   one call of the core's /v2 API as a realm user (a page token, the audience /v2 takes); prints the status code on the
+//	                                                 first line and the body after it (the party-admin signatures of the dkg-flow case)
 //	kindwd [common flags] reconcile                         exits 1 unless Reconcile is clean
 //	kindwd [common flags] await  -id I -until signing,...  returns as soon as the withdrawal has one of the statuses (the crash cases kill a pod then)
 //	kindwd [common flags] status -id I                      prints the withdrawal's status
@@ -104,6 +106,9 @@ func (e *env) run(cmd string, args []string) error {
 	key := fs.String("key", "", "idempotency key (default: random)")
 	user := fs.String("user", "", "approve-change: the realm user who approves (bob or carol)")
 	passkey := fs.String("passkey", "", "approve-change: the user's passkey operator file made by kindgate (a software authenticator, SIMULATED)")
+	method := fs.String("method", "GET", "v2: the HTTP method")
+	path := fs.String("path", "", "v2: the path, /v2/...")
+	data := fs.String("data", "", "v2: a file with the JSON body")
 	until := fs.String("until", "signing", "await: the statuses to wait for (comma separated; the first one reached ends the wait)")
 	fs.Parse(args)
 	switch cmd {
@@ -117,6 +122,8 @@ func (e *env) run(cmd string, args []string) error {
 		return e.reconcile()
 	case "approve-change":
 		return e.approveChange(*id, *user, *passkey)
+	case "v2":
+		return e.v2(*user, *method, *path, *data)
 	case "await":
 		return e.await(*id, strings.Split(*until, ","))
 	case "status":
@@ -128,6 +135,33 @@ func (e *env) run(cmd string, args []string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown command %q", cmd)
+}
+
+// v2 makes one call of the core's /v2 API as the realm user and prints the status code, then the body.
+func (e *env) v2(user, method, path, dataFile string) error {
+	tok, err := e.token(user)
+	if err != nil {
+		return err
+	}
+	var rd io.Reader
+	if dataFile != "" {
+		b, err := os.ReadFile(dataFile)
+		if err != nil {
+			return err
+		}
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, "https://qv-core.qv.svc:8443"+path, rd)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.coreC.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	fmt.Printf("%d\n%s", resp.StatusCode, raw)
+	return nil
 }
 
 // approveChange is what the approval page does for an operator: read the change's hash from the core, answer it with the operator's passkey (the user's login

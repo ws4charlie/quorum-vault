@@ -172,6 +172,14 @@ gateCert:
   ttl: 720h                      # the Gate certificate's lifetime (1h-720h, the role's maximum): 30 days, renewed at two thirds
   minInterval: 10m               # a new gate_cert for a Gate is refused while another for it runs or one was issued less than this ago
   # tokenSecret's token must be PERIODIC and renewable (the worker renews it itself; deploy/openbao/prod/policies/gate-cert-signer.hcl)
+# DKG authorizations (V13a; docs/runbooks/key-ceremony.md): the party admin set the core counts signatures against, for the console's `dkg` flow. Off when adminKeys is empty.
+# These are the parties' own admin_keys, admin_threshold, admin_domain and admin_max_validity_seconds (the runner and the parties check against their own copy).
+dkg:
+  adminKeys: []                  # 64 hex characters each (public keys)
+  threshold: 0
+  domain: ""
+  maxWindow: 1h                  # the longest request window: the parties refuse a longer one (admin_max_validity_seconds, default 1h)
+  identities: []                 # KEYHEX=SUB: the person an admin key belongs to (a requester cannot sign with their own key)
 podDisruptionBudgets: { enabled: true }                         # core, worker, relay: minAvailable 1 (archiver has one replica: none)
 topologySpread: { enabled: true }                               # spread replicas over nodes (soft)
 

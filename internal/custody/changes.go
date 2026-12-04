@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
@@ -63,6 +64,8 @@ type ChangeSettings struct {
 	// the gateway and the cosigners). They approve as zone OPERATORS, not as the approvers of withdrawals, so the withdrawal tiers do not apply. 0: 2. A change
 	// approved with fewer than the zone's minimum would be refused by the zone for good, so this must not be lower than it.
 	GateSettingApprovals int
+	// DKG is the party admin set and the ceremony settings for dkg_authorization changes (dkgchange.go).
+	DKG DKGSettings
 }
 
 // ChangeApproval is one approval of a change. Scheme is "ed25519" or "webauthn". The assertion is stored for the zone and never shown by the console.
@@ -149,6 +152,9 @@ func (s *Service) ChangeApprovalsRequired() int {
 func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	if kind == "gate_setting" {
 		return max(s.ChangeCfg.GateSettingApprovals, 2)
+	}
+	if kind == ceremony.ChangeKind { // party admins' signatures, not people's approvals: admin_threshold of the parties
+		return max(s.ChangeCfg.DKG.Threshold, 1)
 	}
 	return s.ChangeApprovalsRequired()
 }
@@ -272,6 +278,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 			return err
 		}
 		out = c
+		if c.Kind == ceremony.ChangeKind {
+			return fmt.Errorf("%w: a dkg_authorization change is approved by the party admins' signatures (POST /v2/changes/{id}/party-signatures), not by people's approvals", ErrInvalid)
+		}
 		if ap.Actor == c.RequestedBy {
 			return ErrSelfApproval
 		}

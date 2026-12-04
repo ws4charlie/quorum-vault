@@ -24,3 +24,4 @@ loadtest/	ci/e2e-prebuild.sh	1	./loadtest/cmd/qv-load	e2e-evm-1,e2e-evm-2,e2e-ev
 deploy/helm/	ci/kind/check-pins.sh	2	deploy/helm/*/values-kind*.yaml	-	the kind lane's image pin check reads the values-kind files; run only by .github/workflows/helm.yml (and by hand), which runs on deploy/helm/** and ci/kind/**
 deploy/helm/	ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
 deploy/helm/	ci/kind/smoke/gate-cert.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
+deploy/helm/	ci/kind/smoke/dkg-flow.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane

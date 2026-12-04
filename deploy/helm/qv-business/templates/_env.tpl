@@ -44,6 +44,16 @@ QV_CHANGE_TTL: {{ . | quote }}
 QV_METRICS_ALLOW_NON_LOOPBACK: "1"
 QV_CORE_METRICS_LISTEN: {{ printf "0.0.0.0:%d" (int .Values.metrics.port) | quote }}
 {{- end }}
+{{- if .Values.dkg.adminKeys }}
+{{- if not .Values.console.enabled }}{{ fail "dkg.adminKeys needs console.enabled" }}{{ end }}
+QV_DKG_ADMIN_KEYS: {{ join "," .Values.dkg.adminKeys | quote }}
+QV_DKG_THRESHOLD: {{ .Values.dkg.threshold | quote }}
+QV_DKG_DOMAIN: {{ .Values.dkg.domain | quote }}
+QV_DKG_MAX_WINDOW: {{ .Values.dkg.maxWindow | quote }}
+{{- with .Values.dkg.identities }}
+QV_DKG_ADMIN_IDENTITIES: {{ join "," . | quote }}
+{{- end }}
+{{- end }}
 {{- include "qv.tlsEnv" (dict "ctx" . "dir" "/etc/qv/tls") | nindent 0 }}
 {{- include "qv.healthEnv" .Values.core.probes | nindent 0 }}
 {{- end -}}
@@ -75,6 +85,11 @@ QV_IDP_K8S_NAMESPACE: {{ required "idp.delivery.k8sSecret.namespace is required"
 QV_IDP_K8S_TARGET: {{ required "idp.delivery.k8sSecret.name is required" .Values.idp.delivery.k8sSecret.name | quote }}
 {{- end }}
 {{- else if .Values.idp.delivery.k8sSecret.enabled }}{{ fail "idp.delivery.k8sSecret.enabled needs idp.keycloak.enabled" }}
+{{- end }}
+{{- if .Values.dkg.adminKeys }}
+QV_DKG_THRESHOLD: {{ .Values.dkg.threshold | quote }}
+QV_DKG_DOMAIN: {{ .Values.dkg.domain | quote }}
+QV_DKG_MAX_WINDOW: {{ .Values.dkg.maxWindow | quote }}
 {{- end }}
 {{- if .Values.gateCert.enabled }}
 {{- if not .Values.console.enabled }}{{ fail "gateCert.enabled needs console.enabled (the Gate registry is read for console.org)" }}{{ end }}

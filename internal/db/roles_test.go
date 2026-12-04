@@ -934,3 +934,133 @@ func TestGateCertIssuanceGrants(t *testing.T) {
 		denied(t, as(t, pool, s), s.role, `SELECT count(*) FROM gate_cert_issuances`)
 	}
 }
+
+// The ceremony runner's rights (0049). As qv_ceremony (SET ROLE from the owner: the pg_ident line for ceremony-link is checked by the catalog test): it reads approved
+// dkg_authorization changes through a view and writes one marker through one function, once; a change is `applied` only after that marker, and neither the core nor the worker
+// can write the zone markers or call the function. (qv_ceremony is a role of its own; its certificate is issued by the business authority: catalog name ceremony-link.)
+func TestCeremonyRunnerGrants(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	w, c := as(t, pool, worker), as(t, pool, core)
+	cer, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cer.Release)
+	if _, err := cer.Exec(ctx, `SET ROLE qv_ceremony`); err != nil {
+		t.Fatalf("SET ROLE qv_ceremony: %v", err)
+	}
+	t.Cleanup(func() { cer.Exec(context.Background(), `RESET ROLE`) })
+	const a, b, d, e, f = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000b1", "00000000-0000-4000-8000-0000000000d1", "00000000-0000-4000-8000-0000000000e1", "00000000-0000-4000-8000-0000000000f1"
+	ins := func(id, kind, keyset, status string) {
+		pay := fmt.Sprintf(`{"keyset_id":"%s","scheme":"ecdsa-2of3","domain":"d","issued_unix":1,"expires_unix":3601,"nonce":"%s"}`, keyset, strings.Repeat("ab", 16))
+		if kind == "gate_setting" {
+			pay = `{"version":3}`
+		}
+		if _, err := pool.Exec(ctx, changeInsertSQL(id, kind, pay, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if status != "pending" {
+			if _, err := pool.Exec(ctx, `UPDATE change_requests SET status = $2 WHERE id = $1`, id, status); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	ins(a, "dkg_authorization", "ks-a", "approved")
+	ins(b, "dkg_authorization", "ks-b", "pending")
+	ins(d, "gate_setting", "", "approved")
+	ins(e, "dkg_authorization", "ks-e", "approved")
+	ins(f, "dkg_authorization", "ks-f", "approved")
+	// a keyset id is spent for good
+	if _, err := pool.Exec(ctx, changeInsertSQL("00000000-0000-4000-8000-0000000000c1", "dkg_authorization", fmt.Sprintf(`{"keyset_id":"ks-a","scheme":"ecdsa-2of3","domain":"d","issued_unix":1,"expires_unix":3601,"nonce":"%s"}`, strings.Repeat("cd", 16)), nil)); err == nil {
+		t.Error("a second dkg_authorization change with a used keyset id")
+	}
+	// the view: only approved dkg changes, no kind column
+	rows, err := cer.Query(ctx, `SELECT id::text FROM zone_dkg_changes ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []string
+	for rows.Next() {
+		var id string
+		rows.Scan(&id)
+		seen = append(seen, id)
+	}
+	rows.Close()
+	if len(seen) != 3 || seen[0] != a || seen[1] != e || seen[2] != f {
+		t.Errorf("the runner sees %v, want the approved dkg changes only", seen)
+	}
+	if _, err := cer.Exec(ctx, `SELECT kind FROM zone_dkg_changes`); err == nil {
+		t.Error("the view shows the kind")
+	}
+	denied(t, cer.Conn(), "ceremony", `SELECT count(*) FROM change_requests`)
+	denied(t, cer.Conn(), "ceremony", `UPDATE change_requests SET zone_applied_at = now()`)
+	denied(t, cer.Conn(), "ceremony", `SELECT * FROM zone_gate_changes`)
+	// the marker
+	res := fmt.Sprintf(`{"keyset_id":"ks-a","public_key":"%s","generation":1}`, strings.Repeat("02", 33))
+	mark := func(id string, applied bool, result, errText any) bool {
+		t.Helper()
+		var r bool
+		if err := cer.QueryRow(ctx, `SELECT zone_dkg_change_mark($1, $2, $3::jsonb, $4)`, id, applied, result, errText).Scan(&r); err != nil {
+			return false
+		}
+		return r
+	}
+	if mark(b, true, res, nil) || mark(d, true, res, nil) {
+		t.Error("marked a pending change or one of another kind")
+	}
+	if mark(a, true, `{"keyset_id":"ks-other","public_key":"00"}`, nil) {
+		t.Error("a result that names another keyset")
+	}
+	if mark(a, true, nil, nil) || mark(a, true, res, "both") || mark(a, false, nil, nil) || mark(a, false, res, "x") {
+		t.Error("a malformed marker was taken")
+	}
+	// before the marker nobody can mark the change applied: not the worker, whose right is the status
+	var applied bool
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied' WHERE id = $1`, a); err == nil {
+		t.Error("the worker marked a dkg change applied before the runner's marker")
+	}
+	if !mark(a, true, res, nil) {
+		t.Fatal("the runner could not mark an approved dkg change")
+	}
+	if mark(a, true, res, nil) || mark(a, false, nil, "late") {
+		t.Error("a change was marked twice")
+	}
+	if !mark(e, false, nil, "expired at 2026-01-01") {
+		t.Fatal("a refusal was not recorded")
+	}
+	if err := pool.QueryRow(ctx, `SELECT apply_error IS NOT NULL AND zone_result IS NULL FROM change_requests WHERE id = $1`, e).Scan(&applied); err != nil || !applied {
+		t.Errorf("the refusal is not stored: %v %v", applied, err)
+	}
+	// after the marker the worker can apply it; a refused change can never be applied
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied' WHERE id = $1`, e); err == nil {
+		t.Error("a refused change was applied")
+	}
+	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied' WHERE id = $1`, a); err != nil {
+		t.Errorf("the worker could not apply a marked change: %v", err)
+	}
+	// nobody but the runner writes the markers or calls the function: not the core, not the worker, not the gateway
+	for _, x := range []struct {
+		who  string
+		conn *pgx.Conn
+	}{{"core", c}, {"worker", w}} {
+		denied(t, x.conn, x.who, `UPDATE change_requests SET zone_applied_at = now() WHERE id = '`+f+`'`)
+		denied(t, x.conn, x.who, `UPDATE change_requests SET zone_result = '{}' WHERE id = '`+f+`'`)
+		denied(t, x.conn, x.who, `UPDATE change_requests SET apply_error = 'x' WHERE id = '`+f+`'`)
+		denied(t, x.conn, x.who, `SELECT zone_dkg_change_mark('`+f+`', false, NULL, 'x')`)
+		denied(t, x.conn, x.who, `SELECT * FROM zone_dkg_changes`)
+	}
+	gw := as(t, pool, gateway)
+	denied(t, gw, "gateway", `SELECT zone_dkg_change_mark('`+f+`', false, NULL, 'x')`)
+	denied(t, gw, "gateway", `SELECT * FROM zone_dkg_changes`)
+	// the table trigger holds the rule for any writer, the owner included: the markers only on an approved change, once
+	if _, err := pool.Exec(ctx, `UPDATE change_requests SET zone_applied_at = now(), zone_result = '{"keyset_id":"ks-b","public_key":"00"}' WHERE id = $1`, b); err == nil {
+		t.Error("the owner wrote markers on a pending change")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE change_requests SET apply_error = 'again' WHERE id = $1`, a); err == nil {
+		t.Error("the owner rewrote the markers of a marked change")
+	}
+	for _, s := range []service{relay, archive} {
+		denied(t, as(t, pool, s), s.role, `SELECT * FROM zone_dkg_changes`)
+	}
+}

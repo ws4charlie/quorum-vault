@@ -46,6 +46,24 @@ tls:
   gateway:     { secretName: qv-signing-gateway-tls }        # certificate name signing/gateway: the guard database login, the parties' caller ports (pinned there)
   gatewayParty: { secretName: qv-signing-gateway-party-tls }   # certificate name signing/gateway-party: the client certificate the parties pin on their caller ports (its key never rotates)
   gatewayLink: { secretName: qv-gateway-link-tls }   # certificate name business/gateway-link (business CA): business Postgres and Kafka
+  ceremonyCaller: { secretName: qv-signing-ceremony-tls }   # certificate name signing/ceremony: the caller certificate the parties pin for the ceremony runner (only with ceremony.enabled)
+  ceremonyLink: { secretName: qv-ceremony-link-tls }        # certificate name business/ceremony-link (business CA): the business Postgres role qv_ceremony (only with ceremony.enabled)
+
+# --- The ceremony runner (V13a, internal/ceremony; cmd/qv-ceremony from the tools image) ---
+# Pulls approved dkg_authorization changes from the business database (role qv_ceremony, certificate business/ceremony-link), verifies each against the admin set below,
+# runs the DKG on party A with `qv-party-admin dkg -live` and records the outcome. It holds a caller certificate for party A (signing/ceremony, pinned in the parties'
+# callerPins) and NO signing key. Off by default. The parties' admin set, threshold, domain and validity are the parties' own configuration (adminKeys, adminThreshold, ...): set the same here.
+ceremony:
+  enabled: false
+  adminKeys: []                  # the parties' admin_keys: 64 hex characters each (public keys)
+  adminThreshold: 0              # the parties' admin_threshold
+  adminDomain: ""                # the parties' admin_domain
+  adminMaxValidity: 1h           # the parties' admin_max_validity_seconds: a request valid for longer is refused
+  parties: []                    # NAME=HOST:PORT@PIN, party A first: the caller addresses and pins of every party (the tool checks them all before the call)
+  pollSeconds: 10
+  timeoutSeconds: 300
+  stateSize: 16Mi                # the volume of the runner's record of the requests it ran (a request is used once)
+  resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { cpu: 500m, memory: 256Mi } }
 
 # --- The signing config (JSON, internal/gateway/config.example.json): approvers, bounds, chains, signers, mpc_route, party addresses and pins ---
 # Public keys, limits, addresses and pins only: no secret. The chart turns it into an IMMUTABLE ConfigMap whose name carries a hash of the content, so a change is

@@ -32,6 +32,9 @@ func Mount(zone string) string {
 const (
 	RoleBusinessCluster = "business-cluster"
 	RoleAgentGate       = "agentgate"
+	// the ceremony runner's two identities (V13a) each have a role of their own: whoever can sign `admin` must not be able to sign them, nor the reverse
+	RoleCeremonyLink = "ceremony-link"
+	RoleCeremony     = "ceremony"
 	// RoleGateClient signs the CSRs of the per-Gate client certificates business/agentgate-<slug> (V12): the one role with a glob, because the names are made at run time. Only
 	// the worker's narrow token (policy: sign on this role) may use it.
 	RoleGateClient    = "gate-client"
@@ -98,6 +101,10 @@ func roleFor(e Entry, cluster string) string {
 		return RoleReplicationSigning
 	case e.Service == "agentgate" && e.Zone == ZoneBusiness:
 		return RoleAgentGate
+	case e.Service == "ceremony-link" && e.Zone == ZoneBusiness:
+		return RoleCeremonyLink
+	case e.Service == "ceremony" && e.Zone == ZoneSigning:
+		return RoleCeremony
 	case e.Operator && e.Zone == ZoneBusiness:
 		return RoleAdminBusiness
 	case e.Operator:
