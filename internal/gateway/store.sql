@@ -225,6 +225,10 @@ CREATE TABLE IF NOT EXISTS gate_setting_changes (
     applied_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- A version that arrived as a change envelope (gate_envelope.go): the console's change request, its canonical bytes and the operators' approvals. Then
+-- setting and signed_at repeat what the bytes say (ordering only: the zone reads the bytes) and signatures is empty.
+ALTER TABLE gate_setting_changes ADD COLUMN IF NOT EXISTS envelope jsonb;
+
 CREATE OR REPLACE TRIGGER gate_setting_changes_no_update_delete
     BEFORE UPDATE OR DELETE ON gate_setting_changes
     FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();

@@ -88,6 +88,8 @@ type GateChange struct {
 	SignedAt   int64               `json:"signed_at"` // unix seconds
 	Setting    GateSettingFile     `json:"setting"`
 	Signatures []OperatorSignature `json:"signatures"`
+	// Envelope is set only on a row read back from the log that arrived as a change envelope (gate_envelope.go): its bytes, not the other fields, say what it is.
+	Envelope *GateEnvelope `json:"-"`
 }
 
 // GateChangeMessage is what the operators sign: a domain prefix and the change without its signatures, as JSON of a fixed field order (maps are
@@ -444,7 +446,13 @@ func (c *Config) gateWalletFits(w GateWallet) error {
 func (c *Config) foldGate(rows []GateChange) *GateSetting {
 	s := c.StaticGate()
 	for _, r := range rows {
-		ops, err := c.Operators.verifyMsg(StreamGate, r.Version, GateChangeMessage(r), r.Signatures)
+		var ops []string
+		var err error
+		if r.Envelope != nil {
+			r, ops, err = c.resolveGateEnvelopeRow(r)
+		} else {
+			ops, err = c.Operators.verifyMsg(StreamGate, r.Version, GateChangeMessage(r), r.Signatures)
+		}
 		if err != nil || r.Version <= s.Version {
 			s.Ignored++
 			continue
@@ -461,7 +469,7 @@ func (c *Config) foldGate(rows []GateChange) *GateSetting {
 // ---- storage ----
 
 func loadGateRows(ctx context.Context, q queryer) ([]GateChange, error) {
-	rows, err := q.Query(ctx, `SELECT version, setting, signed_at, signatures FROM gate_setting_changes ORDER BY version, id`)
+	rows, err := q.Query(ctx, `SELECT version, setting, signed_at, signatures, envelope FROM gate_setting_changes ORDER BY version, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +477,16 @@ func loadGateRows(ctx context.Context, q queryer) ([]GateChange, error) {
 	var out []GateChange
 	for rows.Next() {
 		var c GateChange
-		var setting, sigs []byte
-		if err := rows.Scan(&c.Version, &setting, &c.SignedAt, &sigs); err != nil {
+		var setting, sigs, env []byte
+		if err := rows.Scan(&c.Version, &setting, &c.SignedAt, &sigs, &env); err != nil {
 			return nil, err
+		}
+		if env != nil {
+			var e GateEnvelope
+			if json.Unmarshal(env, &e) != nil {
+				e = GateEnvelope{} // an envelope that does not parse verifies nothing: counted as ignored
+			}
+			c.Envelope = &e
 		}
 		// A row that does not parse stays in the list as a version nothing can verify (no signatures), so it is counted.
 		dec := json.NewDecoder(bytes.NewReader(setting))
@@ -524,6 +539,9 @@ func (g *Guard) ApplyGateChange(ctx context.Context, cfg *Config, c GateChange, 
 	refuse := func(err error) error { return fmt.Errorf("gateway: gate setting refused: %w", err) }
 	if cfg.Operators == nil {
 		return refuse(errors.New("the zone's config has no operators section: the gate setting cannot be signed"))
+	}
+	if c.Envelope != nil {
+		return refuse(errors.New("a change envelope is applied with ApplyGateEnvelope"))
 	}
 	operators, err := cfg.Operators.verifyMsg(StreamGate, c.Version, GateChangeMessage(c), c.Signatures)
 	if err != nil {

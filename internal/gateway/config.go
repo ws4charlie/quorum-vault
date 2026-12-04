@@ -55,6 +55,9 @@ type File struct {
 	Operators *OperatorsFile `json:"operators,omitempty"`
 	// Gate holds the bootstrap key set of Gate credentials (gate.go); the rest of the Gate setting is operator-signed. Absent: no bootstrap keys.
 	Gate *GateFile `json:"gate,omitempty"`
+	// ChangeOrg is the org of the Vault whose console change requests this zone accepts (change envelopes, gate_envelope.go): an envelope of another org is
+	// refused. Absent: the zone accepts no change envelope.
+	ChangeOrg string `json:"change_org,omitempty"`
 }
 
 // SignerFile locates a partition's key: in an HSM token (backend "hsm", the default) or in the cb-mpc service
@@ -361,6 +364,8 @@ type Config struct {
 	Operators *OperatorConfig
 	// GateBootstrap is the bootstrap key set of Gate credentials (config section "gate"); empty without one.
 	GateBootstrap []GateKey
+	// ChangeOrg: see ConfigFile.ChangeOrg.
+	ChangeOrg string
 }
 
 // Approver is a configured approver key.
@@ -534,6 +539,12 @@ func (f File) build() (*Config, error) {
 		if a.Enabled {
 			enabled++
 		}
+	}
+	if f.ChangeOrg != "" {
+		if err := ValidIdentity(f.ChangeOrg); err != nil {
+			return nil, fmt.Errorf("gateway: config: change_org: %w", err)
+		}
+		c.ChangeOrg = f.ChangeOrg
 	}
 	if f.Operators != nil {
 		var err error

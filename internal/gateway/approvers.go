@@ -225,6 +225,25 @@ func (o *OperatorConfig) identityOf(name string) string {
 	return name
 }
 
+// nameByIdentity is the operator whose identity is id (the exact string): the zone maps an approval's actor (the identity provider's sub) to an operator
+// through it. Retired operators are included (they count only for the records they signed, which Verify decides).
+func (o *OperatorConfig) nameByIdentity(id string) (string, bool) {
+	var names []string
+	for n := range o.Keys {
+		names = append(names, n)
+	}
+	for n := range o.Passkeys {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if o.identityOf(n) == id {
+			return n, true
+		}
+	}
+	return "", false
+}
+
 // signers describes the operators named (the result of a verification) for the audit event.
 func (o *OperatorConfig) signers(names []string) []OperatorSigner {
 	out := make([]OperatorSigner, 0, len(names))
@@ -456,6 +475,21 @@ func (o *OperatorConfig) verifyMsg(stream string, seq int64, msg []byte, sigs []
 // identity are one. With opts.RequestedBy, an operator of that identity does not count, and a signature of theirs is an error (a requester does not
 // approve their own request, even when enough others signed). It returns the names of the operators that counted, sorted.
 func (o *OperatorConfig) Verify(msg []byte, sigs []OperatorSignature, opts VerifyOptions) ([]string, error) {
+	challenge := sha256.Sum256(msg)
+	return o.verifyWith(msg, challenge[:], sigs, opts)
+}
+
+// VerifyHash is Verify for a statement that is identified by its hash (a change request: the console's approvals are over the SHA-256 of its canonical
+// bytes): an Ed25519 operator signs the 32-byte hash, a passkey operator answers it as the challenge.
+func (o *OperatorConfig) VerifyHash(hash []byte, sigs []OperatorSignature, opts VerifyOptions) ([]string, error) {
+	if len(hash) != sha256.Size {
+		return nil, errors.New("the hash is not 32 bytes")
+	}
+	return o.verifyWith(hash, hash, sigs, opts)
+}
+
+// verifyWith checks Ed25519 signatures over edMsg and passkey assertions whose challenge is the given bytes.
+func (o *OperatorConfig) verifyWith(edMsg, challenge []byte, sigs []OperatorSignature, opts VerifyOptions) ([]string, error) {
 	if o == nil {
 		return nil, errors.New("the zone's config has no operators section: signed changes are off")
 	}
@@ -464,7 +498,6 @@ func (o *OperatorConfig) Verify(msg []byte, sigs []OperatorSignature, opts Verif
 			return nil, fmt.Errorf("requested_by: %w", err)
 		}
 	}
-	challenge := sha256.Sum256(msg)
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range sigs {
@@ -472,9 +505,9 @@ func (o *OperatorConfig) Verify(msg []byte, sigs []OperatorSignature, opts Verif
 		var ok bool
 		if key, isKey := o.Keys[name]; isKey {
 			sig, err := hex.DecodeString(s.Signature)
-			ok = s.WebAuthn == nil && err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(key, msg, sig)
+			ok = s.WebAuthn == nil && err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(key, edMsg, sig)
 		} else if pk, isPasskey := o.Passkeys[name]; isPasskey {
-			ok = s.WebAuthn != nil && s.Signature == "" && webauthn.Verify(pk, challenge[:], s.WebAuthn) == nil
+			ok = s.WebAuthn != nil && s.Signature == "" && webauthn.Verify(pk, challenge, s.WebAuthn) == nil
 		}
 		if !ok {
 			continue
