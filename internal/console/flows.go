@@ -22,6 +22,8 @@ const (
 	CodeStepNotFailed    = "step_not_failed"   // only a failed step is retried
 	CodeFlowFinished     = "flow_finished"     // the flow has succeeded: nothing to cancel
 	CodeFlowIrreversible = "flow_irreversible" // an irreversible step has started: the flow cannot be cancelled any more
+	CodeStepNotAssisted  = "step_not_assisted" // only an assisted step is confirmed
+	CodeStepNotWaiting   = "step_not_waiting"  // the assisted step has not started waiting, or it is over
 )
 
 var (
@@ -46,7 +48,10 @@ func flowID(r *http.Request) (uuid.UUID, *Error) {
 }
 
 func (a *API) flowError(w http.ResponseWriter, what string, err error) {
+	var ce *flow.ConfirmError
 	switch {
+	case errors.As(err, &ce):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: ce.Code, Message: ce.Message})
 	case errors.Is(err, flow.ErrNotFound):
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such flow"})
 	case errors.Is(err, flow.ErrStepNotFound):
@@ -55,6 +60,10 @@ func (a *API) flowError(w http.ResponseWriter, what string, err error) {
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeIdempotencyConflict, Message: "this Idempotency-Key was already used with another request"})
 	case errors.Is(err, flow.ErrStepNotFailed):
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeStepNotFailed, Message: "only a failed step of a failed flow can be retried"})
+	case errors.Is(err, flow.ErrStepNotAssisted):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeStepNotAssisted, Message: "this step is not an assisted step: there is nothing to confirm"})
+	case errors.Is(err, flow.ErrStepNotWaiting):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeStepNotWaiting, Message: "the step is not waiting for a confirmation: it has not started, or it is over"})
 	case errors.Is(err, flow.ErrFinished):
 		WriteError(w, &Error{Status: http.StatusConflict, Code: CodeFlowFinished, Message: "the flow has succeeded"})
 	case errors.Is(err, flow.ErrNotRequester):
@@ -68,7 +77,7 @@ func (a *API) flowError(w http.ResponseWriter, what string, err error) {
 
 // kindRoles are the kinds whose START needs a narrower role than the route's (console-operator or console-admin): one entry per kind, so the human can relax a rule in one place.
 // gate_cert (a certificate for a registered Gate, V12) is for console-admin only. V13's onboarding flow is another kind and calls the issue step itself, so it is not blocked.
-var kindRoles = map[string][]auth.Role{"gate_cert": {auth.ConsoleAdmin}}
+var kindRoles = map[string][]auth.Role{"gate_cert": {auth.ConsoleAdmin}, "gate_onboarding": {auth.ConsoleAdmin}}
 
 // createFlow is POST /console/v1/flows. The same Idempotency-Key from the same person with the same body returns the flow it made (200 instead of 201);
 // with another body it is 409 idempotency_conflict.
@@ -233,6 +242,27 @@ func (a *API) retryFlowStep(w http.ResponseWriter, r *http.Request) {
 	f, err := flow.Retry(r.Context(), a.d.Pool, a.cfg.Org, id, step, principal(r).Sub)
 	if err != nil {
 		a.flowError(w, "retry flow step", err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, f)
+}
+
+// confirmFlowStep is POST /console/v1/flows/{id}/steps/{name}/confirm: a console-admin says that what an assisted step waits for was done outside the Vault. The step
+// verifies what it can afterwards; this only records who said it (and audits it).
+func (a *API) confirmFlowStep(w http.ResponseWriter, r *http.Request) {
+	id, e := flowID(r)
+	if e != nil {
+		WriteError(w, e)
+		return
+	}
+	step := r.PathValue("name")
+	if !reFlowStep.MatchString(step) {
+		WriteError(w, BadRequest("name", "name is a step name (a lowercase word)"))
+		return
+	}
+	f, err := flow.ConfirmBy(r.Context(), a.d.Pool, a.d.Flows, a.cfg.Org, id, step, principal(r).Sub)
+	if err != nil {
+		a.flowError(w, "confirm flow step", err)
 		return
 	}
 	WriteJSON(w, http.StatusOK, f)

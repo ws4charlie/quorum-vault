@@ -11,6 +11,10 @@
 //	                                                 to -out (Gate's hot shard 1 with keyset hot-1, USDC with x402 on it, the operators section, the core's gate section)
 //	                                                 and the gate setting (setting.json).
 //	                                                 The two zone operators' keys are made in -ops once. Prints {"partition","wallet_address"}.
+//	kindgate addshard -in DIR -out DIR -hot FILE
+//	                                                 the config patch of V13b's gate_onboarding flow, as an admin applies it: from the Gate versions of the configs in -in (signing.json,
+//	                                                 cosigner.json, custody.json: gate.sh's output) writes the same with ONE more hot shard (-hot: {keyset, public_key, address}, the keyset
+//	                                                 the flow's DKG made): the core's hot_shards, and the zone's signers and hot addresses for the native asset and USDC. Prints {"partition","shard"}.
 //	kindgate passkey-assert -ops DIR -challenge HEX -out FILE
 //	                                                 answers the challenge as the lane's passkey operator op3 (a software authenticator): the assertion JSON for `qv-approvers attach`
 //	kindgate book   -cfg custody.json -rpc URL -dsn DSN -pending FILE
@@ -81,6 +85,8 @@ func main() {
 		err = usdc(args)
 	case "cfg":
 		err = cfg(args)
+	case "addshard":
+		err = addShard(args)
 	case "book":
 		err = book(args)
 	case "direct":
@@ -665,6 +671,7 @@ func book(args []string) error {
 	rpcURL := fs.String("rpc", "", "the chain's RPC address as this machine sees it")
 	dsn := fs.String("dsn", "", "business database DSN of a role that may book transfers (the core's)")
 	pending := fs.String("pending", "", "the mints to book (usdc -pending)")
+	shard := fs.Int("shard", gateShard, "the hot shard the mints land on (default Gate's shard 1; V13b's onboarded Gate uses its own)")
 	fs.Parse(args)
 	b, err := os.ReadFile(*pending)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(b)) == "") {
@@ -681,7 +688,7 @@ func book(args []string) error {
 	}
 	defer closeSvc()
 	cfg := svc.Cfg
-	part := cfg.PartitionKey(asset, gateShard).String()
+	part := cfg.PartitionKey(asset, *shard).String()
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		f := strings.Fields(line)
 		amt, ok := new(big.Int), false
@@ -701,7 +708,7 @@ func book(args []string) error {
 			continue
 		}
 		// the mint's transaction names the entry: booking the same mint again books nothing
-		if err := svc.FundHotAsset(ctx, "kind-gate-mint-"+strings.ToLower(f[0]), gateShard, asset, amt); err != nil {
+		if err := svc.FundHotAsset(ctx, "kind-gate-mint-"+strings.ToLower(f[0]), *shard, asset, amt); err != nil {
 			return err
 		}
 		fmt.Printf("books: %s USDC base units on hot:%s (mint %s)\n", amt, part, f[0])
@@ -763,4 +770,76 @@ func sendJournaled(ctx context.Context, ec *ethclient.Client, key *ecdsa.Private
 		time.Sleep(100 * time.Millisecond)
 	}
 	return nil, fmt.Errorf("no receipt for %s", signed.Hash())
+}
+
+// addShard appends one hot shard to the Gate versions of the configs (see the header).
+func addShard(args []string) error {
+	fs := flag.NewFlagSet("addshard", flag.ExitOnError)
+	in := fs.String("in", "", "the Gate versions of the configs (signing.json, cosigner.json, custody.json)")
+	out := fs.String("out", "", "output directory")
+	hotPath := fs.String("hot", "", "the new keyset: {keyset, public_key, address}")
+	fs.Parse(args)
+	var hot struct {
+		Keyset    string `json:"keyset"`
+		PublicKey string `json:"public_key"`
+		Address   string `json:"address"`
+	}
+	if err := readJSON(*hotPath, &hot); err != nil || hot.Keyset == "" || hot.PublicKey == "" || !common.IsHexAddress(hot.Address) {
+		return fmt.Errorf("-hot %s: want {keyset, public_key, address}: %v", *hotPath, err)
+	}
+	addr := common.HexToAddress(hot.Address).Hex()
+	var gf, cos gateway.File
+	var cf custody.File
+	for p, v := range map[string]any{"signing.json": &gf, "cosigner.json": &cos, "custody.json": &cf} {
+		if err := readJSON(filepath.Join(*in, p), v); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+	}
+	if err := os.MkdirAll(*out, 0o700); err != nil {
+		return err
+	}
+	shard := len(cf.Chain.HotShards)
+	if shard < 2 {
+		return fmt.Errorf("custody.json: want the lane's two shards (0 and Gate's 1), found %d", shard)
+	}
+	cf.Chain.HotShards = append(cf.Chain.HotShards, addr)
+	custodyPath := filepath.Join(*out, "custody.json")
+	if err := writeJSON(custodyPath, cf); err != nil {
+		return err
+	}
+	c, err := custody.LoadConfig(custodyPath)
+	if err != nil {
+		return fmt.Errorf("custody.json: %w", err)
+	}
+	for name, f := range map[string]*gateway.File{"signing.json": &gf, "cosigner.json": &cos} {
+		for cn, ch := range f.Chains {
+			if ch.EVM == nil {
+				continue
+			}
+			for _, sym := range []string{c.Native, asset} {
+				ch.EVM.HotAddresses[c.PartitionKey(sym, shard).String()] = addr
+			}
+			f.Chains[cn] = ch
+		}
+		if f.Signers != nil && name == "signing.json" {
+			base, ok := f.Signers[c.PartitionKey(asset, gateShard).String()] // Gate's shard 1 signer: the same parties, another keyset
+			if !ok {
+				return fmt.Errorf("signing.json: no signer for Gate's shard %d", gateShard)
+			}
+			for _, sym := range []string{c.Native, asset} {
+				sg := base
+				sg.KeysetID, sg.PublicKey = hot.Keyset, hot.PublicKey
+				f.Signers[c.PartitionKey(sym, shard).String()] = sg
+			}
+		}
+		p := filepath.Join(*out, name)
+		if err := writeJSON(p, f); err != nil {
+			return err
+		}
+		b, _ := os.ReadFile(p)
+		if _, err := gateway.ParseConfig(b); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]any{"partition": c.PartitionKey(asset, shard).String(), "shard": shard})
 }

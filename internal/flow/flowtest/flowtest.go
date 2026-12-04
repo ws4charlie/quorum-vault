@@ -15,6 +15,7 @@ func AnyParams(p json.RawMessage) (json.RawMessage, error) { return p, nil }
 type Step struct {
 	Name         string
 	Irreversible bool
+	Assisted     bool
 	Fn           flow.Func
 }
 
@@ -26,7 +27,7 @@ func Kind(name string, steps ...Step) flow.Kind {
 		if fn == nil {
 			fn = func(context.Context, *flow.In) (json.RawMessage, error) { return json.RawMessage(`{}`), nil }
 		}
-		k.Steps = append(k.Steps, flow.Step{Name: s.Name, Irreversible: s.Irreversible, Run: fn})
+		k.Steps = append(k.Steps, flow.Step{Name: s.Name, Irreversible: s.Irreversible, Assisted: s.Assisted, Run: fn})
 	}
 	return k
 }
@@ -38,5 +39,18 @@ func Fail(fails func() bool) flow.Func {
 			return nil, &flow.StepError{Code: "boom", Message: "the test step failed"}
 		}
 		return json.RawMessage(`{"ok":true}`), nil
+	}
+}
+
+// UntilConfirmed returns a step function for an assisted step: it waits (flow.ErrNotYet) until a console-admin has confirmed the step.
+func UntilConfirmed() flow.Func {
+	return func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+		if _, ok, err := flow.Confirmation(ctx, in.Q, in.FlowID, in.Step); err != nil || !ok {
+			if err != nil {
+				return nil, err
+			}
+			return nil, flow.ErrNotYet
+		}
+		return json.RawMessage(`{"confirmed":true}`), nil
 	}
 }

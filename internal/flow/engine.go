@@ -58,7 +58,8 @@ type Engine struct {
 	// crash of the worker would. Tests use it to kill the worker between steps.
 	Hook func(point string, flowID uuid.UUID, step string) error
 
-	unknownSeen sync.Map // kinds already logged as not run by this worker
+	unknownSeen  sync.Map // kinds already logged as not run by this worker
+	mismatchSeen sync.Map // kind/step already logged for flags that differ from the stored ones
 }
 
 func (e *Engine) init() {
@@ -155,6 +156,7 @@ type claimed struct {
 type stepState struct {
 	name      string
 	irrev     bool
+	assisted  bool
 	status    string
 	attempt   int
 	startedAt *time.Time
@@ -189,7 +191,7 @@ func (e *Engine) hook(point string, id uuid.UUID, step string) error {
 }
 
 func (e *Engine) advance(ctx context.Context, c *claimed) error {
-	rows, err := e.Pool.Query(ctx, `SELECT name, irreversible, status, attempt, started_at, result FROM flow_steps WHERE flow_id = $1 ORDER BY seq`, c.id)
+	rows, err := e.Pool.Query(ctx, `SELECT name, irreversible, assisted, status, attempt, started_at, result FROM flow_steps WHERE flow_id = $1 ORDER BY seq`, c.id)
 	if err != nil {
 		return err
 	}
@@ -197,7 +199,7 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 	results := map[string]json.RawMessage{}
 	for rows.Next() {
 		var s stepState
-		if err := rows.Scan(&s.name, &s.irrev, &s.status, &s.attempt, &s.startedAt, &s.result); err != nil {
+		if err := rows.Scan(&s.name, &s.irrev, &s.assisted, &s.status, &s.attempt, &s.startedAt, &s.result); err != nil {
 			rows.Close()
 			return err
 		}
@@ -230,6 +232,14 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		for _, ks := range kind.Steps {
 			if ks.Name == s.name {
 				fn = ks.Run
+				// the core wrote the step's flags when it created the flow; this worker's definition of the same step must agree (a core and a worker with another environment build
+				// another step: an assisted step the worker thinks is automatic would be stuck, or the reverse would skip a confirmation). Logged once per step of a kind.
+				if ks.Assisted != s.assisted || ks.Irreversible != s.irrev {
+					if _, seen := e.mismatchSeen.LoadOrStore(c.kind+"/"+s.name, true); !seen {
+						e.Log.Error("ALERT flow step flags differ between the core that created the flow and this worker (another environment?)", "kind", c.kind, "step", s.name, "flow", c.id.String(),
+							"stored_assisted", s.assisted, "worker_assisted", ks.Assisted, "stored_irreversible", s.irrev, "worker_irreversible", ks.Irreversible)
+					}
+				}
 			}
 		}
 	}

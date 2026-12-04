@@ -397,3 +397,30 @@ func TestRunnerWritesNoSecret(t *testing.T) {
 		}
 	}
 }
+
+// The result the runner marks carries party A's own report of the keyset (the independent read the business side cross-checks), and a failure to ask does not fail the ceremony.
+func TestRunnerReportsPartyAKeysetStatus(t *testing.T) {
+	r := newRig(t)
+	r.exec.keyset = &Result{KeysetID: "ks-abc123", PublicKey: r.exec.pub, Generation: 1, Health: &KeysetHealth{PublicKey: r.exec.pub, Generation: 1, Resolved: true, Scheme: "ecdsa-2of3"}}
+	r.add(t, "c1", payload(t), r.a.keys[0], r.a.keys[1])
+	if err := r.run.Once(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var res Result
+	json.Unmarshal(r.last().result, &res)
+	if res.Health == nil || res.Health.PublicKey != r.exec.pub || !res.Health.Resolved {
+		t.Errorf("health in the marked result: %+v", res.Health)
+	}
+	r2 := newRig(t)
+	r2.exec.keysetErr = errors.New("A unreachable")
+	r2.add(t, "c1", payload(t), r2.a.keys[0], r2.a.keys[1])
+	r2.run.Once(context.Background())
+	var res2 Result
+	json.Unmarshal(r2.last().result, &res2)
+	if !r2.last().applied || res2.Health != nil {
+		t.Errorf("a failed report: applied %v, health %+v", r2.last().applied, res2.Health)
+	}
+	if !strings.Contains(r2.logs.String(), "ALERT party A's keyset report") {
+		t.Error("no ALERT for the failed report")
+	}
+}

@@ -185,12 +185,7 @@ func TestDKGFlowFailures(t *testing.T) {
 	}
 	// the window passes before the signatures: the core's clock moves past it
 	f3 := r.until(t, r.start(t, `{"scheme":"ecdsa-2of3","window_seconds":120}`, "d4").ID, waitingAt("await_approval"))
-	c3, _ := r.changeOf(t, f3)
-	var exp int64
-	r.pool.QueryRow(ctx, `SELECT (payload->>'expires_unix')::bigint FROM change_requests WHERE id=$1`, c3).Scan(&exp)
-	if _, err := r.pool.Exec(ctx, `UPDATE flow_steps SET result = jsonb_set(result, '{request_expires_unix}', to_jsonb($2::bigint)) WHERE flow_id=$1 AND name='propose'`, f3.ID, time.Now().Unix()-10); err != nil {
-		t.Skipf("cannot move the window in this database: %v", err)
-	}
+	r.svc.Now = func() time.Time { return time.Now().Add(10 * time.Minute) } // the core's clock moves past the 120 s window (a done step's result cannot be rewritten: 0050)
 	f3 = r.until(t, f3.ID, status(flow.FlowFailed))
 	if f3.Steps[1].ErrorCode == nil || *f3.Steps[1].ErrorCode != "request_window_passed" {
 		t.Errorf("the window passed: %+v", f3.Steps[1])

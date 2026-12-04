@@ -52,6 +52,7 @@ func newFlowRig(t *testing.T, env auth.Environment) *flowRig {
 	for _, k := range []flow.Kind{
 		flowtest.Kind("flaky", flowtest.Step{Name: "a"}, flowtest.Step{Name: "b", Fn: flowtest.Fail(func() bool { return fr.fails.Add(-1) >= 0 })}, flowtest.Step{Name: "c"}),
 		flowtest.Kind("irrev", flowtest.Step{Name: "a"}, flowtest.Step{Name: "point", Irreversible: true}, flowtest.Step{Name: "after", Fn: gate}),
+		flowtest.Kind("assist", flowtest.Step{Name: "a"}, flowtest.Step{Name: "ask", Assisted: true, Fn: flowtest.UntilConfirmed()}, flowtest.Step{Name: "after"}),
 	} {
 		if err := fr.reg.Register(k); err != nil {
 			t.Fatal(err)
@@ -452,7 +453,62 @@ func TestGateCertNeedsConsoleAdmin(t *testing.T) {
 	if w := g.post("/console/v1/flows", op, "gc3", `{"kind":"other"}`); w.Code != 201 {
 		t.Fatalf("an operator on another kind: %d %s", w.Code, w.Body.String())
 	}
-	if n := len(kindRoles); n != 1 {
-		t.Errorf("%d kind rules: the rule is one entry", n)
+	if n := len(kindRoles); n != 2 { // gate_cert and gate_onboarding
+		t.Errorf("%d kind rules: one entry per kind", n)
 	}
+	// gate_onboarding (V13b) is console-admin too
+	if err := g.reg.Register(flowtest.Kind("gate_onboarding", flowtest.Step{Name: "a"})); err != nil {
+		t.Fatal(err)
+	}
+	errCode(t, g.post("/console/v1/flows", op, "go1", `{"kind":"gate_onboarding"}`), 403, CodeForbidden)
+	if w := g.post("/console/v1/flows", adm, "go2", `{"kind":"gate_onboarding"}`); w.Code != 201 {
+		t.Fatalf("an admin starts gate_onboarding: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// Guard: POST /flows/{id}/steps/{name}/confirm. Only a console-admin (an operator, an approver and a viewer are 403); only an assisted step (409 step_not_assisted); only while it waits
+// (409 step_not_waiting before and after); the confirmation is audited with flow_id, requested_by, step and who; the step goes on and the flow finishes.
+func TestConfirmRoute(t *testing.T) {
+	g := newFlowRig(t, auth.Test)
+	op, adm := g.consoleToken("op", operator, nil), g.consoleToken("root", admin, nil)
+	f := decodeFlow(t, g.post("/console/v1/flows", op, "as1", `{"kind":"assist"}`))
+	base := "/console/v1/flows/" + f.ID.String()
+	for name, roles := range map[string][]string{"viewer": viewer, "approver": approver, "operator": operator} {
+		errCode(t, g.post(base+"/steps/ask/confirm", g.consoleToken("u", roles, nil), "", ``), 403, CodeForbidden)
+		_ = name
+	}
+	errCode(t, g.post(base+"/steps/ask/confirm", "", "", ``), 401, CodeUnauthorized)
+	errCode(t, g.post(base+"/steps/ask/confirm", adm, "", ``), 409, CodeStepNotWaiting) // not started: nothing to confirm yet
+	errCode(t, g.post(base+"/steps/a/confirm", adm, "", ``), 409, CodeStepNotAssisted)
+	errCode(t, g.post(base+"/steps/zzz/confirm", adm, "", ``), 404, CodeNotFound)
+	if e := errCode(t, g.post(base+"/steps/Bad-Name/confirm", adm, "", ``), 400, CodeInvalidRequest); e["field"] != "name" {
+		t.Errorf("field %q", e["field"])
+	}
+	e := g.engine()
+	for i := 0; i < 50; i++ { // the step waits
+		e.Once(context.Background())
+		var g2 flow.Flow
+		json.Unmarshal(g.get(g.h, "/console/v1/flows/"+f.ID.String(), adm).Body.Bytes(), &g2)
+		if len(g2.Steps) > 1 && g2.Steps[1].Status == flow.StepWaiting {
+			if !g2.Steps[1].Assisted {
+				t.Fatal("the flow does not show the step as assisted")
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	w := g.post(base+"/steps/ask/confirm", adm, "", ``)
+	if w.Code != 200 {
+		t.Fatalf("confirm: %d %s", w.Code, w.Body.String())
+	}
+	if w2 := g.post(base+"/steps/ask/confirm", adm, "", ``); w2.Code != 200 { // the same again changes nothing
+		t.Errorf("confirm again: %d", w2.Code)
+	}
+	var n int
+	g.pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE payload->>'type' = 'console.flow.step_confirmed' AND payload->>'flow_id' = $1 AND payload->>'step' = 'ask' AND payload->>'requested_by' = 'op' AND payload->>'actor' = 'root'`, f.ID.String()).Scan(&n)
+	if n != 1 {
+		t.Errorf("%d audit events of the confirmation, want 1", n)
+	}
+	g.run(t, e, f.ID.String(), flow.FlowSucceeded)
+	errCode(t, g.post(base+"/steps/ask/confirm", adm, "", ``), 409, CodeStepNotWaiting) // over
 }
