@@ -179,6 +179,12 @@ kn "$NS_BIZ" logs deploy/qv-business-worker --since=60m > "$d/worker.log" 2>&1
 grep -qF "$(cat "$d/client_secret")" "$d/worker.log" && bad "the client secret is in the worker's log"
 grep -q "PRIVATE KEY" "$d/worker.log" && bad "private key material in the worker's log"
 
+echo "-- the books follow the chain: the human's funding of the new address is booked as the operator's seed (the flow does not book: B6's open question on how a funded address enters the books)"
+fwd P_DB "$NS_BIZ" svc/qv-business-db-rw 5432
+mkdir -p "$d/core"; for f in tls.crt tls.key ca.crt; do kn "$NS_BIZ" get secret qv-core-tls -o jsonpath="{.data.${f//./\\.}}" | base64 -d > "$d/core/$f"; done; chmod 600 "$d/core/tls.key"
+"$G/kindgate" book -cfg "$NEW/custody.json" -shard "$(jq -r .shard "$d/addshard.json")" -rpc "http://127.0.0.1:$P_ANVIL" -pending "$d/usdc-mints" \
+  -dsn "postgres://qv_core@127.0.0.1:$P_DB/quorumvault?sslmode=verify-ca&sslrootcert=$d/core/ca.crt&sslcert=$d/core/tls.crt&sslkey=$d/core/tls.key" || bad "booking the funding"
+
 echo "-- 7. a Gate-style call with the new client's certificate, token and credential reaches the zone and is signed"
 mkdir -p "$d/out2"; cp "$d"/out/* "$d/out2/" 2>/dev/null
 cp "$d/gate-tls.crt" "$d/out2/tls.crt"; cp "$d/gate-tls.key" "$d/out2/tls.key"; printf '%s' "agentgate-$SLUG" > "$d/out2/client_id"; cp "$d/client_secret" "$d/out2/client_secret"

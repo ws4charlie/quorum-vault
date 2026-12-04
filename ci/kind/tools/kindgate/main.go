@@ -671,6 +671,7 @@ func book(args []string) error {
 	rpcURL := fs.String("rpc", "", "the chain's RPC address as this machine sees it")
 	dsn := fs.String("dsn", "", "business database DSN of a role that may book transfers (the core's)")
 	pending := fs.String("pending", "", "the mints to book (usdc -pending)")
+	shard := fs.Int("shard", gateShard, "the hot shard the mints land on (default Gate's shard 1; V13b's onboarded Gate uses its own)")
 	fs.Parse(args)
 	b, err := os.ReadFile(*pending)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(b)) == "") {
@@ -687,7 +688,7 @@ func book(args []string) error {
 	}
 	defer closeSvc()
 	cfg := svc.Cfg
-	part := cfg.PartitionKey(asset, gateShard).String()
+	part := cfg.PartitionKey(asset, *shard).String()
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		f := strings.Fields(line)
 		amt, ok := new(big.Int), false
@@ -707,7 +708,7 @@ func book(args []string) error {
 			continue
 		}
 		// the mint's transaction names the entry: booking the same mint again books nothing
-		if err := svc.FundHotAsset(ctx, "kind-gate-mint-"+strings.ToLower(f[0]), gateShard, asset, amt); err != nil {
+		if err := svc.FundHotAsset(ctx, "kind-gate-mint-"+strings.ToLower(f[0]), *shard, asset, amt); err != nil {
 			return err
 		}
 		fmt.Printf("books: %s USDC base units on hot:%s (mint %s)\n", amt, part, f[0])
