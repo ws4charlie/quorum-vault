@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
@@ -31,8 +32,45 @@ import (
 
 // Cosigner decides for party B.
 type Cosigner struct {
-	dec *gateway.Decider
-	log *slog.Logger
+	mu           sync.RWMutex // guards dec: ReloadShards swaps it when a shard record is applied
+	dec          *gateway.Decider
+	log          *slog.Logger
+	now          func() time.Time
+	shardVersion int64
+}
+
+func (c *Cosigner) decider() *gateway.Decider {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dec
+}
+
+// ReloadShards takes the shard records the guard holds into the running decider: the configuration with the records added (hot addresses; the cosigner opens no signers), a new
+// decider on it, swapped in without a restart. Nothing changes when the guard's records are the ones already taken. base is the cosigner's own configuration file.
+func (c *Cosigner) ReloadShards(ctx context.Context, base *gateway.Config, guard *gateway.Guard) error {
+	eff, set, err := guard.EffectiveShards(ctx, base)
+	if err != nil {
+		return err
+	}
+	c.mu.RLock()
+	same := set.Version == c.shardVersion
+	c.mu.RUnlock()
+	if same {
+		return nil
+	}
+	codecs, err := gateway.NewCodecs(eff)
+	if err != nil {
+		return err
+	}
+	dec := gateway.NewDecider(eff, codecs, guard, gateway.ModeCosigner, c.now)
+	c.mu.Lock()
+	c.dec, c.shardVersion = dec, set.Version
+	c.mu.Unlock()
+	c.log.Info("cosigner: shard records taken into the running configuration", "version", set.Version, "records", len(set.Records), "ignored", set.Ignored)
+	for _, conflict := range set.Conflicts {
+		c.log.Error("ALERT a shard record is ignored: " + conflict)
+	}
+	return nil
 }
 
 // New builds a Cosigner from its own config and guard.
@@ -44,7 +82,7 @@ func New(cfg *gateway.Config, guard *gateway.Guard, log *slog.Logger, now func()
 	if log == nil {
 		log = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
-	return &Cosigner{dec: gateway.NewDecider(cfg, codecs, guard, gateway.ModeCosigner, now), log: log}, nil
+	return &Cosigner{dec: gateway.NewDecider(cfg, codecs, guard, gateway.ModeCosigner, now), log: log, now: now}, nil
 }
 
 // Decide answers one request. Every doubt is a refusal.
@@ -68,7 +106,7 @@ func (c *Cosigner) decide(ctx context.Context, r wire.Request) wire.Response {
 	// A refusal is recorded in the cosigner's own audit chain before it is answered. If that fails the cosigner is unavailable.
 	no := func(format string, a ...any) wire.Response {
 		reason := fmt.Sprintf(format, a...)
-		if err := c.dec.RecordRefusal(ctx, r.JobID, "", r.Digest, reason); err != nil {
+		if err := c.decider().RecordRefusal(ctx, r.JobID, "", r.Digest, reason); err != nil {
 			c.log.Error("cosigner could not record a refusal (unavailable)", "job_id", r.JobID, "error", err.Error())
 			return wire.Response{Unavailable: true, Reason: "cosigner_error: " + err.Error()}
 		}
@@ -119,7 +157,7 @@ func (c *Cosigner) decide(ctx context.Context, r wire.Request) wire.Response {
 }
 
 func (c *Cosigner) verdict(ctx context.Context, job signjob.Job, key gateway.SignerKey) wire.Response {
-	v, err := c.dec.DecideKey(ctx, job, key)
+	v, err := c.decider().DecideKey(ctx, job, key)
 	if err != nil {
 		if why, ok := gateway.IsRejection(err); ok {
 			return wire.Response{Reason: why}

@@ -107,6 +107,7 @@ type RetiredAfter struct {
 	Approvers int64 `json:"approvers"` // the approver changes' sequence number
 	Keysets   int64 `json:"keysets"`   // the keyset records' sequence number
 	Gate      int64 `json:"gate"`      // the Gate setting's version
+	Shards    int64 `json:"shards"`    // the shard records' version (V14a)
 }
 
 // The logs an operator signature is judged for (VerifyOptions.Stream).
@@ -114,6 +115,7 @@ const (
 	StreamApprovers = "approvers"
 	StreamKeysets   = "keysets"
 	StreamGate      = "gate"
+	StreamShards    = "shards" // the shard_activation records (V14a)
 )
 
 func (r RetiredAfter) bound(stream string) int64 {
@@ -124,6 +126,8 @@ func (r RetiredAfter) bound(stream string) int64 {
 		return r.Keysets
 	case StreamGate:
 		return r.Gate
+	case StreamShards:
+		return r.Shards
 	}
 	return 0
 }

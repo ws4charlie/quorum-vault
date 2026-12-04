@@ -237,6 +237,23 @@ CREATE OR REPLACE TRIGGER gate_setting_changes_no_truncate
     BEFORE TRUNCATE ON gate_setting_changes
     FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only();
 
+-- The shard records this checker accepted (shards.go, V14a): the console's shard_activation change as an envelope (the bytes and the operators' approvals). The zone reads the BYTES at every
+-- read (verified, folded in version order), so a row written by anyone else is ignored. Append-only, like gate_setting_changes; version is not unique on purpose.
+CREATE TABLE IF NOT EXISTS shard_changes (
+    id         bigserial PRIMARY KEY,
+    version    bigint NOT NULL CHECK (version >= 1),
+    envelope   jsonb  NOT NULL,
+    applied_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE OR REPLACE TRIGGER shard_changes_no_update_delete
+    BEFORE UPDATE OR DELETE ON shard_changes
+    FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();
+
+CREATE OR REPLACE TRIGGER shard_changes_no_truncate
+    BEFORE TRUNCATE ON shard_changes
+    FOR EACH STATEMENT EXECUTE FUNCTION audit_log_append_only();
+
 -- The Gate credentials this checker accepted (see gaterule.go): one row per credential_id, written in the guard transaction that reserves the payment, so
 -- it commits or rolls back with the claim. A second use of the id is refused (replayed); the same payload again (a retry of the same digest) writes
 -- nothing. Only accepted credentials are written: a refusal is in the audit log, so a forged credential cannot burn a real credential_id. The rows are

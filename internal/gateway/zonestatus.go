@@ -25,6 +25,7 @@ type ZoneStatus struct {
 	SettingVersion *int64          `json:"setting_version"`
 	ApproverSeq    *int64          `json:"approver_seq"`
 	KeysetSeq      *int64          `json:"keyset_seq"`
+	ShardVersion   *int64          `json:"shard_version"`          // the shard records held (V14a); nil: not reported (an older build)
 	GateSetting    json.RawMessage `json:"gate_setting,omitempty"` // PublicGateSetting
 }
 
@@ -111,6 +112,11 @@ func (g *Guard) zoneStatus(ctx context.Context, cfg *Config, name string, now ti
 	} else {
 		notes = append(notes, "keysets: "+err.Error())
 	}
+	if v, err := g.ShardVersion(ctx, cfg); err == nil {
+		st.ShardVersion = &v
+	} else {
+		notes = append(notes, "shard records: "+err.Error())
+	}
 	return st, strings.Join(notes, "; ")
 }
 
@@ -145,16 +151,16 @@ func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) err
 		return fmt.Errorf("gateway: zone status: %q is not the gateway's row", st.Name)
 	}
 	update := func() (int64, error) {
-		tag, err := db.Exec(ctx, `UPDATE zone_status SET heartbeat = now(), setting_version = $1, approver_seq = $2, keyset_seq = $3, gate_setting = $4`,
-			st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+		tag, err := db.Exec(ctx, `UPDATE zone_status SET heartbeat = now(), setting_version = $1, approver_seq = $2, keyset_seq = $3, gate_setting = $4, shard_version = $5`,
+			st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting), st.ShardVersion)
 		return tag.RowsAffected(), err
 	}
 	n, err := update()
 	if err != nil || n > 0 {
 		return err
 	}
-	_, err = db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5)`,
-		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting))
+	_, err = db.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting, shard_version) VALUES ($1, now(), $2, $3, $4, $5, $6)`,
+		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, nullJSON(st.GateSetting), st.ShardVersion)
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
 		_, err = update()

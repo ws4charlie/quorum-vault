@@ -134,7 +134,7 @@ func Parse(topic string, value []byte, now time.Time) (gateway.ZoneStatus, error
 	if age := now.Sub(st.At); age > MaxAge || age < -MaxAhead {
 		return gateway.ZoneStatus{}, fmt.Errorf("time %s is not within %s behind or %s ahead of now", st.At.UTC().Format(time.RFC3339), MaxAge, MaxAhead)
 	}
-	for _, v := range []*int64{st.SettingVersion, st.ApproverSeq, st.KeysetSeq} {
+	for _, v := range []*int64{st.SettingVersion, st.ApproverSeq, st.KeysetSeq, st.ShardVersion} {
 		if v != nil && *v < 0 {
 			return gateway.ZoneStatus{}, errors.New("a version or sequence below 0")
 		}
@@ -159,9 +159,9 @@ func Upsert(ctx context.Context, pool *pgxpool.Pool, st gateway.ZoneStatus) erro
 	if len(st.GateSetting) > 0 {
 		gs = string(st.GateSetting)
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting) VALUES ($1, now(), $2, $3, $4, $5::jsonb)
-		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5::jsonb`,
-		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, gs)
+	_, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting, shard_version) VALUES ($1, now(), $2, $3, $4, $5::jsonb, $6)
+		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5::jsonb, shard_version = $6`,
+		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, gs, st.ShardVersion)
 	return err
 }
 

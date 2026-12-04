@@ -103,7 +103,7 @@ func MPCDepositGenerationSigner() GenerationSigner {
 // depositDeriver picks the deriving signer of a Bitcoin job under generation gen of the account key. Like signerFor it authorises nothing: the decision
 // still refuses a state that does not allow the job, and a signer whose derived key is not the key of the job's input.
 func (g *Gateway) depositDeriver(ctx context.Context, job signjob.Job, base signer.Deriver, gen uint32) (signer.Deriver, error) {
-	kv, err := g.guard.EffectiveKeysets(ctx, g.cfg)
+	kv, err := g.guard.EffectiveKeysets(ctx, g.curCfg())
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func (g *Gateway) depositDeriver(ctx context.Context, job signjob.Job, base sign
 
 // edDepositDeriver is depositDeriver for the Ed25519 deposit tree of Solana.
 func (g *Gateway) edDepositDeriver(ctx context.Context, job signjob.Job, base signer.MessageDeriver, gen uint32) (signer.MessageDeriver, error) {
-	kv, err := g.guard.EffectiveKeysets(ctx, g.cfg)
+	kv, err := g.guard.EffectiveKeysets(ctx, g.curCfg())
 	if err != nil {
 		return nil, err
 	}
@@ -213,15 +213,15 @@ func (g *Gateway) signerFor(ctx context.Context, job signjob.Job, base signer.Si
 	if g.gens == nil {
 		return base, nil
 	}
-	codec := g.codecs[job.Chain]
-	if codec == nil || g.cfg.Chains[job.Chain] == nil || g.cfg.Chains[job.Chain].Family != FamilyEVM {
+	codec := g.curCodecs()[job.Chain]
+	if codec == nil || g.curCfg().Chains[job.Chain] == nil || g.curCfg().Chains[job.Chain].Family != FamilyEVM {
 		return base, nil
 	}
 	info, err := codec.Decode(chain.UnsignedTx{Chain: job.Chain, Digest: job.Digest, Payload: job.Payload, KeyRef: chain.KeyRef{PartitionID: job.PartitionID, Path: job.KeyRef}})
 	if err != nil {
 		return base, nil // the decision refuses a transaction that does not decode
 	}
-	kv, err := g.guard.EffectiveKeysets(ctx, g.cfg)
+	kv, err := g.guard.EffectiveKeysets(ctx, g.curCfg())
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +287,7 @@ func (g *Gateway) hotMessageSigner(ctx context.Context, job signjob.Job, base si
 	if string(m.Keys[0][:]) == string(base.PublicKey()) {
 		return base, nil
 	}
-	kv, err := g.guard.EffectiveKeysets(ctx, g.cfg)
+	kv, err := g.guard.EffectiveKeysets(ctx, g.curCfg())
 	if err != nil {
 		return nil, err
 	}

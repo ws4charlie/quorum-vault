@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -122,6 +123,7 @@ func run(log *slog.Logger) error {
 	go gateway.RunZoneStatus(ctx, jobs, guard, cfg, "gateway", 15*time.Second, log)
 
 	// The routing of 2-of-3 signatures: the gateway's own health checks of the parties and the operators' signed preferred pair (mpc_route).
+	var gwRef atomic.Pointer[gateway.Gateway] // the running gateway, for the shard records the applier stores
 	var router *mpcsigner.Router
 	var monitor *mpcsigner.Monitor
 	if cfg.Route != nil {
@@ -217,7 +219,16 @@ func run(log *slog.Logger) error {
 		if cfg.Operators != nil && cfg.ChangeOrg != "" {
 			go gateway.RunApplier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, gateway.KafkaForwarder{Publish: func(c context.Context, topic, key string, payload []byte) error {
 				return pub.Publish(c, outbox.Event{Topic: topic, Key: key, Payload: payload})
-			}}, 5*time.Second, log)
+			}}, 5*time.Second, log,
+				// shard records (V14a): the parties are asked for the keyset before a record is stored, and a stored record is taken into the running gateway at once
+				gateway.WithKeysetCheck(gateway.PartyKeysetCheck(cfg)),
+				gateway.WithShardsApplied(func(c context.Context) {
+					if g := gwRef.Load(); g != nil {
+						if err := g.ReloadShards(c, cfg, router, log); err != nil {
+							log.Error("ALERT a stored shard record could not be taken into the running gateway; the reloader tries again", "error", err.Error())
+						}
+					}
+				}))
 		}
 	}
 	id := *worker
@@ -230,6 +241,9 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	gwRef.Store(gw)
+	defer gw.CloseShardSigners()
+	go gw.RunShardReloader(ctx, cfg, router, 15*time.Second, nil, log) // records applied by another replica, a reload that failed, a restart behind the guard
 	log.Info("qv-gateway started", "worker", id, "chains", len(cfg.Chains), "partitions", len(signers)+len(hotMsg))
 	probe.SetReady(true)
 	if err := gw.Run(ctx, *interval); err != nil {
