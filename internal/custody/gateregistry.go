@@ -507,20 +507,32 @@ func (s *Service) GateClientActive(ctx context.Context, name string) (bool, erro
 // shard). It is the one answer every Vault flow that picks or leaves out a shard asks (withdrawals, refills, rebalance, cold moves) and it FAILS CLOSED: when the
 // registry cannot be read the shard counts as Gate's, so Vault's own flows leave it alone and wait instead of spending from a shard the zone refuses.
 func (s *Service) GateShard(i int) bool {
-	if s.Cfg != nil && s.Cfg.GateShard(i) {
-		return true
-	}
-	if s.Pool == nil {
-		return false
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	r, err := s.registrySnapshot(ctx)
+	is, err := s.GateShards(ctx)
 	if err != nil {
 		slog.Error("the Gate registry cannot be read: treating every shard as Gate's until it can", "error", err.Error())
 		return true
 	}
-	return r.shards[i]
+	return is(i)
+}
+
+// ErrGateRegistry is a registry that could not be read: a request that needs it answers 503 (call again), never 500.
+var ErrGateRegistry = errors.New("custody: the Gate registry cannot be read; call again")
+
+// GateShards reads the registry once and returns the answer of GateShard for every shard (the config's and the registry's), or ErrGateRegistry. A caller that holds
+// a database transaction calls it BEFORE opening the transaction: the read needs a pool connection of its own, and a pool whose connections are all held by
+// transactions that wait for this read would wait until the read's timeout (a deadlock that the timeout ends, with every such request failed).
+func (s *Service) GateShards(ctx context.Context) (func(i int) bool, error) {
+	static := func(i int) bool { return s.Cfg != nil && s.Cfg.GateShard(i) }
+	if s.Pool == nil {
+		return static, nil
+	}
+	r, err := s.registrySnapshot(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrGateRegistry, err)
+	}
+	return func(i int) bool { return static(i) || r.shards[i] }, nil
 }
 
 // ownChain is the chain this core serves (the registry rows it reads and counts are the ones of this chain).
