@@ -7,13 +7,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 	wire "github.com/ws4charlie/quorum-vault/mpc-party/api/cosigner"
 	pb "github.com/ws4charlie/quorum-vault/mpc-party/api/mpcparty/v1"
 )
@@ -22,21 +22,22 @@ import (
 // public key (party A's Health, the call a gateway's pinned caller certificate may make). A keyset party A does not report, or reports with another key, is ErrShardKeysetMismatch (a
 // final refusal of the record); a party that cannot be asked is a plain error (transient: the record is tried again). The party is the first coordinator of any 2-of-3 signer of the config.
 func PartyKeysetCheck(cfg *Config) KeysetChecker {
-	return func(ctx context.Context, keysetID, publicKeyHex string) error {
-		var coord MPCSignerFile
-		ids := make([]string, 0, len(cfg.Signers))
-		for id := range cfg.Signers {
-			ids = append(ids, id)
+	return func(ctx context.Context, def ShardDef) error {
+		// party A by its ROLE for the record's asset: the coordinator named "A" of the signer the record's first partition copies its parties from (the first coordinator when none is named A)
+		pk, err := partition.Parse(def.Partitions[0])
+		if err != nil {
+			return err
 		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			if sf := cfg.Signers[id]; sf.Backend == "mpc" && sf.Scheme == shardSchemeECDSA2of3 && len(sf.Coordinators) > 0 {
-				coord = sf.Coordinators[0]
+		tpl, ok := cfg.shardTemplate(def.Chain, pk)
+		if !ok || len(tpl.Coordinators) == 0 {
+			return errors.New("shard record: the config has no 2-of-3 signer of the record's asset to find party A by")
+		}
+		coord := tpl.Coordinators[0]
+		for _, c := range tpl.Coordinators {
+			if c.Name == "A" {
+				coord = c
 				break
 			}
-		}
-		if coord.Address == "" {
-			return errors.New("shard record: the config has no 2-of-3 signer to find party A by")
 		}
 		cert, err := tls.LoadX509KeyPair(coord.CertFile, coord.KeyFile)
 		if err != nil {
@@ -52,15 +53,18 @@ func PartyKeysetCheck(cfg *Config) KeysetChecker {
 			return err
 		}
 		defer cc.Close()
-		x, cancel := context.WithTimeout(ctx, 20*time.Second)
+		x, cancel := context.WithTimeout(ctx, shardPartyTimeout)
 		defer cancel()
 		h, err := pb.NewMpcPartyClient(cc).Health(x, &pb.HealthRequest{})
 		if err != nil {
 			return fmt.Errorf("shard record: party A could not be asked: %w", err)
 		}
-		return keysetInHealth(h, keysetID, publicKeyHex)
+		return keysetInHealth(h, def.KeysetID, def.PublicKey)
 	}
 }
+
+// shardPartyTimeout bounds the dial and the Health call: a party that does not answer holds the applier for this long, not for ever (the record then waits with an ALERT).
+const shardPartyTimeout = 5 * time.Second
 
 // keysetInHealth compares a party's Health with the record: the keyset is listed, resolved, an ECDSA 2-of-3 keyset, and its public key (compressed as the party reports it) is the record's.
 func keysetInHealth(h *pb.HealthResponse, keysetID, publicKeyHex string) error {
@@ -87,5 +91,5 @@ func keysetInHealth(h *pb.HealthResponse, keysetID, publicKeyHex string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("%w: party A does not report the keyset %s", ErrShardKeysetMismatch, keysetID)
+	return fmt.Errorf("party A does not report the keyset %s yet", keysetID) // transient: the keyset may still be being made, or a party's report is behind. Only ANOTHER key for the id is final
 }

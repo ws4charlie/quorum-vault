@@ -254,6 +254,9 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 	if err := gateKindRule(intent, scope); err != nil {
 		return nil, err
 	}
+	if err := shardUseRule(d.cfg, intent, scope); err != nil {
+		return nil, err
+	}
 	gated := intent.Kind == "withdrawal" && scope.Governed() // a payment of a Gate-governed wallet: Gate's approval is the approval
 
 	// 3. Approvals, from the effective approver set only: the config's approvers with the signed changes of this zone's own log applied.
@@ -875,6 +878,25 @@ func (d *Decider) strictCancel(ctx context.Context, gt *GuardTx, i signjob.Inten
 	}
 	if !sameSet(orec.Claims, rel.Claims) {
 		return reject(ReasonCancelClaims, "the cancel spends %d inputs, intent %s claimed %d: a cancel spends exactly the inputs of the attempt it frees", len(rel.Claims), owner, len(orec.Claims))
+	}
+	return nil
+}
+
+// shardUseRule keeps the use a shard record gave its partitions (V14a): a `gate` shard pays only the payments of a Gate-governed wallet (a Vault withdrawal from it is refused, whatever approvers
+// signed), and a `withdrawals` shard is no Gate wallet's (a Gate wallet naming it is refused). The config's own shards have no record and no rule here.
+func shardUseRule(cfg *Config, i signjob.Intent, s *PaymentScope) error {
+	if cfg == nil {
+		return nil
+	}
+	switch cfg.ShardUse[i.PartitionID] {
+	case ShardUseGate:
+		if (i.Kind == "withdrawal" || i.Kind == evm.KindEIP3009) && !s.Governed() {
+			return reject(ReasonPaymentRule, "partition %q is a Gate shard (use gate of its shard record): it signs only payments of a Gate-governed wallet, never a Vault withdrawal", i.PartitionID)
+		}
+	case ShardUseWithdrawals:
+		if s.Governed() {
+			return reject(ReasonPaymentRule, "partition %q is a withdrawals shard (use withdrawals of its shard record): a Gate wallet may not pay from it", i.PartitionID)
+		}
 	}
 	return nil
 }

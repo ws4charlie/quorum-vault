@@ -29,6 +29,8 @@ var storeSQL string
 // that are counted from here.
 type Guard struct {
 	pool *pgxpool.Pool
+	// liveShards, when set, is the running checker's own view of the shard records it enforces (version, hash of the newest): the zone status reports that, not the stored records.
+	liveShards func() (int64, string)
 	// approverIgnored is the number of ignored approver-log rows last reported, so an ALERT is raised when it changes, not at every decision.
 	approverIgnored atomic.Int64
 	// keysetIgnored is the same for the keyset log (keysets.go).
@@ -552,3 +554,6 @@ func (g *Guard) Finish(ctx context.Context, digest, sig []byte, at time.Time) ([
 	}
 	return stored, nil
 }
+
+// SetLiveShards tells the guard where the running checker's enforced shard version is (the gateway's or the cosigner's reload state).
+func (g *Guard) SetLiveShards(f func() (int64, string)) { g.liveShards = f }

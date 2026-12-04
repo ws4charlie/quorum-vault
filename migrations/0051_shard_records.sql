@@ -3,9 +3,11 @@
 -- zone_shard_change_mark. A change becomes `applied` only when the gateway and both cosigners report the record in zone_status.shard_version (the trigger below): nobody marks it applied on
 -- their own word, and the gateway's word alone is never enough. The CORE'S registry of shards (V14b) reads this rule; it never decides from a worker-written row.
 ALTER TABLE zone_status ADD COLUMN shard_version bigint;
+-- the hash (hex SHA-256 of the change's bytes) of the newest record the checker ENFORCES: next to the version it shows a split (two records at one version)
+ALTER TABLE zone_status ADD COLUMN shard_hash text;
 
 CREATE VIEW zone_shard_changes WITH (security_barrier) AS
-    SELECT id, org, canonical, hash, approvals, expires_at
+    SELECT id, org, canonical, hash, approvals, expires_at, (payload ->> 'version')::bigint AS version
     FROM change_requests
     WHERE kind = 'shard_activation' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
 
@@ -29,10 +31,11 @@ REVOKE ALL ON FUNCTION zone_shard_change_mark(uuid, boolean, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION zone_shard_change_mark(uuid, boolean, text) TO qv_gateway;
 GRANT SELECT ON zone_shard_changes TO qv_gateway;
 
--- Does the zone hold the record: the gateway and both cosigners report a shard version at or above the change's.
+-- Does the zone hold THIS record: the gateway and both cosigners report the change's version AND the hash of its bytes as the newest record they enforce. A checker on another record at the
+-- same version (a split), or already past it, is not "in force" for this change; the worker marks a change applied while the zone is at it.
 CREATE FUNCTION shard_change_in_force(p_id uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
     SELECT (SELECT count(*) FROM zone_status z
-             WHERE z.name IN ('gateway', 'cosigner-b', 'cosigner-c') AND z.shard_version >= (c.payload ->> 'version')::bigint) = 3
+             WHERE z.name IN ('gateway', 'cosigner-b', 'cosigner-c') AND z.shard_version = (c.payload ->> 'version')::bigint AND z.shard_hash = encode(c.hash, 'hex')) = 3
       FROM change_requests c WHERE c.id = p_id AND c.kind = 'shard_activation'
 $$;
 GRANT EXECUTE ON FUNCTION shard_change_in_force(uuid) TO qv_core, qv_worker;

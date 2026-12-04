@@ -109,7 +109,9 @@ type Gateway struct {
 	signers      map[string]signer.Signer // partition ID -> signer
 	guard        *Guard
 	dec          *Decider
-	shardVersion int64         // the shard records version the current view holds (guarded by viewMu)
+	shardVersion int64
+	shardHash    string        // hash of the newest record the current view holds
+	reloadMu     sync.Mutex    // one reload at a time: two would open the same signers twice
 	shardClosers []func()      // closers of the signers ReloadShards opened
 	jobs         *pgxpool.Pool // business database, role qv_gateway
 	opt          Options
@@ -258,11 +260,12 @@ var errSigner = errors.New("signer failed")
 var errUnavailable = errors.New("signer unavailable")
 
 func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, replayed bool, err error) {
-	if mc, ok := g.curCodecs()[job.Chain].(MessageCodec); ok {
+	v := g.view() // ONE snapshot for the whole decision: a reload in the middle never gives it a decider of one view and signers of another
+	if mc, ok := v.codecs[job.Chain].(MessageCodec); ok {
 		return g.evaluateMessage(ctx, job, mc)
 	}
 	var pub *ecdsa.PublicKey
-	s := g.curSigners()[job.PartitionID]
+	s := v.signers[job.PartitionID]
 	if s != nil {
 		var err error
 		if s, err = g.signerFor(ctx, job, s); err != nil {
@@ -271,7 +274,7 @@ func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, re
 	}
 	if d, ok := s.(signer.Deriver); ok {
 		// A signer for a key tree: the job names its key by path, and that key is the one that would sign.
-		kp, ok := g.curCodecs()[job.Chain].(KeyPathCodec)
+		kp, ok := v.codecs[job.Chain].(KeyPathCodec)
 		if !ok {
 			return nil, false, fmt.Errorf("%w: chain %q has no key paths but partition %q has a key tree", errSigner, job.Chain, job.PartitionID)
 		}
@@ -303,12 +306,12 @@ func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, re
 	if s != nil {
 		pub = s.PublicKey()
 	}
-	v, err := g.curDec().Decide(ctx, job, pub)
+	verdict, err := v.dec.Decide(ctx, job, pub)
 	if err != nil {
 		return nil, false, err
 	}
-	if !v.NeedSign {
-		return v.Signature, v.Replayed, nil
+	if !verdict.NeedSign {
+		return verdict.Signature, verdict.Replayed, nil
 	}
 
 	// Phase 2, sign, outside any lock or transaction, within sign_timeout.
@@ -528,6 +531,27 @@ func (g *Gateway) resumed(chain string) {
 	if was {
 		g.opt.Logger.Info("signer available again: signing resumed", "chain", chain)
 	}
+}
+
+// zoneView is the running configuration as one value: the effective config, the chains' codecs, the signers and the decider that were built from them together.
+type zoneView struct {
+	cfg     *Config
+	codecs  map[string]ChainCodec
+	signers map[string]signer.Signer
+	dec     *Decider
+}
+
+func (g *Gateway) view() zoneView {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return zoneView{cfg: g.cfg, codecs: g.codecs, signers: g.signers, dec: g.dec}
+}
+
+// LiveShards is the newest shard record this gateway ENFORCES (version and hash): what the zone status reports. It stays behind the stored records when a reload failed.
+func (g *Gateway) LiveShards() (int64, string) {
+	g.viewMu.RLock()
+	defer g.viewMu.RUnlock()
+	return g.shardVersion, g.shardHash
 }
 
 func (g *Gateway) curCfg() *Config {

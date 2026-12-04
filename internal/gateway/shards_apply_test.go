@@ -47,8 +47,6 @@ func TestKeysetInHealth(t *testing.T) {
 		id  string
 		pub string
 	}{
-		"not listed":       {h(), "ks-1", k.pub},
-		"another keyset":   {h(good), "ks-2", k.pub},
 		"another key":      {h(wrongKey), "ks-1", k.pub},
 		"another scheme":   {h(wrongScheme), "ks-1", k.pub},
 		"record key bad":   {h(good), "ks-1", "zz"},
@@ -58,8 +56,13 @@ func TestKeysetInHealth(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
-	if err := keysetInHealth(h(unresolved), "ks-1", k.pub); err == nil || errors.Is(err, ErrShardKeysetMismatch) {
-		t.Errorf("unresolved must be transient, got %v", err)
+	for name, c := range map[string]struct {
+		h  *pb.HealthResponse
+		id string
+	}{"unresolved": {h(unresolved), "ks-1"}, "not listed yet": {h(), "ks-1"}, "another keyset only": {h(good), "ks-2"}} {
+		if err := keysetInHealth(c.h, c.id, k.pub); err == nil || errors.Is(err, ErrShardKeysetMismatch) {
+			t.Errorf("%s must wait (a plain error), got %v", name, err)
+		}
 	}
 }
 
@@ -101,5 +104,32 @@ func TestConsumeApplyShardRecords(t *testing.T) {
 	}
 	if v, _ := r.cosGuard.ShardVersion(ctx, r.cfg); v != 2 {
 		t.Fatalf("a refused record was stored: %d", v)
+	}
+}
+
+// Guard (zone): a cosigner's config has no signer entries (production: the zone's rules and trust roots, not the parties). A record still applies there and adds the hot address; the
+// gateway's config without a template for the asset still waits instead.
+func TestShardRecordAtACosignerWithNoSigners(t *testing.T) {
+	r := newShardRig(t)
+	k := newShardKey(t)
+	cos := *r.cfg
+	cos.Signers = nil
+	env := r.rec(1, r.def(k, 1), envOpt{})
+	ctx := context.Background()
+	if err := r.cosGuard.ApplyForwardedShardEnvelope(ctx, &cos, env, r.clock(), "cosigner"); err != nil {
+		t.Fatal(err)
+	}
+	eff, _, err := r.cosGuard.EffectiveShards(ctx, &cos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := eff.Chains[testChain].EVM.HotAddresses[shardPart("ETH", 1)]; got != common.HexToAddress(k.addr) {
+		t.Errorf("the hot address of the record at a cosigner: %s", got)
+	}
+	if len(eff.Signers) != 0 {
+		t.Errorf("a cosigner gained signers: %d", len(eff.Signers))
+	}
+	if _, has := cos.Chains[testChain].EVM.HotAddresses[shardPart("ETH", 1)]; has {
+		t.Error("the base config was changed")
 	}
 }

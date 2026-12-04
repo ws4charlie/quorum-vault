@@ -16,6 +16,8 @@ import (
 // opened (the zone keeps what it had, with an error for the caller to log and retry). base is the configuration file's own Config, never the effective one. router is the signing router of
 // the 2-of-3 signers (nil: the legacy order).
 func (g *Gateway) ReloadShards(ctx context.Context, base *Config, router *mpcsigner.Router, log *slog.Logger) error {
+	g.reloadMu.Lock() // one reload at a time: the applier, the reloader and a restart's first pass may all ask; a second one finds the version already taken and does nothing
+	defer g.reloadMu.Unlock()
 	eff, set, err := g.guard.EffectiveShards(ctx, base)
 	if err != nil {
 		return err
@@ -62,6 +64,7 @@ func (g *Gateway) ReloadShards(ctx context.Context, base *Config, router *mpcsig
 	dec.SetPaymentRule(g.opt.PaymentRule)
 	g.viewMu.Lock()
 	g.cfg, g.codecs, g.signers, g.dec, g.shardVersion = eff, codecs, merged, dec, set.Version
+	_, g.shardHash = set.ShardHead()
 	g.shardClosers = append(g.shardClosers, closeNew)
 	g.viewMu.Unlock()
 	log.Info("gateway: shard records taken into the running configuration", "version", set.Version, "records", len(set.Records), "new_signers", len(added), "ignored", set.Ignored)

@@ -94,8 +94,10 @@ type PGSource struct{ Pool *pgxpool.Pool }
 
 func (s PGSource) Pending(ctx context.Context) ([]PendingChange, error) {
 	var out []PendingChange
-	for _, view := range []string{"zone_gate_changes", "zone_shard_changes"} {
-		rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, approvals FROM `+view+` ORDER BY expires_at, id LIMIT 20`)
+	// the gate settings by expiry as before; the shard records in the order of their VERSION (the zone applies them in sequence: a record is not offered behind one that expires later and carries a higher version)
+	for _, q := range []string{`SELECT id::text, canonical, approvals FROM zone_gate_changes ORDER BY expires_at, id LIMIT 20`,
+		`SELECT id::text, canonical, approvals FROM zone_shard_changes ORDER BY version, expires_at, id LIMIT 20`} {
+		rows, err := s.Pool.Query(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -235,6 +237,12 @@ func ApplyPending(ctx context.Context, src ApplierSource, g *Guard, cfg *Config,
 				later(p.ID, rerr)
 			}
 		default:
+			if isShard { // a party that cannot be asked, the database, the forward: the record waits, and an operator is told once per distinct trouble
+				if v, ok := gapAlerted.Load("gateway/shard-transient/" + p.ID); !ok || v != err.Error() {
+					gapAlerted.Store("gateway/shard-transient/"+p.ID, err.Error())
+					log.Error("ALERT shard record not applied yet: the gateway could not finish the checks (a party that cannot be asked, a signer that cannot be opened); trying again every round", "change", p.ID, "error", err.Error())
+				}
+			}
 			later(p.ID, err) // transient
 		}
 	}

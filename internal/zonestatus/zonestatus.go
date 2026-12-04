@@ -139,6 +139,9 @@ func Parse(topic string, value []byte, now time.Time) (gateway.ZoneStatus, error
 			return gateway.ZoneStatus{}, errors.New("a version or sequence below 0")
 		}
 	}
+	if h := st.ShardHash; h != "" && (len(h) != 64 || strings.Trim(h, "0123456789abcdef") != "") {
+		return gateway.ZoneStatus{}, errors.New("shard_hash is 64 lowercase hex characters")
+	}
 	if len(st.GateSetting) > 0 {
 		var pub gateway.PublicGateSetting
 		if err := decodeOne(st.GateSetting, &pub, true); err != nil {
@@ -159,9 +162,13 @@ func Upsert(ctx context.Context, pool *pgxpool.Pool, st gateway.ZoneStatus) erro
 	if len(st.GateSetting) > 0 {
 		gs = string(st.GateSetting)
 	}
-	_, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting, shard_version) VALUES ($1, now(), $2, $3, $4, $5::jsonb, $6)
-		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5::jsonb, shard_version = $6`,
-		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, gs, st.ShardVersion)
+	var shardHash any
+	if st.ShardHash != "" {
+		shardHash = st.ShardHash
+	}
+	_, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, setting_version, approver_seq, keyset_seq, gate_setting, shard_version, shard_hash) VALUES ($1, now(), $2, $3, $4, $5::jsonb, $6, $7)
+		ON CONFLICT (name) DO UPDATE SET heartbeat = now(), setting_version = $2, approver_seq = $3, keyset_seq = $4, gate_setting = $5::jsonb, shard_version = $6, shard_hash = $7`,
+		st.Name, st.SettingVersion, st.ApproverSeq, st.KeysetSeq, gs, st.ShardVersion, shardHash)
 	return err
 }
 

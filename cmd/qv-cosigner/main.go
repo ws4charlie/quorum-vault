@@ -122,7 +122,13 @@ func run(log *slog.Logger) error {
 	if *brokers == "" {
 		log.Error("ALERT no -brokers: this zone's audit chain heads are not published, so a truncated or rewritten chain cannot be detected from outside the database")
 	}
-	var cosRef atomic.Pointer[cosigner.Cosigner] // the running cosigner, for the shard records the consumer stores
+	var cosRef atomic.Pointer[cosigner.Cosigner] // the running cosigner, for the shard records the consumer stores and for the status
+	guard.SetLiveShards(func() (int64, string) { // the status reports the shard record this cosigner ENFORCES, not the one stored
+		if cs := cosRef.Load(); cs != nil {
+			return cs.LiveShards()
+		}
+		return 0, ""
+	})
 	if *brokers != "" {
 		kopts, err := kafkatls.Options(lsrc)
 		if err != nil {

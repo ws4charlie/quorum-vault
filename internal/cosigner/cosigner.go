@@ -37,6 +37,8 @@ type Cosigner struct {
 	log          *slog.Logger
 	now          func() time.Time
 	shardVersion int64
+	shardHash    string
+	reloadMu     sync.Mutex // one reload at a time
 }
 
 func (c *Cosigner) decider() *gateway.Decider {
@@ -48,6 +50,8 @@ func (c *Cosigner) decider() *gateway.Decider {
 // ReloadShards takes the shard records the guard holds into the running decider: the configuration with the records added (hot addresses; the cosigner opens no signers), a new
 // decider on it, swapped in without a restart. Nothing changes when the guard's records are the ones already taken. base is the cosigner's own configuration file.
 func (c *Cosigner) ReloadShards(ctx context.Context, base *gateway.Config, guard *gateway.Guard) error {
+	c.reloadMu.Lock() // one reload at a time
+	defer c.reloadMu.Unlock()
 	eff, set, err := guard.EffectiveShards(ctx, base)
 	if err != nil {
 		return err
@@ -65,12 +69,20 @@ func (c *Cosigner) ReloadShards(ctx context.Context, base *gateway.Config, guard
 	dec := gateway.NewDecider(eff, codecs, guard, gateway.ModeCosigner, c.now)
 	c.mu.Lock()
 	c.dec, c.shardVersion = dec, set.Version
+	_, c.shardHash = set.ShardHead()
 	c.mu.Unlock()
 	c.log.Info("cosigner: shard records taken into the running configuration", "version", set.Version, "records", len(set.Records), "ignored", set.Ignored)
 	for _, conflict := range set.Conflicts {
 		c.log.Error("ALERT a shard record is ignored: " + conflict)
 	}
 	return nil
+}
+
+// LiveShards is the newest shard record this cosigner ENFORCES (version and hash): what its status reports. It stays behind the stored records when a reload failed.
+func (c *Cosigner) LiveShards() (int64, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.shardVersion, c.shardHash
 }
 
 // New builds a Cosigner from its own config and guard.

@@ -366,6 +366,8 @@ type Config struct {
 	GateBootstrap []GateKey
 	// ChangeOrg: see ConfigFile.ChangeOrg.
 	ChangeOrg string
+	// ShardUse maps a partition a shard record added to the record's use ("withdrawals" | "gate"). Nil in the config file's own Config; WithShards fills it on the effective one.
+	ShardUse map[string]string
 }
 
 // Approver is a configured approver key.

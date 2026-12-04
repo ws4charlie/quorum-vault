@@ -148,10 +148,13 @@ func (s *Service) ChangeApprovalsRequired() int {
 	return n
 }
 
-// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, else ChangeApprovalsRequired.
+// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, that plus the withdrawal approvers' quorum for a shard_activation, else ChangeApprovalsRequired.
 func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	if kind == "gate_setting" {
 		return max(s.ChangeCfg.GateSettingApprovals, 2)
+	}
+	if kind == "shard_activation" { // the zone's operators AND the approvers of withdrawals: two quorums of two sets of people, so the change is approved only with both
+		return max(s.ChangeCfg.GateSettingApprovals, 2) + s.ChangeApprovalsRequired()
 	}
 	if kind == ceremony.ChangeKind { // party admins' signatures, not people's approvals: admin_threshold of the parties
 		return max(s.ChangeCfg.DKG.Threshold, 1)

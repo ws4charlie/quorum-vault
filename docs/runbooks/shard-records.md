@@ -3,17 +3,34 @@
 The zone's shards are the static config (`signers`, `hot_addresses`) **plus** the signed `shard_activation` records it has applied. A record only adds; it never changes a config entry. This page covers the zone half; the core's registry and the `hot_shard` flow come later (V14b, V14c).
 
 ## What a record is
-A change of kind `shard_activation`: `{version, shard: {chain, use (withdrawals|gate), index, keyset_id, scheme (ecdsa-2of3), public_key (65-byte uncompressed), address, partitions[]}}`. The parties' endpoints are never in it: each new partition's signer copies the entry the config already has for shard 0 of the same asset, with the record's keyset and key.
+A change of kind `shard_activation`: `{version, shard: {chain, use (withdrawals|gate), index, keyset_id, scheme (ecdsa-2of3), public_key (65-byte uncompressed), address, partitions[]}}`. The parties' endpoints are never in it: each new partition's signer copies the entry the config already has for shard 0 of the same asset, with the record's keyset and key. A cosigner's config has no signer entries; it takes the hot address only.
+
+## Who must approve it
+Two quorums of two **separate** sets of people, both over the change hash:
+- the zone's **operators** (`operators` in the config), `min_operators` of them, as for a `gate_setting`;
+- the **approvers of withdrawals** (the zone's approver set, with its signed enrol/revoke log), as many as the strictest tier of the chain's assets asks (at least one).
+
+The requester counts for neither. One person counts once, and an operator never also counts as an approver. Why both: a shard is a new hot address a rebalance may pay with no approval of its own, so operators alone must not be able to create one. The core calls the change `approved` only when both have signed (`operators + approvers` approvals); the zone checks it again at every checker.
 
 ## How it is applied
-1. Operators approve it like `gate_setting`: the change hash, 2 of N distinct operators, the requester never counts (own sequence `shards`).
-2. The gateway pulls it (`zone_shard_changes`), verifies it, asks party A whether it holds the keyset with that key (Health), stores it in `shard_changes` (append-only), forwards it on `qv.zone.apply` and marks it (`zone_shard_change_mark`).
-3. Each cosigner verifies it again from the bytes and stores it. Nobody trusts the gateway's check: each re-derives the address from the key and tests the fit with its own config.
+1. The gateway pulls it (`zone_shard_changes`, in the order of the record's version), verifies it, and asks party A (the coordinator named `A` of the signer template for the record's asset) whether it holds the keyset with that key (Health, TLS with the pin, 5 s). A party that cannot be asked, or does not report the keyset yet, makes the record **wait** with an ALERT (once per distinct trouble); only another key for the same keyset id is a refusal.
+2. It checks the configuration the record would make (the codecs build, no shard has two hot addresses), stores it in `shard_changes` (append-only) and hands it to the cosigners on `qv.zone.apply`, then marks it (`zone_shard_change_mark`).
+3. Each cosigner verifies it again from the bytes: operators, approvers, the key/address binding, the fit with its config, and **the approval window**.
 4. The gateway and the cosigners open the new signers and rebuild their deciders at once (and every 15 s as a retry). No restart.
-5. The change becomes `applied` only when the gateway and both cosigners report the version in `zone_status.shard_version`.
+5. Each checker's status reports the version and the hash of the newest record it **enforces** (not the stored one; a failed reload keeps it behind). The change becomes `applied` only when the gateway and both cosigners report this change's version **and** hash.
 
 ## When a record is refused (ALERT in the log, an audit event, `apply_error` on the change)
-Too few or invalid operator signatures, the requester signed, the address is not the key's, the partitions do not fit the chain or shard, the record collides with a config entry or an earlier record, the keyset is not what party A reports, or a window past 7 days. A cosigner whose config lacks the asset or the template **waits** (ALERT) rather than dropping the record: fix the config and restart it. A record ahead of a gap waits for the missing one.
+Too few or invalid operator or approver signatures, the requester signed, the address is not the key's or is a cold, factory or sweep address, the partitions do not fit the chain or shard, the shard index is held by the config (for any asset) or an earlier record, the keyset id or public key is already used by a config signer or an earlier record (a key has one role), the keyset is another key than party A reports, the effective configuration would not build, or a window past 7 days or already ended.
+
+A cosigner whose config lacks the asset **waits** (ALERT) rather than dropping the record: fix the config and restart it. A record ahead of a gap waits for the missing one, at the gateway too.
+
+## The window binds every checker
+A record applies within its approval window at the gateway **and** at every cosigner. A cosigner that was down past the window refuses the record (and is behind from then on: every later record waits for the missing one). Proposing the record again does not help (the next record takes the next version), and there is no catch-up path for a record past its window yet: keep every checker up for the whole window of a record, and treat a cosigner that reports an older version after the window as an incident. (Open design point, reported with V14a fix1.) A message replayed from the topic after its window is not taken either: no checker can be made to apply a record the gateway refused.
+
+There is no gateway signature on the forward: the zone has no gateway signing key, and the topic is writable only by the gateway's link principal. A split is detected, not prevented: each checker reports the hash of its newest record, and `shard_change_in_force` needs all three to agree.
+
+## What a `gate` or `withdrawals` shard may do
+The zone enforces the use the record gave its partitions: a `gate` shard signs only payments of a Gate-governed wallet (a Vault withdrawal from it is refused whatever approvers signed), and a `withdrawals` shard is no Gate wallet's.
 
 ## Not built
-Retiring a shard (status `retired`) is backlog; a record cannot remove or change anything.
+Retiring a shard (status `retired`) is backlog; a record cannot remove or change anything. The Gate setting is still applied against the configuration file's own shards: a Gate wallet on a record's partition comes with V14c.

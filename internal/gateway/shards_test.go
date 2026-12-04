@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -49,10 +51,18 @@ func newShardKey(t *testing.T) shardKey {
 }
 
 // shardRig is the zone of the envelope tests plus a 2-of-3 signer template per asset in the config (what a record copies the parties from).
-type shardRig struct{ *envRig }
+type shardRig struct {
+	*envRig
+	apKeys map[string]ed25519.PrivateKey // the approvers of withdrawals added to the zone's config: ap1, ap2 (persons that are neither operators nor the requester)
+}
 
 func newShardRig(t *testing.T) *shardRig {
-	r := &shardRig{newEnvRig(t)}
+	r := &shardRig{envRig: newEnvRig(t), apKeys: map[string]ed25519.PrivateKey{}}
+	for _, n := range []string{"ap1", "ap2"} {
+		pub, priv := newEd(t)
+		r.apKeys[n] = priv
+		r.cfg.Approvers[n] = Approver{Key: pub, Enabled: true, Identity: n}
+	}
 	if r.cfg.Signers == nil {
 		r.cfg.Signers = map[string]SignerFile{}
 	}
@@ -74,10 +84,28 @@ func (r *shardRig) def(k shardKey, idx int, assets ...string) ShardDef {
 	return d
 }
 
+// apApproval is an approver's approval of the change: an Ed25519 signature over its hash, as a withdrawal's approval is over the intent's.
+func (r *shardRig) apApproval(env GateEnvelope, name string) EnvelopeApproval {
+	h := sha256.Sum256(env.Canonical)
+	return EnvelopeApproval{Actor: name, Signature: ed25519.Sign(r.apKeys[name], h[:])}
+}
+
+// rec is a record approved by two operators AND two approvers (the quorums the zone's config needs: both tiers of the harness's assets ask for two approvals).
 func (r *shardRig) rec(version int64, d ShardDef, o envOpt) GateEnvelope {
+	if o.requester == "" {
+		o.requester = "req"
+	}
+	env := r.recEnv(version, d, o)
+	return r.signed(env, r.edApproval(env), r.pkApproval(env, r.pk, "alice", webauthntest.Options{}), r.apApproval(env, "ap1"), r.apApproval(env, "ap2"))
+}
+
+// recEnv is the record's bytes with no approvals.
+func (r *shardRig) recEnv(version int64, d ShardDef, o envOpt) GateEnvelope {
+	if o.requester == "" {
+		o.requester = "req"
+	}
 	o.kind, o.version, o.payload = ChangeKindShardActivation, version, ShardPayload{Version: version, Shard: d}
-	env := r.envelope(o)
-	return r.signed(env, r.edApproval(env), r.pkApproval(env, r.pk, "alice", webauthntest.Options{}))
+	return r.envelope(o)
 }
 
 func (r *shardRig) both(env GateEnvelope) (gw, cos error) {
@@ -136,30 +164,47 @@ func TestShardRecordRefusals(t *testing.T) {
 	r := newShardRig(t)
 	k := newShardKey(t)
 	good := r.def(k, 1)
-	one := func(d ShardDef) GateEnvelope {
-		o := envOpt{kind: ChangeKindShardActivation, version: 1, payload: ShardPayload{Version: 1, Shard: d}}
-		env := r.envelope(o)
-		return r.signed(env, r.edApproval(env))
+	one := func(d ShardDef) GateEnvelope { // one operator only, with the approvers
+		env := r.recEnv(1, d, envOpt{})
+		return r.signed(env, r.edApproval(env), r.apApproval(env, "ap1"), r.apApproval(env, "ap2"))
 	}
 	other := newShardKey(t)
 	bad := func(mut func(*ShardDef)) GateEnvelope {
 		d := good
 		d.Partitions = append([]string{}, good.Partitions...)
 		mut(&d)
-		o := envOpt{version: 1}
-		o.kind, o.payload = ChangeKindShardActivation, ShardPayload{Version: 1, Shard: d}
-		env := r.envelope(o)
-		return r.signed(env, r.edApproval(env), r.pkApproval(env, r.pk, "alice", webauthntest.Options{}))
+		return r.rec(1, d, envOpt{})
 	}
 	r.cfg.Signers[shardPart("ETH", 7)] = r.cfg.Signers[shardPart("ETH", 0)]
 	hotAddr := common.HexToAddress(newShardKey(t).addr)
 	r.cfg.Chains[testChain].EVM.HotAddresses[shardPart("USDT", 8)] = hotAddr
 	cases := map[string]GateEnvelope{
-		"fewer than min_operators": one(good),
-		"the requester counted": func() GateEnvelope {
-			o := envOpt{requester: "eve", kind: ChangeKindShardActivation, version: 1, payload: ShardPayload{Version: 1, Shard: good}}
-			e := r.envelope(o)
+		"fewer than min_operators":     one(good),
+		"the requester counted":        r.rec(1, good, envOpt{requester: "eve"}),
+		"an approver is the requester": r.rec(1, good, envOpt{requester: "ap1"}),
+		"operators only": func() GateEnvelope {
+			e := r.recEnv(1, good, envOpt{})
 			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
+		}(),
+		"approvers only": func() GateEnvelope {
+			e := r.recEnv(1, good, envOpt{})
+			return r.signed(e, r.apApproval(e, "ap1"), r.apApproval(e, "ap2"))
+		}(),
+		"one approver of two": func() GateEnvelope {
+			e := r.recEnv(1, good, envOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.apApproval(e, "ap1"))
+		}(),
+		"an operator counted as an approver too": func() GateEnvelope { // alice is an operator (the passkey) and an approver of the harness: she counts once, as an operator
+			e := r.recEnv(1, good, envOpt{})
+			h := sha256.Sum256(e.Canonical)
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.apApproval(e, "ap1"),
+				EnvelopeApproval{Actor: "alice", Signature: ed25519.Sign(r.harness.keys["alice"], h[:])})
+		}(),
+		"a disabled approver": func() GateEnvelope {
+			e := r.recEnv(1, good, envOpt{})
+			h := sha256.Sum256(e.Canonical)
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.apApproval(e, "ap1"),
+				EnvelopeApproval{Actor: "dave", Signature: ed25519.Sign(r.harness.keys["dave"], h[:])})
 		}(),
 		"an address that is not the key": bad(func(d *ShardDef) { d.Address = other.addr }),
 		"a key that is not a point":      bad(func(d *ShardDef) { d.PublicKey = "04" + strings.Repeat("00", 64) }),
@@ -173,9 +218,9 @@ func TestShardRecordRefusals(t *testing.T) {
 		"an asset the chain lacks":       bad(func(d *ShardDef) { d.Partitions = []string{shardPart("DAI", 1)} }),
 		"a signer the config has":        bad(func(d *ShardDef) { d.Index = si(7); d.Partitions = []string{shardPart("ETH", 7)} }),
 		"a config hot address":           bad(func(d *ShardDef) { d.Address = hotAddr.Hex() }),
-		"another org":                    r.good(envOpt{org: "other", kind: ChangeKindShardActivation, payload: ShardPayload{Version: 1, Shard: good}}),
+		"another org":                    r.rec(1, good, envOpt{org: "other"}),
 		"another kind":                   r.good(envOpt{kind: ChangeKindGateSetting}),
-		"an expired window":              r.good(envOpt{kind: ChangeKindShardActivation, payload: ShardPayload{Version: 1, Shard: good}, expires: r.clock().Add(-time.Hour)}),
+		"an expired window":              r.rec(1, good, envOpt{expires: r.clock().Add(-time.Hour)}),
 		"a gap":                          r.rec(2, good, envOpt{}),
 	}
 	// the hot address of the config is a conflict as an address too (a record cannot make a second partition over a config key)
@@ -186,7 +231,7 @@ func TestShardRecordRefusals(t *testing.T) {
 		if gw == nil || cos == nil {
 			t.Errorf("%s: gateway %v, cosigner %v", name, gw, cos)
 		}
-		if name != "an expired window" && cos != nil && !errors.Is(cos, ErrShardRefused) && !errors.Is(cos, ErrShardConfigDependent) {
+		if cos != nil && !errors.Is(cos, ErrShardRefused) && !errors.Is(cos, ErrShardConfigDependent) && !errors.Is(cos, ErrShardGap) {
 			t.Errorf("%s: the cosigner's error is not a refusal: %v", name, cos)
 		}
 	}
@@ -242,13 +287,13 @@ func TestShardRecordKeysetCheck(t *testing.T) {
 	k := newShardKey(t)
 	env := r.rec(1, r.def(k, 1), envOpt{})
 	ctx := context.Background()
-	mismatch := func(context.Context, string, string) error {
+	mismatch := func(context.Context, ShardDef) error {
 		return fmt.Errorf("%w: party A has no such keyset", ErrShardKeysetMismatch)
 	}
 	if err := r.guard.ApplyShardEnvelope(ctx, r.cfg, env, r.clock(), "gateway", mismatch); !errors.Is(err, ErrShardKeysetMismatch) {
 		t.Fatalf("a keyset the parties do not report: %v", err)
 	}
-	down := func(context.Context, string, string) error { return errors.New("party A unreachable") }
+	down := func(context.Context, ShardDef) error { return errors.New("party A unreachable") }
 	if err := r.guard.ApplyShardEnvelope(ctx, r.cfg, env, r.clock(), "gateway", down); err == nil || errors.Is(err, ErrShardRefused) || errors.Is(err, ErrShardKeysetMismatch) {
 		t.Fatalf("parties down must be a transient error: %v", err)
 	}
@@ -256,7 +301,10 @@ func TestShardRecordKeysetCheck(t *testing.T) {
 		t.Fatalf("stored although the check failed: %d", v)
 	}
 	var asked []string
-	ok := func(_ context.Context, ks, pub string) error { asked = append(asked, ks+"/"+pub[:6]); return nil }
+	ok := func(_ context.Context, d ShardDef) error {
+		asked = append(asked, d.KeysetID+"/"+d.PublicKey[:6])
+		return nil
+	}
 	if err := r.guard.ApplyShardEnvelope(ctx, r.cfg, env, r.clock(), "gateway", ok); err != nil || len(asked) != 1 || asked[0] != "ks-1/"+k.pub[:6] {
 		t.Fatalf("the check with a fine answer: %v %v", err, asked)
 	}
