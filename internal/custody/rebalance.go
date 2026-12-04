@@ -140,7 +140,7 @@ func (s *Service) PlanRebalances(ctx context.Context, log *slog.Logger) ([]Rebal
 	// Gate shards take no part: only a Gate credential spends from one, and Vault's moves have none (GateShard). The config gives them no target.
 	var own []int
 	for i := 0; i < c.shardCount(); i++ {
-		if !c.GateShard(i) {
+		if !s.GateShard(i) {
 			own = append(own, i)
 		}
 	}

@@ -166,6 +166,62 @@ paths:
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
         "503": { description: Something was reported but no checker's heartbeat is younger than 60 seconds. }
+  /console/v1/gate-clients:
+    get:
+      operationId: listGateClients
+      summary: The registered Gate clients of this org
+      description: |
+        The Gate registry's clients (each Gate has its own client certificate, `business/agentgate-<slug>`; the legacy `business/agentgate` is one of them), by name,
+        with the wallets bound to each. `cert_not_after`, `days_left` and `last_call_at` come from what the core has seen of its certificate (null for a client that has
+        never called); the health answer keeps listing the certificates of clients that called recently. Read only: rows come from the importer and the admin tool.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [active, disabled] } }
+      responses:
+        "200":
+          description: A page of clients.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gate_clients, next_cursor]
+                properties:
+                  gate_clients: { type: array, items: { $ref: "#/components/schemas/GateClientItem" } }
+                  next_cursor: { type: string, nullable: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/gate-wallets:
+    get:
+      operationId: listGateWallets
+      summary: The Gate wallets of this org
+      description: |
+        The Gate registry's wallets, newest first: each is bound to one client, which is the only one that may use it. A disabled wallet is refused by the signing API.
+        `GET /wallets` lists the same wallets with their balances (`use` gate).
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: status, in: query, schema: { type: string, enum: [active, disabled] } }
+        - { name: gate_client, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: A page of wallets.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gate_wallets, next_cursor]
+                properties:
+                  gate_wallets: { type: array, items: { $ref: "#/components/schemas/GateWalletItem" } }
+                  next_cursor: { type: string, nullable: true }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
   /console/v1/wallets:
     get:
       operationId: listWallets
@@ -645,8 +701,13 @@ components:
         chained: { type: boolean }
     Health:
       type: object
-      required: [core, chain, gate_clients, signing_zone, guards_setting_version]
+      required: [core, chain, gate_clients, gate_registry, signing_zone, guards_setting_version]
       properties:
+        gate_registry:
+          type: object
+          required: [unimported_config_wallets]
+          properties:
+            unimported_config_wallets: { type: integer, description: Gate wallets of the config that the core could not put into the registry (an ALERT at every start); 0 is healthy. }
         signing_zone:
           nullable: true
           description: What the zone's checkers report about themselves (table `zone_status`); null when it cannot be read. `up` means the gateway's heartbeat is younger than 60 s.
@@ -752,6 +813,32 @@ components:
         diff:
           allOf: [ { $ref: "#/components/schemas/GateDiff" } ]
           description: "For a `gate_setting` change on `GET /approvals/{kind}/{id}` only: what it changes against the setting in force."
+    GateClientItem:
+      type: object
+      required: [name, slug, status, registered_at, registered_by, cert_not_after, days_left, last_call_at, wallet_ids]
+      properties:
+        name: { type: string, description: The certificate name, spiffe://.../business/agentgate-<slug>. }
+        slug: { type: string, description: Empty for the legacy name business/agentgate. }
+        status: { type: string, enum: [active, disabled] }
+        registered_at: { type: string, format: date-time }
+        registered_by: { type: string }
+        cert_not_after: { type: string, format: date-time, nullable: true }
+        days_left: { type: integer, nullable: true }
+        last_call_at: { type: string, format: date-time, nullable: true }
+        wallet_ids: { type: array, items: { type: string, format: uuid } }
+    GateWalletItem:
+      type: object
+      required: [wallet_id, name, chain, partition, address, status, gate_client, created_at, created_by]
+      properties:
+        wallet_id: { type: string, format: uuid }
+        name: { type: string }
+        chain: { type: string }
+        partition: { type: string }
+        address: { type: string, nullable: true, description: Null until the wallet's keyset exists. }
+        status: { type: string, enum: [active, disabled] }
+        gate_client: { type: string, description: The certificate name of the one client that may use the wallet. }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
     GateDraft:
       type: object
       required: [version, next_version, consistent, setting]

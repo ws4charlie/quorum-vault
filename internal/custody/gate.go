@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
@@ -121,9 +122,7 @@ func (c *Config) buildGate(f *GateFile) error {
 	if g.Wait > 2*time.Minute {
 		return fmt.Errorf("custody: config: gate wait %s is above 2m", g.Wait)
 	}
-	if len(f.Wallets) == 0 {
-		return errors.New("custody: config: gate: no wallets")
-	}
+	// No wallets is allowed: a deployment that has moved off the config key keeps its Gate wallets in the registry only.
 	seen, gs := map[string]string{}, map[int]bool{}
 	for id, w := range f.Wallets {
 		if !reGateUUID.MatchString(id) {
@@ -332,6 +331,22 @@ func (s *Service) GateSign(ctx context.Context, r GateRequest, log *slog.Logger)
 		log.Error("gate request could not be read", "credential_id", cred.CredentialID, "error", err.Error())
 		return refusal(GateRetryLater, "", "the request could not be read; send it again")
 	}
+	// Who may see what. A request that already has a row is answered (its stored answer, or a wait on its job) whatever the registry says now, but only to the client
+	// that made it, with the answer that does not tell another client anything. A new request must come from a registered, active client for a wallet of its own,
+	// and a refusal here is decided before any row exists and is NOT stored: a request of another client must never take a credential_id of this one's.
+	if p, ok := auth.FromContext(ctx); ok && p != nil && s.Cfg.Gate != nil {
+		if row.found {
+			owner := LegacyGateClient // a row from before V10 has no client: it was the one Gate's
+			if row.client != nil {
+				owner = *row.client
+			}
+			if owner != p.Cert {
+				return refusal(gatecred.WalletNotGateGoverned, "wallet_id", "wallet %s is not an active Gate wallet of this client", r.WalletID)
+			}
+		} else if st, body := s.gateBinding(ctx, log, p.Cert, r.WalletID); st != 0 {
+			return st, body
+		}
+	}
 	switch {
 	case row.replayed:
 		return refusal(gatecred.Replayed, "credential_id", "credential %s was used with another request", cred.CredentialID)
@@ -348,7 +363,19 @@ func (s *Service) GateSign(ctx context.Context, r GateRequest, log *slog.Logger)
 		return s.gateWait(ctx, log, g.Wait, cred, r)
 	}
 	// 4. A new request (or one recorded but not placed): the checks against the current state. A refusal here is decided and stored.
-	w, ok := g.Wallets[r.WalletID]
+	rw, found, werr := s.GateWallet(ctx, r.WalletID)
+	if werr != nil {
+		return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+	}
+	var w GateWallet
+	ok := found && rw.Status == "active"
+	if ok {
+		if k, perr := partition.Parse(rw.Partition); perr == nil {
+			w = GateWallet{ID: rw.ID, Partition: rw.Partition, Asset: k.Asset}
+		} else {
+			ok = false
+		}
+	}
 	if !ok {
 		return s.gateRefuse(ctx, log, cred, r, hash, gateRefusal(gatecred.WalletNotGateGoverned, "", "wallet %s is not Gate-governed in this deployment", r.WalletID))
 	}
@@ -464,7 +491,8 @@ type gateRow struct {
 	replayed bool   // with another body
 	stored   []byte // the stored answer, when final
 	status   int
-	placed   bool // pending, and its authorization (and sign job) exist
+	placed   bool    // pending, and its authorization (and sign job) exist
+	client   *string // the certificate of the client that made the request (nil: a row from before V10)
 }
 
 func (s *Service) gateLookup(ctx context.Context, id string, hash []byte) (gateRow, error) {
@@ -472,9 +500,9 @@ func (s *Service) gateLookup(ctx context.Context, id string, hash []byte) (gateR
 	var same, placed bool
 	var st string
 	var hs *int
-	var res *string
-	err := s.Pool.QueryRow(ctx, `SELECT g.body_hash=$2, g.status, g.http_status, g.result, EXISTS (SELECT 1 FROM x402_authorizations x WHERE x.id=g.credential_id)
-		FROM gate_requests g WHERE g.credential_id=$1`, id, hash).Scan(&same, &st, &hs, &res, &placed)
+	var res, client *string
+	err := s.Pool.QueryRow(ctx, `SELECT g.body_hash=$2, g.status, g.http_status, g.result, EXISTS (SELECT 1 FROM x402_authorizations x WHERE x.id=g.credential_id), g.gate_client
+		FROM gate_requests g WHERE g.credential_id=$1`, id, hash).Scan(&same, &st, &hs, &res, &placed, &client)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return out, nil
 	}
@@ -482,6 +510,7 @@ func (s *Service) gateLookup(ctx context.Context, id string, hash []byte) (gateR
 		return out, err
 	}
 	out.found = true
+	out.client = client
 	switch {
 	case !same:
 		out.replayed = true
@@ -494,9 +523,13 @@ func (s *Service) gateLookup(ctx context.Context, id string, hash []byte) (gateR
 }
 
 func (s *Service) gateInsert(ctx context.Context, r GateRequest, cred *gatecred.Credential, hash []byte) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO gate_requests (credential_id, body_hash, wallet_id, kind, job_id, status, expires_at)
-		VALUES ($1,$2,$3,$4,$5,'pending',$6) ON CONFLICT (credential_id) DO NOTHING`,
-		cred.CredentialID, hash, r.WalletID, r.Kind, "x402:"+cred.CredentialID, time.Unix(cred.ExpiresAt, 0).UTC())
+	var client *string // the caller's certificate: only that client reads this row's answer again
+	if p, ok := auth.FromContext(ctx); ok && p != nil && p.Cert != "" {
+		client = &p.Cert
+	}
+	_, err := s.Pool.Exec(ctx, `INSERT INTO gate_requests (credential_id, body_hash, wallet_id, kind, job_id, status, expires_at, gate_client)
+		VALUES ($1,$2,$3,$4,$5,'pending',$6,$7) ON CONFLICT (credential_id) DO NOTHING`,
+		cred.CredentialID, hash, r.WalletID, r.Kind, "x402:"+cred.CredentialID, time.Unix(cred.ExpiresAt, 0).UTC(), client)
 	return err
 }
 
@@ -594,6 +627,9 @@ func (s *Service) gatePartition(walletID string) string {
 	if s.Cfg.Gate == nil {
 		return ""
 	}
+	if w, ok, err := s.GateWallet(context.Background(), walletID); err == nil && ok {
+		return w.Partition
+	}
 	return s.Cfg.Gate.Wallets[walletID].Partition
 }
 
@@ -609,4 +645,26 @@ func (s *Service) PruneGateRequests(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// gateBinding checks a NEW request against the registry: the certificate is a registered, active Gate client, and the wallet exists, is active and is bound to it. It
+// returns a status of 0 when the request may go on, else the refusal (never stored). A wallet that is unknown, disabled or another client's gets the same answer.
+func (s *Service) gateBinding(ctx context.Context, log *slog.Logger, cert, walletID string) (int, []byte) {
+	active, err := s.GateClientActive(ctx, cert)
+	if err != nil {
+		log.Error("gate: the registry could not be read", "error", err.Error())
+		return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+	}
+	if !active {
+		return refusal(gatecred.ClientNotAuthorized, "", "this client certificate is not a registered, active Gate client")
+	}
+	rw, found, err := s.GateWallet(ctx, walletID)
+	if err != nil {
+		log.Error("gate: the registry could not be read", "error", err.Error())
+		return refusal(GateRetryLater, "", "the registry could not be read; send the same request again")
+	}
+	if !found || rw.Status != "active" || rw.Client != cert {
+		return refusal(gatecred.WalletNotGateGoverned, "wallet_id", "wallet %s is not an active Gate wallet of this client", walletID)
+	}
+	return 0, nil
 }

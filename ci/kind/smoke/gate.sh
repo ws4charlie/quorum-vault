@@ -82,6 +82,14 @@ if ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console
     [ -n "$ok" ] && echo "health: $(jq -c .gate_clients "$d/health.json")" || bad "health has no Gate client with days_left > 0: $code $(head -c 600 "$d/health.json")"
     [ -n "$ok" ] && echo "wallets: $(jq -c '.wallets[0] | {id,use,shard_id,generation,status,gate_wallet_id,balances}' "$d/wallets.json")" \
       || bad "the Gate wallet is not in /console/v1/wallets with its USDC balance after 150 s: $code $(head -c 800 "$d/wallets.json")"
+    # the Gate registry: the core imported the config's wallet into the database (bound to the legacy client, which is registered), and the payment above went through that binding
+    for q in gate-clients gate-wallets; do
+      code="$(curl -sS --cacert "$WORK/secrets/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" -o "$d/$q.json" -w '%{http_code}' "https://qv-core.qv.svc:8443/console/v1/$q")"
+      [ "$code" = 200 ] || bad "GET /console/v1/$q: $code $(head -c 300 "$d/$q.json")"
+    done
+    jq -e --arg w "$(cat "$d/out/wallet_id")" '.gate_wallets | any(.wallet_id == $w and .status == "active" and (.gate_client | endswith("/business/agentgate")) and .created_by == "import:config")' "$d/gate-wallets.json" > /dev/null \
+      && jq -e --arg w "$(cat "$d/out/wallet_id")" '.gate_clients | any((.name | endswith("/business/agentgate")) and .status == "active" and .slug == "" and (.wallet_ids | index($w)) != null and .last_call_at != null)' "$d/gate-clients.json" > /dev/null \
+      && echo "registry: wallet $(cat "$d/out/wallet_id") of the legacy client, active, imported from the config" || bad "the Gate registry does not show the wallet bound to the legacy client: $(head -c 500 "$d/gate-wallets.json") $(head -c 500 "$d/gate-clients.json")"
   else bad "could not log in as console-viewer-1 (form $AUTH_STATUS, login $LOGIN_STATUS)"; fi
 else cat "$d/console.log"; bad "console.sh failed"; fi
 

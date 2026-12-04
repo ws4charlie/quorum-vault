@@ -19,8 +19,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
-	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
+	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred/gatecredtest"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
@@ -199,7 +199,7 @@ func TestGateRouteAndAgentGateKeepToEachOther(t *testing.T) {
 		"gate role, no cert":                        {"POST", "/v2/gate/signatures", gateToken, "", 403},
 		"operator service, guardian cert":           {"POST", "/v2/gate/signatures", operatorSvc, "guardian", 403},
 		"AgentGate cert, operator token, gate API":  {"POST", "/v2/gate/signatures", operatorSvc, "agentgate", 403},
-		"AgentGate cert, a person's token":         {"GET", "/v2/reconcile", person, "agentgate", 403},
+		"AgentGate cert, a person's token":          {"GET", "/v2/reconcile", person, "agentgate", 403},
 		"a person":                                  {"POST", "/v2/gate/signatures", person, "", 403},
 	} {
 		w := g.call(c.method, c.path, c.spec, c.cert, []byte(`{}`))
@@ -227,7 +227,9 @@ func TestGateRouteAndAgentGateKeepToEachOther(t *testing.T) {
 // Each status of the spec's table, through the real API with the test minter.
 func TestGateStatusCodes(t *testing.T) {
 	g := gateWorld(t)
-	id := func(n int) string { return "0b6c1d52-8a4f-4e17-b3d9-00000000" + strings.Repeat("0", 4-len(itoa(n))) + itoa(n) }
+	id := func(n int) string {
+		return "0b6c1d52-8a4f-4e17-b3d9-00000000" + strings.Repeat("0", 4-len(itoa(n))) + itoa(n)
+	}
 	good := func(n int, amount int64, mod func(c *gatecred.Credential)) []byte {
 		return g.body(t, g.cred(id(n), amount, mod), g.typed(t, amount, byte(n)))
 	}
@@ -244,17 +246,19 @@ func TestGateStatusCodes(t *testing.T) {
 		status int
 		code   string
 	}{
-		"bad wallet id":      {with(good(1, 100, nil), func(m map[string]any) { m["wallet_id"] = "W" }), 400, "request_invalid"},
-		"evm_transfer":       {with(good(2, 100, nil), func(m map[string]any) { m["kind"] = "evm_transfer" }), 400, "request_invalid"},
-		"unknown field":      {with(good(3, 100, nil), func(m map[string]any) { m["extra"] = 1 }), 400, "request_invalid"},
-		"no credential":      {with(good(4, 100, nil), func(m map[string]any) { delete(m, "credential") }), 400, "credential_missing"},
-		"malformed":          {with(good(5, 100, nil), func(m map[string]any) { m["credential"].(map[string]any)["v"] = 2 }), 400, "credential_malformed"},
-		"not gate-governed":  {with(good(6, 100, func(c *gatecred.Credential) { c.WalletID = other }), func(m map[string]any) { m["wallet_id"] = other }), 403, "wallet_not_gate_governed"},
-		"other audience":     {good(7, 100, func(c *gatecred.Credential) { c.Audience = "qv-prod" }), 403, "audience_mismatch"},
-		"other wallet":       {good(8, 100, func(c *gatecred.Credential) { c.WalletID = other }), 403, "wallet_mismatch"},
-		"expired":            {good(9, 100, func(c *gatecred.Credential) { c.IssuedAt, c.ExpiresAt = 600, 900 }), 403, "expired"},
-		"over the limit":     {good(10, 600_000, nil), 403, "fast_lane_cap"},
-		"payload not 3009":   {with(good(11, 100, nil), func(m map[string]any) { m["payload"] = map[string]any{"primaryType": "Permit", "message": map[string]any{"nonce": "0x01"}} }), 422, "payload_invalid"},
+		"bad wallet id":     {with(good(1, 100, nil), func(m map[string]any) { m["wallet_id"] = "W" }), 400, "request_invalid"},
+		"evm_transfer":      {with(good(2, 100, nil), func(m map[string]any) { m["kind"] = "evm_transfer" }), 400, "request_invalid"},
+		"unknown field":     {with(good(3, 100, nil), func(m map[string]any) { m["extra"] = 1 }), 400, "request_invalid"},
+		"no credential":     {with(good(4, 100, nil), func(m map[string]any) { delete(m, "credential") }), 400, "credential_missing"},
+		"malformed":         {with(good(5, 100, nil), func(m map[string]any) { m["credential"].(map[string]any)["v"] = 2 }), 400, "credential_malformed"},
+		"not gate-governed": {with(good(6, 100, func(c *gatecred.Credential) { c.WalletID = other }), func(m map[string]any) { m["wallet_id"] = other }), 403, "wallet_not_gate_governed"},
+		"other audience":    {good(7, 100, func(c *gatecred.Credential) { c.Audience = "qv-prod" }), 403, "audience_mismatch"},
+		"other wallet":      {good(8, 100, func(c *gatecred.Credential) { c.WalletID = other }), 403, "wallet_mismatch"},
+		"expired":           {good(9, 100, func(c *gatecred.Credential) { c.IssuedAt, c.ExpiresAt = 600, 900 }), 403, "expired"},
+		"over the limit":    {good(10, 600_000, nil), 403, "fast_lane_cap"},
+		"payload not 3009": {with(good(11, 100, nil), func(m map[string]any) {
+			m["payload"] = map[string]any{"primaryType": "Permit", "message": map[string]any{"nonce": "0x01"}}
+		}), 422, "payload_invalid"},
 		"another payer":      {g.body(t, g.cred(id(12), 100, nil), g.typedFrom(t, common.HexToAddress("0x00000000000000000000000000000000000000a2"), 100, 12)), 422, "payload_invalid"},
 		"not answered (503)": {good(13, 100, nil), 503, "retry_later"},
 	} {
@@ -431,15 +435,15 @@ func TestGatePrune(t *testing.T) {
 
 func TestGateZoneRefusalMapping(t *testing.T) {
 	for reason, want := range map[string]GateRefusal{
-		"payment_mismatch: field amount: 5 != 6": {Code: "payment_mismatch", Field: "amount"},
-		"wallet_not_gate_governed: wallet x":       {Code: "wallet_not_gate_governed"},
-		"expired: at 5":                                    {Code: "expired"},
+		"payment_mismatch: field amount: 5 != 6":            {Code: "payment_mismatch", Field: "amount"},
+		"wallet_not_gate_governed: wallet x":                {Code: "wallet_not_gate_governed"},
+		"expired: at 5":                                     {Code: "expired"},
 		"policy_payment_rule: not_yet_valid (issued_at): x": {Code: "not_yet_valid", Field: "issued_at"},
 		"policy_payment_rule: this zone has no payment credential rule: payment authorizations are not signed": {Code: GateSigningFailed},
-		"replay_nonce_taken: another intent":           {Code: "replayed"},
+		"replay_nonce_taken: another intent":             {Code: "replayed"},
 		"policy_payment_window: the authorization ended": {Code: "authorization_window"},
-		"":                                               {Code: GateSigningFailed},
-		"something new":                                  {Code: GateSigningFailed},
+		"":              {Code: GateSigningFailed},
+		"something new": {Code: GateSigningFailed},
 	} {
 		got := gateZoneRefusal(reason)
 		if got.Code != want.Code || got.Field != want.Field {
@@ -478,7 +482,6 @@ func TestGateConfig(t *testing.T) {
 	}
 	for name, g := range map[string]*GateFile{
 		"bad audience":   {Audience: "QV", Wallets: map[string]GateWalletFile{gateWallet: {Partition: part}}},
-		"no wallets":     {Audience: "qv"},
 		"upper-case id":  {Audience: "qv", Wallets: map[string]GateWalletFile{strings.ToUpper(gateWallet): {Partition: part}}},
 		"cold partition": {Audience: "qv", Wallets: map[string]GateWalletFile{gateWallet: {Partition: strings.Replace(part, "/hot/", "/cold/", 1)}}},
 		"no such shard":  {Audience: "qv", Wallets: map[string]GateWalletFile{gateWallet: {Partition: strings.TrimSuffix(part, "1") + "7"}}},
@@ -552,7 +555,7 @@ func TestGatePayloadMemberOrderIsTheSameRequest(t *testing.T) {
 	}
 }
 
-// Fix 3: a request already answered gets its answer whatever the state says now (another hot key, the wallet gone from the config, the clock past the
+// Fix 3: a request already answered gets its answer whatever the state says now (another hot key, the clock past the
 // credential's expiry); only a new request is checked against the current state.
 func TestGateStoredAnswerOutlivesStateChanges(t *testing.T) {
 	g := gateWorld(t)
@@ -571,15 +574,14 @@ func TestGateStoredAnswerOutlivesStateChanges(t *testing.T) {
 	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
 		t.Fatalf("after the key change: %s != %s", s2, sig)
 	}
-	g.s.Cfg.Gate.Wallets = map[string]GateWallet{}
 	g.s.Now = func() time.Time { return time.Unix(5000, 0) }
 	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
-		t.Fatalf("after the wallet left the config: %s != %s", s2, sig)
+		t.Fatalf("after the clock passed the expiry: %s != %s", s2, sig)
 	}
 	g.zoneSigns(t, id2)
 	g.checkSigned(t, g.post(b2), id2)
-	// A new request is judged now: the wallet is no longer Gate-governed here.
-	if w := g.post(g.body(t, g.cred("0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a25", 100, nil), g.typed(t, 100, 9))); w.Code != 403 || code(t, w) != "wallet_not_gate_governed" {
+	// A new request is judged now: the clock is past the credential's expiry.
+	if w := g.post(g.body(t, g.cred("0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a25", 100, nil), g.typed(t, 100, 9))); w.Code != 403 || code(t, w) != "expired" {
 		t.Fatalf("new request: %d %s", w.Code, w.Body)
 	}
 }
@@ -617,26 +619,14 @@ func TestGateAuditFailureAnswersWithACode(t *testing.T) {
 	}
 }
 
-// GCF2 fix 3: a refusal decided against the current state (the wallet is not Gate-governed, another audience) is stored: the same request gets the
+// GCF2 fix 3: a refusal decided against the current state (another audience) is stored (a wallet that is not the caller's is refused earlier and not stored, V10): the same request gets the
 // same answer after the state changes, and never a job.
 func TestGateStateRefusalIsStored(t *testing.T) {
 	g := gateWorld(t)
-	w0 := g.s.Cfg.Gate.Wallets
-	const id = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a30"
-	b := g.body(t, g.cred(id, 100, nil), g.typed(t, 100, 30))
-	g.s.Cfg.Gate.Wallets = map[string]GateWallet{}
-	first := g.post(b)
-	if first.Code != 403 || code(t, first) != "wallet_not_gate_governed" {
-		t.Fatalf("first: %d %s", first.Code, first.Body)
-	}
-	g.s.Cfg.Gate.Wallets = w0
-	if w := g.post(b); w.Code != first.Code || w.Body.String() != first.Body.String() {
-		t.Fatalf("after the wallet was added: %d %s, want the stored %d %s", w.Code, w.Body, first.Code, first.Body)
-	}
 	const id2 = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e1a31"
 	b2 := g.body(t, g.cred(id2, 100, nil), g.typed(t, 100, 31))
 	g.s.Cfg.Gate.Audience = "qv-other"
-	first = g.post(b2)
+	first := g.post(b2)
 	if first.Code != 403 || code(t, first) != "audience_mismatch" {
 		t.Fatalf("audience: %d %s", first.Code, first.Body)
 	}
@@ -648,7 +638,7 @@ func TestGateStateRefusalIsStored(t *testing.T) {
 		t.Fatalf("%d jobs", n)
 	}
 	var audits int
-	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request'`).Scan(&audits); err != nil || audits != 2 {
+	if err := g.s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='gate.request'`).Scan(&audits); err != nil || audits != 1 {
 		t.Fatalf("audit events %d %v", audits, err)
 	}
 }

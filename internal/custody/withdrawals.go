@@ -195,6 +195,10 @@ func (s *Service) RequestWithdrawal(ctx context.Context, r WithdrawalRequest) (W
 	hash := r.hash(to)
 	var out Withdrawal
 	created := false
+	gate, err := s.GateShards(ctx) // before the transaction: it needs a connection of its own (see GateShards)
+	if err != nil {
+		return Withdrawal{}, false, err
+	}
 	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		created = false
 		// Serialize duplicates of one request: the second waits, then sees the first's row.
@@ -220,7 +224,7 @@ func (s *Service) RequestWithdrawal(ctx context.Context, r WithdrawalRequest) (W
 		if !exists {
 			return fmt.Errorf("%w: customer %q", ErrNotFound, r.Customer)
 		}
-		part, err := s.pickShard(ctx, tx, r.Asset, r.Amount)
+		part, err := s.pickShard(ctx, tx, gate, r.Asset, r.Amount)
 		if err != nil {
 			return err
 		}
@@ -287,10 +291,10 @@ func (s *Service) freeHot(ctx context.Context, q interface {
 // liquidity of asset. The partition is part of the intent approvers sign, so it
 // is chosen at request time; if no shard covers the amount yet the workflow waits.
 // A Gate shard is never picked: the signing zone refuses every job on it that carries no Gate credential, so the withdrawal would stick.
-func (s *Service) pickShard(ctx context.Context, tx pgx.Tx, asset string, amount *big.Int) (string, error) {
+func (s *Service) pickShard(ctx context.Context, tx pgx.Tx, gate func(int) bool, asset string, amount *big.Int) (string, error) {
 	best, bestFree := "", (*big.Int)(nil)
 	for i := 0; i < s.Cfg.shardCount(); i++ {
-		if s.Cfg.GateShard(i) {
+		if gate(i) {
 			continue
 		}
 		p := s.Cfg.PartitionKey(asset, i).String()

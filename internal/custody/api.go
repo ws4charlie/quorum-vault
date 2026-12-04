@@ -118,6 +118,9 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 		code, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, ErrSelfApproval):
 		code, msg = http.StatusForbidden, err.Error()
+	case errors.Is(err, ErrGateRegistry):
+		a.log.Error("request failed", "error", err.Error())
+		code, msg = http.StatusServiceUnavailable, "the Gate registry cannot be read; call again"
 	case errors.Is(err, ErrNotPending), errors.Is(err, ErrBatchLocked):
 		code, msg = http.StatusConflict, err.Error()
 	default:

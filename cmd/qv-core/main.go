@@ -216,6 +216,16 @@ func run(log *slog.Logger) error {
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
 	}
+	// The Gate wallets live in the database (the Gate registry); the config's gate.wallets are imported once, idempotently, and never overwrite a row. A failed
+	// import does not stop the core: the config's entries that the database lacks still serve (bound to the legacy client).
+	if err := svc.CheckGateRegistryOrg(ctx); err != nil {
+		return err // a registry of another org: refused at start, with the reason, rather than every Gate call refused
+	}
+	if rep, err := svc.ImportGateConfig(ctx, log); err != nil {
+		log.Error("the Gate wallets of the config could not be imported into the registry", "error", err.Error())
+	} else if len(rep.Registered) > 0 {
+		log.Info("Gate wallets imported from the config into the registry", "wallets", rep.Registered)
+	}
 	tconn, err := workflow.ConnectionOptions(*temporalAddr, tsrc)
 	if err != nil {
 		return err

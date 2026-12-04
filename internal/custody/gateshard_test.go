@@ -6,9 +6,11 @@ import (
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/coldsign"
@@ -117,7 +119,11 @@ func TestPickShardSkipsGateShard(t *testing.T) {
 	var part string
 	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		var err error
-		part, err = s.pickShard(ctx, tx, "USDT", big.NewInt(10))
+		var gate func(int) bool
+		if gate, err = s.GateShards(ctx); err != nil {
+			return err
+		}
+		part, err = s.pickShard(ctx, tx, gate, "USDT", big.NewInt(10))
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -211,5 +217,59 @@ func TestColdPlannerSkipsGateShard(t *testing.T) {
 		if m.PartitionID == gp {
 			t.Fatalf("move %s to cold from the Gate shard", m.ID)
 		}
+	}
+}
+
+// Guard (V10 fix2, TestFiftyCustomersConcurrent in CI): concurrent withdrawals with the registry in use. The registry read needs a pool connection of its own, so a
+// withdrawal that read it inside its transaction waited for a connection that the other withdrawals' transactions held: on a pool this small they all waited
+// until the read's timeout and failed (500). Run it with -race. And a registry that cannot be read is 503, never 500.
+func TestConcurrentWithdrawalsDoNotWaitOnThePoolForTheRegistry(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newGateShardSvc(t)
+	pc := s.Pool.Config()
+	pc.MaxConns = 3
+	small, err := pgxpool.NewWithConfig(ctx, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer small.Close()
+	s.Pool = small
+	if _, _, err := s.CreateCustomer(ctx, "ops", "c1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		return s.transfer(ctx, tx, "pre", depAcct(testChain, "USDT"), custAcct("c1", testChain, "USDT"), big.NewInt(100000), nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	to := common.HexToAddress("0x52908400098527886E0F7030069857D2E4169EE7").Hex()
+	s.gateReg.drop() // no snapshot: the first readers have to load one
+	const n = 12
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			_, _, err := s.RequestWithdrawal(cctx, WithdrawalRequest{Actor: "ini", IdempotencyKey: "k" + itoa(i), Customer: "c1", Asset: "USDT", To: to, Amount: big.NewInt(10)})
+			errs <- err
+		}()
+	}
+	start := time.Now()
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Errorf("withdrawal: %v", err)
+		}
+	}
+	if d := time.Since(start); d > 2500*time.Millisecond {
+		t.Errorf("%d withdrawals took %s: they waited for the registry", n, d)
+	}
+
+	// an unreadable registry is a 503
+	s.Pool = small
+	small.Close()
+	s.gateReg.drop()
+	_, _, err = s.RequestWithdrawal(ctx, WithdrawalRequest{Actor: "ini", IdempotencyKey: "kx", Customer: "c1", Asset: "USDT", To: to, Amount: big.NewInt(10)})
+	if !errors.Is(err, ErrGateRegistry) {
+		t.Errorf("an unreadable registry: %v, want ErrGateRegistry", err)
 	}
 }

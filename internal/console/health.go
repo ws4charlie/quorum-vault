@@ -22,8 +22,14 @@ type healthResponse struct {
 	Chain       chainHealth        `json:"chain"`
 	GateClients []gateClientHealth `json:"gate_clients"` // the Gate client certificates the core has seen; empty until a Gate has called
 	// SigningZone and GuardsSettingVersion are what the zone's checkers report about themselves (the zone status table): null when that cannot be read.
-	SigningZone          *signingZone   `json:"signing_zone"`
-	GuardsSettingVersion *guardsVersion `json:"guards_setting_version"`
+	// GateRegistry: how many Gate wallets of the config the core could not put into the registry (their entries are an ALERT at every start); 0 is healthy.
+	GateRegistry         gateRegistryHealth `json:"gate_registry"`
+	SigningZone          *signingZone       `json:"signing_zone"`
+	GuardsSettingVersion *guardsVersion     `json:"guards_setting_version"`
+}
+
+type gateRegistryHealth struct {
+	UnimportedConfigWallets int `json:"unimported_config_wallets"`
 }
 
 type gateClientHealth struct {
@@ -60,6 +66,9 @@ func (a *API) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	out := healthResponse{Core: coreHealth{Up: true, Version: a.d.Version, DB: "ok", Workflow: "unknown"}, Chain: chainHealth{ID: a.d.ChainID}, GateClients: []gateClientHealth{}}
+	if a.d.Service != nil {
+		out.GateRegistry.UnimportedConfigWallets = a.d.Service.GateUnimported()
+	}
 	if err := a.d.Pool.Ping(ctx); err != nil {
 		a.d.Log.Warn("console health: database", "error", err.Error())
 		out.Core.DB = "down"
