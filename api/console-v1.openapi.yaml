@@ -701,8 +701,13 @@ components:
         chained: { type: boolean }
     Health:
       type: object
-      required: [core, chain, gate_clients, signing_zone, guards_setting_version]
+      required: [core, chain, gate_clients, gate_registry, signing_zone, guards_setting_version]
       properties:
+        gate_registry:
+          type: object
+          required: [unimported_config_wallets]
+          properties:
+            unimported_config_wallets: { type: integer, description: Gate wallets of the config that the core could not put into the registry (an ALERT at every start); 0 is healthy. }
         signing_zone:
           nullable: true
           description: What the zone's checkers report about themselves (table `zone_status`); null when it cannot be read. `up` means the gateway's heartbeat is younger than 60 s.

@@ -1126,6 +1126,42 @@ func (c *Config) checkGateShards() error {
 	return nil
 }
 
+// checkShardFitsGate is the rules of a Gate wallet on hot shard i that the config enforces for its own gate section, for a wallet that arrives later (the registry):
+// the shard must not be one Vault itself uses. `have` are the partitions of the wallets the registry already holds. It refuses the sweep sink, a shard with cold limits or
+// rebalance targets, and a registration that would leave Vault fewer shards than its config needs (one to pay from; two when rebalance is configured).
+func (c *Config) checkShardFitsGate(i int, have []string) error {
+	if i == c.SinkShard {
+		return fmt.Errorf("shard %d is the sweep destination: only Gate would spend from a Gate shard", i)
+	}
+	for p := range c.ColdLimits {
+		if k, err := partition.Parse(p); err == nil && k.Shard == i {
+			return fmt.Errorf("shard %d has cold limits in the config (%s): Vault moves funds from it", i, p)
+		}
+	}
+	for p := range c.RebalanceTargets {
+		if k, err := partition.Parse(p); err == nil && k.Shard == i {
+			return fmt.Errorf("shard %d has a rebalance target in the config (%s): Vault moves funds into and out of it", i, p)
+		}
+	}
+	gate := map[int]bool{i: true}
+	for sh := range c.gateShards {
+		gate[sh] = true
+	}
+	for _, p := range have {
+		if k, err := partition.Parse(p); err == nil {
+			gate[k.Shard] = true
+		}
+	}
+	own := c.shardCount() - len(gate)
+	if own < 1 {
+		return errors.New("every hot shard would be Gate's: Vault needs at least one hot shard of its own to pay from")
+	}
+	if len(c.RebalanceTargets) > 0 && own < 2 {
+		return errors.New("rebalance is configured and needs at least two hot shards that are not Gate's")
+	}
+	return nil
+}
+
 func (c *Config) shardCount() int {
 	if c.Family == FamilyBTC {
 		return len(c.BTC.HotShards)

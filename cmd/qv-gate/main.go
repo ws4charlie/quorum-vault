@@ -7,7 +7,7 @@
 //	qv-gate ...                                              client-status    -client acme|-legacy -status active|disabled
 //	qv-gate ...                                              list
 //
-// It refuses to write in production (QV_ENV unset): a production Vault gets its Gate wallets from the importer of the config's gate.wallets, and later from the onboarding flow's
+// It is not part of any image (the images carry no qv-gate: it is run from a checkout against a development database). It refuses to write in production (QV_ENV unset): a production Vault gets its Gate wallets from the importer of the config's gate.wallets, and later from the onboarding flow's
 // change request, which the operators approve; a command line that writes the registry with the core's database rights, from any machine that holds a certificate, would be a
 // second way in. In dev and test it exists so that the lane (kind, e2e) can make Gates without a restart. org is the console's (-org, env QV_CONSOLE_ORG).
 package main
@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/user"
 
 	"github.com/jackc/pgx/v5"
 
@@ -38,9 +39,20 @@ func run(args []string) error {
 	cfgPath := fs.String("config", "", "custody config file (required)")
 	dsn := fs.String("dsn", os.Getenv("DATABASE_URL"), "business database DSN (env DATABASE_URL)")
 	org := fs.String("org", os.Getenv("QV_CONSOLE_ORG"), "the org of this Vault (env QV_CONSOLE_ORG)")
-	by := fs.String("by", "qv-gate", "who is recorded as the actor")
+	byFlag := fs.String("by", "qv-gate", "who is recorded as the actor (the operating-system user and host are added)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	by := new(string)
+	{
+		u, h := "unknown", "unknown"
+		if cu, err := user.Current(); err == nil {
+			u = cu.Username
+		}
+		if hn, err := os.Hostname(); err == nil {
+			h = hn
+		}
+		*by = *byFlag + ":" + u + "@" + h
 	}
 	rest := fs.Args()
 	if len(rest) == 0 || *cfgPath == "" || *dsn == "" {
@@ -88,7 +100,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		return custody.InTx(ctx, pool, func(tx pgx.Tx) error {
+		return svc.GateTx(ctx, func(tx pgx.Tx) error {
 			ok, err := svc.RegisterGateClient(ctx, tx, n, *by)
 			fmt.Println(n, map[bool]string{true: "registered", false: "was already registered"}[ok])
 			return err
@@ -102,19 +114,19 @@ func run(args []string) error {
 		if *addr != "" {
 			w.Address = addr
 		}
-		return custody.InTx(ctx, pool, func(tx pgx.Tx) error {
+		return svc.GateTx(ctx, func(tx pgx.Tx) error {
 			ok, err := svc.RegisterGateWallet(ctx, tx, w, *by)
 			fmt.Println(*id, map[bool]string{true: "registered", false: "was already registered"}[ok])
 			return err
 		})
 	case "wallet-status":
-		return custody.InTx(ctx, pool, func(tx pgx.Tx) error { return svc.SetGateWalletStatus(ctx, tx, *id, *status, *by) })
+		return svc.GateTx(ctx, func(tx pgx.Tx) error { return svc.SetGateWalletStatus(ctx, tx, *id, *status, *by) })
 	case "client-status":
 		n, err := clientName(*client, *legacy)
 		if err != nil {
 			return err
 		}
-		return custody.InTx(ctx, pool, func(tx pgx.Tx) error { return svc.SetGateClientStatus(ctx, tx, n, *status, *by) })
+		return svc.GateTx(ctx, func(tx pgx.Tx) error { return svc.SetGateClientStatus(ctx, tx, n, *status, *by) })
 	}
 	return fmt.Errorf("unknown command %q", cmd)
 }

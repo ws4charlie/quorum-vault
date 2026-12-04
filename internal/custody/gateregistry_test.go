@@ -4,14 +4,34 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 )
+
+// threeShards gives the harness three hot shards with the sweep destination on the last, so that shard 0 (the harness's Gate wallet) and shard 1 can be Gate's and
+// Vault keeps shard 2.
+func (g *gateEnv) threeShards(t *testing.T) {
+	t.Helper()
+	cfg := g.s.Cfg
+	for len(cfg.HotShards) < 3 {
+		cfg.HotShards = append(cfg.HotShards, common.BigToAddress(big.NewInt(int64(0x1000+len(cfg.HotShards)))))
+	}
+	for _, sym := range cfg.AssetList {
+		for i := 1; i < 3; i++ {
+			cfg.EVM.HotAddresses[cfg.PartitionKey(sym, i).String()] = cfg.HotShards[i]
+		}
+	}
+	cfg.SinkShard = 2
+}
 
 func asClient(ctx context.Context, cert string) context.Context {
 	return auth.WithPrincipal(ctx, &auth.Principal{Sub: "agentgate", Service: true, Cert: cert, Roles: []auth.Role{auth.Gate}})
@@ -59,6 +79,7 @@ func (g *gateEnv) requests(t *testing.T) int {
 // token without the gate role is refused as before. None of these refusals is stored, so they cannot take a credential_id.
 func TestGateRegistryBindsClientsToTheirWallets(t *testing.T) {
 	g := gateWorld(t)
+	g.threeShards(t)
 	ctx := context.Background()
 	a, b, stranger := clientName(t, "alpha"), clientName(t, "beta"), clientName(t, "stranger")
 	part := g.s.Cfg.PartitionKey(x402Asset, 0).String()
@@ -119,6 +140,7 @@ func TestGateRegistryBindsClientsToTheirWallets(t *testing.T) {
 
 func TestGateClientAndWalletValidation(t *testing.T) {
 	g := gateWorld(t)
+	g.threeShards(t)
 	ctx := context.Background()
 	for _, slug := range []string{"", "Upper", "has space", "under_score", strings.Repeat("a", 33)} {
 		if _, err := GateClientName(slug); err == nil {
@@ -179,6 +201,7 @@ func ptr(s string) *string { return &s }
 // The importer: the config's wallets go into the database once, bound to the legacy client, audited; a second run changes nothing; a row that differs is reported and kept.
 func TestGateImportIsIdempotentAndNeverOverwrites(t *testing.T) {
 	g := gateWorld(t)
+	g.threeShards(t)
 	ctx := context.Background()
 	rep, err := g.s.ImportGateConfig(ctx, nil)
 	if err != nil || len(rep.Registered) != 1 || rep.Registered[0] != gateWallet {
@@ -229,6 +252,7 @@ func TestGateImportIsIdempotentAndNeverOverwrites(t *testing.T) {
 // The database holds the rules: no delete, status moves only between active and disabled, nothing else changes, one address per chain.
 func TestGateRegistryRulesInTheDatabase(t *testing.T) {
 	g := gateWorld(t)
+	g.threeShards(t)
 	ctx := context.Background()
 	if _, err := g.s.ImportGateConfig(ctx, nil); err != nil {
 		t.Fatal(err)
@@ -258,5 +282,222 @@ func TestGateRegistryRulesInTheDatabase(t *testing.T) {
 	})
 	if err == nil {
 		t.Error("a second wallet took the address of the first on the same chain")
+	}
+}
+
+// ---- V10 fix1: the registry must not put a Gate on a shard Vault uses, and every flow that picks shards asks the registry ----
+
+func (s *Service) registerForTest(t *testing.T, id, name, part string) error {
+	t.Helper()
+	ctx := context.Background()
+	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if _, err := s.RegisterGateClient(ctx, tx, LegacyGateClient, "test"); err != nil {
+			return err
+		}
+		_, err := s.RegisterGateWallet(ctx, tx, GateWalletReg{ID: id, Name: name, Chain: s.Cfg.Chain, Partition: part, Client: LegacyGateClient}, "test")
+		return err
+	})
+}
+
+func TestRegisterGateWalletRefusesShardsVaultUses(t *testing.T) {
+	s, cfg := newGateShardSvc(t)
+	p := func(sym string, i int) string { return cfg.PartitionKey(sym, i).String() }
+	const idA, idB, idC = "aaaaaaaa-0000-4000-8000-0000000000a1", "aaaaaaaa-0000-4000-8000-0000000000a2", "aaaaaaaa-0000-4000-8000-0000000000a3"
+	refused := func(what, id, part, contains string) {
+		t.Helper()
+		err := s.registerForTest(t, id, "w-"+id[len(id)-2:], part)
+		if err == nil || !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), contains) {
+			t.Errorf("%s: %v, want ErrInvalid containing %q", what, err, contains)
+		}
+	}
+	sink := cfg.SinkShard
+	refused("the sweep destination", idA, p("USDT", sink), "sweep destination")
+	// a shard with rebalance targets or cold limits in the config
+	for i := 0; i < 2; i++ {
+		if i == sink {
+			continue
+		}
+		if len(cfg.RebalanceTargets) == 0 && len(cfg.ColdLimits) == 0 {
+			break
+		}
+		refused("a shard with rebalance targets or cold limits", idB, p("USDT", i), "in the config")
+	}
+	// an asset without an x402 section (the check buildGate makes for the config's wallets)
+	refused("an asset with no x402 section", idC, p("ETH", 1), "x402")
+	// leaving Vault one shard when rebalance needs two: clear the shard's own limits, keep the rebalance configured
+	other := 1 - sink
+	if other < 0 || other > 1 {
+		t.Skip("the fixture's sink is not shard 0 or 1")
+	}
+	for k := range cfg.ColdLimits {
+		if kk, err := partition.Parse(k); err == nil && kk.Shard == other {
+			delete(cfg.ColdLimits, k)
+		}
+	}
+	kept := map[string]*big.Int{}
+	for k, v := range cfg.RebalanceTargets {
+		if kk, err := partition.Parse(k); err == nil && kk.Shard == other {
+			kept[k] = v
+			delete(cfg.RebalanceTargets, k)
+		}
+	}
+	if len(cfg.RebalanceTargets) > 0 {
+		refused("fewer shards than rebalance needs", idB, p("USDT", other), "rebalance")
+	}
+	// with rebalance off the same registration is fine, and the shard is Gate's at once, on this replica
+	cfg.RebalanceTargets = map[string]*big.Int{}
+	if err := s.registerForTest(t, idB, "w-ok", p("USDT", other)); err != nil {
+		t.Fatalf("a shard Vault does not use: %v", err)
+	}
+	if !s.GateShard(other) {
+		t.Error("the new registry wallet's shard is not Gate's")
+	}
+	_ = kept
+}
+
+// Rebalance, cold moves and withdrawals leave a registry-only Gate shard alone (a row the config does not know), and when the registry cannot be read every shard is
+// Gate's: the flows wait instead of spending from a shard the zone refuses.
+func TestVaultFlowsSkipARegistryOnlyGateShardAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	s, cfg := newGateShardSvc(t)
+	// shard 1 becomes Gate's in the registry only (inserted directly: what a registry row of another replica or an older validation could leave)
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at, org, status, registered_at, registered_by) VALUES ($1, 'epoch', 'epoch', 'epoch', 'default', 'active', now(), 't')`, LegacyGateClient); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('bbbbbbbb-0000-4000-8000-000000000001', 'default', 'reg-only', $1, $2, $3, 't')`,
+		cfg.Chain, cfg.PartitionKey("USDT", 1).String(), LegacyGateClient); err != nil {
+		t.Fatal(err)
+	}
+	s.gateReg.drop()
+	if cfg.GateShard(1) || !s.GateShard(1) {
+		t.Fatalf("config says %v, registry-aware says %v", cfg.GateShard(1), s.GateShard(1))
+	}
+	for i, amt := range []int64{450, 900, 100} {
+		if err := s.FundHot(ctx, "seed-"+itoa(i), i, big.NewInt(amt)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moves, err := s.PlanRebalances(ctx, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range moves {
+		if mustShard(t, cfg, m.PartitionID) == 1 || mustShard(t, cfg, m.ToPartitionID) == 1 {
+			t.Errorf("rebalance %s -> %s touches the registry-only Gate shard", m.PartitionID, m.ToPartitionID)
+		}
+	}
+	cm, err := s.PlanColdMoves(ctx, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range cm {
+		if mustShard(t, cfg, m.PartitionID) == 1 {
+			t.Errorf("cold move %s from the registry-only Gate shard", m.ID)
+		}
+	}
+	// fail closed: the registry cannot be read, so no shard is Vault's
+	s.gateReg.drop()
+	dead, err := pgxpool.New(ctx, "postgres://nobody@127.0.0.1:1/none?connect_timeout=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dead.Close()
+	real := s.Pool
+	s.Pool = dead
+	defer func() { s.Pool = real }()
+	for i := 0; i < 3; i++ {
+		if !s.GateShard(i) {
+			t.Errorf("shard %d counts as Vault's while the registry cannot be read", i)
+		}
+	}
+}
+
+// An already-answered request keeps its answer for the client that made it, whatever the registry says now; another client gets nothing from it; a NEW request on a
+// disabled wallet is refused.
+func TestGateStoredAnswerSurvivesDisablingAndIsPrivateToItsClient(t *testing.T) {
+	g := gateWorld(t)
+	g.threeShards(t)
+	ctx := context.Background()
+	if _, err := g.s.ImportGateConfig(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	other := clientName(t, "other")
+	g.inTx(t, func(tx pgx.Tx) error { _, err := g.s.RegisterGateClient(ctx, tx, other, "test"); return err })
+	const id = "0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e3c01"
+	b := g.body(t, g.cred(id, 100, nil), g.typed(t, 100, 21))
+	_ = g.post(b) // placed
+	g.zoneSigns(t, id)
+	sig := g.checkSigned(t, g.post(b), id)
+	// another client with the same credential_id and body: nothing of the answer, and nothing that tells it the id exists
+	var req GateRequest
+	if err := json.Unmarshal(b, &req); err != nil {
+		t.Fatal(err)
+	}
+	if st, raw := g.s.GateSign(asClient(ctx, other), req, nil); st != 403 || strings.Contains(string(raw), sig) {
+		t.Errorf("another client retrying the credential: %d %s", st, raw)
+	}
+	// the wallet and then the client are disabled: the owner's retry still gets the stored signature
+	g.inTx(t, func(tx pgx.Tx) error { return g.s.SetGateWalletStatus(ctx, tx, gateWallet, "disabled", "test") })
+	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
+		t.Fatalf("a retry after the wallet was disabled: %s != %s", s2, sig)
+	}
+	g.inTx(t, func(tx pgx.Tx) error { return g.s.SetGateClientStatus(ctx, tx, LegacyGateClient, "disabled", "test") })
+	if s2 := g.checkSigned(t, g.post(b), id); s2 != sig {
+		t.Fatalf("a retry after the client was disabled: %s != %s", s2, sig)
+	}
+	// but a new request is refused, and not stored
+	before := g.requests(t)
+	w := g.post(g.body(t, g.cred("0b6c1d52-8a4f-4e17-b3d9-5f2a7c9e3c02", 100, nil), g.typed(t, 100, 22)))
+	if w.Code != 403 || g.requests(t) != before {
+		t.Errorf("a new request after disabling: %d %s (rows %d, was %d)", w.Code, w.Body, g.requests(t), before)
+	}
+}
+
+// One bad config entry does not block the others, and what stays unimported is counted (the console's health shows it; every start logs an ALERT for each).
+func TestGateImportOneBadEntryDoesNotBlockTheRest(t *testing.T) {
+	g := gateWorld(t)
+	g.threeShards(t)
+	ctx := context.Background()
+	cfg := g.s.Cfg
+	cfg.Gate.Wallets["aaaaaaaa-0000-4000-8000-000000000002"] = GateWallet{ID: "aaaaaaaa-0000-4000-8000-000000000002", Partition: cfg.PartitionKey(x402Asset, cfg.SinkShard).String(), Asset: x402Asset} // the sweep sink
+	cfg.Gate.Wallets["5f0c7a1e-3b2d-1c8e-9a6f-1d2e3f4a5b6c"] = GateWallet{ID: "5f0c7a1e-3b2d-1c8e-9a6f-1d2e3f4a5b6c", Partition: cfg.PartitionKey(x402Asset, 1).String(), Asset: x402Asset}             // not a UUIDv4
+	for round := 0; round < 2; round++ {
+		rep, err := g.s.ImportGateConfig(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if round == 0 && (len(rep.Registered) != 1 || rep.Registered[0] != gateWallet) {
+			t.Errorf("the good entry was not imported: %+v", rep)
+		}
+		if len(rep.Conflicts) != 2 || g.s.GateUnimported() != 2 {
+			t.Errorf("round %d: conflicts %v, unimported %d", round, rep.Conflicts, g.s.GateUnimported())
+		}
+	}
+	var n int
+	if err := g.s.Pool.QueryRow(ctx, `SELECT count(*) FROM gate_wallets`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("%d wallets in the registry (%v)", n, err)
+	}
+	// the refused ones still serve from the config only if the database lacks them (the legacy fallback); the good one is the database's
+	if w, ok, _ := g.s.GateWallet(ctx, "5f0c7a1e-3b2d-1c8e-9a6f-1d2e3f4a5b6c"); !ok || w.Client != LegacyGateClient {
+		t.Errorf("a config entry that could not be imported does not serve: %+v %v", w, ok)
+	}
+}
+
+func TestGateRegistryOrgMustMatchTheCore(t *testing.T) {
+	g := gateWorld(t)
+	g.threeShards(t)
+	ctx := context.Background()
+	if err := g.s.CheckGateRegistryOrg(ctx); err != nil {
+		t.Fatalf("an empty registry: %v", err)
+	}
+	if _, err := g.s.ImportGateConfig(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.s.CheckGateRegistryOrg(ctx); err != nil {
+		t.Fatalf("the org the registry was written under: %v", err)
+	}
+	g.s.ChangeCfg.Org = "another-org" // the console's org changed after the registry was filled
+	if err := g.s.CheckGateRegistryOrg(ctx); err == nil || !strings.Contains(err.Error(), "org") {
+		t.Fatalf("a registry of another org: %v", err)
 	}
 }

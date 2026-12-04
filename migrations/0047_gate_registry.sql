@@ -84,4 +84,9 @@ CREATE TRIGGER gate_clients_guard BEFORE UPDATE ON gate_clients FOR EACH ROW EXE
 GRANT SELECT, INSERT ON gate_wallets TO qv_core;
 GRANT UPDATE (status, address) ON gate_wallets TO qv_core;
 GRANT SELECT ON gate_wallets TO qv_worker;
-GRANT UPDATE (org, status, registered_at, registered_by) ON gate_clients TO qv_core;
+-- (the core already holds UPDATE on gate_clients from 0042; a column grant would add nothing, so there is none: the registry columns are protected by gate_clients_guard)
+
+-- A Gate request row now names the client that made it: its stored answer (or the wait on its job) is read again only by that client, whatever the registry says
+-- later (a wallet disabled after the request does not turn a retry into a refusal), and never by another client. NULL: a row from before V10, which was the legacy
+-- client's.
+ALTER TABLE gate_requests ADD COLUMN gate_client text;

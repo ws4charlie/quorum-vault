@@ -203,14 +203,21 @@ func (a *API) loadWallets(r *http.Request) ([]WalletDetail, *Error) {
 	for id, p := range a.d.Wallets.Gate {
 		gates[id] = p
 	}
-	if grows, err := a.d.Pool.Query(r.Context(), `SELECT wallet_id, partition FROM gate_wallets WHERE org = $1`, a.cfg.Org); err == nil {
-		for grows.Next() {
-			var id, p string
-			if grows.Scan(&id, &p) == nil {
-				gates[id] = p
-			}
+	grows, gerr := a.d.Pool.Query(r.Context(), `SELECT wallet_id, partition FROM gate_wallets WHERE org = $1`, a.cfg.Org)
+	if gerr != nil {
+		return nil, a.internalErr("wallets gate registry", gerr)
+	}
+	for grows.Next() {
+		var id, p string
+		if err := grows.Scan(&id, &p); err != nil {
+			grows.Close()
+			return nil, a.internalErr("wallets gate registry", err)
 		}
-		grows.Close()
+		gates[id] = p
+	}
+	grows.Close()
+	if grows.Err() != nil {
+		return nil, a.internalErr("wallets gate registry", grows.Err())
 	}
 	for id, p := range gates {
 		if k, err := partition.Parse(p); err == nil {

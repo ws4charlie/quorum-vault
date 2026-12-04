@@ -1,12 +1,12 @@
 package custody
 
 import (
-	"sync"
 	"context"
 	"errors"
 	"fmt"
 	"math/big"
 	"math/rand/v2"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,7 +45,8 @@ type Service struct {
 	// ChangeCfg is the org, environment and lifetime of change requests (changes.go); set by qv-core before serving.
 	ChangeCfg ChangeSettings
 
-	gateReg gateRegistryCache // the Gate registry as last read from the database (gateregistry.go)
+	gateReg        gateRegistryCache // the Gate registry as last read from the database (gateregistry.go)
+	gateUnimported atomic.Int64      // config gate wallets the last import could not register (gateregistry.go)
 
 	keysets atomic.Pointer[map[partition.ShardID]partition.Keyset] // the active keyset of every shard of this chain, from the registry (nil until Bootstrap)
 
