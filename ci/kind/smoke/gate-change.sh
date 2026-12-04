@@ -57,6 +57,10 @@ done
 echo "change $CHG (version $(jq -r '.steps[0].result.version' "$d/f.json"))"
 [ "$(jq -r '.steps[0].result.version' "$d/f.json")" = "$NEXT" ] || bad "the change carries version $(jq -r '.steps[0].result.version' "$d/f.json"), want $NEXT"
 
+echo "-- the change's detail shows what it changes, before anyone approves"
+con -o "$d/a.json" "$API/approvals/gate_setting/$CHG"
+jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and (.diff.changed_wallets | any(.wallet_id == $w and (.limits | length) == 1))' "$d/a.json" > /dev/null \
+  && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 2000 "$d/a.json")"
 echo "-- the operators approve with their passkeys"
 kw approve-change -id "$CHG" -user bob -passkey "$S/op-bob.passkey" || bad "bob's approval"
 con -o "$d/f.json" "$API/flows/$FLOW"; jq -e '.steps[1].status=="waiting"' "$d/f.json" > /dev/null || bad "the flow went on after one approval of two"
@@ -77,14 +81,13 @@ for _ in $(seq 1 20); do
   jq -e --argjson v "$NEXT" '.version == $v and .consistent == true' "$d/gs.json" > /dev/null && break
   sleep 3
 done
-jq -e --argjson v "$NEXT" --arg w "$WALLET" --arg n "$NEW" '.version == $v and .consistent == true and (.checkers | length == 3) and all(.checkers[]; .up and .setting_version == $v)' "$d/gs.json" > /dev/null \
-  && echo "console: version $NEXT in force, consistent: $(jq -c '[.checkers[] | {name,setting_version}]' "$d/gs.json")" || bad "the console does not show version $NEXT in force everywhere: $(head -c 600 "$d/gs.json")"
+jq -e --argjson v "$NEXT" --arg w "$WALLET" --arg n "$NEW" '.version == $v and .consistent == true and (.checkers | length == 3) and all(.checkers[]; .up and .gate_setting_version == $v)' "$d/gs.json" > /dev/null \
+  && echo "console: version $NEXT in force, consistent: $(jq -c '[.checkers[] | {name,gate_setting_version}]' "$d/gs.json")" || bad "the console does not show version $NEXT in force everywhere: $(head -c 600 "$d/gs.json")"
 con -o "$d/w.json" "$API/gate-settings/$WALLET"
 jq -e --arg n "$NEW" '[.limits[]? | .per_payment.amount] | any(. == $n)' "$d/w.json" > /dev/null && echo "the new limit is in force" || bad "the new limit $NEW is not in force: $(head -c 500 "$d/w.json")"
 
-echo "-- the change's detail shows what it changed"
-con -o "$d/a.json" "$API/approvals/gate_setting/$CHG"
-jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="approved" and .approvals_required==2 and (.approvals|length)==2 and (.diff.changed_wallets | any(.wallet_id == $w))' "$d/a.json" > /dev/null \
-  && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 800 "$d/a.json")"
+echo "-- after the approvals the change is approved (the zone has applied it, so it differs from nothing in force any more)"
+con -o "$d/a2.json" "$API/approvals/gate_setting/$CHG"
+jq -e '.status=="approved" and .approvals_required==2 and (.approvals|length)==2 and (.approvals | all(.scheme=="webauthn"))' "$d/a2.json" > /dev/null || bad "the approval item after approval: $(head -c 1200 "$d/a2.json")"
 echo "gate-change case: $((SECONDS - t0)) s"
 exit $rc
