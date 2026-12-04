@@ -45,6 +45,14 @@ type GateEnvelope struct {
 	Approvals []EnvelopeApproval `json:"approvals"`
 }
 
+// ErrGateChangeRefused marks a refusal of a change envelope on its merits (it does not verify, expired, not the next version, a setting the zone refuses): the
+// decision is final for this envelope and is never retried. Anything else an apply returns (a database error) is transient.
+var ErrGateChangeRefused = errors.New("gateway: gate change refused")
+
+// ErrGateVersionStale is the refusal of an envelope whose version the zone already holds or passed: not a fault (a replay of a topic, a version applied
+// by file), only not applied.
+var ErrGateVersionStale = errors.New("gateway: gate change is not newer than the zone's setting")
+
 // ChangeKindGateSetting is the kind of the console's change request that carries a Gate setting.
 const ChangeKindGateSetting = "gate_setting"
 
@@ -139,7 +147,7 @@ func (c *Config) resolveGateEnvelopeRow(r GateChange) (GateChange, []string, err
 // a change whose approval window has ended, one whose version is not the next, and one the zone's rules for a setting refuse (the same as for a signed
 // version file). The same envelope applied twice is not an error.
 func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnvelope, now time.Time, actor string) error {
-	refuse := func(err error) error { return fmt.Errorf("gateway: gate change refused: %w", err) }
+	refuse := func(err error) error { return fmt.Errorf("%w: %w", ErrGateChangeRefused, err) }
 	ch, f, err := cfg.openGateEnvelope(env)
 	if err != nil {
 		return refuse(err)
@@ -172,6 +180,9 @@ func (g *Guard) ApplyGateEnvelope(ctx context.Context, cfg *Config, env GateEnve
 	}
 	if msg, done := cur.applied[ch.Version]; done && bytes.Equal(msg, GateChangeMessage(ch)) {
 		return nil // already applied
+	}
+	if ch.Version <= cur.Version {
+		return fmt.Errorf("%w: %w: version %d, the zone holds %d", ErrGateChangeRefused, ErrGateVersionStale, ch.Version, cur.Version)
 	}
 	if ch.Version != cur.Version+1 {
 		return refuse(fmt.Errorf("version %d is not the next after the current %d", ch.Version, cur.Version))

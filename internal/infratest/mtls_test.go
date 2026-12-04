@@ -141,6 +141,27 @@ func TestKafkaRefusesWhatItShould(t *testing.T) {
 			t.Fatalf("the archiver read a status topic: %v", err)
 		}
 	})
+	t.Run("only the gateway writes the apply topic, only the cosigners read it", func(t *testing.T) {
+		const topic = "qv.zone.apply"
+		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "gateway-link", "", "kafka"), topic); err != nil {
+			t.Fatalf("the gateway's link certificate could not write the apply topic: %v", err)
+		}
+		for _, who := range []string{"cosigner-link-b", "cosigner-link-c", "worker", "relay", "archiver", "guardian"} {
+			if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka"), topic); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+				t.Fatalf("%s wrote the apply topic: %v", who, err)
+			}
+		}
+		for who, group := range map[string]string{"cosigner-link-b": "qv-zone-apply-cosigner-b", "cosigner-link-c": "qv-zone-apply-cosigner-c"} {
+			if err := consumeOnce(pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka"), topic, group); err != nil {
+				t.Fatalf("%s could not read the apply topic: %v", who, err)
+			}
+		}
+		for _, who := range []string{"worker", "archiver", "gateway-link"} {
+			if err := consumeOnce(pkitest.ClientTLS(pki.ZoneBusiness, who, "", "kafka"), topic, "qv-zone-apply-cosigner-b"); err == nil || !strings.Contains(err.Error(), "AUTHORIZATION") {
+				t.Fatalf("%s read the apply topic: %v", who, err)
+			}
+		}
+	})
 	t.Run("the relay publishes outbox topics; the archiver only reads heads", func(t *testing.T) {
 		topic := fmt.Sprintf("qv.mtls.relay.%d", time.Now().UnixNano())
 		if err := produce(pkitest.ClientTLS(pki.ZoneBusiness, "relay", "", "kafka"), topic); err != nil {
