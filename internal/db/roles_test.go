@@ -304,8 +304,14 @@ func TestWorkerCannotPruneOrChangeRoles(t *testing.T) {
 			denied(t, c, s.role, `DELETE FROM change_requests`)
 			denied(t, c, s.role, `TRUNCATE change_requests`)
 			for _, col := range []string{`payload = '{"x":1}'`, `canonical = '\x03'`, `hash = decode(repeat('01', 32), 'hex')`, `requested_by = 'me'`, `expires_at = now() + interval '9 days'`, `kind = 'other'`, `org = 'p'`} {
-				if _, err := c.Exec(context.Background(), `UPDATE change_requests SET `+col+` WHERE id = '00000000-0000-0000-0000-00000000c0de'`); err == nil || !strings.Contains(err.Error(), "only status, approvals and updated_at may change") {
-					t.Errorf("%s: UPDATE change_requests SET %s: err = %v, want the immutability trigger to refuse", s.role, col, err)
+				q := `UPDATE change_requests SET ` + col + ` WHERE id = '00000000-0000-0000-0000-00000000c0de'`
+				// the core's column grant (0049: UPDATE on status, approvals, updated_at only) refuses first, before any trigger runs: the stronger rule
+				if _, err := c.Exec(context.Background(), q); err == nil || !strings.Contains(err.Error(), "permission denied for table change_requests") {
+					t.Errorf("%s: UPDATE change_requests SET %s: err = %v, want the column grant to refuse (permission denied)", s.role, col, err)
+				}
+				// and the trigger, the second line, still refuses the same statement for a role that holds the privilege (the owner)
+				if _, err := pool.Exec(context.Background(), q); err == nil || !strings.Contains(err.Error(), "only status, approvals and updated_at may change") {
+					t.Errorf("owner: UPDATE change_requests SET %s: err = %v, want the immutability trigger to refuse", col, err)
 				}
 			}
 		case worker:
