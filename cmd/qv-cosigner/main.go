@@ -135,6 +135,15 @@ func run(log *slog.Logger) error {
 		go auditchain.PublishHeads(ctx, guard.Querier(), *auditSource, pub, auditchain.AnchorOptions{Interval: *anchorEvery, Logger: log})
 		// The cosigner's own status (heartbeat, the versions it enforces, its effective Gate setting as public data) on its own topic, for the console. Only this
 		// cosigner's link principal may write that topic (deploy/redpanda/acl.sh). Read-only information; it never holds up a decision.
+		// The gateway's verified Gate setting changes (topic qv.zone.apply, written only by the gateway's link principal): each is verified again here and applied to
+		// this cosigner's own guard database (internal/gateway/applier.go).
+		if role != "" && cfg.Operators != nil && cfg.ChangeOrg != "" {
+			go func() {
+				if err := gateway.RunApplyConsumer(ctx, guard, cfg, strings.Split(*brokers, ","), kopts, "cosigner-"+role, log); err != nil {
+					log.Error("the gate change consumer stopped", "error", err.Error())
+				}
+			}()
+		}
 		if role != "" {
 			go func() {
 				if err := gateway.RunZoneStatusPublisher(ctx, statusPublisher{pub}, guard, cfg, "cosigner-"+role, 15*time.Second, log); err != nil {

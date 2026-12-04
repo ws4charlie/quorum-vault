@@ -11,6 +11,17 @@ acl --allow-principal User:relay --operation idempotent_write --cluster
 # ... except the cosigners' status topics: the prefix above covers them, and a DENY wins over any allow. Only the cosigners' own link principals write those (below), so
 # what the console shows as a cosigner's status was written by that cosigner.
 acl --deny-principal User:relay --operation write,create,delete,alter --topic qv.zone.status. --resource-pattern-type prefixed
+# the gateway hands the Gate setting changes it has verified to the cosigners on qv.zone.apply (V9): only the gateway's link principal writes it (the relay's qv. prefix
+# above would cover it, so it is denied too) and only the cosigners' link principals read it, each in its own group. A cosigner verifies every message itself.
+acl --deny-principal User:relay --operation write,create,delete,alter --topic qv.zone.apply
+# the topic keeps every message for ever (retention.ms=-1): a cosigner that was down for any time catches up from it, in order, from its own group's offset (docs/runbooks/gate-setting.md)
+rpk topic create qv.zone.apply -c retention.ms=-1 -c retention.bytes=-1 "${X[@]}" >/dev/null 2>&1 || true
+rpk topic alter-config qv.zone.apply --set retention.ms=-1 --set retention.bytes=-1 "${X[@]}" >/dev/null
+acl --allow-principal User:gateway-link --operation write,describe,create --topic qv.zone.apply
+for b in b c; do
+  acl --allow-principal "User:cosigner-link-$b" --operation read,describe --topic qv.zone.apply
+  acl --allow-principal "User:cosigner-link-$b" --operation read,describe --group "qv-zone-apply-cosigner-$b"
+done
 # the signing zone's programs publish their audit chain heads, through their business-issued link certificates, and nothing else
 for who in gateway-link cosigner-link-b cosigner-link-c; do
   acl --allow-principal "User:$who" --operation write,describe,create --topic qv.audit.heads

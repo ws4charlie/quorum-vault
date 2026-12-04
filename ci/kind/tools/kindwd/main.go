@@ -5,6 +5,8 @@
 //	kindwd [common flags] setup  -asset ETH|BTC -customer C -amount N   customer, deposit address, the deposit itself (base units), waits until it is available
 //	kindwd [common flags] pay    -asset A -customer C -amount N         requests a withdrawal to a fresh address, prints {"id","to","amount"}
 //	kindwd [common flags] settle -asset A -id I -to ADDR -amount N      waits for `confirmed` (mining on Bitcoin), checks the payout is exactly N, Reconcile is clean
+//	kindwd [common flags] approve-change -id CHANGE -user bob|carol -passkey FILE   a zone operator approves a console change: reads its hash, answers it with the
+//	                                                 passkey (software authenticator, simulated) and posts the assertion as the realm user
 //	kindwd [common flags] reconcile                         exits 1 unless Reconcile is clean
 //	kindwd [common flags] await  -id I -until signing,...  returns as soon as the withdrawal has one of the statuses (the crash cases kill a pod then)
 //	kindwd [common flags] status -id I                      prints the withdrawal's status
@@ -18,6 +20,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -42,6 +45,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/ws4charlie/quorum-vault/internal/webauthn/webauthntest"
 )
 
 type env struct {
@@ -97,6 +102,8 @@ func (e *env) run(cmd string, args []string) error {
 	hot := fs.String("hot", "", "setup: the hot address. BTC: also fund it with -hot-sats satoshis; ETH: the deposit must be swept into it (waits for that)")
 	hotSats := fs.Int64("hot-sats", 0, "")
 	key := fs.String("key", "", "idempotency key (default: random)")
+	user := fs.String("user", "", "approve-change: the realm user who approves (bob or carol)")
+	passkey := fs.String("passkey", "", "approve-change: the user's passkey operator file made by kindgate (a software authenticator, SIMULATED)")
 	until := fs.String("until", "signing", "await: the statuses to wait for (comma separated; the first one reached ends the wait)")
 	fs.Parse(args)
 	switch cmd {
@@ -108,6 +115,8 @@ func (e *env) run(cmd string, args []string) error {
 		return e.settle(*asset, *id, *to, *amount)
 	case "reconcile":
 		return e.reconcile()
+	case "approve-change":
+		return e.approveChange(*id, *user, *passkey)
 	case "await":
 		return e.await(*id, strings.Split(*until, ","))
 	case "status":
@@ -119,6 +128,67 @@ func (e *env) run(cmd string, args []string) error {
 		return nil
 	}
 	return fmt.Errorf("unknown command %q", cmd)
+}
+
+// approveChange is what the approval page does for an operator: read the change's hash from the core, answer it with the operator's passkey (the user's login
+// is the realm user, whose sub is the operator's identity in the zone's config) and post the assertion.
+func (e *env) approveChange(id, user, passkeyFile string) error {
+	if id == "" || user == "" || passkeyFile == "" {
+		return fmt.Errorf("-id, -user and -passkey are required")
+	}
+	code, in, err := e.call(user, "GET", "/v2/changes/"+id+"/intent", nil, nil)
+	if err != nil || code != 200 {
+		return fmt.Errorf("intent of change %s: %d %v %v", id, code, in, err)
+	}
+	hash, err := hex.DecodeString(fmt.Sprint(in["hash"]))
+	if err != nil || len(hash) != 32 {
+		return fmt.Errorf("the change's hash is not 32 bytes of hex")
+	}
+	raw, err := os.ReadFile(passkeyFile)
+	if err != nil {
+		return err
+	}
+	a, err := webauthntest.Load(raw)
+	if err != nil {
+		return err
+	}
+	as := a.Assert(hash, webauthntest.Options{})
+	b := base64.RawURLEncoding.EncodeToString
+	_, tok, err := e.subOf(user)
+	if err != nil {
+		return err
+	}
+	body := map[string]any{"actor": tok, "webauthn": map[string]string{"credential_id": b(as.CredentialID), "authenticator_data": b(as.AuthenticatorData),
+		"client_data_json": b(as.ClientDataJSON), "signature": b(as.Signature)}}
+	code, out, err := e.call(user, "POST", "/v2/changes/"+id+"/approvals", nil, body)
+	if err != nil || code/100 != 2 {
+		return fmt.Errorf("approval of change %s by %s: %d %v %v", id, user, code, out, err)
+	}
+	fmt.Println(user, "approved", id, "status:", out["status"])
+	return nil
+}
+
+// subOf returns the sub claim of a user's access token (the actor an approval names).
+func (e *env) subOf(user string) (string, string, error) {
+	t, err := e.token(user)
+	if err != nil {
+		return "", "", err
+	}
+	parts := strings.Split(t, ".")
+	if len(parts) != 3 {
+		return "", "", fmt.Errorf("not a JWT")
+	}
+	b, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", "", err
+	}
+	var c struct {
+		Sub string `json:"sub"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil || c.Sub == "" {
+		return "", "", fmt.Errorf("no sub in the token")
+	}
+	return t, c.Sub, nil
 }
 
 func readSecret(dir, name string) (string, error) {

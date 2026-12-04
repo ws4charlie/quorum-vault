@@ -66,6 +66,15 @@ var registry = map[string]Kind{
 	},
 }
 
+// Register adds a kind to the registry. The kinds that need another package's parser (the Gate setting) are registered by that package at start-up, so this
+// package stays free of it. A name registered twice, or a reserved one, panics: it is a mistake in the program, found at its first start.
+func Register(k Kind) {
+	if _, dup := registry[k.Name]; dup || Reserved[k.Name] || k.Validate == nil || k.Summarize == nil {
+		panic("change: kind " + k.Name + " is registered twice, reserved or incomplete")
+	}
+	registry[k.Name] = k
+}
+
 // Registry says what may be created in an environment.
 type Registry struct{ production bool }
 

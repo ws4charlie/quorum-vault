@@ -1,0 +1,163 @@
+// Package consoleflows has the flow kinds of the console that need the rest of the Vault: they are registered by the programs that run or accept them
+// (qv-worker runs the steps, qv-core only checks params), on top of the engine of internal/flow.
+package consoleflows
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/flow"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
+)
+
+// Kind gate_setting: change the Gate setting from the console (V9).
+//
+//	params  {"setting": <the whole next setting, as the zone parses it: audience, keys, retired, skew_seconds, max_ttl_seconds, wallets>}
+//	propose         records the change request (kind gate_setting, version = one above what the signing zone reports) for the zone operators; idempotent (keyed
+//	                by the flow). Reversible: nothing has left the business side.
+//	await_approval  waits for the operators' approvals (recorded by the core as for any change); a rejected, cancelled or expired change fails the step.
+//	await_apply     waits until the signing zone has the setting: the gateway applied it and forwarded it, and the gateway and every cosigner report its version.
+//	                Then the change is marked applied. A change the zone refused (its reason is on the change) fails the step. IRREVERSIBLE: once the operators have
+//	                approved, the flow cannot be cancelled from the console.
+//	finish          nothing left to do; the result says which version is in force.
+//
+// Cancelling the flow before approval does not withdraw the change request: it stays pending until it expires or is rejected.
+
+// Params is the params of the kind.
+type Params struct {
+	Setting gateway.GateSettingFile `json:"setting"`
+}
+
+// GateSetting is the kind. svc is the custody service of the program that runs the steps (the worker's); the core registers the same kind only to check params.
+func GateSetting(svc *custody.Service) flow.Kind {
+	return flow.Kind{
+		Name: "gate_setting",
+		Validate: func(raw json.RawMessage) (json.RawMessage, error) {
+			var p Params
+			if err := strictParams(raw, &p); err != nil {
+				return nil, &flow.ParamError{Field: "params", Message: `params must be {"setting": {...}}: ` + err.Error()}
+			}
+			pj, _ := json.Marshal(gateway.GatePayload{Version: 1, Setting: p.Setting})
+			if err := gateway.ValidateGatePayload(pj); err != nil {
+				return nil, &flow.ParamError{Field: "params.setting", Message: err.Error()}
+			}
+			return json.Marshal(p)
+		},
+		Steps: []flow.Step{
+			{Name: "propose", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return propose(ctx, svc, in) }},
+			{Name: "await_approval", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return awaitApproval(ctx, svc, in) }},
+			{Name: "await_apply", Irreversible: true, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return awaitApply(ctx, svc, in) }},
+			{Name: "finish", Run: func(_ context.Context, in *flow.In) (json.RawMessage, error) {
+				var r struct {
+					Version int64 `json:"version"`
+				}
+				_ = json.Unmarshal(in.Results["propose"], &r)
+				return json.Marshal(map[string]any{"version": r.Version, "in_force": true})
+			}},
+		},
+	}
+}
+
+func strictParams(raw json.RawMessage, v any) error {
+	dec := json.NewDecoder(bytesReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
+func changeKey(in *flow.In) string { return "flow-" + in.FlowID.String() }
+
+type proposed struct {
+	ChangeID string `json:"change_id"`
+	Version  int64  `json:"version"`
+	Hash     string `json:"hash"`
+}
+
+func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
+	ctx = custody.WithActor(ctx, in.RequestedBy)
+	if c, err := svc.ChangeByKey(ctx, in.RequestedBy, changeKey(in)); err == nil { // a second run (after a crash): the change is already there
+		var p gateway.GatePayload
+		_ = json.Unmarshal(c.Payload, &p)
+		return json.Marshal(proposed{ChangeID: c.ID, Version: p.Version, Hash: hex.EncodeToString(c.Hash[:])})
+	} else if !errors.Is(err, custody.ErrNotFound) {
+		return nil, err
+	}
+	var p Params
+	if err := json.Unmarshal(in.Params, &p); err != nil {
+		return nil, err
+	}
+	v, err := svc.NextGateVersion(ctx)
+	if err != nil {
+		return nil, err
+	}
+	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: p.Setting})
+	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: changeKey(in)})
+	var ic *custody.InvalidChange
+	if errors.As(err, &ic) {
+		return nil, &flow.StepError{Code: "invalid_setting", Message: ic.Msg}
+	}
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(proposed{ChangeID: c.ID, Version: v, Hash: hex.EncodeToString(c.Hash[:])})
+}
+
+func proposal(in *flow.In) (proposed, error) {
+	var p proposed
+	if err := json.Unmarshal(in.Results["propose"], &p); err != nil || p.ChangeID == "" {
+		return p, fmt.Errorf("the propose step has no change")
+	}
+	return p, nil
+}
+
+func awaitApproval(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
+	p, err := proposal(in)
+	if err != nil {
+		return nil, err
+	}
+	c, err := svc.GetChange(ctx, p.ChangeID)
+	if err != nil {
+		return nil, err
+	}
+	switch st := c.EffectiveStatus(time.Now()); st {
+	case custody.ChangeApproved, custody.ChangeApplied:
+		return json.Marshal(map[string]any{"change_id": p.ChangeID, "approvals": len(c.Approvals)})
+	case custody.ChangeRejected, custody.ChangeCancelled, custody.ChangeExpired:
+		return nil, &flow.StepError{Code: "change_" + st, Message: "the change request was " + st + " before enough operators approved it"}
+	}
+	return nil, flow.ErrNotYet
+}
+
+func awaitApply(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
+	p, err := proposal(in)
+	if err != nil {
+		return nil, err
+	}
+	g, err := svc.GateProgress(ctx, p.ChangeID)
+	if err != nil {
+		return nil, err
+	}
+	if g.ApplyError != nil {
+		if nerr := svc.NoteGateChangeApplyFailed(ctx, p.ChangeID, *g.ApplyError); nerr != nil {
+			return nil, nerr
+		}
+		return nil, &flow.StepError{Code: "apply_refused", Message: "the signing zone refused the change: " + *g.ApplyError}
+	}
+	if g.Status == custody.ChangeApplied {
+		return json.Marshal(map[string]any{"change_id": p.ChangeID, "version": p.Version})
+	}
+	if !g.HandedOver || !g.InForce {
+		return nil, flow.ErrNotYet
+	}
+	if err := svc.MarkGateChangeApplied(ctx, p.ChangeID); err != nil {
+		if errors.Is(err, custody.ErrNotYet) {
+			return nil, flow.ErrNotYet
+		}
+		return nil, err
+	}
+	return json.Marshal(map[string]any{"change_id": p.ChangeID, "version": p.Version})
+}

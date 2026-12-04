@@ -212,6 +212,13 @@ func run(log *slog.Logger) error {
 		defer pub.Close()
 		// Publishing the head never holds up a decision; if Kafka is down the heads catch up when it is back.
 		go auditchain.PublishHeads(ctx, guard.Querier(), *auditSource, pub, auditchain.AnchorOptions{Interval: *anchorEvery, Logger: log})
+		// The zone applier (internal/gateway/applier.go): approved gate_setting changes of the console, pulled from the business database, verified here,
+		// applied to this guard database and forwarded to the cosigners. Only with an operators section and a change_org (the config says whose changes count).
+		if cfg.Operators != nil && cfg.ChangeOrg != "" {
+			go gateway.RunApplier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, gateway.KafkaForwarder{Publish: func(c context.Context, topic, key string, payload []byte) error {
+				return pub.Publish(c, outbox.Event{Topic: topic, Key: key, Payload: payload})
+			}}, 5*time.Second, log)
+		}
 	}
 	id := *worker
 	if id == "" {

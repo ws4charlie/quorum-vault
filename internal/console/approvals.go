@@ -15,7 +15,9 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
@@ -51,6 +53,9 @@ type ApprovalItem struct {
 	Approvals         []ItemApprove `json:"approvals"`
 	ApprovalURL       string        `json:"approval_url"`
 	Status            string        `json:"status"`
+	// Diff is, for a gate_setting change on GET /approvals/{kind}/{id}, what the proposed setting changes against the one in force, per wallet and key. It
+	// is for the people who approve; what they sign is the change's hash, which binds the whole proposed setting.
+	Diff *gateway.GateDiff `json:"diff,omitempty"`
 }
 
 // ItemSummary is the item in words: one line, the fields behind it as strings, and for a withdrawal the amount as a money object when the asset is known.
@@ -155,7 +160,7 @@ func (a *API) changeItem(c custody.Change, ret string) ApprovalItem {
 	exp := c.ExpiresAt
 	sum := change.Summarize(c.Kind, c.Payload)
 	it := ApprovalItem{Kind: c.Kind, ID: c.ID, Summary: ItemSummary{Text: sum.Text, Fields: sum.Fields}, RequestedBy: c.RequestedBy, RequestedAt: c.CreatedAt, ExpiresAt: &exp,
-		ApprovalsRequired: a.d.Service.ChangeApprovalsRequired(), Approvals: []ItemApprove{}, ApprovalURL: a.approvalURL(c.Kind, c.ID, ret), Status: itemStatus(c.EffectiveStatus(a.d.Now()))}
+		ApprovalsRequired: a.d.Service.ChangeApprovalsRequiredFor(c.Kind), Approvals: []ItemApprove{}, ApprovalURL: a.approvalURL(c.Kind, c.ID, ret), Status: itemStatus(c.EffectiveStatus(a.d.Now()))}
 	for _, ap := range c.Approvals {
 		at := ap.At
 		it.Approvals = append(it.Approvals, ItemApprove{Approver: ap.Actor, At: &at, Scheme: ap.Scheme})
@@ -179,14 +184,14 @@ func itemStatus(s string) string {
 // queueSQL is both sources with the same columns. The status of each is derived here with the request's clock ($1), so a pending row at or past its expiry is
 // `expired` in the list, the filter and the cursor alike.
 const queueSQL = `
-SELECT kind, id, requested_at, requested_by, expires_at, status, approvals, change_payload, w_customer, w_chain, w_asset, w_to, w_amount FROM (
+SELECT kind, id, requested_at, requested_by, expires_at, status, approvals, change_payload, change_canonical, w_customer, w_chain, w_asset, w_to, w_amount FROM (
   SELECT c.kind AS kind, c.id::text AS id, c.created_at AS requested_at, c.requested_by AS requested_by, c.expires_at AS expires_at,
          CASE WHEN c.status = 'pending' AND c.expires_at <= $1 THEN 'expired'
               WHEN c.status IN ('approved', 'applied') THEN 'approved'
               WHEN c.status IN ('rejected', 'cancelled') THEN 'rejected'
               WHEN c.status = 'expired' THEN 'expired'
               ELSE 'pending' END AS status,
-         c.approvals AS approvals, c.payload::text AS change_payload,
+         c.approvals AS approvals, c.payload::text AS change_payload, c.canonical AS change_canonical,
          NULL::text AS w_customer, NULL::text AS w_chain, NULL::text AS w_asset, NULL::text AS w_to, NULL::text AS w_amount
     FROM change_requests c
   UNION ALL
@@ -195,7 +200,7 @@ SELECT kind, id, requested_at, requested_by, expires_at, status, approvals, chan
          CASE WHEN w.status = 'requested' AND COALESCE(w.not_after, 0) > 0 AND to_timestamp(w.not_after) <= $1 THEN 'expired'
               WHEN w.status = 'requested' THEN 'pending'
               ELSE 'approved' END,
-         w.approvals, NULL::text, w.customer_id, w.chain, w.asset, w.to_address, w.amount::text
+         w.approvals, NULL::text, NULL::bytea, w.customer_id, w.chain, w.asset, w.to_address, w.amount::text
     FROM withdrawals w WHERE w.status IN ('requested', 'approved') AND ($2::text = '' OR w.chain = $2)
 ) q
 WHERE ($3::text = '' OR status = $3) AND ($4::text = '' OR kind = $4) AND ($5::text = '' OR requested_by = $5)
@@ -209,6 +214,7 @@ type queueRow struct {
 	at                                               time.Time
 	exp                                              *time.Time
 	approvals                                        []byte
+	canonical                                        []byte // a change's signed bytes: what the page shows is read from them, not from the payload column
 	payload, wCustomer, wChain, wAsset, wTo, wAmount *string
 }
 
@@ -305,7 +311,7 @@ func (a *API) queue(r *http.Request, now time.Time, q map[string]string, curT *t
 	var out []queueRow
 	for rs.Next() {
 		var x queueRow
-		if err := rs.Scan(&x.kind, &x.id, &x.at, &x.by, &x.exp, &x.status, &x.approvals, &x.payload, &x.wCustomer, &x.wChain, &x.wAsset, &x.wTo, &x.wAmount); err != nil {
+		if err := rs.Scan(&x.kind, &x.id, &x.at, &x.by, &x.exp, &x.status, &x.approvals, &x.payload, &x.canonical, &x.wCustomer, &x.wChain, &x.wAsset, &x.wTo, &x.wAmount); err != nil {
 			return nil, err
 		}
 		out = append(out, x)
@@ -348,7 +354,41 @@ func (a *API) getApproval(w http.ResponseWriter, r *http.Request) {
 		a.internal(w, "approval item", err)
 		return
 	}
+	if it.Kind == gateway.ChangeKindGateSetting {
+		if p := signedPayload(rows[0]); p != nil {
+			it.Diff = a.gateDiff(p, r)
+		}
+	}
 	WriteJSON(w, http.StatusOK, it)
+}
+
+// signedPayload is the payload of a change as its signed bytes say it: the summary and the diff the approvers read are made from what they sign, so a row whose
+// payload column differed from its bytes (the database refuses to store one) would still show the bytes' content. nil when the bytes do not parse.
+func signedPayload(x queueRow) []byte {
+	if len(x.canonical) == 0 {
+		return nil
+	}
+	f, err := change.Parse(x.canonical)
+	if err != nil {
+		return nil
+	}
+	return f.Payload
+}
+
+// gateDiff compares a gate_setting payload with the setting the checkers report in force (nothing in force: everything is added). nil when the payload is unreadable.
+func (a *API) gateDiff(payload []byte, r *http.Request) *gateway.GateDiff {
+	var p gateway.GatePayload
+	if json.Unmarshal(payload, &p) != nil {
+		return nil
+	}
+	var cur gateway.PublicGateSetting
+	if rows, err := zoneread.Load(r.Context(), a.d.Pool); err == nil {
+		if _, from, ok := inForce(rows); ok {
+			_ = json.Unmarshal(from.Gate, &cur)
+		}
+	}
+	d := gateway.DiffGateSetting(cur, p.Setting)
+	return &d
 }
 
 // queueByID finds one item by kind and id: the list's own query narrowed by both, so one place decides what an item is.
@@ -374,12 +414,12 @@ func (a *API) rowItem(x queueRow, ret string) (ApprovalItem, error) {
 		it.Approvals = append(it.Approvals, ItemApprove{Approver: ap.Actor, At: &at, Scheme: ap.Scheme})
 	}
 	p := []byte("{}")
-	if x.payload != nil {
-		p = []byte(*x.payload)
+	if sp := signedPayload(x); sp != nil {
+		p = sp
 	}
 	sum := change.Summarize(x.kind, p)
 	it.Summary = ItemSummary{Text: sum.Text, Fields: sum.Fields}
-	it.ApprovalsRequired = a.d.Service.ChangeApprovalsRequired()
+	it.ApprovalsRequired = a.d.Service.ChangeApprovalsRequiredFor(x.kind)
 	return it, nil
 }
 

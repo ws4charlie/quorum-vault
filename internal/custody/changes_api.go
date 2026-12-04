@@ -105,7 +105,7 @@ func (a *API) changeIntent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": c.ID, "kind": c.Kind, "canonical": base64.StdEncoding.EncodeToString(c.Canonical), "hash": hex.EncodeToString(c.Hash[:]),
 		"summary": change.Summarize(c.Kind, c.Payload), "requested_by": c.RequestedBy, "expires_at": c.ExpiresAt.Format(time.RFC3339),
-		"status": c.EffectiveStatus(a.svc.Now()), "approvals_required": a.svc.ChangeApprovalsRequired(), "approvals": ChangeApprovals(c),
+		"status": c.EffectiveStatus(a.svc.Now()), "approvals_required": a.svc.ChangeApprovalsRequiredFor(c.Kind), "approvals": ChangeApprovals(c),
 	})
 }
 

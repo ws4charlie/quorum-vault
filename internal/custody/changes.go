@@ -55,6 +55,10 @@ type ChangeSettings struct {
 	Org        string        // the org of this Vault (console.org): every change carries it
 	Production bool          // the registry refuses dev-only kinds (noop)
 	TTL        time.Duration // how long a change can be approved; whole seconds, at least one minute; 0: DefaultChangeTTL
+	// GateSettingApprovals is how many approvals a gate_setting change needs before it is `approved`: the zone's min_operators (config operators.min_operators of
+	// the gateway and the cosigners). They approve as zone OPERATORS, not as the approvers of withdrawals, so the withdrawal tiers do not apply. 0: 2. A change
+	// approved with fewer than the zone's minimum would be refused by the zone for good, so this must not be lower than it.
+	GateSettingApprovals int
 }
 
 // ChangeApproval is one approval of a change. Scheme is "ed25519" or "webauthn". The assertion is stored for the zone and never shown by the console.
@@ -137,6 +141,14 @@ func (s *Service) ChangeApprovalsRequired() int {
 	return n
 }
 
+// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, else ChangeApprovalsRequired.
+func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
+	if kind == "gate_setting" {
+		return max(s.ChangeCfg.GateSettingApprovals, 2)
+	}
+	return s.ChangeApprovalsRequired()
+}
+
 // ChangeRequest is a proposal.
 type ChangeRequest struct {
 	Kind           string
@@ -182,13 +194,13 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 			return err
 		}
 		hash := change.Hash(canon)
-		tag, err := tx.Exec(ctx, `INSERT INTO change_requests (id, org, kind, payload, canonical, hash, requested_by, created_at, expires_at, idempotency_key, request_hash)
-			VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (requested_by, idempotency_key) DO NOTHING`,
-			h.ID, h.Org, h.Kind, string(pj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, r.IdempotencyKey, rh[:])
-		if err != nil {
+		// through change_propose (migration 0046), which inserts only a pending change whose row says what its canonical bytes say
+		var inserted bool
+		if err := tx.QueryRow(ctx, `SELECT change_propose($1::uuid, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)`,
+			h.ID, h.Org, h.Kind, string(pj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, r.IdempotencyKey, rh[:]).Scan(&inserted); err != nil {
 			return err
 		}
-		if tag.RowsAffected() == 0 { // the key was used before: the same request again, or another
+		if !inserted { // the key was used before: the same request again, or another
 			var prev []byte
 			if err := tx.QueryRow(ctx, `SELECT request_hash FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, r.RequestedBy, r.IdempotencyKey).Scan(&prev); err != nil {
 				return err
@@ -283,7 +295,7 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		}
 		ap.At = s.Now().UTC().Truncate(time.Second)
 		c.Approvals = append(c.Approvals, ap)
-		if len(c.Approvals) >= s.ChangeApprovalsRequired() {
+		if len(c.Approvals) >= s.ChangeApprovalsRequiredFor(c.Kind) {
 			c.Status = ChangeApproved
 		}
 		b, err := json.Marshal(c.Approvals)

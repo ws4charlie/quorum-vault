@@ -28,9 +28,11 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/chainfactory"
+	"github.com/ws4charlie/quorum-vault/internal/consoleflows"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
+	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
@@ -63,6 +65,8 @@ func run(log *slog.Logger) error {
 	stopTimeout := flag.Duration("stop-timeout", workflow.DefaultStopTimeout, "on SIGTERM: how long running activities may finish before they are cut and retried by another worker; the pod's terminationGracePeriodSeconds must be at least this plus 20 s")
 	flowPoll := flag.Duration("flow-poll", flow.DefaultPoll, "how often the flow engine (the console's flows) looks for a flow that is due")
 	flowWaitPoll := flag.Duration("flow-wait-poll", flow.DefaultWaitPoll, "how often a step that has just started to wait is looked at again (the wait between looks then grows to a minute)")
+	consoleOrg := flag.String("console-org", os.Getenv("QV_CONSOLE_ORG"), "the org of this Vault (the core's console.org): the console's flows that propose changes (gate_setting) need it; without it those flows are not run (env QV_CONSOLE_ORG)")
+	changeTTL := flag.Duration("change-ttl", custody.DefaultChangeTTL, "how long a change request proposed by a flow can be approved, at least 1m (the core's -change-ttl)")
 	flowClaimers := flag.Int("flow-claimers", flow.DefaultClaimers, "how many flows this worker runs at once")
 	flowLease := flag.Duration("flow-lease", flow.DefaultLease, "how long a worker may hold a flow before another takes it over (a step is limited to four fifths of it)")
 	metricsListen := flag.String("metrics-listen", os.Getenv("QV_WORKER_METRICS_LISTEN"), "serve Prometheus metrics (Temporal SDK outcomes and latencies, ready/stopping state, certificate expiry) in plain http on a loopback address, e.g. 127.0.0.1:9102 (another address only with QV_METRICS_ALLOW_NON_LOOPBACK=1); off when empty (env QV_WORKER_METRICS_LISTEN)")
@@ -205,10 +209,18 @@ func run(log *slog.Logger) error {
 		return errors.New("-flow-poll, -flow-wait-poll and -flow-lease must be above 0 and -flow-claimers at least 1")
 	}
 	// The console's flows: each step is committed with its audit event in one transaction, and a flow resumes from its rows after any crash (internal/flow).
-	fe := &flow.Engine{Pool: pool, Reg: flow.NewRegistry(auth.EnvironmentFromEnv()), Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
+	gateway.RegisterChangeKinds()
+	flowReg := flow.NewRegistry(auth.EnvironmentFromEnv())
+	if *consoleOrg != "" {
+		svc.ChangeCfg = custody.ChangeSettings{Org: *consoleOrg, Production: auth.EnvironmentFromEnv() == auth.Production, TTL: *changeTTL}
+		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil {
+			return err
+		}
+	}
+	fe := &flow.Engine{Pool: pool, Reg: flowReg, Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
 		StopGrace: *stopTimeout, Unknown: flowMetrics.Unknown}
 	flowDone := make(chan struct{})
-	go func() { fe.Run(ctx); close(flowDone) }() // on a stop it lets its steps finish (up to -stop-timeout) and gives its leases back
+	go func() { fe.Run(ctx); close(flowDone) }()                                     // on a stop it lets its steps finish (up to -stop-timeout) and gives its leases back
 	go svc.RunWalletBalances(ctx, *walletEvery, *walletReadTimeout, walletPoll, log) // the console's wallet balances (the core reads the cache, never the node)
 	go svc.RunX402(ctx, cfg.ScanInterval, log)                                       // x402 authorizations: books the ones the token shows used, releases the ones that expired (no-op without x402 config)
 	log.Info("qv-worker started", "chain", cfg.Chain, "failpoint", workflow.Armed())

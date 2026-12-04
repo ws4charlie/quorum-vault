@@ -1,0 +1,90 @@
+package custody
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// What the console's gate_setting flow needs of the change requests (V9). The zone applies a change itself (internal/gateway/applier.go); this side only
+// proposes it, follows it and, when the zone's own reports say every checker holds it, marks it applied. The database holds that rule (migration 0046): marking
+// a change applied without the reports is refused by a trigger whoever asks.
+
+// GateChangeProgress is where an approved gate_setting change stands in the zone.
+type GateChangeProgress struct {
+	Status      string  // as stored: pending, approved, applied, rejected, expired, cancelled
+	ApplyError  *string // the zone refused it, and why (never retried)
+	HandedOver  bool    // the gateway applied it and forwarded it to the cosigners
+	InForce     bool    // the gateway and every cosigner report its version
+	ZoneVersion int64   // the version a new change should carry (one above what the checkers report)
+}
+
+// ChangeByKey returns the change a requester made with an idempotency key, or ErrNotFound.
+func (s *Service) ChangeByKey(ctx context.Context, requestedBy, key string) (Change, error) {
+	c, err := scanChange(s.Pool.QueryRow(ctx, `SELECT `+changeCols+` FROM change_requests WHERE requested_by=$1 AND idempotency_key=$2`, requestedBy, key))
+	if isNoRows(err) {
+		return c, fmt.Errorf("%w: change with key", ErrNotFound)
+	}
+	return c, err
+}
+
+// NextGateVersion is the version a new gate_setting change should carry.
+func (s *Service) NextGateVersion(ctx context.Context) (int64, error) {
+	var v int64
+	err := s.Pool.QueryRow(ctx, `SELECT gate_setting_next_version()`).Scan(&v)
+	return v, err
+}
+
+// GateProgress reads where a gate_setting change stands.
+func (s *Service) GateProgress(ctx context.Context, id string) (GateChangeProgress, error) {
+	if _, err := uuid.Parse(id); err != nil {
+		return GateChangeProgress{}, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	var p GateChangeProgress
+	err := s.Pool.QueryRow(ctx, `SELECT status, apply_error, zone_applied_at IS NOT NULL, COALESCE(gate_change_in_force(id), false), gate_setting_next_version()
+		FROM change_requests WHERE id = $1 AND kind = 'gate_setting'`, id).Scan(&p.Status, &p.ApplyError, &p.HandedOver, &p.InForce, &p.ZoneVersion)
+	if isNoRows(err) {
+		return p, fmt.Errorf("%w: change %s", ErrNotFound, id)
+	}
+	return p, err
+}
+
+// MarkGateChangeApplied moves an approved gate_setting change to applied and writes the audit event, in one transaction. The database refuses it unless the
+// gateway handed the change over and every checker reports the version; ErrNotYet says so without an error of the database's.
+var ErrNotYet = errors.New("custody: the zone does not report this change everywhere yet")
+
+func (s *Service) MarkGateChangeApplied(ctx context.Context, id string) error {
+	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if c.Kind != "gate_setting" {
+			return fmt.Errorf("%w: change %s is not a gate_setting change", ErrInvalid, id)
+		}
+		if c.Status == ChangeApplied {
+			return nil
+		}
+		var inForce, handed bool
+		if err := tx.QueryRow(ctx, `SELECT COALESCE(gate_change_in_force($1), false), zone_applied_at IS NOT NULL FROM change_requests WHERE id = $1`, id).Scan(&inForce, &handed); err != nil {
+			return err
+		}
+		if c.Status != ChangeApproved || !inForce || !handed {
+			return ErrNotYet
+		}
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, id); err != nil {
+			return err
+		}
+		return auditOnce(ctx, tx, id, id, "console.change.applied", map[string]any{"actor": "system", "change": id, "kind": c.Kind, "hash": fmt.Sprintf("%x", c.Hash[:])})
+	})
+}
+
+// NoteGateChangeApplyFailed writes the business-side audit event of a change the zone refused (once per change).
+func (s *Service) NoteGateChangeApplyFailed(ctx context.Context, id, reason string) error {
+	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		return auditOnce(ctx, tx, id, id, "console.change.apply_failed", map[string]any{"actor": "system", "change": id, "reason": reason})
+	})
+}

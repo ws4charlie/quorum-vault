@@ -58,6 +58,9 @@ QV_ENV: {{ . | quote }}
 DATABASE_URL: {{ include "qv.dsn" (dict "ctx" . "role" "qv_worker" "dir" "/etc/qv/tls") | quote }}
 QV_TEMPORAL_ADDR: {{ .Values.temporal.address | quote }}
 QV_KAFKA_BROKERS: {{ .Values.kafka.brokers | quote }}
+{{- if .Values.console.enabled }}
+QV_CONSOLE_ORG: {{ required "console.org is required when console.enabled" .Values.console.org | quote }}
+{{- end }}
 {{- if .Values.custody.autoApprover.enabled }}
 QV_AUTO_APPROVER_KEY_FILE: /etc/qv/approver/{{ .Values.custody.autoApprover.key }}
 {{- end }}
