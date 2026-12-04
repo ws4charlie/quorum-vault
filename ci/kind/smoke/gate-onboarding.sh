@@ -87,6 +87,23 @@ await_step() { # NAME STATUS [TRIES]: waits (3 s apart) until the step has the s
 }
 failed_why() { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
 
+echo "-- the lane applied settings outside the console (gate.sh signs them with qv-approvers): the core's record is behind the zone, and a proposal's base is the core's record, so an operator first records the setting in force through a console change"
+WALLET0="$(cat "$d/out/wallet_id")"
+for _ in $(seq 1 40); do
+  [ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] && jq -e '.consistent == true' "$d/draft.json" > /dev/null && break; sleep 3
+done
+jq -e '.consistent == true' "$d/draft.json" > /dev/null || { bad "the zone's checkers do not agree on the setting in force: $(head -c 300 "$d/draft.json")"; exit 1; }
+jq -c --arg w "$WALLET0" '{setting: (.setting | .wallets |= map(if .wallet_id == $w then .limits |= with_entries(.value.per_payment = ((.value.per_payment | tonumber) + 1 | tostring)) else . end))}' "$d/draft.json" > "$d/recon.json"
+code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: onb-recon-$RUN" -H 'Content-Type: application/json' -d "$(jq -c '{kind:"gate_setting", params: .}' "$d/recon.json")" "$API/flows")"
+[ "$code" = 201 ] || { bad "the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")"; exit 1; }
+RF="$(jq -r .id "$d/rf.json")"; RCHG=""
+for _ in $(seq 1 40); do adminlogin; con -o "$d/rf.json" "$API/flows/$RF"; RCHG="$(jq -r '.steps[0].result.change_id // empty' "$d/rf.json")"; [ -n "$RCHG" ] && break; sleep 3; done
+[ -n "$RCHG" ] || { bad "the reconciling flow made no change"; exit 1; }
+kw approve-change -id "$RCHG" -user bob -passkey "$S/op-bob.passkey" || bad "bob's approval of the reconciling change"
+kw approve-change -id "$RCHG" -user carol -passkey "$S/op-carol.passkey" || bad "carol's approval of the reconciling change"
+ok=""; for _ in $(seq 1 60); do adminlogin; con -o "$d/rf.json" "$API/flows/$RF"; s="$(jq -r .status "$d/rf.json")"; [ "$s" = succeeded ] && { ok=1; break; }; [ "$s" = failed ] && break; sleep 3; done
+[ -n "$ok" ] || { bad "the reconciling flow is $(jq -r .status "$d/rf.json")"; exit 1; }
+
 echo "-- Gate's credential key, a CSR whose key stays here, a sealing key"
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
 openssl ecparam -name prime256v1 -genkey -noout -out "$d/gate-tls.key" 2>/dev/null && chmod 600 "$d/gate-tls.key"
