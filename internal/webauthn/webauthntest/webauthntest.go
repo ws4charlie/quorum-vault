@@ -9,9 +9,12 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
@@ -48,6 +51,75 @@ func New(t testing.TB, alg, rpID, origin string) *Authenticator {
 		t.Fatalf("webauthntest: alg %q", alg)
 	}
 	return a
+}
+
+// NewKey is New without a test: a throwaway credential for the kind lane's tools (ci/kind/tools/kindgate), which keep one in a work-dir file (Marshal, Load)
+// so that a later call signs as the same credential.
+func NewKey(alg, rpID, origin string) (*Authenticator, error) {
+	a := &Authenticator{Alg: alg, RPID: rpID, Origin: origin, CredentialID: make([]byte, 16)}
+	rand.Read(a.CredentialID)
+	switch alg {
+	case webauthn.ES256:
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		a.es = k
+	case webauthn.EdDSA:
+		_, k, _ := ed25519.GenerateKey(rand.Reader)
+		a.ed = k
+	default:
+		return nil, fmt.Errorf("webauthntest: alg %q", alg)
+	}
+	return a, nil
+}
+
+type stored struct {
+	Alg, RPID, Origin string
+	CredentialID      []byte
+	SignCount         uint32
+	Key               []byte // ES256: PKCS#8; EdDSA: the 32-byte seed
+}
+
+// Marshal serializes the credential, private key included: for a throwaway key in a gitignored work dir, never for a real one.
+func (a *Authenticator) Marshal() ([]byte, error) {
+	st := stored{Alg: a.Alg, RPID: a.RPID, Origin: a.Origin, CredentialID: a.CredentialID, SignCount: a.SignCount}
+	if a.es != nil {
+		der, err := x509.MarshalPKCS8PrivateKey(a.es)
+		if err != nil {
+			return nil, err
+		}
+		st.Key = der
+	} else {
+		st.Key = a.ed.Seed()
+	}
+	return json.Marshal(st)
+}
+
+// Load is the inverse of Marshal.
+func Load(b []byte) (*Authenticator, error) {
+	var st stored
+	if err := json.Unmarshal(b, &st); err != nil {
+		return nil, err
+	}
+	a := &Authenticator{Alg: st.Alg, RPID: st.RPID, Origin: st.Origin, CredentialID: st.CredentialID, SignCount: st.SignCount}
+	switch st.Alg {
+	case webauthn.ES256:
+		k, err := x509.ParsePKCS8PrivateKey(st.Key)
+		if err != nil {
+			return nil, err
+		}
+		ek, ok := k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("webauthntest: not an ECDSA key")
+		}
+		a.es = ek
+	case webauthn.EdDSA:
+		a.ed = ed25519.NewKeyFromSeed(st.Key)
+	default:
+		return nil, fmt.Errorf("webauthntest: alg %q", st.Alg)
+	}
+	return a, nil
 }
 
 // PublicKeyHex is the key as the zone's config spells it.

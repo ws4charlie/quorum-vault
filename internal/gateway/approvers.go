@@ -5,6 +5,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,9 +15,12 @@ import (
 	"maps"
 	"slices"
 	"sort"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/domain"
@@ -75,44 +80,263 @@ type OperatorsFile struct {
 	MaxChangeAge string `json:"max_change_age,omitempty"`
 }
 
-// OperatorFile is one operator.
+// OperatorFile is one operator: an Ed25519 key (the default) or a passkey. A passkey operator (scheme "webauthn") takes the same fields as a webauthn
+// approver (alg, credential_id, rp_id, origins; public_key is hex) and needs an identity. An operator signs a message with an Ed25519 signature, or with
+// a WebAuthn assertion whose challenge is the SHA-256 of the exact message bytes.
 type OperatorFile struct {
-	PublicKey string `json:"public_key"` // 64 hex chars
+	PublicKey string `json:"public_key"` // Ed25519: 64 hex chars; webauthn: see ApproverFile
+	// Scheme is "ed25519" (default) or "webauthn".
+	Scheme string `json:"scheme,omitempty"`
+	// Identity is the person behind the key, in the same space as a change request's requested_by (the identity provider's "sub"). Required for a
+	// passkey; optional for an Ed25519 key, where it is used to keep a requester from approving their own request. No two operators share one, and the
+	// minimum counts distinct identities.
+	Identity string `json:"identity,omitempty"`
+	// RetiredAfter retires the operator (never delete one from the config: the logs are checked against the config at every read, so a removed operator
+	// would drop the changes it signed below quorum). A retired operator's signature counts only for records of the three logs at or below these numbers,
+	// which are the last sequence number or version of each log at the time of retiring (`qv-approvers operator-retire` prints them); a bound of 0, or a
+	// missing one, means none. It never counts for a newer record.
+	RetiredAfter *RetiredAfter `json:"retired_after,omitempty"`
+	Alg          string        `json:"alg,omitempty"`
+	CredentialID string        `json:"credential_id,omitempty"`
+	RPID         string        `json:"rp_id,omitempty"`
+	Origins      []string      `json:"origins,omitempty"`
 }
 
-// OperatorConfig is the validated operators section.
+// RetiredAfter is how far back a retired operator's signature still counts, per log.
+type RetiredAfter struct {
+	Approvers int64 `json:"approvers"` // the approver changes' sequence number
+	Keysets   int64 `json:"keysets"`   // the keyset records' sequence number
+	Gate      int64 `json:"gate"`      // the Gate setting's version
+}
+
+// The logs an operator signature is judged for (VerifyOptions.Stream).
+const (
+	StreamApprovers = "approvers"
+	StreamKeysets   = "keysets"
+	StreamGate      = "gate"
+)
+
+func (r RetiredAfter) bound(stream string) int64 {
+	switch stream {
+	case StreamApprovers:
+		return r.Approvers
+	case StreamKeysets:
+		return r.Keysets
+	case StreamGate:
+		return r.Gate
+	}
+	return 0
+}
+
+// pubKeyID identifies a public key by what it is, not by how it was written down: Ed25519 keys and EdDSA passkeys are one namespace (the same 32 bytes),
+// an ES256 key is its uncompressed point (X||Y). The same key under two names, two credential ids or two schemes is one identifier, so one key cannot
+// count as two operators, as an operator and an approver, or as two approvers.
+func pubKeyID(alg string, raw []byte) string {
+	if alg == webauthn.ES256 {
+		return "pk:es256:" + hex.EncodeToString(raw)
+	}
+	return "pk:ed25519:" + hex.EncodeToString(raw)
+}
+
+// passkeyIDs are the identifiers of a passkey: its public key and its credential.
+func passkeyIDs(k *webauthn.Key) []string {
+	ids := []string{"webauthn:" + string(k.CredentialID)}
+	if k.ES256 != nil {
+		ids = append(ids, pubKeyID(webauthn.ES256, elliptic.Marshal(elliptic.P256(), k.ES256.X, k.ES256.Y)))
+	} else if len(k.Ed25519) == ed25519.PublicKeySize {
+		ids = append(ids, pubKeyID(webauthn.EdDSA, k.Ed25519))
+	}
+	return ids
+}
+
+// ValidIdentity refuses an identity that two byte strings could spell alike: not in Unicode normal form NFC, with leading or trailing white space, empty,
+// or with a control character. Identities are the identity provider's sub values and are compared as written.
+func ValidIdentity(id string) error {
+	switch {
+	case id == "":
+		return errors.New("identity is empty")
+	case len(id) > 256:
+		return errors.New("identity is longer than 256 bytes")
+	case id != strings.TrimSpace(id):
+		return fmt.Errorf("identity %q has leading or trailing white space", id)
+	case !norm.NFC.IsNormalString(id):
+		return fmt.Errorf("identity %q is not in Unicode normal form NFC", id)
+	}
+	for _, r := range id {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("identity %q has a control character", id)
+		}
+	}
+	return nil
+}
+
+// OperatorConfig is the validated operators section. An operator name is in Keys (Ed25519) or in Passkeys (WebAuthn), never both.
 type OperatorConfig struct {
-	Keys   map[string]ed25519.PublicKey
-	Min    int
-	MaxAge time.Duration
+	Keys     map[string]ed25519.PublicKey
+	Passkeys map[string]*webauthn.Key
+	// Identity maps an operator name to its identity; absent (an Ed25519 operator with none) means the operator is its own identity.
+	Identity map[string]string
+	// Retired maps a retired operator's name to how far back its signature counts. A retired operator is also in Keys or Passkeys (so old records verify),
+	// but counts for nothing new and not toward Min.
+	Retired map[string]RetiredAfter
+	Min     int
+	MaxAge  time.Duration
 }
 
-// build validates the section. approverKeys is the set of the static approvers' key identifiers (no operator may use an approver's key).
+// OperatorSigner is one operator whose signature counted, as the audit log records it.
+type OperatorSigner struct {
+	Name     string `json:"name"`
+	Identity string `json:"identity"`
+	Scheme   string `json:"scheme"` // ed25519 | webauthn
+}
+
+// VerifyOptions are what a caller adds to the check of operator signatures.
+type VerifyOptions struct {
+	// RequestedBy is the identity that asked for the change: a signature of an operator with that identity does not count, and offering one is refused.
+	RequestedBy string
+	// Stream and Seq say which log the message belongs to and its number (the sequence number, or the Gate setting's version): a retired operator's
+	// signature counts only at or below its bound for that log. Without a Stream a retired operator never counts.
+	Stream string
+	Seq    int64
+}
+
+// count is the number of operators that can sign new records.
+func (o *OperatorConfig) count() int { return len(o.Keys) + len(o.Passkeys) - len(o.Retired) }
+
+// ids are the key identifiers of every operator (retired ones too), each mapped to its operator: the public key, and for a passkey also its credential.
+func (o *OperatorConfig) ids() map[string]string {
+	out := map[string]string{}
+	for n, k := range o.Keys {
+		out[pubKeyID(webauthn.EdDSA, k)] = n
+	}
+	for n, k := range o.Passkeys {
+		for _, id := range passkeyIDs(k) {
+			out[id] = n
+		}
+	}
+	return out
+}
+
+// identityOf is the person behind an operator name.
+func (o *OperatorConfig) identityOf(name string) string {
+	if id := o.Identity[name]; id != "" {
+		return id
+	}
+	return name
+}
+
+// signers describes the operators named (the result of a verification) for the audit event.
+func (o *OperatorConfig) signers(names []string) []OperatorSigner {
+	out := make([]OperatorSigner, 0, len(names))
+	for _, n := range names {
+		sc := "ed25519"
+		if _, pk := o.Passkeys[n]; pk {
+			sc = "webauthn"
+		}
+		out = append(out, OperatorSigner{Name: n, Identity: o.identityOf(n), Scheme: sc})
+	}
+	return out
+}
+
+// build validates the section. approverKeys is the set of the static approvers' key identifiers (their public keys and credentials, as the config check
+// makes them): no operator may use an approver's key or credential.
 func (o *OperatorsFile) build(approverKeys map[string]string) (*OperatorConfig, error) {
 	if len(o.Keys) == 0 {
 		return nil, errors.New("gateway: config: operators.keys is empty")
 	}
-	oc := &OperatorConfig{Keys: map[string]ed25519.PublicKey{}, Min: o.MinOperators, MaxAge: 10 * time.Minute}
-	seen := map[string]string{}
-	for name, k := range o.Keys {
-		raw, err := hex.DecodeString(k.PublicKey)
-		if name == "" || err != nil || len(raw) != ed25519.PublicKeySize {
-			return nil, fmt.Errorf("gateway: config: operator %q: public_key must be %d hex bytes", name, ed25519.PublicKeySize)
+	oc := &OperatorConfig{Keys: map[string]ed25519.PublicKey{}, Passkeys: map[string]*webauthn.Key{}, Identity: map[string]string{}, Retired: map[string]RetiredAfter{}, Min: o.MinOperators, MaxAge: 10 * time.Minute}
+	seen := map[string]string{} // key identifier -> operator
+	type foldEntry struct {
+		name, identity string
+		active         bool
+	}
+	fold := map[string]foldEntry{} // identity, case-folded -> the operator holding it
+	names := make([]string, 0, len(o.Keys))
+	for name := range o.Keys {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		k := o.Keys[name]
+		if name == "" {
+			return nil, errors.New("gateway: config: an operator has an empty name")
 		}
-		if other, dup := seen[string(raw)]; dup {
-			return nil, fmt.Errorf("gateway: config: operators %q and %q share one public key", other, name)
+		var kids []string
+		switch k.Scheme {
+		case "", "ed25519":
+			raw, err := hex.DecodeString(k.PublicKey)
+			if err != nil || len(raw) != ed25519.PublicKeySize {
+				return nil, fmt.Errorf("gateway: config: operator %q: public_key must be %d hex bytes", name, ed25519.PublicKeySize)
+			}
+			kids = []string{pubKeyID(webauthn.EdDSA, raw)}
+			oc.Keys[name] = ed25519.PublicKey(raw)
+		case "webauthn":
+			if k.Identity == "" {
+				return nil, fmt.Errorf("gateway: config: operator %q: a passkey operator needs an identity (the identity provider's sub)", name)
+			}
+			wk, err := ApproverFile{PublicKey: k.PublicKey, Alg: k.Alg, CredentialID: k.CredentialID, RPID: k.RPID, Origins: k.Origins}.webauthnKey()
+			if err != nil {
+				return nil, fmt.Errorf("gateway: config: operator %q: %w", name, err)
+			}
+			kids = passkeyIDs(wk)
+			oc.Passkeys[name] = wk
+		default:
+			return nil, fmt.Errorf("gateway: config: operator %q: scheme %q is neither ed25519 nor webauthn", name, k.Scheme)
 		}
-		if ap, clash := approverKeys[string(raw)]; clash {
-			return nil, fmt.Errorf("gateway: config: operator %q uses the key of approver %q: operators and approvers are different people with different keys", name, ap)
+		for _, kid := range kids {
+			if other, dup := seen[kid]; dup {
+				return nil, fmt.Errorf("gateway: config: operators %q and %q share one public key or credential", other, name)
+			}
+			if ap, clash := approverKeys[kid]; clash {
+				return nil, fmt.Errorf("gateway: config: operator %q uses the key or credential of approver %q: operators and approvers are different people with different keys", name, ap)
+			}
+			seen[kid] = name
 		}
-		seen[string(raw)] = name
-		oc.Keys[name] = ed25519.PublicKey(raw)
+		who := name // the operator's own name is its identity when none is given: it must be a valid one
+		if k.Identity == "" {
+			if err := ValidIdentity(name); err != nil {
+				return nil, fmt.Errorf("gateway: config: operator name %q (used as its identity, as none is given): %w", name, err)
+			}
+		}
+		if k.Identity != "" {
+			if err := ValidIdentity(k.Identity); err != nil {
+				return nil, fmt.Errorf("gateway: config: operator %q: %w", name, err)
+			}
+			who = k.Identity
+			oc.Identity[name] = k.Identity
+		}
+		// One person is one operator among those that can sign: a retired entry may share its person's identity with the entry that replaces it (that is
+		// how a passkey is rotated), but identities that differ only in case are never allowed.
+		if prev, dup := fold[strings.ToLower(who)]; dup {
+			if prev.identity != who {
+				return nil, fmt.Errorf("gateway: config: the identities of operators %q and %q differ only in case: one person is one operator", prev.name, name)
+			}
+			if prev.active && k.RetiredAfter == nil {
+				return nil, fmt.Errorf("gateway: config: operators %q and %q share the identity %q: one person is one operator (retire the old entry to replace it)", prev.name, name, who)
+			}
+		}
+		if prev, dup := fold[strings.ToLower(who)]; !dup || (!prev.active && k.RetiredAfter == nil) {
+			fold[strings.ToLower(who)] = foldEntry{name: name, identity: who, active: k.RetiredAfter == nil}
+		}
+		if r := k.RetiredAfter; r != nil {
+			if r.Approvers < 0 || r.Keysets < 0 || r.Gate < 0 {
+				return nil, fmt.Errorf("gateway: config: operator %q: retired_after numbers are not negative", name)
+			}
+			oc.Retired[name] = *r
+		}
+	}
+	n := oc.count()
+	if n < 1 {
+		return nil, errors.New("gateway: config: every operator is retired: nobody can sign a new change")
+	}
+	if oc.Min == 0 && len(oc.Retired) > 0 {
+		return nil, errors.New("gateway: config: operators.min_operators must be set explicitly once an operator is retired (the default would shrink with the active operators, down to 1 of 1)")
 	}
 	if oc.Min == 0 {
-		oc.Min = min(2, len(oc.Keys))
+		oc.Min = min(2, n)
 	}
-	if oc.Min > len(oc.Keys) || oc.Min < 1 || (len(oc.Keys) > 1 && oc.Min < 2) {
-		return nil, fmt.Errorf("gateway: config: operators.min_operators %d: at least 2 (1 only with a single operator) and at most the %d configured operators", oc.Min, len(oc.Keys))
+	if oc.Min > n || oc.Min < 1 || (n > 1 && oc.Min < 2) {
+		return nil, fmt.Errorf("gateway: config: operators.min_operators %d: at least 2 (1 only with a single operator) and at most the %d operators that are not retired", oc.Min, n)
 	}
 	if o.MaxChangeAge != "" {
 		v, err := time.ParseDuration(o.MaxChangeAge)
@@ -124,10 +348,25 @@ func (o *OperatorsFile) build(approverKeys map[string]string) (*OperatorConfig, 
 	return oc, nil
 }
 
+// Build validates the operators section: the config's own check, for tools that need an OperatorConfig (approverKeys: the approvers' key identifiers
+// as the config check builds them, or nil).
+func (o *OperatorsFile) Build(approverKeys map[string]string) (*OperatorConfig, error) {
+	return o.build(approverKeys)
+}
+
+// CheckOperatorFile runs the zone's own checks on one operator entry (what the config would refuse at start-up), for the tools that write one.
+func CheckOperatorFile(name string, f OperatorFile) error {
+	_, err := (&OperatorsFile{Keys: map[string]OperatorFile{name: f}, MinOperators: 1}).build(nil)
+	return err
+}
+
 // OperatorSignature is one operator's signature of a change.
 type OperatorSignature struct {
 	Operator  string `json:"operator"`
-	Signature string `json:"signature"` // hex
+	Signature string `json:"signature,omitempty"` // Ed25519 operators: hex
+	// WebAuthn is the assertion of a passkey operator, whose challenge is the SHA-256 of the message. An operator's entry says which of the two it
+	// must be; the other one present makes the signature invalid.
+	WebAuthn *webauthn.Assertion `json:"webauthn,omitempty"`
 }
 
 // ApproverChange is a signed change of the approver set. Approver is the full entry of an enrolment and nil for the other actions.
@@ -202,27 +441,56 @@ func (o *OperatorConfig) verify(c ApproverChange) ([]string, error) {
 	if o == nil {
 		return nil, errors.New("the zone's config has no operators section: signed approver changes are off")
 	}
-	return o.verifyMsg(ApproverChangeMessage(c), c.Signatures)
+	return o.verifyMsg(StreamApprovers, c.Seq, ApproverChangeMessage(c), c.Signatures)
 }
 
 // verifyMsg returns the distinct operators whose signature over msg is valid, and an error when there are fewer than the config needs. The approver
-// registry and the keyset registry share it.
-func (o *OperatorConfig) verifyMsg(msg []byte, sigs []OperatorSignature) ([]string, error) {
+// registry, the keyset registry and the Gate setting share it.
+func (o *OperatorConfig) verifyMsg(stream string, seq int64, msg []byte, sigs []OperatorSignature) ([]string, error) {
+	return o.Verify(msg, sigs, VerifyOptions{Stream: stream, Seq: seq})
+}
+
+// Verify is the one check of operator signatures over a message, run by the gateway and by every cosigner at every read and at every apply. A signature
+// counts when it is valid for the operator it names: an Ed25519 signature of the message, or a WebAuthn assertion (user present and verified, the
+// enrolled credential, relying party and origin) whose challenge is the SHA-256 of the message. Operators count by identity: two valid signatures of one
+// identity are one. With opts.RequestedBy, an operator of that identity does not count, and a signature of theirs is an error (a requester does not
+// approve their own request, even when enough others signed). It returns the names of the operators that counted, sorted.
+func (o *OperatorConfig) Verify(msg []byte, sigs []OperatorSignature, opts VerifyOptions) ([]string, error) {
 	if o == nil {
 		return nil, errors.New("the zone's config has no operators section: signed changes are off")
 	}
+	if opts.RequestedBy != "" {
+		if err := ValidIdentity(opts.RequestedBy); err != nil {
+			return nil, fmt.Errorf("requested_by: %w", err)
+		}
+	}
+	challenge := sha256.Sum256(msg)
 	seen := map[string]bool{}
 	var out []string
 	for _, s := range sigs {
-		key, ok := o.Keys[s.Operator]
-		if !ok || seen[s.Operator] {
+		name := s.Operator
+		var ok bool
+		if key, isKey := o.Keys[name]; isKey {
+			sig, err := hex.DecodeString(s.Signature)
+			ok = s.WebAuthn == nil && err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(key, msg, sig)
+		} else if pk, isPasskey := o.Passkeys[name]; isPasskey {
+			ok = s.WebAuthn != nil && s.Signature == "" && webauthn.Verify(pk, challenge[:], s.WebAuthn) == nil
+		}
+		if !ok {
 			continue
 		}
-		sig, err := hex.DecodeString(s.Signature)
-		if err == nil && len(sig) == ed25519.SignatureSize && ed25519.Verify(key, msg, sig) {
-			seen[s.Operator] = true
-			out = append(out, s.Operator)
+		if r, retired := o.Retired[name]; retired && !(opts.Stream != "" && r.bound(opts.Stream) > 0 && opts.Seq <= r.bound(opts.Stream)) {
+			continue // a retired operator counts only for the records it signed while it served
 		}
+		id := o.identityOf(name)
+		if opts.RequestedBy != "" && strings.EqualFold(id, opts.RequestedBy) {
+			return nil, fmt.Errorf("operator %q is the requester of this change (identity %q) and may not sign it", name, id)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, name)
 	}
 	sort.Strings(out)
 	if len(out) < o.Min {
@@ -248,12 +516,12 @@ type ApproverSet struct {
 	applied map[int64][]byte  // sequence number -> message of the change applied
 }
 
-// keyID identifies the key or credential of an approver, the same way the config check for shared keys does.
-func keyID(a Approver) string {
+// approverIDs identify the key (and for a passkey the credential) of an approver, the same way the config check for shared keys does.
+func approverIDs(a Approver) []string {
 	if a.WebAuthn != nil {
-		return string(append([]byte("webauthn:"), a.WebAuthn.CredentialID...))
+		return passkeyIDs(a.WebAuthn)
 	}
-	return string(a.Key)
+	return []string{pubKeyID(webauthn.EdDSA, a.Key)}
 }
 
 // StaticApprovers is the set of the config file alone.
@@ -263,7 +531,9 @@ func (c *Config) StaticApprovers() *ApproverSet {
 		s.Approvers = map[string]Approver{}
 	}
 	for n, a := range s.Approvers {
-		s.keys[keyID(a)] = n
+		for _, id := range approverIDs(a) {
+			s.keys[id] = n
+		}
 	}
 	return s
 }
@@ -326,24 +596,29 @@ func (s *ApproverSet) apply(cfg *Config, c ApproverChange, strict bool) error {
 	next := s.clone()
 	switch c.Action {
 	case ActionEnrol:
-		ap, kid, err := c.Approver.build(c.Name)
+		ap, _, err := c.Approver.build(c.Name)
 		if err != nil {
 			return err
 		}
 		if _, known := next.Approvers[c.Name]; known || next.Revoked[c.Name] {
 			return fmt.Errorf("approver %q already exists (or was revoked: a name is never used again)", c.Name)
 		}
-		if other, dup := next.keys[kid]; dup {
-			return fmt.Errorf("the key or credential is already used by approver %q (revoked ones too)", other)
-		}
+		var opIDs map[string]string
 		if cfg.Operators != nil {
-			for op, k := range cfg.Operators.Keys {
-				if c.Approver.Scheme != "webauthn" && string(k) == kid {
-					return fmt.Errorf("the key is operator %q's: operators and approvers have different keys", op)
-				}
+			opIDs = cfg.Operators.ids() // retired operators' keys too: a key that signed for the zone is never an approver's
+		}
+		for _, id := range approverIDs(ap) {
+			if other, dup := next.keys[id]; dup {
+				return fmt.Errorf("the key or credential is already used by approver %q (revoked ones too)", other)
+			}
+			if op, clash := opIDs[id]; clash {
+				return fmt.Errorf("the key or credential is operator %q's: operators and approvers have different keys", op)
 			}
 		}
-		next.Approvers[c.Name], next.keys[kid] = ap, c.Name
+		next.Approvers[c.Name] = ap
+		for _, id := range approverIDs(ap) {
+			next.keys[id] = c.Name
+		}
 	case ActionRevoke:
 		if next.Revoked[c.Name] {
 			if strict {
@@ -502,7 +777,7 @@ func (g *Guard) ApplyApproverChange(ctx context.Context, cfg *Config, c Approver
 		c.Seq, c.Action, c.Name, entry, c.SignedAt, sigs); err != nil {
 		return err
 	}
-	payload := map[string]any{"action": c.Action, "name": c.Name, "seq": c.Seq, "operators": operators, "signed_at": c.SignedAt, "enabled_after": next.Enabled()}
+	payload := map[string]any{"action": c.Action, "name": c.Name, "seq": c.Seq, "operators": operators, "signers": cfg.Operators.signers(operators), "signed_at": c.SignedAt, "enabled_after": next.Enabled()}
 	if c.Approver != nil {
 		payload["identity"], payload["scheme"] = cmp.Or(c.Approver.Identity, c.Name), cmp.Or(c.Approver.Scheme, "ed25519")
 	}
