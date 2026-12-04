@@ -1,6 +1,7 @@
 package helmcheck
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -226,5 +227,22 @@ func TestPolicyHoldsTheWorkerRoleToTheDeliveryShape(t *testing.T) {
 		if m := delivery(CheckPolicy(objs, PolicyOptions{})); len(m) == 0 {
 			t.Errorf("%s: the policy passes a worker Role or Secret outside the delivery shape", name)
 		}
+	}
+}
+
+// V11 fix2: the kind lane's second business release (gate-sepolia) does not render the IdP adapter or its delivery Secret, so it cannot collide with release qv-business's Secret
+// (Helm refuses to adopt a Secret owned by another release). The chart itself says so when a release finds that Secret owned by another (lookup, live clusters only: the
+// kind case checks it).
+func TestSecondReleaseDoesNotRenderTheDeliverySecret(t *testing.T) {
+	sh, err := os.ReadFile("../kind/gate-sepolia.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sh), "idp: { keycloak: { enabled: false }, delivery: { k8sSecret: { enabled: false } } }") {
+		t.Fatal("gate-sepolia.sh's second release overlay does not turn the IdP adapter off")
+	}
+	text := idpRender(t, "values-kind.yaml", "--set", "idp.keycloak.enabled=false", "--set", "idp.delivery.k8sSecret.enabled=false", "--set", "agentgate.enabled=true", "--set", "migration.enabled=false")
+	if strings.Contains(text, "gate-credentials") || strings.Contains(text, "QV_IDP_") {
+		t.Error("a release with the adapter off still renders the delivery Secret")
 	}
 }

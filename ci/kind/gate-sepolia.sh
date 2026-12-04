@@ -101,7 +101,8 @@ sep_egress_values() {
 }
 
 # sep_values FILE: the second release's values overlay (after values-kind.yaml): its own custody Secret, AgentGate on, no archiver (one per audit
-# topic), no migration Jobs (release qv-business migrates the shared database), no public ingress (Gate dials the Service qv-core)
+# topic), no migration Jobs (release qv-business migrates the shared database), no public ingress (Gate dials the Service qv-core), no IdP adapter (its delivery
+# Secret is owned by qv-business: Helm refuses a second release that renders the same Secret)
 sep_values() {
   cat > "$1" <<EOF
 custody: { existingSecret: $SEP_SECRET }
@@ -110,6 +111,7 @@ oidc: { serviceClients: "$CLIENT" }
 archiver: { enabled: false }
 migration: { enabled: false }
 ingress: { public: { enabled: false } }
+idp: { keycloak: { enabled: false }, delivery: { k8sSecret: { enabled: false } } }   # the IdP adapter and its delivery Secret belong to release qv-business alone (one owner per Secret)
 EOF
 }
 

@@ -5,6 +5,14 @@
        delete or patch, no other resource, no other namespace, no cluster role. The worker's service account token is mounted only for this (worker.yaml), and the worker
        refuses a Secret that is missing or not Opaque. helm.sh/resource-policy keep: removing the chart does not delete what Gate's pods may already use. */}}
 {{- $k := .Values.idp.delivery.k8sSecret }}
+{{- /* ONE release owns a given delivery Secret. Helm cannot adopt a Secret that carries another release's ownership annotations (and keep leaves it behind after an uninstall),
+       so a second release (or a reinstall under another name) that renders the same namespace/name fails; say why instead of Helm's message. Same release name again adopts it.
+       (lookup is empty in `helm template`, so rendering offline is unaffected.) */}}
+{{- $have := lookup "v1" "Secret" $k.namespace $k.name }}
+{{- if $have }}
+{{- $owner := index ($have.metadata.annotations | default dict) "meta.helm.sh/release-name" }}
+{{- if and $owner (ne $owner .Release.Name) }}{{ fail (printf "the delivery Secret %s/%s is owned by release %q: one release owns it. Give release %q its own idp.delivery.k8sSecret.name or namespace, turn idp.keycloak.enabled off for it, or delete the Secret (it was kept when its release was removed)" $k.namespace $k.name $owner .Release.Name) }}{{ end }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 type: Opaque
