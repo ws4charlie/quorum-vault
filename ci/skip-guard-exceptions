@@ -26,3 +26,4 @@ ci/kind/lib.sh	2	deploy/helm/$1/values-kind	kind_values (and biz_values through 
 ci/kind/check-pins.sh	2	deploy/helm/*/values-kind*.yaml	reads the image lines of the values-kind files (the kind lane's pins); run only by .github/workflows/helm.yml, which runs on pull requests that change deploy/helm/** or ci/kind/**; ci.yml never runs it
 ci/prepush.sh	1	TestWorkflowsParse	local pre-push check only (not a CI job): parses every workflow file with the ci/helm module's YAML test; a CI change cannot skip a job through it
 ci/kind/issuer_test.sh	3	*	whole file, bounded by count: the kind lane's Keycloak name guard reads values-kind.yaml and ci/kind/README.md; run only by .github/workflows/kind.yml (its own paths filter: deploy/** and ci/kind/**), no ci.yml job
+ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)

@@ -13,6 +13,7 @@
 cd "$QV_KIND_ROOT"
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 S="$WORK/secrets"; d="$WORK/gate-client-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
+chart=deploy/helm/qv-business   # its values: lib.sh biz_values (values-kind.yaml and the lane's overlays)
 GNS=qv-gate-delivery SECRET=gate-credentials SLUG=kindflow SLUG2=kindflow2
 PFS=()
 trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; rm -f "$WORK/values-business-zgate-client.yaml"; rm -rf "$d"' EXIT
@@ -20,7 +21,7 @@ t0=$SECONDS
 
 echo "-- the core takes the new client as a service client (chart overlay), then console login (console-operator-1)"
 printf 'oidc: { serviceClients: "agentgate,agentgate-%s" }\n' "$SLUG" > "$WORK/values-business-zgate-client.yaml"
-hm upgrade --install qv-business deploy/helm/qv-business -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade"; exit 1; }
+hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade"; exit 1; }
 for x in core worker; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=180s > /dev/null; done
 CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
 ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console.log" 2>&1 || { cat "$d/console.log"; bad "console.sh failed"; exit 1; }
