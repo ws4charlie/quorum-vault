@@ -422,6 +422,10 @@ func (s *GateSetting) apply(cfg *Config, c GateChange, strict bool) error {
 // gateWalletFits checks a wallet against this zone's config: its partition is a hot partition of an EVM chain here (credentials name EVM payments
 // only in version 1), and every limit is an asset of that chain.
 func (c *Config) gateWalletFits(w GateWallet) error {
+	// a shard record gave the partition its use: a withdrawals shard is no Gate wallet's. Refused here, once, when the setting is applied (a final refusal, not a wait), not only at every decision.
+	if c.ShardUse[w.Partition] == ShardUseWithdrawals {
+		return fmt.Errorf("partition %q is a withdrawals shard (use withdrawals of its shard record): a Gate wallet may not use it", w.Partition)
+	}
 	err := c.gateWalletFitsInner(w)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errGateConfigFit, err)

@@ -2,6 +2,8 @@ package db_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -1153,38 +1155,43 @@ func TestWorkerHasNoDoorIntoTheRegistryAndCannotRewriteDoneSteps(t *testing.T) {
 	}
 }
 
-// Guard (0051): the business side of shard records. Only the gateway sees and marks an approved shard_activation change (never another kind, never twice); `applied` needs the gateway AND both
-// cosigners to report the record's version in zone_status.shard_version; the worker cannot write the gateway's row; no one but the gateway can call the marker.
+// Guard (0051): the business side of shard records. Only the gateway sees and marks an approved shard_activation change (never another kind, never twice); `applied` needs the gateway, both
+// cosigners AND every gateway replica reporting within 60 s to be at or past the record on the chain the core recomputes from the records it handed over; the worker cannot write the gateway's
+// rows; no one but the gateway can call the marker or the replica report.
 func TestShardRecordApplierGrants(t *testing.T) {
 	pool := dbtest.New(t)
 	ctx := context.Background()
 	gw, w, c := as(t, pool, gateway), as(t, pool, worker), as(t, pool, core)
-	const a, b, d = "00000000-0000-4000-8000-0000000005a1", "00000000-0000-4000-8000-0000000005a2", "00000000-0000-4000-8000-0000000005a3"
-	for id, kind := range map[string]string{a: "shard_activation", b: "gate_setting", d: "shard_activation"} {
-		if _, err := pool.Exec(ctx, changeInsertSQL(id, kind, `{"version":4}`, nil)); err != nil {
+	id := func(n int) string { return fmt.Sprintf("00000000-0000-4000-8000-0000000005a%d", n) }
+	ins := func(n int, kind string, version int) {
+		if _, err := pool.Exec(ctx, changeInsertSQL(id(n), kind, fmt.Sprintf(`{"version":%d}`, version), nil)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := pool.Exec(ctx, `UPDATE change_requests SET status = 'approved' WHERE id = $1`, id); err != nil {
+		if _, err := pool.Exec(ctx, `UPDATE change_requests SET status = 'approved' WHERE id = $1`, id(n)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	ins(1, "shard_activation", 1)
+	ins(2, "shard_activation", 2)
+	ins(3, "shard_activation", 3)
+	ins(4, "gate_setting", 1)
+	ins(5, "shard_activation", 4) // the zone will refuse this one
 	var n int
-	if err := gw.QueryRow(ctx, `SELECT count(*) FROM zone_shard_changes`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("the gateway sees %d shard changes (%v), want the two approved shard_activation ones", n, err)
+	if err := gw.QueryRow(ctx, `SELECT count(*) FROM zone_shard_changes`).Scan(&n); err != nil || n != 4 {
+		t.Fatalf("the gateway sees %d shard changes (%v), want the four approved shard_activation ones", n, err)
 	}
-	// the view carries the payload's version: the gateway applies the records in the order of their version
-	var versions []int64
-	vr, err := gw.Query(ctx, `SELECT version FROM zone_shard_changes ORDER BY version`)
+	vr, err := gw.Query(ctx, `SELECT version FROM zone_shard_changes ORDER BY version`) // the view carries the payload's version: records are applied in that order
 	if err != nil {
 		t.Fatal(err)
 	}
+	var versions []int64
 	for vr.Next() {
 		var v int64
 		vr.Scan(&v)
 		versions = append(versions, v)
 	}
 	vr.Close()
-	if len(versions) != 2 || versions[0] != 4 {
+	if len(versions) != 4 || versions[0] != 1 || versions[3] != 4 {
 		t.Errorf("versions in the view: %v", versions)
 	}
 	for _, other := range []struct {
@@ -1192,88 +1199,140 @@ func TestShardRecordApplierGrants(t *testing.T) {
 		conn *pgx.Conn
 	}{{"worker", w}, {"core", c}} {
 		denied(t, other.conn, other.who, `SELECT * FROM zone_shard_changes`)
-		denied(t, other.conn, other.who, `SELECT zone_shard_change_mark('`+a+`', true, NULL)`)
+		denied(t, other.conn, other.who, `SELECT zone_shard_change_mark('`+id(1)+`', true, NULL)`)
+		denied(t, other.conn, other.who, `SELECT zone_shard_replica_report('r1', 1, 'x')`)
 	}
-	mark := func(id string, applied bool, errText any) bool {
+	mark := func(i int, applied bool, errText any) bool {
 		t.Helper()
 		var r bool
-		if err := gw.QueryRow(ctx, `SELECT zone_shard_change_mark($1, $2, $3)`, id, applied, errText).Scan(&r); err != nil {
+		if err := gw.QueryRow(ctx, `SELECT zone_shard_change_mark($1, $2, $3)`, id(i), applied, errText).Scan(&r); err != nil {
 			return false
 		}
 		return r
 	}
-	if mark(b, true, nil) {
+	if mark(4, true, nil) {
 		t.Error("marked another kind of change")
 	}
-	if _, err := gw.Exec(ctx, `SELECT zone_shard_change_mark($1, false, NULL)`, a); err == nil {
+	if _, err := gw.Exec(ctx, `SELECT zone_shard_change_mark($1, false, NULL)`, id(1)); err == nil {
 		t.Error("a refusal without a reason")
 	}
-	if !mark(a, true, nil) || mark(a, true, nil) || mark(a, false, "late") {
+	if !mark(1, true, nil) || mark(1, true, nil) || mark(1, false, "late") {
 		t.Error("the marker must work once")
 	}
-	if !mark(d, false, "a keyset the parties do not hold") {
+	if !mark(5, false, "a keyset the parties do not hold") {
 		t.Error("a refusal was not recorded")
 	}
-	// `applied` follows the zone's report: the gateway alone, or a cosigner behind, is not enough; nobody can say it on their word
-	apply := func() error {
-		_, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, a)
+	apply := func(i int) error {
+		_, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, id(i))
 		return err
 	}
-	if apply() == nil {
+	inForce := func(i int) bool {
+		t.Helper()
+		var ok bool
+		if err := w.QueryRow(ctx, `SELECT shard_change_in_force($1)`, id(i)).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if apply(1) == nil {
 		t.Fatal("applied with no zone report")
 	}
-	var hash string
-	if err := pool.QueryRow(ctx, `SELECT encode(hash, 'hex') FROM change_requests WHERE id = $1`, a).Scan(&hash); err != nil {
-		t.Fatal(err)
+	// the chain the core recomputes: sha256(previous || the change's hash), from the empty string, over the records handed to the zone
+	hashes := map[int][]byte{}
+	for i := 1; i <= 3; i++ {
+		var h []byte
+		if err := pool.QueryRow(ctx, `SELECT hash FROM change_requests WHERE id = $1`, id(i)).Scan(&h); err != nil {
+			t.Fatal(err)
+		}
+		hashes[i] = h
 	}
-	for _, s := range []struct {
-		name string
-		v    int
-	}{{"gateway", 4}, {"cosigner-b", 4}, {"cosigner-c", 3}} {
-		if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, shard_version, shard_hash) VALUES ($1, now(), $2, $3)`, s.name, s.v, hash); err != nil {
+	chain := func(upto int) string {
+		var prev []byte
+		for i := 1; i <= upto; i++ {
+			sum := sha256.Sum256(append(append([]byte{}, prev...), hashes[i]...))
+			prev = sum[:]
+		}
+		return hex.EncodeToString(prev)
+	}
+	var got string
+	if err := w.QueryRow(ctx, `SELECT shard_chain_hash(1)`).Scan(&got); err != nil || got != chain(1) {
+		t.Fatalf("the core's chain hash at 1: %q (%v), want %q", got, err, chain(1))
+	}
+	if err := w.QueryRow(ctx, `SELECT coalesce(shard_chain_hash(3), 'null')`).Scan(&got); err != nil || got != "null" {
+		t.Fatalf("a chain with versions not yet handed over must be NULL: %q %v", got, err)
+	}
+	if !mark(2, true, nil) || !mark(3, true, nil) {
+		t.Fatal("marking 2 and 3")
+	}
+	report := func(name string, v int, h string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, shard_version, shard_hash) VALUES ($1, now(), $2, $3)
+			ON CONFLICT (name) DO UPDATE SET heartbeat = now(), shard_version = $2, shard_hash = $3`, name, v, h); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var ok bool
-	if err := w.QueryRow(ctx, `SELECT shard_change_in_force($1)`, a).Scan(&ok); err != nil || ok {
-		t.Errorf("in force with a cosigner behind: %v %v", ok, err)
+	// the gateway and a cosigner are at 3, the other cosigner at 1: records 2 and 3 are not in force, record 1 is
+	report("gateway", 3, chain(3))
+	report("cosigner-b", 3, chain(3))
+	report("cosigner-c", 1, chain(1))
+	if !inForce(1) || inForce(2) || inForce(3) {
+		t.Errorf("in force with a cosigner at 1: %v %v %v", inForce(1), inForce(2), inForce(3))
 	}
-	if apply() == nil {
+	if apply(2) == nil {
 		t.Error("applied while a cosigner is behind")
+	}
+	// record 3 applied at two checkers BEFORE the core saw record 2 in force: record 2 is still in force once the third catches up to 2 or past (the chain, not "version equal")
+	report("cosigner-c", 2, chain(2))
+	if !inForce(1) || !inForce(2) || inForce(3) {
+		t.Errorf("a cosigner at 2, the others at 3: %v %v %v", inForce(1), inForce(2), inForce(3))
+	}
+	// a checker on ANOTHER chain at the version (a split) is at nothing
+	report("cosigner-c", 3, strings.Repeat("0", 64))
+	if inForce(1) || inForce(2) || inForce(3) {
+		t.Errorf("in force with a checker on another chain: %v %v %v", inForce(1), inForce(2), inForce(3))
+	}
+	if apply(3) == nil {
+		t.Error("applied while a checker holds another chain")
+	}
+	report("cosigner-c", 3, chain(3))
+	if !inForce(1) || !inForce(2) || !inForce(3) {
+		t.Errorf("all three at 3: %v %v %v", inForce(1), inForce(2), inForce(3))
 	}
 	if tag, err := w.Exec(ctx, `UPDATE zone_status SET shard_version = 99 WHERE name = 'gateway'`); err != nil || tag.RowsAffected() != 0 {
 		t.Errorf("the worker changed the gateway's row: %v %d", err, tag.RowsAffected())
 	}
-	// the version alone is not enough: a checker on ANOTHER record at the version (a split), or already past it, is not at this change
-	if _, err := pool.Exec(ctx, `UPDATE zone_status SET shard_version = 4, shard_hash = $1 WHERE name = 'cosigner-c'`, strings.Repeat("0", 64)); err != nil {
+	// gateway replicas: each reports its own row through the gateway's function; a replica behind (heartbeat fresh) holds the change back, a silent one (older than 60 s) does not
+	if _, err := gw.Exec(ctx, `SELECT zone_shard_replica_report('gw-0', 3, $1)`, chain(3)); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.QueryRow(ctx, `SELECT shard_change_in_force($1)`, a).Scan(&ok); err != nil || ok {
-		t.Errorf("in force with a checker at the version but on another record's hash: %v %v", ok, err)
-	}
-	if apply() == nil {
-		t.Error("applied while a checker holds another record at the version")
-	}
-	if _, err := pool.Exec(ctx, `UPDATE zone_status SET shard_version = 5, shard_hash = $1 WHERE name = 'cosigner-c'`, hash); err != nil {
+	if _, err := gw.Exec(ctx, `SELECT zone_shard_replica_report('gw-1', 1, $1)`, chain(1)); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.QueryRow(ctx, `SELECT shard_change_in_force($1)`, a).Scan(&ok); err != nil || ok {
-		t.Errorf("in force with a checker already past the version: %v %v", ok, err)
+	if !inForce(1) || inForce(2) || inForce(3) {
+		t.Errorf("a replica at 1: %v %v %v", inForce(1), inForce(2), inForce(3))
 	}
-	if _, err := pool.Exec(ctx, `UPDATE zone_status SET shard_version = 4, shard_hash = $1 WHERE name = 'cosigner-c'`, hash); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE zone_status SET heartbeat = now() - interval '5 minutes' WHERE name = 'gateway/gw-1'`); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.QueryRow(ctx, `SELECT shard_change_in_force($1)`, a).Scan(&ok); err != nil || !ok {
-		t.Errorf("not in force with all three at the version and the hash: %v %v", ok, err)
+	if !inForce(3) {
+		t.Error("a replica silent for 5 minutes still holds the change back")
 	}
-	if _, err := w.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, d); err == nil {
-		t.Error("a record the zone refused was marked applied")
+	if _, err := gw.Exec(ctx, `SELECT zone_shard_replica_report('bad name!', 1, 'x')`); err == nil {
+		t.Error("a replica name that is not a name was accepted")
 	}
-	if err := apply(); err != nil {
+	denied(t, w, "worker", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway/x', now())`)
+	denied(t, gw, "gateway", `INSERT INTO zone_status (name, heartbeat) VALUES ('gateway/x', now())`) // the gateway writes replica rows only through the function
+	if err := apply(3); err != nil {
 		t.Errorf("the whole zone reports the record: %v", err)
 	}
+	if apply(2) != nil || apply(1) != nil {
+		t.Error("the earlier records, in force, were not marked applied")
+	}
+	if err := apply(5); err == nil {
+		t.Error("a record the zone refused was marked applied")
+	}
 	var next int64
-	if err := w.QueryRow(ctx, `SELECT shard_next_version()`).Scan(&next); err != nil || next != 5 {
+	if err := w.QueryRow(ctx, `SELECT shard_next_version()`).Scan(&next); err != nil || next != 4 {
 		t.Errorf("next version %d %v", next, err)
 	}
 }

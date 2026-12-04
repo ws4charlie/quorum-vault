@@ -179,7 +179,37 @@ func Handle(ctx context.Context, pool *pgxpool.Pool, topic string, value []byte,
 		log.Warn("zone status message dropped", "topic", topic, "reason", err.Error())
 		return nil
 	}
-	return Upsert(ctx, pool, st)
+	if err := Upsert(ctx, pool, st); err != nil {
+		return err
+	}
+	alertShardSplit(ctx, pool, log)
+	return nil
+}
+
+// alertShardSplit says so, loudly, when two checkers hold DIFFERENT shard records: the same version with another chain hash. A cosigner cannot know every key the gateway's config holds, so the zone
+// can split on a record one checker took and another would have refused; the checkers report their chain hashes and this is where a difference is seen (and the change is not "in force").
+func alertShardSplit(ctx context.Context, pool *pgxpool.Pool, log *slog.Logger) {
+	rows, err := pool.Query(ctx, `SELECT name, shard_version, shard_hash FROM zone_status WHERE shard_version IS NOT NULL AND shard_hash IS NOT NULL AND (name IN ('gateway', 'cosigner-b', 'cosigner-c') OR name LIKE 'gateway/%')`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	byVersion := map[int64]map[string][]string{} // version -> chain hash -> checkers
+	for rows.Next() {
+		var name, h string
+		var v int64
+		if rows.Scan(&name, &v, &h) == nil {
+			if byVersion[v] == nil {
+				byVersion[v] = map[string][]string{}
+			}
+			byVersion[v][h] = append(byVersion[v][h], name)
+		}
+	}
+	for v, hs := range byVersion {
+		if len(hs) > 1 {
+			log.Error("ALERT the signing zone's checkers hold different shard records at the same version: the zone has split; no change is in force until they agree", "version", v, "checkers", hs)
+		}
+	}
 }
 
 // backoff doubles from 1 s to a cap of 30 s.

@@ -6,7 +6,7 @@ The zone's shards are the static config (`signers`, `hot_addresses`) **plus** th
 A change of kind `shard_activation`: `{version, shard: {chain, use (withdrawals|gate), index, keyset_id, scheme (ecdsa-2of3), public_key (65-byte uncompressed), address, partitions[]}}`. The parties' endpoints are never in it: each new partition's signer copies the entry the config already has for shard 0 of the same asset, with the record's keyset and key. A cosigner's config has no signer entries; it takes the hot address only.
 
 ## Who must approve it
-Two quorums of two **separate** sets of people, both over the change hash:
+Two quorums of two **separate** sets of people, both over the change hash (the approvers of a record are judged by the rule that held when it was applied: see "What a stored record is held to"):
 - the zone's **operators** (`operators` in the config), `min_operators` of them, as for a `gate_setting`;
 - the **approvers of withdrawals** (the zone's approver set, with its signed enrol/revoke log), as many as the strictest tier of the chain's assets asks (at least one).
 
@@ -24,6 +24,14 @@ Too few or invalid operator or approver signatures, the requester signed, the ad
 
 A cosigner whose config lacks the asset **waits** (ALERT) rather than dropping the record: fix the config and restart it. A record ahead of a gap waits for the missing one, at the gateway too.
 
+## What a stored record is held to
+The guard database keeps, with each record, when it was applied, the approver quorum it required and the approver log's sequence it was judged by. Reading the log back, the zone holds a stored record to **that** rule: the approvers as the log stood then (an approver disabled or revoked since still counts), the quorum stored then (a tier raised since changes nothing), the apply time inside the record's window. Disabling an approver or raising a tier never makes a live shard vanish; a NEW record needs the approvers enabled now and the quorum required now. A configuration file edit (a tier) is not in the log: the stored quorum is what protects an old record from it.
+
+A cosigner takes a forwarded record the gateway already applied with any approver it knows (enabled, disabled or revoked since); an approver it has not heard of yet is lag, not a refusal: it waits with an ALERT until its approver log catches up.
+
+## How the core knows a record is in force
+Each checker reports the version and a **chain hash** of the newest record it enforces: `sha256(previous chain hash || the hash of the record's change bytes)`. The core recomputes the chain from the records it handed to the zone (`shard_chain_hash`), so a checker that took newer records first is still "at" an older one, and two checkers on different records at one version show as a split (an ALERT in the worker's log). Each gateway replica also reports its own row (`gateway/<pod>`); a change is in force only while every replica with a heartbeat younger than 60 s agrees.
+
 ## The window binds every checker
 A record applies within its approval window at the gateway **and** at every cosigner. A cosigner that was down past the window refuses the record (and is behind from then on: every later record waits for the missing one). Proposing the record again does not help (the next record takes the next version), and there is no catch-up path for a record past its window yet: keep every checker up for the whole window of a record, and treat a cosigner that reports an older version after the window as an incident. (Open design point, reported with V14a fix1.) A message replayed from the topic after its window is not taken either: no checker can be made to apply a record the gateway refused.
 
@@ -31,6 +39,9 @@ There is no gateway signature on the forward: the zone has no gateway signing ke
 
 ## What a `gate` or `withdrawals` shard may do
 The zone enforces the use the record gave its partitions: a `gate` shard signs only payments of a Gate-governed wallet (a Vault withdrawal from it is refused whatever approvers signed), and a `withdrawals` shard is no Gate wallet's.
+
+## What a cosigner cannot check
+A cosigner's config holds no signer entries (no keyset ids), so it checks the one-role rule by address and public key through its hot addresses and its keyset log, not by keyset id; the keyset id is checked at the gateway, against the parties. A record that one checker takes and another would refuse shows as a split in the chain hashes.
 
 ## Not built
 Retiring a shard (status `retired`) is backlog; a record cannot remove or change anything. The Gate setting is still applied against the configuration file's own shards: a Gate wallet on a record's partition comes with V14c.

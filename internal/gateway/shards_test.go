@@ -54,10 +54,19 @@ func newShardKey(t *testing.T) shardKey {
 type shardRig struct {
 	*envRig
 	apKeys map[string]ed25519.PrivateKey // the approvers of withdrawals added to the zone's config: ap1, ap2 (persons that are neither operators nor the requester)
+	ed2    ed25519.PrivateKey            // a second Ed25519 operator ("op-ed2", identity frank): two Ed25519 operators can sign the approver log's changes
 }
 
 func newShardRig(t *testing.T) *shardRig {
 	r := &shardRig{envRig: newEnvRig(t), apKeys: map[string]ed25519.PrivateKey{}}
+	pub2, priv2 := newEd(t)
+	r.ed2 = priv2
+	oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"op-ed": edFile(r.edPriv.Public().(ed25519.PublicKey), "eve"), "op-ed2": edFile(pub2, "frank"),
+		"op-pk": passkeyFile(r.pk, "alice"), "op-3": passkeyFile(r.third, "carol")}, MinOperators: 2}).build(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cfg.Operators = oc
 	for _, n := range []string{"ap1", "ap2"} {
 		pub, priv := newEd(t)
 		r.apKeys[n] = priv
@@ -200,12 +209,7 @@ func TestShardRecordRefusals(t *testing.T) {
 			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.apApproval(e, "ap1"),
 				EnvelopeApproval{Actor: "alice", Signature: ed25519.Sign(r.harness.keys["alice"], h[:])})
 		}(),
-		"a disabled approver": func() GateEnvelope {
-			e := r.recEnv(1, good, envOpt{})
-			h := sha256.Sum256(e.Canonical)
-			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.apApproval(e, "ap1"),
-				EnvelopeApproval{Actor: "dave", Signature: ed25519.Sign(r.harness.keys["dave"], h[:])})
-		}(),
+
 		"an address that is not the key": bad(func(d *ShardDef) { d.Address = other.addr }),
 		"a key that is not a point":      bad(func(d *ShardDef) { d.PublicKey = "04" + strings.Repeat("00", 64) }),
 		"a compressed key":               bad(func(d *ShardDef) { d.PublicKey = hex.EncodeToString(crypto.CompressPubkey(&k.priv.PublicKey)) }),

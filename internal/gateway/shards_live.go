@@ -23,7 +23,8 @@ func (g *Gateway) ReloadShards(ctx context.Context, base *Config, router *mpcsig
 		return err
 	}
 	g.viewMu.RLock()
-	same := set.Version == g.shardVersion
+	_, head := set.ShardHead()
+	same := set.Version == g.shardVersion && head == g.shardHash // the version AND the hash: another record at the same version is a change
 	have := g.signers
 	g.viewMu.RUnlock()
 	if same {

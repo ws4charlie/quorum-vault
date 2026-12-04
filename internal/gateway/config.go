@@ -20,6 +20,7 @@ import (
 	"math/big"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -880,6 +881,9 @@ func (a ApproverFile) build(name string) (Approver, string, error) {
 		}
 	}
 	ap := Approver{Enabled: a.Enabled, Identity: cmp.Or(a.Identity, name)}
+	if strings.TrimSpace(ap.Identity) == "" {
+		return Approver{}, "", fmt.Errorf("gateway: config: approver %q has an empty identity", name)
+	}
 	switch a.Scheme {
 	case "", "ed25519":
 		raw, err := hex.DecodeString(a.PublicKey)

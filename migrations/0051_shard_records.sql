@@ -31,11 +31,52 @@ REVOKE ALL ON FUNCTION zone_shard_change_mark(uuid, boolean, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION zone_shard_change_mark(uuid, boolean, text) TO qv_gateway;
 GRANT SELECT ON zone_shard_changes TO qv_gateway;
 
--- Does the zone hold THIS record: the gateway and both cosigners report the change's version AND the hash of its bytes as the newest record they enforce. A checker on another record at the
--- same version (a split), or already past it, is not "in force" for this change; the worker marks a change applied while the zone is at it.
+-- The zone's shard records are a CHAIN: record v's chain hash is sha256(chain hash of v-1 || the hash of the change's bytes), from the empty string. Each checker reports the version and the chain hash
+-- of the newest record it ENFORCES. The core recomputes the chain from the records IT handed to the zone (changes of kind shard_activation with zone_applied_at set and no apply_error, one per
+-- version): NULL when a version is missing or held twice. So a checker is "at" a record when its reported chain hash is the core's chain hash for its reported version, whatever newer records it has taken.
+CREATE FUNCTION shard_chain_hash(p_upto bigint) RETURNS text LANGUAGE plpgsql STABLE AS $$
+DECLARE h bytea := ''::bytea; n int; r bytea; v bigint;
+BEGIN
+    IF p_upto IS NULL OR p_upto < 1 THEN RETURN ''; END IF;
+    FOR v IN 1 .. p_upto LOOP
+        SELECT count(*), (array_agg(c.hash))[1] INTO n, r FROM change_requests c
+         WHERE c.kind = 'shard_activation' AND c.zone_applied_at IS NOT NULL AND c.apply_error IS NULL AND (c.payload ->> 'version')::bigint = v;
+        IF n <> 1 THEN RETURN NULL; END IF;
+        h := sha256(h || r);
+    END LOOP;
+    RETURN encode(h, 'hex');
+END $$;
+GRANT EXECUTE ON FUNCTION shard_chain_hash(bigint) TO qv_core, qv_worker;
+
+-- Gateway replicas: the 'gateway' row is one row, written by whichever replica reported last, so one replica that failed to reload would hide behind another. Each replica also reports its own shard
+-- state in a row 'gateway/<replica>' (through zone_shard_replica_report, the only way the gateway role writes them), and a change is in force only while every replica with a fresh heartbeat agrees.
+ALTER TABLE zone_status DROP CONSTRAINT zone_status_name_check;
+ALTER TABLE zone_status ADD CONSTRAINT zone_status_name_check CHECK (name IN ('gateway', 'cosigner-b', 'cosigner-c') OR name ~ '^gateway/[A-Za-z0-9.-]{1,63}$');
+DROP POLICY zone_status_worker_read_gateway ON zone_status;
+CREATE POLICY zone_status_worker_read_gateway ON zone_status FOR SELECT TO qv_worker USING (name = 'gateway' OR name LIKE 'gateway/%');
+DO $$ BEGIN
+    EXECUTE format('CREATE POLICY zone_status_replica_definer ON zone_status FOR ALL TO %I USING (name LIKE %L) WITH CHECK (name LIKE %L)', current_user, 'gateway/%', 'gateway/%');
+END $$;
+CREATE FUNCTION zone_shard_replica_report(p_replica text, p_version bigint, p_hash text) RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+    IF p_replica IS NULL OR p_replica !~ '^[A-Za-z0-9.-]{1,63}$' THEN RAISE EXCEPTION 'a replica name is 1 to 63 of [A-Za-z0-9.-]'; END IF;
+    INSERT INTO zone_status (name, heartbeat, shard_version, shard_hash) VALUES ('gateway/' || p_replica, now(), p_version, p_hash)
+    ON CONFLICT (name) DO UPDATE SET heartbeat = now(), shard_version = excluded.shard_version, shard_hash = excluded.shard_hash;
+END $$;
+REVOKE ALL ON FUNCTION zone_shard_replica_report(text, bigint, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION zone_shard_replica_report(text, bigint, text) TO qv_gateway;
+
+-- Does the zone hold THIS record: the change was handed to the zone, and the gateway, both cosigners and every gateway replica reporting within 60 s are at or past its version on the chain the core
+-- recomputes (their chain hash is the core's chain hash at their own version, which includes this record). A checker on another record at the version (a split), or one whose chain the core cannot
+-- recompute, is not "in force" for this change; one that took newer records first still is.
 CREATE FUNCTION shard_change_in_force(p_id uuid) RETURNS boolean LANGUAGE sql STABLE AS $$
-    SELECT (SELECT count(*) FROM zone_status z
-             WHERE z.name IN ('gateway', 'cosigner-b', 'cosigner-c') AND z.shard_version = (c.payload ->> 'version')::bigint AND z.shard_hash = encode(c.hash, 'hex')) = 3
+    SELECT c.zone_applied_at IS NOT NULL AND c.apply_error IS NULL
+       AND (SELECT count(*) FROM zone_status z
+             WHERE z.name IN ('gateway', 'cosigner-b', 'cosigner-c') AND z.shard_version >= (c.payload ->> 'version')::bigint AND z.shard_hash IS NOT NULL
+               AND z.shard_hash = shard_chain_hash(z.shard_version)) = 3
+       AND NOT EXISTS (SELECT 1 FROM zone_status g WHERE g.name LIKE 'gateway/%' AND g.heartbeat > now() - interval '60 seconds'
+               AND NOT (g.shard_version >= (c.payload ->> 'version')::bigint AND g.shard_hash IS NOT NULL AND g.shard_hash = shard_chain_hash(g.shard_version)))
       FROM change_requests c WHERE c.id = p_id AND c.kind = 'shard_activation'
 $$;
 GRANT EXECUTE ON FUNCTION shard_change_in_force(uuid) TO qv_core, qv_worker;

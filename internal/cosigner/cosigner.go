@@ -57,7 +57,8 @@ func (c *Cosigner) ReloadShards(ctx context.Context, base *gateway.Config, guard
 		return err
 	}
 	c.mu.RLock()
-	same := set.Version == c.shardVersion
+	_, head := set.ShardHead()
+	same := set.Version == c.shardVersion && head == c.shardHash
 	c.mu.RUnlock()
 	if same {
 		return nil

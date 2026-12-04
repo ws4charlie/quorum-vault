@@ -94,7 +94,7 @@ kw approve-change -id "$CHG" -user carol -passkey "$S/op-carol.passkey" || bad "
 con -o "$d/ch2.json" "$API/approvals/shard_activation/$CHG"
 jq -e '.status == "pending"' "$d/ch2.json" > /dev/null && echo "after the two operators the change is still pending: the approvers have not signed" || bad "the change is not pending after the operators alone: $(head -c 400 "$d/ch2.json")"
 sleep 12   # several applier rounds: with the operators alone the zone must hold nothing
-db status -change "$CHG" > "$d/st0.json"; jq -e '(.zone_status | [.gateway, ."cosigner-b", ."cosigner-c"] | all(. == 0)) and (.change.handed_over | not)' "$d/st0.json" > /dev/null \
+db status -change "$CHG" > "$d/st0.json"; jq -e --argjson v "$VER" '(.zone_status | [.gateway, ."cosigner-b", ."cosigner-c"] | all(. == ($v - 1))) and (.change.handed_over | not)' "$d/st0.json" > /dev/null \
   || bad "the zone took a record signed by the operators alone: $(cat "$d/st0.json")"
 db approve -change "$CHG" -seed "$S/auto-approver.seed" -actor auto || bad "the approver's approval"
 
@@ -120,7 +120,7 @@ done
 
 echo "-- 5. one transfer signed from the new partition"
 JOB="shardrec-$RUN"
-db job -signing "$SIGNING" -seed "$S/auto-approver.seed" -partition "$NEWP" -from "$ADDR" -to "0x000000000000000000000000000000000000dEaD" -amount 1000000000000000 -id "$JOB" || { bad "could not queue the job"; exit 1; }
+db job -signing "$SIGNING" -seed "$S/auto-approver.seed" -partition "$NEWP" -from "$ADDR" -to "0x000000000000000000000000000000000000dEaD" -amount "$((1000000000000000 + RUN % 1000000))" -id "$JOB" || { bad "could not queue the job"; exit 1; }
 signed=""
 for _ in $(seq 1 12); do
   db wait -id "$JOB" -from "$ADDR" -timeout 15s && { signed=1; break; }; [ $? = 3 ] || break

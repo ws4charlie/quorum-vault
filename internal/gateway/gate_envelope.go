@@ -219,8 +219,13 @@ func (g *Guard) applyGateEnvelope(ctx context.Context, cfg *Config, env GateEnve
 	if ch.Version != cur.Version+1 {
 		return fmt.Errorf("%w: %w: version %d, the zone holds %d", ErrGateChangeRefused, ErrGateVersionGap, ch.Version, cur.Version)
 	}
+	// the configuration the setting is checked against includes the shard records the guard holds: a wallet may sit on a record's partition (a gate shard), and not on a withdrawals shard
+	effCfg, _, err := g.EffectiveShards(ctx, cfg)
+	if err != nil {
+		return err
+	}
 	next := cur.clone()
-	if err := next.apply(cfg, ch, true); err != nil {
+	if err := next.apply(effCfg, ch, true); err != nil {
 		if errors.Is(err, errGateConfigFit) {
 			return fmt.Errorf("%w: %w", ErrGateConfigDependent, err)
 		}

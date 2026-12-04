@@ -246,6 +246,10 @@ CREATE TABLE IF NOT EXISTS shard_changes (
     applied_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- what the checker recorded at apply (V14a fix2): the approver quorum it required and the approver log's sequence it judged by. The fold holds a stored record to these, not to today's approvers or tiers.
+ALTER TABLE shard_changes ADD COLUMN IF NOT EXISTS quorum int;
+ALTER TABLE shard_changes ADD COLUMN IF NOT EXISTS approver_seq bigint;
+
 CREATE OR REPLACE TRIGGER shard_changes_no_update_delete
     BEFORE UPDATE OR DELETE ON shard_changes
     FOR EACH ROW EXECUTE FUNCTION audit_log_append_only();

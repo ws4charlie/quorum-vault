@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -174,6 +175,24 @@ func UpsertZoneStatus(ctx context.Context, db ZoneStatusExec, st ZoneStatus) err
 	return err
 }
 
+// replicaName is this process's name in the replica rows: its host name (the pod's), cut to the characters a row name allows.
+func replicaName() string {
+	h, _ := os.Hostname()
+	var b []byte
+	for _, c := range []byte(h) {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' {
+			b = append(b, c)
+		}
+	}
+	if len(b) == 0 {
+		return "unknown"
+	}
+	if len(b) > 63 {
+		b = b[:63]
+	}
+	return string(b)
+}
+
 func nullStr(s string) any {
 	if s == "" {
 		return nil
@@ -201,6 +220,12 @@ func RunZoneStatus(ctx context.Context, db ZoneStatusExec, g *Guard, cfg *Config
 		st, note := g.zoneStatus(rctx, cfg, name, time.Now())
 		parts.note(log, "zone status: a part of the report cannot be read", note)
 		err := UpsertZoneStatus(rctx, db, st)
+		if err == nil && name == "gateway" && st.ShardVersion != nil {
+			// this replica's own shard state, in its own row: one replica that failed to reload does not hide behind another's report (migration 0051)
+			if _, rerr := db.Exec(rctx, `SELECT zone_shard_replica_report($1, $2, $3)`, replicaName(), *st.ShardVersion, nullStr(st.ShardHash)); rerr != nil {
+				send.note(log, "this gateway replica's shard state could not be reported", fmt.Sprint(rerr))
+			}
+		}
 		if ctx.Err() == nil {
 			if err != nil {
 				send.note(log, "zone status could not be reported; the console shows the zone's last report", fmt.Sprint(err))

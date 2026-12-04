@@ -65,6 +65,9 @@ var (
 	ErrShardStale           = errors.New("gateway: shard record is not newer than the zone's shards")
 	ErrShardGap             = errors.New("gateway: shard record is ahead of the zone's shards: an earlier version is missing")
 	ErrShardConfigDependent = errors.New("gateway: shard record depends on this checker's configuration")
+	// ErrShardApproversLagging: a forwarded record falls short of the approver quorum only because an approver it names is not (yet) in THIS checker's approver log (an enrolment that has not
+	// reached it). Not final: the checker waits with an ALERT, as a withdrawal waits for a lagging approver (lagRetry).
+	ErrShardApproversLagging = errors.New("gateway: shard record names an approver this checker's approver log does not hold yet")
 	// ErrShardKeysetMismatch is the keyset check failing (the parties do not report the keyset with that key). The gateway refuses; the cosigners, which do not ask the parties, never raise it.
 	ErrShardKeysetMismatch = errors.New("gateway: the parties do not report this keyset with this public key")
 )
@@ -165,6 +168,11 @@ func SummarizeShardPayload(payload []byte) change.Summary {
 type ShardRow struct {
 	Version  int64
 	Envelope GateEnvelope
+	// What the checker recorded when it APPLIED the record: when, the approver quorum it required, and the approver log's sequence it judged by. The fold judges a stored record by these (the
+	// rule that held at apply time), never by today's approvers or tiers: disabling an approver, or raising a tier, must not make a live shard vanish.
+	AppliedAt   time.Time
+	Quorum      int
+	ApproverSeq int64
 }
 
 func (c *Config) openShardEnvelope(env GateEnvelope) (ShardPayload, change.Fields, error) {
@@ -215,16 +223,25 @@ func (c *Config) shardApproverQuorum(chain string) int {
 	return n
 }
 
+// How a record's approvers are judged.
+type approverMode int
+
+const (
+	approversNew       approverMode = iota // a NEW record at the gateway: the approvers enabled NOW, the quorum required NOW
+	approversForwarded                     // a record the gateway already applied, at a cosigner: any approver this checker knows (enabled or not, revoked since too); a missing one is lag
+	approversStored                        // a stored row read back by the fold: the approvers of the log as it stood at the row's apply, the quorum stored with it
+)
+
 // verifyShardEnvelope counts the two quorums of a record over the bytes' hash. The operators of the zone (Operators, VerifyHash, the requester never counts) and the approvers of its
-// withdrawals (the effective ApproverSet: the same identities and the same verifier as a withdrawal's approvals, the requester excluded). The two sets are separate people: an identity that is an
-// operator counts as an operator only, never also as an approver. A record signed by operators alone, or by approvers alone, does not verify. with former, an approver a signed revoke
-// removed still counts (the fold reads back a record the approver signed while they served; a NEW record never takes a revoked approver).
-func (c *Config) verifyShardEnvelope(env GateEnvelope, p ShardPayload, f change.Fields, aps *ApproverSet, former bool) (ops, approvers []string, err error) {
+// withdrawals (the ApproverSet given: the same identities and the same verifier as a withdrawal's approvals, the requester excluded). The two sets are separate people: an identity that is an
+// operator counts as an operator only, never also as an approver. A record signed by operators alone, or by approvers alone, does not verify. mode says which approvers count and which quorum
+// (see approverMode); storedQuorum is the quorum of an approversStored row. It returns the quorum it required.
+func (c *Config) verifyShardEnvelope(env GateEnvelope, p ShardPayload, f change.Fields, aps *ApproverSet, mode approverMode, storedQuorum int) (ops, approvers []string, quorum int, err error) {
 	if c.Operators == nil {
-		return nil, nil, errors.New("the zone's config has no operators section: a shard cannot be approved")
+		return nil, nil, 0, errors.New("the zone's config has no operators section: a shard cannot be approved")
 	}
 	if aps == nil {
-		return nil, nil, errors.New("the zone has no approvers: a shard cannot be approved")
+		return nil, nil, 0, errors.New("the zone has no approvers: a shard cannot be approved")
 	}
 	hash := sha256.Sum256(env.Canonical)
 	var sigs []OperatorSignature
@@ -239,25 +256,45 @@ func (c *Config) verifyShardEnvelope(env GateEnvelope, p ShardPayload, f change.
 	}
 	ops, err = c.Operators.VerifyHash(hash[:], sigs, VerifyOptions{RequestedBy: f.RequestedBy, Stream: StreamShards, Seq: p.Version})
 	if err != nil {
-		return nil, nil, fmt.Errorf("operators: %w", err)
+		return nil, nil, 0, fmt.Errorf("operators: %w", err)
 	}
 	isOperator := map[string]bool{}
 	for _, n := range ops {
 		isOperator[strings.ToLower(c.Operators.identityOf(n))] = true
 	}
+	known := func(actor string) bool { // an approver this checker's log holds (any state), by identity
+		for _, ap := range aps.Approvers {
+			if strings.EqualFold(ap.Identity, actor) {
+				return true
+			}
+		}
+		for _, ap := range aps.Former {
+			if strings.EqualFold(ap.Identity, actor) {
+				return true
+			}
+		}
+		return false
+	}
 	seen := map[string]bool{}
+	lagging := false
 	for _, a := range env.Approvals {
+		if a.Actor == "" {
+			continue
+		}
 		cands := map[string]Approver{}
 		for n, ap := range aps.Approvers {
-			if strings.EqualFold(ap.Identity, a.Actor) && ap.Enabled {
+			if strings.EqualFold(ap.Identity, a.Actor) && (ap.Enabled || mode == approversForwarded) {
 				cands[n] = ap
 			}
 		}
-		if former {
+		if mode == approversForwarded {
 			for n, ap := range aps.Former {
 				if strings.EqualFold(ap.Identity, a.Actor) {
 					cands[n] = ap
 				}
+			}
+			if len(cands) == 0 && !isOperator[strings.ToLower(a.Actor)] && !known(a.Actor) && len(c.Operators.namesByIdentity(a.Actor)) == 0 {
+				lagging = true // an actor this checker has never heard of: an enrolment may still be on its way
 			}
 		}
 		for n, ap := range cands {
@@ -266,7 +303,7 @@ func (c *Config) verifyShardEnvelope(env GateEnvelope, p ShardPayload, f change.
 			}
 			id := strings.ToLower(ap.Identity)
 			if strings.EqualFold(ap.Identity, f.RequestedBy) {
-				return nil, nil, fmt.Errorf("approver %q is the requester of this change (identity %q) and may not sign it", n, ap.Identity)
+				return nil, nil, 0, fmt.Errorf("approver %q is the requester of this change (identity %q) and may not sign it", n, ap.Identity)
 			}
 			if isOperator[id] || seen[id] {
 				continue // one person counts once, and an operator does not also count as an approver
@@ -276,10 +313,18 @@ func (c *Config) verifyShardEnvelope(env GateEnvelope, p ShardPayload, f change.
 		}
 	}
 	sort.Strings(approvers)
-	if need := c.shardApproverQuorum(p.Shard.Chain); len(approvers) < need {
-		return nil, nil, fmt.Errorf("%d valid approvals of distinct approvers (not operators), %d needed: a shard record needs the approvers of withdrawals as well as the operators", len(approvers), need)
+	quorum = c.shardApproverQuorum(p.Shard.Chain)
+	if mode == approversStored {
+		quorum = max(storedQuorum, 1)
 	}
-	return ops, approvers, nil
+	if len(approvers) < quorum {
+		err := fmt.Errorf("%d valid approvals of distinct approvers (not operators), %d needed: a shard record needs the approvers of withdrawals as well as the operators", len(approvers), quorum)
+		if lagging {
+			return nil, nil, 0, fmt.Errorf("%w: %v", ErrShardApproversLagging, err)
+		}
+		return nil, nil, 0, err
+	}
+	return ops, approvers, quorum, nil
 }
 
 // ShardRecord is an applied record as the fold keeps it.
@@ -298,11 +343,12 @@ type ShardSet struct {
 	Records   []ShardRecord
 	Ignored   int      // rows that do not verify, are not the next version, or conflict with the config
 	Conflicts []string // why verified rows were skipped (for the ALERT)
+	Chain     string   // the chain hash of the newest record: sha256(previous chain hash || the hash of the change's bytes), from the empty string (the core recomputes it: shard_chain_hash)
 	partIdx   map[string]int
 }
 
 func (s *ShardSet) clone() *ShardSet {
-	c := &ShardSet{Version: s.Version, Records: slices.Clone(s.Records), Ignored: s.Ignored, Conflicts: slices.Clone(s.Conflicts), partIdx: map[string]int{}}
+	c := &ShardSet{Version: s.Version, Records: slices.Clone(s.Records), Ignored: s.Ignored, Conflicts: slices.Clone(s.Conflicts), Chain: s.Chain, partIdx: map[string]int{}}
 	for k, v := range s.partIdx {
 		c.partIdx[k] = v
 	}
@@ -312,7 +358,7 @@ func (s *ShardSet) clone() *ShardSet {
 // checkShard is what makes a verified record fit THIS zone: the chain is an EVM chain of the config; every partition's asset is one of its assets; the shard index is held by no config shard (any
 // asset) and no earlier record; no partition, address (hot, cold, factory, sweep destination) or keyset id / public key is already used by the config or an earlier record, on any chain; and a
 // gateway's config has a signer template for every asset (a cosigner's config has no signers at all).
-func (c *Config) checkShard(def ShardDef, set *ShardSet) error {
+func (c *Config) checkShard(def ShardDef, set *ShardSet, kv *KeysetView) error {
 	cc := c.Chains[def.Chain]
 	if cc == nil || cc.Family != FamilyEVM {
 		return fmt.Errorf("%w: chain %q is not an EVM chain of this zone's config", ErrShardConfigDependent, def.Chain)
@@ -336,6 +382,16 @@ func (c *Config) checkShard(def ShardDef, set *ShardSet) error {
 	for id, sf := range c.Signers {
 		if sf.KeysetID == def.KeysetID || (sf.PublicKey != "" && strings.EqualFold(sf.PublicKey, def.PublicKey)) {
 			return fmt.Errorf("%w: the keyset %s or its public key is already the config's signer of %s: a key has one role", ErrShardRefused, def.KeysetID, id)
+		}
+	}
+	// the keyset log's generations (any state: candidates, active, draining, retired): the address and the public key of any of them is that shard's, never a new shard's
+	if kv != nil {
+		for sid, gens := range kv.gens {
+			for gen, e := range gens {
+				if strings.EqualFold(e.Address, def.Address) || (e.PublicKey != "" && strings.EqualFold(e.PublicKey, def.PublicKey)) {
+					return fmt.Errorf("%w: the address or key is generation %d of shard %s in the keyset log: a key has one role", ErrShardRefused, gen, sid)
+				}
+			}
 		}
 	}
 	for _, r := range set.Records {
@@ -427,9 +483,9 @@ func (c *Config) shardTemplate(chain string, pk partition.Key) (SignerFile, bool
 	return best, found
 }
 
-// resolveShardRow is what the fold does with a stored row: the payload its bytes say, verified. A row whose bytes do not parse, whose operators do not verify or whose version is not the
-// row's is an error.
-func (c *Config) resolveShardRow(r ShardRow, aps *ApproverSet) (ShardPayload, []string, []string, change.Fields, error) {
+// resolveShardRow is what the fold does with a stored row: the payload its bytes say, verified by the rule that held when it was applied: the operators (with their retirement bounds), the
+// approvers of the log as it stood at the row's apply (arows up to the stored sequence) and the quorum stored with the row, and the apply time inside the record's window.
+func (c *Config) resolveShardRow(r ShardRow, arows []ApproverChange) (ShardPayload, []string, []string, change.Fields, error) {
 	p, f, err := c.openShardEnvelope(r.Envelope)
 	if err != nil {
 		return p, nil, nil, f, err
@@ -437,26 +493,51 @@ func (c *Config) resolveShardRow(r ShardRow, aps *ApproverSet) (ShardPayload, []
 	if p.Version != r.Version {
 		return p, nil, nil, f, fmt.Errorf("the row says version %d, the bytes say %d", r.Version, p.Version)
 	}
-	ops, apprs, err := c.verifyShardEnvelope(r.Envelope, p, f, aps, true)
+	if r.AppliedAt.IsZero() || r.AppliedAt.After(f.ExpiresAt) || r.AppliedAt.Add(c.Operators.MaxAgeOrDefault()).Before(f.CreatedAt) {
+		return p, nil, nil, f, fmt.Errorf("the row says it was applied at %s, outside the record's window %s to %s", r.AppliedAt.UTC().Format(time.RFC3339), f.CreatedAt.UTC().Format(time.RFC3339), f.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	aps := c.foldApproversAt(arows, r.ApproverSeq)
+	ops, apprs, _, err := c.verifyShardEnvelope(r.Envelope, p, f, aps, approversStored, r.Quorum)
 	return p, ops, apprs, f, err
 }
 
+// foldApproversAt is the approver set as it stood after the log's change number seq (the rows above it are not applied): the set a record applied at that sequence was judged by.
+func (c *Config) foldApproversAt(rows []ApproverChange, seq int64) *ApproverSet {
+	s := c.StaticApprovers()
+	for _, r := range rows {
+		if r.Seq > seq {
+			continue
+		}
+		if _, err := c.Operators.verify(r); err != nil || r.Seq <= s.Seq {
+			s.Ignored++
+			continue
+		}
+		if err := s.apply(c, r, false); err != nil {
+			s.Ignored++
+		}
+	}
+	return s
+}
+
 // FoldShards folds the stored records, in version order, into the zone's ShardSet. A row is skipped (counted) when it does not verify, is not exactly the next version, or does not fit the
-// config. It never fails: the zone keeps working with the config's shards and the records that do verify.
-func (c *Config) FoldShards(rows []ShardRow, aps *ApproverSet) *ShardSet {
+// config. It never fails: the zone keeps working with the config's shards and the records that do verify. arows is the approver log and kv the keyset log of the same guard.
+func (c *Config) FoldShards(rows []ShardRow, arows []ApproverChange, kv *KeysetView) *ShardSet {
 	set := &ShardSet{partIdx: map[string]int{}}
 	for _, r := range rows {
-		p, ops, apprs, f, err := c.resolveShardRow(r, aps)
+		p, ops, apprs, f, err := c.resolveShardRow(r, arows)
 		if err != nil || p.Version != set.Version+1 {
 			set.Ignored++
 			continue
 		}
-		if err := c.checkShard(p.Shard, set); err != nil {
+		if err := c.checkShard(p.Shard, set, kv); err != nil {
 			set.Ignored++
 			set.Conflicts = append(set.Conflicts, fmt.Sprintf("record %d: %v", p.Version, err))
 			continue
 		}
 		hash := sha256.Sum256(r.Envelope.Canonical)
+		prev, _ := hex.DecodeString(set.Chain)
+		chain := sha256.Sum256(append(prev, hash[:]...))
+		set.Chain = hex.EncodeToString(chain[:])
 		set.Records = append(set.Records, ShardRecord{Version: p.Version, Def: p.Shard, Operators: slices.Clone(ops), Approvers: slices.Clone(apprs), Hash: hex.EncodeToString(hash[:]), ChangeID: f.ID})
 		set.Version = p.Version
 		for _, id := range p.Shard.Partitions {
@@ -536,7 +617,7 @@ func (s *ShardSet) ShardPartitions() []string {
 // ---- storage and apply ----
 
 func loadShardRows(ctx context.Context, q queryer) ([]ShardRow, error) {
-	rows, err := q.Query(ctx, `SELECT version, envelope FROM shard_changes ORDER BY version, id`)
+	rows, err := q.Query(ctx, `SELECT version, envelope, applied_at, coalesce(quorum, 0), coalesce(approver_seq, 0) FROM shard_changes ORDER BY version, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +626,7 @@ func loadShardRows(ctx context.Context, q queryer) ([]ShardRow, error) {
 	for rows.Next() {
 		var r ShardRow
 		var env []byte
-		if err := rows.Scan(&r.Version, &env); err != nil {
+		if err := rows.Scan(&r.Version, &env, &r.AppliedAt, &r.Quorum, &r.ApproverSeq); err != nil {
 			return nil, err
 		}
 		if len(env) > shardEnvelopeMaxJSONSize*4 || json.Unmarshal(env, &r.Envelope) != nil {
@@ -560,17 +641,29 @@ func loadShardRows(ctx context.Context, q queryer) ([]ShardRow, error) {
 // whose address is not a hot address the cosigner holds). nil: no check.
 type KeysetChecker func(ctx context.Context, def ShardDef) error
 
+// foldCurrent loads the three logs of the guard (shard records, approvers, keysets) and folds the records against them.
+func (g *Guard) foldCurrent(ctx context.Context, q queryer, base *Config) (*ShardSet, []ApproverChange, *KeysetView, error) {
+	rows, err := loadShardRows(ctx, q)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	arows, err := loadApproverRows(ctx, q)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	kv, err := g.EffectiveKeysets(ctx, base)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return base.FoldShards(rows, arows, kv), arows, kv, nil
+}
+
 // EffectiveShards loads and folds the guard's records and returns the zone's configuration with them added.
 func (g *Guard) EffectiveShards(ctx context.Context, base *Config) (*Config, *ShardSet, error) {
-	rows, err := loadShardRows(ctx, g.pool)
+	set, _, _, err := g.foldCurrent(ctx, g.pool, base)
 	if err != nil {
 		return nil, nil, err
 	}
-	aps, err := g.EffectiveApprovers(ctx, base)
-	if err != nil {
-		return nil, nil, err
-	}
-	set := base.FoldShards(rows, aps)
 	eff, err := base.WithShards(set)
 	return eff, set, err
 }
@@ -589,7 +682,7 @@ func (g *Guard) ApplyForwardedShardEnvelope(ctx context.Context, cfg *Config, en
 
 func (g *Guard) applyShardEnvelope(ctx context.Context, cfg *Config, env GateEnvelope, now time.Time, actor string, first bool, check KeysetChecker) error {
 	refuse := func(err error) error {
-		if errors.Is(err, ErrShardConfigDependent) || errors.Is(err, ErrShardRefused) || errors.Is(err, ErrShardKeysetMismatch) {
+		if errors.Is(err, ErrShardConfigDependent) || errors.Is(err, ErrShardRefused) || errors.Is(err, ErrShardKeysetMismatch) || errors.Is(err, ErrShardApproversLagging) {
 			return err
 		}
 		return fmt.Errorf("%w: %w", ErrShardRefused, err)
@@ -602,17 +695,21 @@ func (g *Guard) applyShardEnvelope(ctx context.Context, cfg *Config, env GateEnv
 	if err != nil {
 		return err
 	}
-	ops, apprs, err := cfg.verifyShardEnvelope(env, p, f, aps, false)
+	mode := approversNew
+	if !first {
+		mode = approversForwarded // the gateway applied it: any approver this checker knows counts, and one it does not know yet is lag, not a refusal
+	}
+	ops, apprs, quorum, err := cfg.verifyShardEnvelope(env, p, f, aps, mode, 0)
 	if err != nil {
 		return refuse(err)
 	}
 	hash := sha256.Sum256(env.Canonical)
 	hashHex := hex.EncodeToString(hash[:])
 	// What an already stored record needs is decided first: the same envelope again is not an error, whatever the clock says.
-	if rows, err := loadShardRows(ctx, g.pool); err != nil {
+	if cur, _, _, err := g.foldCurrent(ctx, g.pool, cfg); err != nil {
 		return err
 	} else {
-		for _, r := range cfg.FoldShards(rows, aps).Records {
+		for _, r := range cur.Records {
 			if r.Version == p.Version && r.Hash == hashHex {
 				return nil // already applied
 			}
@@ -641,11 +738,10 @@ func (g *Guard) applyShardEnvelope(ctx context.Context, cfg *Config, env GateEnv
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-shard-records'))`); err != nil {
 		return err
 	}
-	rows, err := loadShardRows(ctx, tx)
+	cur, _, kv, err := g.foldCurrent(ctx, tx, cfg)
 	if err != nil {
 		return err
 	}
-	cur := cfg.FoldShards(rows, aps)
 	for _, r := range cur.Records {
 		if r.Version == p.Version && r.Hash == hashHex {
 			return nil // applied by a concurrent apply
@@ -657,20 +753,21 @@ func (g *Guard) applyShardEnvelope(ctx context.Context, cfg *Config, env GateEnv
 	if p.Version != cur.Version+1 {
 		return fmt.Errorf("%w: record %d, the zone holds %d", ErrShardGap, p.Version, cur.Version) // not final: an earlier record may still come
 	}
-	if err := cfg.checkShard(p.Shard, cur); err != nil {
+	if err := cfg.checkShard(p.Shard, cur, kv); err != nil {
 		return refuse(err)
 	}
 	if err := cfg.checkEffective(cur, p); err != nil {
 		return refuse(err)
 	}
 	envJSON, _ := json.Marshal(env)
-	if _, err := tx.Exec(ctx, `INSERT INTO shard_changes (version, envelope) VALUES ($1, $2)`, p.Version, envJSON); err != nil {
+	// applied_at, the quorum required and the approver log's sequence judged by: what the fold holds the stored record to, whatever the approvers and tiers become
+	if _, err := tx.Exec(ctx, `INSERT INTO shard_changes (version, envelope, applied_at, quorum, approver_seq) VALUES ($1, $2, $3, $4, $5)`, p.Version, envJSON, now.UTC(), quorum, aps.Seq); err != nil {
 		return err
 	}
 	parts := slices.Clone(p.Shard.Partitions)
 	sort.Strings(parts)
 	pj, _ := json.Marshal(map[string]any{"version": p.Version, "chain": p.Shard.Chain, "use": p.Shard.Use, "index": p.Shard.Index, "keyset_id": p.Shard.KeysetID, "address": p.Shard.Address,
-		"partitions": parts, "operators": ops, "approvers": apprs, "signers": cfg.Operators.signers(ops), "change_id": f.ID, "requested_by": f.RequestedBy, "change_hash": hashHex})
+		"partitions": parts, "operators": ops, "approvers": apprs, "approver_quorum": quorum, "approver_seq": aps.Seq, "signers": cfg.Operators.signers(ops), "change_id": f.ID, "requested_by": f.RequestedBy, "change_hash": hashHex})
 	if _, err := audit.AppendTx(ctx, tx, domain.AuditEvent{Actor: actor, Type: EventShardActivated, Payload: pj}, ""); err != nil {
 		return fmt.Errorf("gateway: audit %s: %w", EventShardActivated, err)
 	}
@@ -701,11 +798,8 @@ func (g *Guard) ShardVersion(ctx context.Context, cfg *Config) (int64, error) {
 	return set.Version, nil
 }
 
-// ShardHead is the version and the hash (hex SHA-256 of the change's bytes) of the newest record of the set: what a checker reports, so a split (two different records at one version) shows.
+// ShardHead is the version and the CHAIN hash of the newest record: what a checker reports. The chain hash covers every record up to that version, so the core can tell which records a checker
+// holds from the one value, and a split (two different records at a version) shows.
 func (s *ShardSet) ShardHead() (int64, string) {
-	if len(s.Records) == 0 {
-		return 0, ""
-	}
-	last := s.Records[len(s.Records)-1]
-	return last.Version, last.Hash
+	return s.Version, s.Chain
 }

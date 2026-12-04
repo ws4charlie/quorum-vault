@@ -351,6 +351,13 @@ func consumeShard(ctx context.Context, g *Guard, cfg *Config, actor string, env 
 			log.Error("ALERT shard record is ahead of this cosigner: an earlier record is missing; waiting for it", "error", err.Error())
 		}
 		return false
+	case errors.Is(err, ErrShardApproversLagging):
+		// an approver the record names is not in this cosigner's approver log yet (an enrolment still on its way): wait and try again, as a withdrawal waits for a lagging approver
+		if v, ok := gapAlerted.Load(actor + "/shard-approvers"); !ok || v != err.Error() {
+			gapAlerted.Store(actor+"/shard-approvers", err.Error())
+			log.Error("ALERT shard record names an approver this cosigner does not know yet: waiting for its approver log to catch up, not refusing the record", "error", err.Error())
+		}
+		return false
 	case errors.Is(err, ErrShardRefused):
 		id := "unknown"
 		if f, perr := changeID(env); perr == nil {
