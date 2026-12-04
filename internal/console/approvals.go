@@ -475,3 +475,29 @@ func decimalText(amt *big.Int, decimals int) string {
 	}
 	return whole + "." + frac
 }
+
+// cancelChange is POST /console/v1/changes/{id}/cancel: the requester withdraws a change that is still pending (an operator who stops a proposal). Anyone else is
+// 403 forbidden; a change that is no longer pending is 409 change_not_pending (an approved one 409 change_approved). The result is the item, now cancelled.
+func (a *API) cancelChange(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.FromContext(r.Context())
+	if a.d.Service == nil {
+		WriteError(w, &Error{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "change requests are not available"})
+		return
+	}
+	ctx := custody.WithIdentity(custody.WithActor(r.Context(), p.Sub), custody.IdentityOf(p))
+	c, err := a.d.Service.CancelChange(ctx, r.PathValue("id"), p.Sub)
+	switch {
+	case err == nil:
+		WriteJSON(w, http.StatusOK, a.changeItem(c, ""))
+	case errors.Is(err, custody.ErrNotFound):
+		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such change"})
+	case errors.Is(err, custody.ErrNotRequester):
+		WriteError(w, &Error{Status: http.StatusForbidden, Code: CodeForbidden, Message: "only the person who requested the change can withdraw it"})
+	case errors.Is(err, custody.ErrChangeApproved):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: "change_approved", Message: "the change is already approved, so it can no longer be withdrawn"})
+	case errors.Is(err, custody.ErrChangeNotPending):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: "change_not_pending", Message: "the change is no longer pending"})
+	default:
+		a.internal(w, "cancel change", err)
+	}
+}

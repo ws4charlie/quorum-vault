@@ -270,3 +270,180 @@ func TestGateSettingFlowRejectedAndIdempotentPropose(t *testing.T) {
 		}
 	}
 }
+
+// V9.1: cancelling a gate_setting flow before approval withdraws its change request, atomically with the cancel.
+func TestCancelWithdrawsThePendingChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "c1").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	if c.Status != custody.ChangePending {
+		t.Fatalf("change %s", c.Status)
+	}
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.svc.GetChange(ctx, c.ID)
+	if err != nil || got.Status != custody.ChangeCancelled {
+		t.Fatalf("change after the cancel: %+v %v", got.Status, err)
+	}
+	// an approval is refused as for any settled change
+	if _, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "bob", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrChangeNotPending) {
+		t.Errorf("approval of the cancelled change: %v", err)
+	}
+	if n := r.audit(t, "change.cancelled", c.ID); n != 1 {
+		t.Errorf("change.cancelled events: %d", n)
+	}
+	var flowID, by string
+	if err := r.pool.QueryRow(ctx, `SELECT payload->>'flow_id', payload->>'requested_by' FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change_id'=$1`, c.ID).Scan(&flowID, &by); err != nil || flowID != f.ID.String() || by != "carol" {
+		t.Errorf("the event: flow_id=%q requested_by=%q (%v)", flowID, by, err)
+	}
+	f2, _ := flow.Get(ctx, r.pool, org, f.ID)
+	if f2.Status != flow.FlowCancelled {
+		t.Errorf("flow %s", f2.Status)
+	}
+}
+
+// Someone other than the requester (not an admin) cannot cancel: the flow and its change stay as they are. An admin can.
+func TestCancelByAnotherPersonIsRefused(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "c2").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "mallory", false); !errors.Is(err, flow.ErrNotRequester) {
+		t.Fatalf("cancel by another operator: %v", err)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangePending {
+		t.Errorf("the change is %s after a refused cancel", got.Status)
+	}
+	if f2, _ := flow.Get(ctx, r.pool, org, f.ID); f2.Status == flow.FlowCancelled {
+		t.Error("the flow was cancelled by another operator")
+	}
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "root", true); err != nil {
+		t.Fatalf("cancel by an admin: %v", err)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeCancelled {
+		t.Errorf("the change is %s after the admin's cancel", got.Status)
+	}
+}
+
+// An approved change is not withdrawn: the cancel is refused and nothing changes.
+func TestCancelAfterApprovalIsRefused(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "c3").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	r.approve(t, c.ID, "alice", "bob")
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false); !errors.Is(err, flow.ErrIrreversible) {
+		t.Fatalf("cancel after approval: %v", err)
+	}
+	if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeApproved {
+		t.Errorf("the change is %s", got.Status)
+	}
+	if f2, _ := flow.Get(ctx, r.pool, org, f.ID); f2.Status == flow.FlowCancelled {
+		t.Error("the flow was cancelled")
+	}
+	if n := r.audit(t, "change.cancelled", c.ID); n != 0 {
+		t.Errorf("change.cancelled events: %d", n)
+	}
+}
+
+// A change that has expired is left as it is (expired); the flow still cancels.
+func TestCancelWhenTheChangeAlreadyExpired(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.until(t, r.start(t, "carol", "c4").ID, waitingAt("await_approval"))
+	c := r.changeOf(t, f)
+	r.svc.Now = func() time.Time { return time.Now().Add(3 * time.Hour) } // past the change's expiry
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	if f2, _ := flow.Get(ctx, r.pool, org, f.ID); f2.Status != flow.FlowCancelled {
+		t.Errorf("flow %s", f2.Status)
+	}
+	got, _ := r.svc.GetChange(ctx, c.ID)
+	if got.Status != custody.ChangeExpired {
+		t.Errorf("the change is %s, want expired", got.Status)
+	}
+	if n := r.audit(t, "change.cancelled", c.ID); n != 0 {
+		t.Errorf("change.cancelled events: %d", n)
+	}
+}
+
+func (r *rig) changesOfFlow(t *testing.T, f *flow.Flow) []string {
+	t.Helper()
+	rows, err := r.pool.Query(context.Background(), `SELECT status FROM change_requests WHERE idempotency_key = $1`, "flow-"+f.ID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// V9.1 fix1, the cancel comes first: the flow is cancelled before propose stores its change; propose then stores nothing.
+func TestProposeAfterTheFlowWasCancelledStoresNothing(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.start(t, "carol", "race-a")
+	if _, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := propose(ctx, r.svc, &flow.In{FlowID: f.ID, RequestedBy: "carol", Params: f.Params}); !errors.Is(err, ErrFlowNotActive) {
+		t.Fatalf("propose of a cancelled flow: %v", err)
+	}
+	if got := r.changesOfFlow(t, f); len(got) != 0 {
+		t.Errorf("a cancelled flow has changes: %v", got)
+	}
+}
+
+// V9.1 fix1, the cancel lands while propose is between its check and its insert: the cancel waits for propose's transaction, then finds the change and withdraws it.
+// No pending change is left behind.
+func TestCancelDuringProposeWithdrawsTheChange(t *testing.T) {
+	r := newRig(t)
+	ctx := context.Background()
+	f := r.start(t, "carol", "race-b")
+	reached, release := make(chan struct{}), make(chan struct{})
+	proposeHook = func() { close(reached); <-release }
+	t.Cleanup(func() { proposeHook = nil })
+	proposed := make(chan error, 1)
+	go func() {
+		_, err := propose(ctx, r.svc, &flow.In{FlowID: f.ID, RequestedBy: "carol", Params: f.Params})
+		proposed <- err
+	}()
+	select {
+	case <-reached: // propose holds the flow row and has not inserted yet
+	case err := <-proposed:
+		t.Fatalf("propose never took the flow's lock before inserting (%v)", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("propose did not reach its lock")
+	}
+	cancelled := make(chan error, 1)
+	go func() {
+		_, err := flow.CancelBy(ctx, r.pool, r.reg, org, f.ID, "carol", false)
+		cancelled <- err
+	}()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("the cancel did not wait for propose's transaction: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	if err := <-proposed; err != nil {
+		t.Fatalf("propose: %v", err)
+	}
+	if err := <-cancelled; err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	got := r.changesOfFlow(t, f)
+	if len(got) != 1 || got[0] != custody.ChangeCancelled {
+		t.Errorf("changes of the cancelled flow: %v, want one cancelled", got)
+	}
+}

@@ -485,6 +485,32 @@ paths:
         "409": { $ref: "#/components/responses/Conflict" }
         "429": { $ref: "#/components/responses/RateLimited" }
         "500": { $ref: "#/components/responses/Internal" }
+  /console/v1/changes/{id}/cancel:
+    post:
+      operationId: cancelChange
+      summary: Withdraw a pending change request
+      description: |
+        The person who requested a change withdraws it while it is still `pending`: it becomes `cancelled` (audit event `change.cancelled`), and an approval on it is
+        refused by the core as no longer awaiting approval. Anyone else gets 403 `forbidden`. A change that is already approved is 409 `change_approved`; one that is
+        not pending (rejected, expired, cancelled) is 409 `change_not_pending`; a pending change past its expiry is marked `expired` and gets the same 409. Only the requester may
+        withdraw: an admin who is not the requester gets 403 (a console-admin may cancel a *flow*, not another person's change). If the change belongs to a flow
+        (a `gate_setting` flow proposed it), withdrawing it here makes that flow fail at `await_approval` with the step error `change_cancelled`; cancel the flow
+        instead to stop it cleanly. Roles: console-operator, console-admin.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The change, now `cancelled`.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApprovalItem" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+        "500": { $ref: "#/components/responses/Internal" }
+        "503": { description: Change requests are not available in this deployment. }
   /console/v1/flows/{id}/cancel:
     post:
       operationId: cancelFlow
@@ -493,6 +519,9 @@ paths:
         A running, waiting or failed flow is cancelled and its unfinished steps become `skipped`. It is refused with 409 `flow_irreversible` once an
         irreversible step (one whose effect cannot be undone) has started (it is no longer pending: running, waiting, done or failed), and a succeeded flow with 409 `flow_finished`.
         Cancelling a flow that is already cancelled returns it unchanged. Roles: console-operator, console-admin.
+        A `gate_setting` flow also WITHDRAWS its change request in the same transaction (a pending change becomes `cancelled`); for that kind only the person who
+        started the flow, or a console-admin, may cancel (others get 403 `forbidden`), and a change the operators have approved refuses the cancel with 409
+        `flow_irreversible`. A change that is already rejected, expired or cancelled is left as it is.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
@@ -809,7 +838,10 @@ components:
         status:
           type: string
           enum: [pending, approved, rejected, expired]
-          description: "`approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9)."
+          description: |
+            `approved` means the core recorded enough distinct approvers; the signing zone verifies the assertions before anything is applied (V9).
+            A change that its requester withdrew (stored status `cancelled`, V9.1) is shown as `rejected`: the item has these four statuses only (the V6 contract),
+            and a withdrawn proposal is settled like a rejected one.
         diff:
           allOf: [ { $ref: "#/components/schemas/GateDiff" } ]
           description: "For a `gate_setting` change on `GET /approvals/{kind}/{id}` only: what it changes against the setting in force."
