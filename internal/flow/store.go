@@ -356,12 +356,17 @@ func CancelBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string
 // can be confirmed (a pending step has shown nothing yet to confirm; a done one needs nothing); the same confirmation again changes nothing. The audit event
 // console.flow.step_confirmed (flow_id, requested_by, step, actor) is written in the same transaction, and the flow is looked at again at once.
 func Confirm(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, step, actor string) (*Flow, error) {
+	return ConfirmBy(ctx, pool, nil, org, id, step, actor)
+}
+
+// ConfirmBy is Confirm for a flow whose kind (reg) may do something at the confirmation (Step.OnConfirm, run in the same transaction, before the confirmation is recorded).
+func ConfirmBy(ctx context.Context, pool *pgxpool.Pool, reg *Registry, org string, id uuid.UUID, step, actor string) (*Flow, error) {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
-	_, requestedBy, status, err := lock(ctx, tx, org, id)
+	kind, requestedBy, status, err := lock(ctx, tx, org, id)
 	if err != nil {
 		return nil, err
 	}
@@ -379,6 +384,26 @@ func Confirm(ctx context.Context, pool *pgxpool.Pool, org string, id uuid.UUID, 
 		return nil, ErrStepNotWaiting
 	case st != StepWaiting && st != StepRunning:
 		return nil, ErrStepNotWaiting
+	}
+	var already bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM flow_confirmations WHERE flow_id = $1 AND step = $2)`, id, step).Scan(&already); err != nil {
+		return nil, err
+	}
+	if reg != nil && !already { // the first confirmation does what it authorizes; the same again changes nothing
+		if k, ok := reg.Get(kind); ok {
+			for _, ks := range k.Steps {
+				if ks.Name != step || ks.OnConfirm == nil {
+					continue
+				}
+				var params json.RawMessage
+				if err := tx.QueryRow(ctx, `SELECT params FROM flows WHERE id = $1`, id).Scan(&params); err != nil {
+					return nil, err
+				}
+				if err := ks.OnConfirm(ctx, tx, ConfirmCtx{FlowID: id, Org: org, RequestedBy: requestedBy, Actor: actor, Step: step, Params: params}); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	tag, err := tx.Exec(ctx, `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ($1, $2, $3) ON CONFLICT (flow_id, step) DO NOTHING`, id, step, actor)
 	if err != nil {

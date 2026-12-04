@@ -2,12 +2,14 @@ package custody
 
 import (
 	"context"
-
+	"errors"
 	"fmt"
-	"github.com/google/uuid"
 	"math/big"
 	"sort"
 	"strings"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/partition"
 )
@@ -75,36 +77,78 @@ func (s *Service) GateTokenSymbols() []string {
 	return out
 }
 
-// OnboardGate registers the Gate client business/agentgate-<slug> (if it is new) and its wallet for the onboarding flow, in ONE transaction: both rows and their audit events, or neither.
-// The registry is written by the core only; the worker's step reaches it through the database function gate_onboarding_register (migration 0050), which takes every value from the
-// flow's own rows (the slug, name and chain from its params, the address from the verify_key step's result, the partition from the shard patch) and none from the caller. This
-// checks the config's rules first (ValidateGateWallet: the partition is a hot shard of this chain with an x402 section, and the shard fits Gate) for the values the function will
-// use, which the caller passes only to be checked. A client or wallet that is already registered is left as it is, so a second run changes nothing.
-func (s *Service) OnboardGate(ctx context.Context, flowID uuid.UUID, slug string, w GateWalletReg, by string) (clientNew, walletNew bool, err error) {
-	name, err := GateClientName(slug)
+// Errors of the onboarding registration (the core's, at the admin's confirmation).
+var (
+	ErrOnboardSlugTaken      = errors.New("custody: the Gate client is already registered and does not belong to this onboarding")
+	ErrOnboardPartitionTaken = errors.New("custody: the partition already belongs to another Gate wallet")
+)
+
+// OnboardIn is what the core registers for an onboarding flow at the admin's confirmation of shard_apply.
+type OnboardIn struct {
+	FlowID      uuid.UUID
+	Slug        string
+	Wallet      GateWalletReg // the id (the flow's), name, chain, partition, address; the client is set from the slug
+	RequestedBy string
+}
+
+// OnboardGateIn registers the Gate client business/agentgate-<slug> (new) and its wallet in tx, with their audit events: both rows or neither. It runs in the CORE (the registry is
+// written by the core only; the worker has no door to it). It refuses a client that is already registered and has no wallet of this flow (ErrOnboardSlugTaken: an onboarding never attaches a
+// wallet to an existing client) and a partition another wallet holds (ErrOnboardPartitionTaken). The wallet's rules are RegisterGateWallet's (the partition is a hot shard of THIS core's
+// config, with an x402 section, and fits Gate). A second call for the same flow changes nothing.
+func (s *Service) OnboardGateIn(ctx context.Context, tx pgx.Tx, in OnboardIn) (clientNew, walletNew bool, err error) {
+	name, err := GateClientName(in.Slug)
 	if err != nil {
 		return false, false, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	w := in.Wallet
 	w.Client = name
-	if err := s.ValidateGateWallet(ctx, s.Pool, w, by); err != nil {
+	var owned, held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gate_clients WHERE name = $1 AND registered_at IS NOT NULL AND registered_at > 'epoch'),
+		EXISTS (SELECT 1 FROM gate_wallets WHERE wallet_id = $2)`, name, w.ID).Scan(&held, &owned); err != nil {
 		return false, false, err
 	}
-	var out struct {
-		Client    string `json:"client"`
-		WalletID  string `json:"wallet_id"`
-		Partition string `json:"partition"`
-		Address   string `json:"address"`
-		ClientNew bool   `json:"client_new"`
-		WalletNew bool   `json:"wallet_new"`
+	if held && !owned {
+		return false, false, ErrOnboardSlugTaken
 	}
-	if err := s.Pool.QueryRow(ctx, `SELECT gate_onboarding_register($1)`, flowID).Scan(&out); err != nil {
+	var other bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gate_wallets WHERE org = $1 AND partition = $2 AND wallet_id <> $3)`, s.Org(), w.Partition, w.ID).Scan(&other); err != nil {
 		return false, false, err
 	}
-	// the function's values are the flow's; they must be the ones this process validated
-	if out.Client != name || out.WalletID != w.ID || out.Partition != w.Partition || w.Address == nil || out.Address != *w.Address {
-		return false, false, fmt.Errorf("custody: the registry function registered %s/%s on %s at %s, not what the flow validated", out.Client, out.WalletID, out.Partition, out.Address)
+	if other {
+		return false, false, ErrOnboardPartitionTaken
 	}
-	return out.ClientNew, out.WalletNew, nil
+	if clientNew, err = s.RegisterGateClient(ctx, tx, name, in.RequestedBy); err != nil {
+		return false, false, err
+	}
+	if walletNew, err = s.RegisterGateWallet(ctx, tx, w, in.RequestedBy); err != nil {
+		return false, false, err
+	}
+	return clientNew, walletNew, nil
+}
+
+// DKGChangeIn reads, in tx, the dkg_authorization change a flow proposed (found by the flow's key and requester): its payload, the result the CEREMONY RUNNER marked (zone_result, written
+// only by the function zone_dkg_change_mark) and whether the runner has marked it at all.
+func (s *Service) DKGChangeIn(ctx context.Context, tx pgx.Tx, requestedBy, key string) (payload, zoneResult []byte, marked bool, err error) {
+	var applied bool
+	err = tx.QueryRow(ctx, `SELECT payload::text, zone_result::text, zone_applied_at IS NOT NULL AND apply_error IS NULL FROM change_requests
+		WHERE requested_by = $1 AND idempotency_key = $2 AND kind = 'dkg_authorization'`, requestedBy, key).Scan(&payload, &zoneResult, &applied)
+	if isNoRows(err) {
+		return nil, nil, false, fmt.Errorf("%w: no dkg_authorization change for this flow", ErrNotFound)
+	}
+	return payload, zoneResult, applied, err
+}
+
+// GateWalletOf reads the registry row of a wallet id with the Gate client it is bound to and its address (nil when not registered). The worker's steps and the finish of the flow take the
+// address and partition from this row, never from a step result.
+func GateWalletOf(ctx context.Context, q interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}, org, walletID string) (w GateWalletReg, ok bool, err error) {
+	err = q.QueryRow(ctx, `SELECT wallet_id, org, name, chain, partition, address, status, gate_client, created_at, created_by FROM gate_wallets WHERE org = $1 AND wallet_id = $2`, org, walletID).
+		Scan(&w.ID, &w.Org, &w.Name, &w.Chain, &w.Partition, &w.Address, &w.Status, &w.Client, &w.CreatedAt, &w.CreatedBy)
+	if isNoRows(err) {
+		return w, false, nil
+	}
+	return w, err == nil, err
 }
 
 // HotShardAddress is the address of hot shard i in this process's config ("" when there is no such shard).

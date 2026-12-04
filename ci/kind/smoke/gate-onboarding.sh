@@ -3,9 +3,9 @@
 #   1. the lane enables the ceremony runner and the core's DKG settings (overlays, as dkg-flow) and takes the new Gate's client as a service client (overlay values-business-zonb.yaml)
 #   2. a console-admin starts the flow gate_onboarding (slug, Gate's credential key, a CSR whose key stays here, limits, sealed delivery, await_funding)
 #   3. two dev admin keys sign the DKG offline and upload their signatures; the RUNNER runs it; verify_key passes (the address re-derived, the public key checked against party A's report)
-#   4. shard_apply (assisted): the flow shows the config patch; confirming BEFORE the patch is applied leaves the step waiting (it re-verifies against this Vault's own config); the patch
+#   4. shard_apply (assisted): the flow shows the config patch; confirming BEFORE the patch is applied is REFUSED (409 shard_not_applied: the confirmation registers the Gate in the core); the patch
 #      is applied with the lane's tools (kindgate addshard, helm upgrades of the signing core and both cosigners, the custody config, restarts: the worker restarts in the middle of the flow);
-#      then the step goes on
+#      then the confirmation registers the Gate and the step goes on
 #   5. register (client and wallet on the new partition), the gate setting (bob and carol approve with their passkeys, the zone applies it), idp (sealed delivery, Keycloak), cert (OpenBao)
 #   6. await_funding: the new address is funded from anvil (mock USDC) and the flow waits for the balance poll to see it; finish has wallet, address, client, certificate, setting version, keyset
 #   7. a Gate-style call with the NEW client's certificate and token and a credential signed with the NEW Gate key, for the NEW wallet, reaches the zone and is signed (x402 USDC payment on anvil)
@@ -127,11 +127,11 @@ PART="$(jq -r '.steps[] | select(.name=="shard_patch") | .result.partition' "$d/
 echo "address $ADDR, partition $PART; patch: $(jq -c '.steps[] | select(.name=="shard_patch") | .result.patch.then' "$d/f.json")"
 [ "$(jq -r '.address' "$d/hot-new.json" | tr A-Z a-z)" = "$ADDR" ] || bad "the shard patch has another address than verify_key"
 
-echo "-- 4. shard_apply: a confirmation before the patch is applied leaves the step waiting; then the patch is applied and the step goes on"
-code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"; [ "$code" = 200 ] || bad "confirm: $code $(head -c 300 "$d/c.json")"
+echo "-- 4. shard_apply: the confirmation REGISTERS the Gate in the core: refused while the core does not run the new config; then the patch is applied and the step goes on"
+code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"
+{ [ "$code" = 409 ] && jq -e '.error == "shard_not_applied"' "$d/c.json" > /dev/null; } || bad "a confirmation before the patch is applied: $code $(head -c 300 "$d/c.json") (want 409 shard_not_applied)"
 code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/validate/confirm")"; [ "$code" = 409 ] && jq -e '.error == "step_not_assisted"' "$d/c.json" > /dev/null || bad "confirm of a step that is not assisted: $code $(head -c 200 "$d/c.json")"
-sleep 20
-getflow; [ "$(stepst shard_apply)" = waiting ] || bad "shard_apply went on although this Vault's config does not have the shard: $(stepst shard_apply)"
+getflow; [ "$(stepst shard_apply)" = waiting ] || bad "shard_apply is $(stepst shard_apply) after a refused confirmation"
 echo "applying the patch (kindgate addshard, helm upgrades, the custody config, restarts)"
 PATCHED=1
 NEW="$G/shard-$RUN"; "$G/kindgate" addshard -in "$G" -out "$NEW" -hot "$d/hot-new.json" > "$d/addshard.json" || { bad "kindgate addshard"; exit 1; }
@@ -148,6 +148,8 @@ kn "$NS_BIZ" create secret generic qv-custody-config --from-file=config.json="$N
 kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null
 for x in core worker relay; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=240s > /dev/null; done
 forwards
+adminlogin || { bad "login after the restart"; exit 1; }
+code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"; [ "$code" = 200 ] || { bad "the confirmation after the patch: $code $(head -c 300 "$d/c.json")"; exit 1; }
 await_step setting_await_approval waiting 80 || { bad "the flow did not reach setting_await_approval after the patch: $(failed_why)"; exit 1; }
 jq -e '[.steps[] | select(.name=="shard_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_apply and register: $(failed_why)"
 WALLET="$(jq -r '.steps[] | select(.name=="register") | .result.wallet_id' "$d/f.json")"; CLIENT_ID="$(jq -r '.steps[] | select(.name=="register") | .result.client_id' "$d/f.json")"

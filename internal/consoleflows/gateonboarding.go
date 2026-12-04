@@ -18,14 +18,17 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/idp"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
 )
 
@@ -43,8 +46,9 @@ import (
 //	verify_key             R  re-derives the address from the public key itself and compares the public key with party A's own report (VerifyResult); a mismatch fails the flow
 //	                          with key_mismatch and an ALERT. Nothing later uses an address this step did not pass
 //	shard_patch            R  computes the config patch for the new hot shard (the signing config of the gateway and both cosigners, the business config) and shows it in its result
-//	shard_apply            A  waits for a console-admin to say "applied and restarted", then verifies what it can: this process's config knows the new partition and its address
-//	register               R  the Gate client and the wallet (a UUIDv4 made from the flow's id), in one transaction, on the new partition
+//	shard_apply            A  waits for a console-admin's confirmation; THE CONFIRMATION REGISTERS THE GATE, in the core (onboardingOnConfirm: the runner's marker, the core's config); refused with 409 shard_not_applied
+//	                          while the core does not run the new config. The worker's half waits until its own config knows the registered partition
+//	register               R  waits until the registry holds this flow's wallet (registered by the core at the confirmation) and reads it; later steps take the address and partition from the registry row
 //	setting_propose        R  the gate_setting change (V9): the setting in force plus Gate's key and kid, the wallet and its limits
 //	setting_await_approval R  waits for two operators; cancelling before this ends withdraws the change
 //	setting_await_apply    I  waits until the signing zone applied it and every checker reports the version
@@ -95,7 +99,12 @@ type OnboardingDeps struct {
 	// Audience is the audience of the core's tokens, for the IdP client's spec when there is no IDP adapter (production).
 	Audience string
 	Log      *slog.Logger // the ALERT of a key mismatch (nil: only the audit event and the failed step)
+	// IDPAssisted makes the idp step assisted (production); set from the environment by both programs (IDPAssistedFor).
+	IDPAssisted bool
 }
+
+// IDPAssistedFor is whether the idp step is a person's in this environment: everywhere but dev and test.
+func IDPAssistedFor(env auth.Environment) bool { return env != auth.Dev && env != auth.Test }
 
 func (d *OnboardingDeps) svc() *custody.Service {
 	if d == nil {
@@ -217,8 +226,10 @@ func onbParams(in *flow.In) (OnboardingParams, error) {
 }
 
 // onboardingWalletID is the wallet id of the flow: a UUIDv4 made from the flow's id, so a rerun of the step finds the same wallet and no two flows share one.
-func onboardingWalletID(in *flow.In) string {
-	h := sha256.Sum256([]byte("gate-onboarding-wallet:" + in.FlowID.String()))
+func onboardingWalletID(in *flow.In) string { return walletIDOfFlow(in.FlowID) }
+
+func walletIDOfFlow(id uuid.UUID) string {
+	h := sha256.Sum256([]byte("gate-onboarding-wallet:" + id.String()))
 	b := h[:16]
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
@@ -310,18 +321,13 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 			}
 			return onboardingShardPatch(svc, in)
 		}},
-		flow.Step{Name: "shard_apply", Assisted: true, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+		flow.Step{Name: "shard_apply", Assisted: true, OnConfirm: onboardingOnConfirm(svc), Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 			if err := need(); err != nil {
 				return nil, err
 			}
 			return onboardingShardApply(ctx, svc, in)
 		}},
-		flow.Step{Name: "register", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
-			if err := need(); err != nil {
-				return nil, err
-			}
-			return onboardingRegister(ctx, svc, in)
-		}},
+		flow.Step{Name: "register", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingRegister(ctx, in) }},
 		flow.Step{Name: sw.propose, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 			if err := need(); err != nil {
 				return nil, err
@@ -335,12 +341,12 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 			return awaitApplyW(ctx, svc, in, sw.propose)
 		}},
 		flow.Step{Name: "idp_spec", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingIDPSpec(d, in) }},
-		flow.Step{Name: "idp", Assisted: true, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingIDP(ctx, d, in) }},
+		flow.Step{Name: "idp", Assisted: d.idpAssisted(), Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingIDP(ctx, d, in) }},
 		flow.Step{Name: "cert", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingCert(ctx, d, in) }},
 		flow.Step{Name: "await_funding", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 			return onboardingFunding(ctx, svc, in)
 		}},
-		flow.Step{Name: "finish", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingFinish(in) }},
+		flow.Step{Name: "finish", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingFinish(ctx, in) }},
 	)
 	return flow.Kind{Name: "gate_onboarding", Validate: validateOnboarding(svc), Steps: steps, OnCancel: func(ctx context.Context, tx pgx.Tx, c flow.CancelCtx) error {
 		if svc == nil {
@@ -437,13 +443,10 @@ func onboardingShardPatch(svc *custody.Service, in *flow.In) (json.RawMessage, e
 	return json.Marshal(onbShard{Partition: part, Shard: shard, KeysetID: v.KeysetID, PublicKey: v.PublicKey, SignerPublicKey: signerPub, Address: v.Address, Patch: patch})
 }
 
-// onboardingShardApply is the assisted step: it waits for a console-admin's confirmation, then verifies what it can (this process's config knows the partition, with the verified address) and stays
-// waiting when it does not.
+// onboardingShardApply is the assisted step's WORKER half. The console-admin's confirmation is recorded by the CORE, which at that moment registers the Gate's client and wallet from its own
+// records (onboardingOnConfirm). This waits for the confirmation (the database holds that the step cannot be done without one) and for THIS process's config to know the partition the core
+// registered, at the address the core registered: both from the registry row, never from a step result. It stays waiting while the worker has not restarted with the new config.
 func onboardingShardApply(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	sh, err := onbResult[onbShard](in, "shard_patch")
-	if err != nil {
-		return nil, err
-	}
 	c, ok, err := flow.Confirmation(ctx, in.Q, in.FlowID, in.Step)
 	if err != nil {
 		return nil, err
@@ -451,41 +454,130 @@ func onboardingShardApply(ctx context.Context, svc *custody.Service, in *flow.In
 	if !ok {
 		return nil, flow.ErrNotYet // waiting for the console-admin: the patch is in the shard_patch step's result
 	}
-	if !svc.HotPartitionKnown(sh.Partition) {
+	w, found, err := custody.GateWalletOf(ctx, in.Q, in.Org, walletIDOfFlow(in.FlowID))
+	if err != nil {
+		return nil, err
+	}
+	if !found || w.Address == nil {
+		return nil, &flow.StepError{Code: "not_registered", Message: "the core confirmed this step but the registry has no wallet of this flow: this must not happen"}
+	}
+	if !svc.HotPartitionKnown(w.Partition) {
 		return nil, flow.ErrNotYet // confirmed, but this process's config does not have the shard yet (not restarted with the new config): stays waiting, not failed
 	}
-	if got := svc.HotShardAddress(sh.Shard); !strings.EqualFold(got, sh.Address) {
-		return nil, &flow.StepError{Code: "shard_mismatch", Message: fmt.Sprintf("this Vault's config has hot shard %d at %s, the verified key is at %s", sh.Shard, got, sh.Address)}
+	if idx, known := svc.HotShardIndexOf(*w.Address); !known || svc.HotPartition(firstAsset(w.Partition), idx) != w.Partition {
+		return nil, &flow.StepError{Code: "shard_mismatch", Message: "this Vault's config does not have the registered wallet's address on the registered partition " + w.Partition}
 	}
-	in.Audit("console.onboarding.shard_applied", map[string]any{"partition": sh.Partition, "shard": sh.Shard, "confirmed_by": c.By})
-	return json.Marshal(map[string]any{"partition": sh.Partition, "shard": sh.Shard, "confirmed_by": c.By, "confirmed_at": c.At.UTC().Format(time.RFC3339), "verified": "this Vault's config knows the partition and its address (the signing zone's own config is the admin's word)"})
+	in.Audit("console.onboarding.shard_applied", map[string]any{"partition": w.Partition, "confirmed_by": c.By})
+	return json.Marshal(map[string]any{"partition": w.Partition, "confirmed_by": c.By, "confirmed_at": c.At.UTC().Format(time.RFC3339), "verified": "the core registered the wallet at the confirmation; this process's config knows its partition and address"})
 }
 
-func onboardingRegister(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	p, err := onbParams(in)
+// firstAsset is the asset of a partition id ("" when it does not parse).
+func firstAsset(part string) string {
+	k, err := partition.Parse(part)
 	if err != nil {
-		return nil, err
+		return ""
 	}
-	v, err := onbResult[onbVerified](in, "verify_key") // the address comes from the verify step's result only
-	if err != nil || !v.Verified || v.Address == "" {
-		return nil, &flow.StepError{Code: "key_not_verified", Message: "the key was not verified: nothing is registered with it"}
-	}
-	sh, err := onbResult[onbShard](in, "shard_patch")
-	if err != nil {
-		return nil, err
-	}
-	addr := v.Address
-	w := custody.GateWalletReg{ID: onboardingWalletID(in), Name: p.Name, Chain: p.Chain, Partition: sh.Partition, Address: &addr}
-	cn, wn, err := svc.OnboardGate(ctx, in.FlowID, p.Slug, w, in.RequestedBy)
-	if err != nil {
-		if errors.Is(err, custody.ErrInvalid) {
-			return nil, &flow.StepError{Code: "register_refused", Message: err.Error()}
+	return k.Asset
+}
+
+// onboardingOnConfirm is what the CORE does when a console-admin confirms shard_apply, in the transaction that records the confirmation. Nothing here comes from the worker:
+//   - the keyset's result is the one the ceremony RUNNER marked on this flow's dkg_authorization change (zone_result, written only by zone_dkg_change_mark);
+//   - it is bound to the flow: the keyset id is the one made from the flow's id, the scheme and curve are the flow's params;
+//   - the address is re-derived and the public key compared with party A's report (ceremony.VerifyResult, Health.Scheme included);
+//   - the partition is computed from THIS core's own config, which must already hold the new shard at that address (else: apply the patch and restart first);
+//   - the client and wallet are registered by the core's registry code, bound to this flow (the wallet id is made from the flow's id).
+//
+// Refusals are 409 with stable codes: ceremony_not_marked, keyset_mismatch, params_mismatch, key_mismatch, shard_not_applied, partition_format, slug_taken, partition_taken, register_refused.
+func onboardingOnConfirm(svc *custody.Service) func(ctx context.Context, tx pgx.Tx, c flow.ConfirmCtx) error {
+	return func(ctx context.Context, tx pgx.Tx, c flow.ConfirmCtx) error {
+		refuse := func(code, msg string) error { return &flow.ConfirmError{Code: code, Message: msg} }
+		if svc == nil || svc.Cfg == nil {
+			return refuse("not_configured", "this core cannot register a Gate")
 		}
+		var p OnboardingParams
+		if err := json.Unmarshal(c.Params, &p); err != nil {
+			return err
+		}
+		payload, zr, marked, err := svc.DKGChangeIn(ctx, tx, c.RequestedBy, "flow-"+c.FlowID.String()+onbDKGSuffix)
+		if err != nil {
+			return refuse("ceremony_not_marked", "this flow has no DKG change yet")
+		}
+		if !marked || len(zr) == 0 {
+			return refuse("ceremony_not_marked", "the ceremony runner has not reported a result for this flow's DKG")
+		}
+		pl, err := ceremony.ParsePayload(payload)
+		if err != nil {
+			return err
+		}
+		if pl.KeysetID != ceremony.MintKeysetID(c.FlowID.String()) {
+			return refuse("keyset_mismatch", "the DKG change is for another keyset than this flow's")
+		}
+		if pl.Scheme != p.DKG.Scheme || pl.Curve != p.DKG.Curve {
+			return refuse("params_mismatch", "the DKG change's scheme or curve is not the flow's")
+		}
+		var res ceremony.Result
+		if err := json.Unmarshal(zr, &res); err != nil {
+			return refuse("key_mismatch", "the runner's result is unreadable")
+		}
+		if res.KeysetID != pl.KeysetID || res.Scheme != pl.Scheme || (res.Health != nil && res.Health.Scheme != pl.Scheme) {
+			return refuse("key_mismatch", "the runner's result is for another keyset or scheme than the DKG change")
+		}
+		if err := ceremony.VerifyResult(res); err != nil {
+			return refuse("key_mismatch", err.Error())
+		}
+		addr := strings.ToLower(res.Addresses["evm"])
+		idx, known := svc.HotShardIndexOf(addr)
+		if !known {
+			return refuse("shard_not_applied", "this Vault's core does not run the new config yet: apply the patch and restart first")
+		}
+		assets := make([]string, 0, len(p.Limits))
+		for a := range p.Limits {
+			assets = append(assets, a)
+		}
+		sort.Strings(assets)
+		part := svc.HotPartition(assets[0], idx)
+		if k, err := partition.Parse(part); err != nil || k.Shard != idx || k.Asset != assets[0] || k.String() != part || !svc.HotPartitionKnown(part) {
+			return refuse("partition_format", "the partition "+part+" is not a hot shard of this core's config")
+		}
+		w := custody.GateWalletReg{ID: walletIDOfFlow(c.FlowID), Name: p.Name, Chain: p.Chain, Partition: part, Address: &addr}
+		cn, wn, err := svc.OnboardGateIn(ctx, tx, custody.OnboardIn{FlowID: c.FlowID, Slug: p.Slug, Wallet: w, RequestedBy: c.RequestedBy})
+		switch {
+		case errors.Is(err, custody.ErrOnboardSlugTaken):
+			return refuse("slug_taken", "the Gate client for this slug is already registered and is not this flow's: an onboarding never attaches a wallet to an existing client")
+		case errors.Is(err, custody.ErrOnboardPartitionTaken):
+			return refuse("partition_taken", "another Gate wallet holds the partition "+part)
+		case errors.Is(err, custody.ErrInvalid):
+			return refuse("register_refused", err.Error())
+		case err != nil:
+			return err
+		}
+		return flow.Audit(ctx, tx, "console.onboarding.registered", c.FlowID, c.RequestedBy, c.Actor, map[string]any{"wallet_id": w.ID, "partition": part, "address": addr, "new_client": cn, "new_wallet": wn, "keyset_id": pl.KeysetID})
+	}
+}
+
+// onboardingRegister is the worker's register step: the registration was done by the core at the confirmation, so this only waits until the registry holds this flow's wallet and reads it.
+// Everything later takes the address and partition from the registry row.
+func onboardingRegister(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+	w, found, err := custody.GateWalletOf(ctx, in.Q, in.Org, walletIDOfFlow(in.FlowID))
+	if err != nil {
 		return nil, err
 	}
-	name, _ := custody.GateClientName(p.Slug)
-	in.Audit("console.onboarding.registered", map[string]any{"wallet_id": w.ID, "client": name, "partition": sh.Partition, "new_client": cn, "new_wallet": wn})
-	return json.Marshal(onbRegistered{WalletID: w.ID, ClientID: name, Partition: sh.Partition, Address: addr}) // no "new" flags: a second run must give the same result
+	if !found || w.Address == nil {
+		return nil, flow.ErrNotYet
+	}
+	return json.Marshal(onbRegistered{WalletID: w.ID, ClientID: w.Client, Partition: w.Partition, Address: *w.Address})
+}
+
+// registryRow reads this flow's wallet from the registry (the core's record): where the later steps take the address and partition from.
+func registryRow(ctx context.Context, in *flow.In) (onbRegistered, error) {
+	w, found, err := custody.GateWalletOf(ctx, in.Q, in.Org, walletIDOfFlow(in.FlowID))
+	if err != nil {
+		return onbRegistered{}, err
+	}
+	if !found || w.Address == nil {
+		return onbRegistered{}, &flow.StepError{Code: "not_registered", Message: "the registry has no wallet of this flow"}
+	}
+	return onbRegistered{WalletID: w.ID, ClientID: w.Client, Partition: w.Partition, Address: *w.Address}, nil
 }
 
 // onboardingSetting is the next gate_setting: the one in force with Gate's key and the new wallet added. A kid that is in the setting with another key, or a wallet that is there
@@ -496,20 +588,19 @@ func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In) (
 	if err != nil {
 		return out, err
 	}
-	reg, err := onbResult[onbRegistered](in, "register")
+	reg, err := registryRow(ctx, in)
 	if err != nil {
 		return out, err
 	}
-	rows, err := zoneread.Load(ctx, svc.Pool)
+	// the base is the core's record of the last applied change, checked against the gateway's report (a row the worker cannot write), not the lowest of the checkers
+	pub, err := zoneread.GateBase(ctx, svc.Pool)
+	if errors.Is(err, zoneread.ErrZoneSilent) {
+		return out, flow.ErrNotYet // the gateway reports no setting yet: wait for it
+	}
+	if errors.Is(err, zoneread.ErrBaseUnknown) {
+		return out, &flow.StepError{Code: "setting_base_unknown", Message: err.Error()}
+	}
 	if err != nil {
-		return out, err
-	}
-	_, from, ok := zoneread.InForce(rows, []string{"gateway", "cosigner-b", "cosigner-c"})
-	if !ok {
-		return out, flow.ErrNotYet // the signing zone reports no setting yet: wait for it
-	}
-	var pub gateway.PublicGateSetting
-	if err := json.Unmarshal(from.Gate, &pub); err != nil {
 		return out, err
 	}
 	out = gateway.SettingFileOf(pub)
@@ -561,13 +652,20 @@ func onboardingIDPSpec(d *OnboardingDeps, in *flow.In) (json.RawMessage, error) 
 	return json.Marshal(spec)
 }
 
+// idpAssisted: in production there is no IdP adapter (its credential is realm-wide: dev and test only), so the idp step is a person's and its confirmation is the core's; in dev and test it runs
+// unattended. The core and the worker read the same environment, so both build the same step (the core writes the step's flag when the flow is created).
+func (d *OnboardingDeps) idpAssisted() bool { return d != nil && d.IDPAssisted }
+
 func idpAutomatic(d *OnboardingDeps) bool {
 	return d != nil && d.IDP != nil && d.IDP.Adapter != nil && d.IDP.Deliver != nil
 }
 
 // onboardingIDP: with an adapter (dev, test) the V11 step runs and delivers the secret; without one (production) the step waits for a console-admin to confirm the client was made by hand.
 func onboardingIDP(ctx context.Context, d *OnboardingDeps, in *flow.In) (json.RawMessage, error) {
-	if idpAutomatic(d) {
+	if !d.idpAssisted() { // dev and test: the adapter makes the client, or the step fails (it is not a step anybody can confirm)
+		if !idpAutomatic(d) {
+			return nil, &flow.StepError{Code: "idp_not_configured", Message: "this worker has no identity-provider adapter configured"}
+		}
 		return EnsureGateClientStep(d.IDP).Run(ctx, in)
 	}
 	c, ok, err := flow.Confirmation(ctx, in.Q, in.FlowID, in.Step)
@@ -614,7 +712,7 @@ func onboardingFunding(ctx context.Context, svc *custody.Service, in *flow.In) (
 	if err != nil {
 		return nil, err
 	}
-	reg, err := onbResult[onbRegistered](in, "register")
+	reg, err := registryRow(ctx, in) // the address is the registry's, never a step result's
 	if err != nil {
 		return nil, err
 	}
@@ -634,8 +732,8 @@ func onboardingFunding(ctx context.Context, svc *custody.Service, in *flow.In) (
 	return json.Marshal(map[string]any{"address": reg.Address, "asset": p.AwaitFunding.Asset, "balance": amount, "min": p.AwaitFunding.Min})
 }
 
-func onboardingFinish(in *flow.In) (json.RawMessage, error) {
-	reg, err := onbResult[onbRegistered](in, "register")
+func onboardingFinish(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+	reg, err := registryRow(ctx, in)
 	if err != nil {
 		return nil, err
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -1120,66 +1119,36 @@ func TestFlowConfirmationGrants(t *testing.T) {
 	}
 }
 
-// The worker's one door into the Gate registry (0050): gate_onboarding_register registers the client and wallet of ONE running gate_onboarding flow, with every value from the flow's own rows.
-// The worker has no INSERT on the registry tables; the function refuses another kind of flow, a flow that is not running, a key that is not verified and a shard that is not applied;
-// the address, partition, slug, name and chain it registers are the flow's, whatever the caller does; a second call registers nothing; nobody but the worker may call it.
-func TestGateOnboardingRegisterIsBoundToTheFlow(t *testing.T) {
+// The worker has NO door into the Gate registry (V13b fix1: the core registers, at the admin's confirmation) and cannot rewrite what its steps committed: it has no INSERT on the registry
+// tables, the old function gate_onboarding_register is gone, a done step's result cannot change, and an assisted step cannot be done without a confirmation (0050).
+func TestWorkerHasNoDoorIntoTheRegistryAndCannotRewriteDoneSteps(t *testing.T) {
 	pool := dbtest.New(t)
 	ctx := context.Background()
-	w, c := as(t, pool, worker), as(t, pool, core)
-	const addr = "0x00000000000000000000000000000000000000ab"
-	mk := func(id, kind, status string, steps map[string][2]string) {
-		if _, err := pool.Exec(ctx, `INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash, status) VALUES ($1::uuid, 'org-1', $2,
-			'{"slug":"acme","name":"acme-main","chain":"evm-kind"}', 'carol', $1::text, '\x01', $3)`, id, kind, status); err != nil {
-			t.Fatal(err)
-		}
-		i := 0
-		for name, st := range steps {
-			i++
-			if _, err := pool.Exec(ctx, `INSERT INTO flow_steps (flow_id, seq, name, status, result) VALUES ($1::uuid, $2, $3, $4, $5::jsonb)`, id, i, name, st[0], st[1]); err != nil {
-				t.Fatal(err)
-			}
-		}
+	w := as(t, pool, worker)
+	const f = "00000000-0000-4000-8000-0000000000a1"
+	if _, err := pool.Exec(ctx, `INSERT INTO flows (id, org, kind, params, requested_by, idempotency_key, request_hash, status) VALUES ($1::uuid, 'org-1', 'gate_onboarding', '{}', 'carol', $1::text, '\x01', 'running')`, f); err != nil {
+		t.Fatal(err)
 	}
-	good := map[string][2]string{"verify_key": {"done", `{"verified":true,"address":"` + addr + `"}`}, "shard_patch": {"done", `{"partition":"qv-us/evm-kind/USDC/hot/omnibus/2"}`}, "shard_apply": {"done", `{}`}}
-	const f1, f2, f3, f4, f5, f6 = "00000000-0000-4000-8000-0000000000a1", "00000000-0000-4000-8000-0000000000a2", "00000000-0000-4000-8000-0000000000a3",
-		"00000000-0000-4000-8000-0000000000a4", "00000000-0000-4000-8000-0000000000a5", "00000000-0000-4000-8000-0000000000a6"
-	mk(f1, "gate_onboarding", "running", good)
-	mk(f2, "gate_setting", "running", good)
-	mk(f3, "gate_onboarding", "failed", good)
-	mk(f4, "gate_onboarding", "running", map[string][2]string{"verify_key": {"failed", `{}`}, "shard_patch": good["shard_patch"], "shard_apply": good["shard_apply"]})
-	mk(f5, "gate_onboarding", "running", map[string][2]string{"verify_key": good["verify_key"], "shard_patch": good["shard_patch"], "shard_apply": {"waiting", `null`}})
-	mk(f6, "gate_onboarding", "running", map[string][2]string{"verify_key": {"done", `{"verified":false,"address":"` + addr + `"}`}, "shard_patch": good["shard_patch"], "shard_apply": good["shard_apply"]})
-	// the worker cannot write the registry tables directly
+	if _, err := pool.Exec(ctx, `INSERT INTO flow_steps (flow_id, seq, name, status, assisted, result) VALUES ($1::uuid, 1, 'plain', 'done', false, '{"a":1}'), ($1::uuid, 2, 'ask', 'running', true, NULL)`, f); err != nil {
+		t.Fatal(err)
+	}
 	denied(t, w, "qv_worker", `INSERT INTO gate_clients (name, cert_not_before, cert_not_after, last_call_at, org, status, registered_at, registered_by) VALUES ('spiffe://quorumvault/business/agentgate-x', 'epoch', 'epoch', 'epoch', 'o', 'active', now(), 'w')`)
 	denied(t, w, "qv_worker", `INSERT INTO gate_wallets (wallet_id, org, name, chain, partition, gate_client, created_by) VALUES ('11111111-1111-4111-8111-111111111111', 'o', 'n', 'c', 'p', 'x', 'w')`)
-	// nobody but the worker may call the function
-	denied(t, c, "qv_core", `SELECT gate_onboarding_register('`+f1+`')`)
-	for who, id := range map[string]string{"another kind of flow": f2, "a failed flow": f3, "a key that did not verify": f4, "a shard not applied": f5, "verified false": f6, "no such flow": "00000000-0000-4000-8000-0000000000ff"} {
-		if _, err := w.Exec(ctx, `SELECT gate_onboarding_register($1)`, id); err == nil {
-			t.Errorf("registered for %s", who)
-		}
+	if _, err := w.Exec(ctx, `SELECT gate_onboarding_register('`+f+`')`); err == nil {
+		t.Error("the old registration function still exists for the worker")
 	}
-	var out map[string]any
-	if err := w.QueryRow(ctx, `SELECT gate_onboarding_register($1)`, f1).Scan(&out); err != nil {
-		t.Fatal(err)
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET result = '{"a":2}' WHERE flow_id = $1 AND name = 'plain'`, f); err == nil || !strings.Contains(err.Error(), "its result cannot change") {
+		t.Errorf("the worker changed a done step's result: %v", err)
 	}
-	if out["client"] != "spiffe://quorumvault/business/agentgate-acme" || out["address"] != addr || out["partition"] != "qv-us/evm-kind/USDC/hot/omnibus/2" || out["client_new"] != true || out["wallet_new"] != true {
-		t.Fatalf("the function's answer: %v", out)
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET status = 'done', result = '{"forged":true}' WHERE flow_id = $1 AND name = 'ask'`, f); err == nil || !strings.Contains(err.Error(), "not done until a console-admin confirms") {
+		t.Errorf("the worker marked an assisted step done without a confirmation: %v", err)
 	}
-	var wid, org, name, chain, part, a, client, by string
-	if err := pool.QueryRow(ctx, `SELECT wallet_id, org, name, chain, partition, address, gate_client, created_by FROM gate_wallets`).Scan(&wid, &org, &name, &chain, &part, &a, &client, &by); err != nil {
-		t.Fatal(err)
-	}
-	if org != "org-1" || name != "acme-main" || chain != "evm-kind" || part != "qv-us/evm-kind/USDC/hot/omnibus/2" || a != addr || by != "carol" || wid != out["wallet_id"] || !regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(wid) {
-		t.Errorf("the wallet row: %s %s %s %s %s %s %s", wid, org, name, chain, part, a, by)
-	}
-	if err := w.QueryRow(ctx, `SELECT gate_onboarding_register($1)`, f1).Scan(&out); err != nil || out["client_new"] != false || out["wallet_new"] != false {
-		t.Errorf("a second call: %v %v", out, err)
-	}
-	var n int
-	pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE payload->>'type' IN ('gate.client_registered', 'gate.wallet_registered') AND payload->>'flow_id' = $1 AND payload->>'requested_by' = 'carol'`, f1).Scan(&n)
-	if n != 2 {
-		t.Errorf("%d audit events of the registration, want 2 (and none again for the second call)", n)
+	// with the core's confirmation row the same move is allowed (the core writes it)
+	c := as(t, pool, core)
+	allowed(t, c, "qv_core", `INSERT INTO flow_confirmations (flow_id, step, confirmed_by) VALUES ('`+f+`', 'ask', 'admin')`)
+	allowed(t, w, "qv_worker", `UPDATE flow_steps SET status = 'done', result = '{"ok":true}' WHERE flow_id = '`+f+`' AND name = 'ask'`)
+	// and it is frozen after
+	if _, err := w.Exec(ctx, `UPDATE flow_steps SET result = '{"ok":false}' WHERE flow_id = $1 AND name = 'ask'`, f); err == nil {
+		t.Error("a confirmed, done step's result changed")
 	}
 }

@@ -381,11 +381,11 @@ func (a *API) gateDiff(payload []byte, r *http.Request) *gateway.GateDiff {
 	if json.Unmarshal(payload, &p) != nil {
 		return nil
 	}
-	var cur gateway.PublicGateSetting
-	if rows, err := zoneread.Load(r.Context(), a.d.Pool); err == nil {
-		if _, from, ok := inForce(rows); ok {
-			_ = json.Unmarshal(from.Gate, &cur)
-		}
+	// the base is the core's own record of the last applied change, checked against the gateway's report (zoneread.GateBase), never the lowest of the checkers: a cosigner row is
+	// worker-writable. When the base cannot be told the diff is left out and the approvers see that (nil), not a diff against a guess.
+	cur, err := zoneread.GateBase(r.Context(), a.d.Pool)
+	if err != nil {
+		return nil
 	}
 	d := gateway.DiffGateSetting(cur, p.Setting)
 	return &d

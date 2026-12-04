@@ -48,7 +48,10 @@ func flowID(r *http.Request) (uuid.UUID, *Error) {
 }
 
 func (a *API) flowError(w http.ResponseWriter, what string, err error) {
+	var ce *flow.ConfirmError
 	switch {
+	case errors.As(err, &ce):
+		WriteError(w, &Error{Status: http.StatusConflict, Code: ce.Code, Message: ce.Message})
 	case errors.Is(err, flow.ErrNotFound):
 		WriteError(w, &Error{Status: http.StatusNotFound, Code: CodeNotFound, Message: "no such flow"})
 	case errors.Is(err, flow.ErrStepNotFound):
@@ -257,7 +260,7 @@ func (a *API) confirmFlowStep(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, BadRequest("name", "name is a step name (a lowercase word)"))
 		return
 	}
-	f, err := flow.Confirm(r.Context(), a.d.Pool, a.cfg.Org, id, step, principal(r).Sub)
+	f, err := flow.ConfirmBy(r.Context(), a.d.Pool, a.d.Flows, a.cfg.Org, id, step, principal(r).Sub)
 	if err != nil {
 		a.flowError(w, "confirm flow step", err)
 		return

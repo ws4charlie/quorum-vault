@@ -181,3 +181,20 @@ func SettingFileOf(p PublicGateSetting) GateSettingFile {
 	}
 	return f
 }
+
+// PublicOfFile is a setting file in the public view, at a version: what the zone would report for it (keys and wallets with their limits; no signers). The console builds the base of
+// a proposal and of an approver's diff from the last applied change with it.
+func PublicOfFile(version int64, f GateSettingFile) PublicGateSetting {
+	p := PublicGateSetting{Version: version, Audience: f.Audience, SkewSeconds: f.SkewSeconds, MaxTTLSeconds: f.MaxTTLSeconds, Keys: []PublicGateKey{}, Wallets: []PublicGateWallet{}, Signers: []string{}}
+	for _, k := range f.Keys {
+		p.Keys = append(p.Keys, PublicGateKey{KID: k.KID, PublicKey: k.PublicKey, NotBefore: k.NotBefore, NotAfter: k.NotAfter})
+	}
+	for _, w := range f.Wallets {
+		pw := PublicGateWallet{WalletID: w.WalletID, Partition: w.Partition, Limits: map[string]PublicGateLimit{}}
+		for a, l := range w.Limits {
+			pw.Limits[a] = PublicGateLimit{PerPayment: l.PerPayment, PerHour: l.PerHour, PerDay: l.PerDay}
+		}
+		p.Wallets = append(p.Wallets, pw)
+	}
+	return p
+}

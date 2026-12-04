@@ -138,13 +138,13 @@ func dkgSteps(svc *custody.Service, w dkgWiring) []flow.Step {
 			if err != nil {
 				return nil, err
 			}
-			switch st := c.EffectiveStatus(time.Now()); st {
+			switch st := c.EffectiveStatus(svc.Now()); st {
 			case custody.ChangeApproved, custody.ChangeApplied:
 				return json.Marshal(map[string]any{"change_id": pr.ChangeID, "signatures": len(ceremony.SignaturesOf(mustJSON(c.Approvals)))})
 			case custody.ChangeRejected, custody.ChangeCancelled, custody.ChangeExpired:
 				return nil, &flow.StepError{Code: "change_" + st, Message: "the change request was " + st + " before enough admins signed it"}
 			}
-			if time.Now().Unix() > pr.ExpiresUnix {
+			if svc.Now().Unix() > pr.ExpiresUnix {
 				return nil, &flow.StepError{Code: "request_window_passed", Message: "the request window ended before enough admins signed: the parties would refuse the file; start a new flow"}
 			}
 			return nil, flow.ErrNotYet

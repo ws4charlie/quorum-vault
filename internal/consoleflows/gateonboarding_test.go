@@ -87,7 +87,7 @@ func newOnbRig(t *testing.T) *onbRig {
 		x.ChangeCfg = custody.ChangeSettings{Org: onbOrg, Production: true, TTL: time.Hour, GateSettingApprovals: 2, DKG: custody.DKGSettings{AdminKeys: pubs, Threshold: 2, Domain: "prod", MaxWindow: time.Hour}}
 	}
 	_, signer := newBao(t)
-	r.d = &OnboardingDeps{Svc: wsvc, Cert: &CertDeps{Svc: wsvc, Signer: signer, RequireRegistered: true, MinInterval: -1}, Audience: "qv-core",
+	r.d = &OnboardingDeps{Svc: wsvc, Cert: &CertDeps{Svc: wsvc, Signer: signer, RequireRegistered: true, MinInterval: -1}, Audience: "qv-core", IDPAssisted: true,
 		Log: slog.New(slog.NewTextHandler(r.logs, nil))}
 	r.reg = flow.NewRegistry(auth.Production)
 	if err := r.reg.Register(GateOnboarding(r.d)); err != nil {
@@ -308,10 +308,10 @@ func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow 
 	} else if k, err := crypto.UnmarshalPubkey(b); err != nil || strings.ToLower(crypto.PubkeyToAddress(*k).Hex()) != r.address() {
 		t.Errorf("the signer's public key is not the verified key's point: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
+	r.applyConfig() // the patch is applied and the core restarted with it: only then may the admin confirm
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
-	r.applyConfig()
 	f = r.until(t, f.ID, waitingAt("setting_await_approval"))
 	hook(f)
 	scid := r.changeID(t, f, "setting_propose")
@@ -327,7 +327,7 @@ func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow 
 	r.zone(t, 2)
 	f = r.until(t, f.ID, waitingAt("idp"))
 	hook(f)
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "idp", "admin-1"); err != nil {
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "idp", "admin-1"); err != nil {
 		t.Fatal(err)
 	}
 	return r.until(t, f.ID, status(flow.FlowSucceeded))
@@ -476,16 +476,16 @@ func TestAssistedConfirmGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 	// a step that has not started has nothing to confirm; a step that is not assisted cannot be confirmed
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
 		t.Errorf("an assisted step that has not started: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "validate", "admin-1"); !errors.Is(err, flow.ErrStepNotAssisted) {
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "validate", "admin-1"); !errors.Is(err, flow.ErrStepNotAssisted) {
 		t.Errorf("a step that is not assisted: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "no_such_step", "admin-1"); !errors.Is(err, flow.ErrStepNotFound) {
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "no_such_step", "admin-1"); !errors.Is(err, flow.ErrStepNotFound) {
 		t.Errorf("no such step: %v", err)
 	}
-	if _, err := flow.Confirm(ctx, r.core, "other-org", f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrNotFound) {
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, "other-org", f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrNotFound) {
 		t.Errorf("another org's flow: %v", err)
 	}
 	// the database holds "only assisted steps" whatever the code does
@@ -495,35 +495,35 @@ func TestAssistedConfirmGuards(t *testing.T) {
 	f, cid, keyset := r.toCeremony(t, f)
 	r.mark(t, cid, r.ceremonyResult(keyset, nil))
 	f = r.until(t, f.ID, waitingAt("shard_apply"))
-	// confirmed, but this process's config does not know the shard: stays waiting
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil { // the same again: one row, one event
-		t.Fatal(err)
-	}
-	for i := 0; i < 30; i++ {
-		r.e.Once(ctx)
-		time.Sleep(5 * time.Millisecond)
-	}
-	f, _ = flow.Get(ctx, r.pool, onbOrg, f.ID)
-	if s := stepOf(f, "shard_apply"); s.Status != flow.StepWaiting {
-		t.Fatalf("the step went on after a confirmation that this process's config does not back: %s", s.Status)
+	// the core does not run the new config yet: the confirmation is REFUSED (409 shard_not_applied) and nothing is recorded or registered
+	var ce *flow.ConfirmError
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.As(err, &ce) || ce.Code != "shard_not_applied" {
+		t.Fatalf("a confirmation before the core knows the shard: %v", err)
 	}
 	var n int
+	r.pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM flow_confirmations) + (SELECT count(*) FROM gate_wallets) + (SELECT count(*) FROM gate_clients WHERE registered_at > 'epoch')`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d rows (confirmations, wallets, clients) after a refused confirmation", n)
+	}
+	r.applyConfig() // the patch is applied, the core restarted
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); err != nil { // the same again: one row, one event, nothing registered twice
+		t.Fatal(err)
+	}
+	f = r.until(t, f.ID, waitingAt("setting_await_approval"))
 	r.pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE payload->>'type' = 'console.flow.step_confirmed' AND payload->>'flow_id' = $1 AND payload->>'step' = 'shard_apply' AND payload->>'actor' = 'admin-1' AND payload->>'requested_by' = 'carol'`, f.ID.String()).Scan(&n)
 	if n != 1 {
 		t.Errorf("%d audit events of the confirmation, want 1", n)
 	}
-	// the config now has the shard, but at another address than the verified key: the step fails
-	r.svc.Cfg.HotShards = append(r.svc.Cfg.HotShards, common.HexToAddress("0x0000000000000000000000000000000000000bad"))
-	f = r.until(t, f.ID, status(flow.FlowFailed))
-	if s := stepOf(f, "shard_apply"); s.ErrorCode == nil || *s.ErrorCode != "shard_mismatch" {
-		t.Errorf("shard_apply: %s", stepsOf(f))
+	r.pool.QueryRow(ctx, `SELECT count(*) FROM gate_wallets WHERE address = $1`, r.address()).Scan(&n)
+	if n != 1 {
+		t.Errorf("%d wallets at the verified address, want 1", n)
 	}
 	// a confirmed step that is over cannot be confirmed again
-	if _, err := flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
-		t.Errorf("a failed flow's step: %v", err)
+	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1"); !errors.Is(err, flow.ErrStepNotWaiting) {
+		t.Errorf("a done step: %v", err)
 	}
 }
 
@@ -594,8 +594,8 @@ func TestGateOnboardingCancelAtEachPhase(t *testing.T) {
 		f, cid, keyset := r.toCeremony(t, f)
 		r.mark(t, cid, r.ceremonyResult(keyset, nil))
 		f = r.until(t, f.ID, waitingAt("shard_apply"))
-		flow.Confirm(ctx, r.core, onbOrg, f.ID, "shard_apply", "admin-1")
 		r.applyConfig()
+		flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "shard_apply", "admin-1")
 		f = r.until(t, f.ID, waitingAt("setting_await_approval"))
 		scid := r.changeID(t, f, "setting_propose")
 		r.svc.AddChangeApproval(ctx, scid, custody.ChangeApproval{Actor: "bob", Signature: make([]byte, 64)})

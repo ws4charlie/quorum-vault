@@ -108,8 +108,27 @@ type Step struct {
 	// Assisted marks a step that waits for a console-admin to confirm that something was done outside the Vault (POST .../steps/{name}/confirm). The step reads the
 	// confirmation with Confirmation and must still verify what it can: the confirmation says an admin said so.
 	Assisted bool
-	Run      Func
+	// OnConfirm, for an assisted step, runs in the CORE's transaction that records a console-admin's confirmation (ConfirmBy), before the confirmation row is written: what the
+	// confirmation authorizes is done there, by the core, from the core's own records (V13b: the registration of the Gate's client and wallet), never by the worker from step results.
+	// An error aborts the confirmation; a *ConfirmError says why, with a stable code the console shows (409).
+	OnConfirm func(ctx context.Context, tx pgx.Tx, c ConfirmCtx) error
+	Run       Func
 }
+
+// ConfirmCtx is what OnConfirm is given.
+type ConfirmCtx struct {
+	FlowID      uuid.UUID
+	Org         string
+	RequestedBy string
+	Actor       string // the console-admin who confirms
+	Step        string
+	Params      json.RawMessage
+}
+
+// ConfirmError is a confirmation the core refused, with a stable code and a message fit for the console (HTTP 409).
+type ConfirmError struct{ Code, Message string }
+
+func (e *ConfirmError) Error() string { return e.Code + ": " + e.Message }
 
 // ParamError says which field of the params is wrong.
 type ParamError struct{ Field, Message string }

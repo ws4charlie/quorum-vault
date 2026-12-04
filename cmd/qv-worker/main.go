@@ -293,7 +293,7 @@ func run(log *slog.Logger) error {
 		log.Info("gate_cert flows on", "openbao", *certURL, "ttl", certTTL.String())
 	}
 	if *consoleOrg != "" && *dkgThreshold > 0 { // gate_onboarding composes the kinds above: it runs where the DKG flow does
-		if err := flowReg.Register(consoleflows.GateOnboarding(&consoleflows.OnboardingDeps{Svc: svc, IDP: onbIDP, Cert: onbCert, Audience: *idpAudience, Log: log})); err != nil {
+		if err := flowReg.Register(consoleflows.GateOnboarding(&consoleflows.OnboardingDeps{Svc: svc, IDP: onbIDP, Cert: onbCert, Audience: *idpAudience, Log: log, IDPAssisted: consoleflows.IDPAssistedFor(auth.EnvironmentFromEnv())})); err != nil {
 			return err
 		}
 	}
