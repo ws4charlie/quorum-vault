@@ -168,8 +168,9 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 	}
 	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, hash, org, payload::text FROM change_requests
 		WHERE kind = 'shard_activation' AND zone_applied_at IS NOT NULL AND apply_error IS NULL AND org = $1
+		  AND payload -> 'shard' ->> 'chain' = $2
 		  AND NOT EXISTS (SELECT 1 FROM shards s WHERE s.change_id = change_requests.id)
-		ORDER BY (payload ->> 'version')::bigint, created_at`, s.Org())
+		ORDER BY (payload ->> 'version')::bigint, created_at`, s.Org(), c.Chain)
 	if err != nil {
 		return rep, err
 	}
@@ -199,16 +200,31 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 			rep.Waiting = "change " + x.id + " is not in force at the gateway, every gateway replica and both cosigners yet"
 			return rep, nil
 		}
-		def, version, err := s.verifyShardChange(x.id, x.org, x.canonical, x.hash, x.payload)
+		def, version, err := s.verifyShardChange(ctx, x.id, x.org, x.canonical, x.hash, x.payload)
 		if err != nil {
+			// The record is skipped, not waited behind: versions form one zone chain shared by every chain's cores, so a refusal here must not stop the changes after it.
 			if log != nil {
-				log.Error("ALERT a shard activation change the zone applied cannot be registered: the core's own checks refuse it; later shards wait behind it", "change", x.id, "error", err.Error())
+				log.Error("ALERT a shard activation change the zone applied cannot be registered: the core's own checks refuse it; it is skipped", "change", x.id, "error", err.Error())
 			}
-			rep.Waiting = "change " + x.id + ": " + err.Error()
-			return rep, nil
+			if rep.Waiting == "" {
+				rep.Waiting = "change " + x.id + ": " + err.Error()
+			}
+			continue
 		}
 		if err := s.registerShard(ctx, x.id, def, version); err != nil {
 			if errors.Is(err, errShardRegistered) {
+				if serr := s.SyncShards(ctx, log); serr != nil { // the next change is checked against the registry as it is now, not a stale replica of it
+					return rep, serr
+				}
+				continue
+			}
+			if errors.Is(err, partition.ErrKeysetAddressChange) {
+				if log != nil {
+					log.Error("ALERT a shard activation change cannot be registered: the keyset registry already holds another address for its shard; it is skipped", "change", x.id, "error", err.Error())
+				}
+				if rep.Waiting == "" {
+					rep.Waiting = "change " + x.id + ": " + err.Error()
+				}
 				continue
 			}
 			return rep, err
@@ -224,7 +240,7 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 var errShardRegistered = errors.New("custody: shard already registered")
 
 // verifyShardChange is the core's own check of a shard_activation change, from its bytes.
-func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
+func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
 	var zero shardrec.ShardDef
 	c := s.Cfg
 	h := change.Hash(canonical)
@@ -262,12 +278,15 @@ func (s *Service) verifyShardChange(id, org string, canonical, hash []byte, payl
 	for _, sym := range c.AssetList {
 		expect[c.PartitionKey(sym, d.Index).String()] = true
 	}
+	if len(d.Partitions) != len(expect) {
+		return zero, 0, fmt.Errorf("the record has %d partitions, this core has %d assets on %s: a record covers every asset of the chain or none", len(d.Partitions), len(expect), c.Chain)
+	}
 	for _, p := range d.Partitions {
 		if !expect[p] {
 			return zero, 0, fmt.Errorf("partition %q is not this core's partition of an asset of this chain at index %d", p, d.Index)
 		}
 	}
-	if err := s.addressIsNew(context.Background(), common.HexToAddress(d.Address)); err != nil {
+	if err := s.addressIsNew(ctx, common.HexToAddress(d.Address)); err != nil {
 		return zero, 0, err
 	}
 	return d, bytesP.Version, nil

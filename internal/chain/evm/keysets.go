@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
@@ -110,6 +111,14 @@ func (a *Adapter) partitionOfAddress(ctx context.Context, q queryer, from common
 	for p := range a.cfg.HotAddresses {
 		if s, err := shardOf(p); err == nil && string(s) == shard && (best == "" || p < best) {
 			best = p
+		}
+	}
+	if best == "" {
+		// A shard the core registered after the zone applied its record (V14b) is in no configuration map: its key reference is the native asset's hot omnibus partition of the shard.
+		if id, err := partition.ParseShardID(shard); err == nil {
+			if p := strings.Split(string(id), "/"); p[2] == partition.PoolOmnibus {
+				return partition.Key{Entity: p[0], Chain: p[1], Asset: a.cfg.NativeAsset, Tier: partition.TierHot, Pool: p[2], Shard: id.Shard()}.String()
+			}
 		}
 	}
 	return best

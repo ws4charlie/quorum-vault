@@ -207,21 +207,21 @@ func TestVerifyShardChangeRefusals(t *testing.T) {
 		return id, canonical, h[:], string(cj)
 	}
 	if id, c, h, p := mk(1, good, "org-1"); true {
-		if _, _, err := s.verifyShardChange(id, "org-1", c, h, p); err != nil {
+		if _, _, err := s.verifyShardChange(context.Background(), id, "org-1", c, h, p); err != nil {
 			t.Fatalf("a good change: %v", err)
 		}
 		bad := append([]byte{}, h...)
 		bad[0] ^= 1
-		if _, _, err := s.verifyShardChange(id, "org-1", c, bad, p); err == nil {
+		if _, _, err := s.verifyShardChange(context.Background(), id, "org-1", c, bad, p); err == nil {
 			t.Error("bytes that do not hash to the row's hash")
 		}
-		if _, _, err := s.verifyShardChange(id, "org-2", c, h, p); err == nil {
+		if _, _, err := s.verifyShardChange(context.Background(), id, "org-2", c, h, p); err == nil {
 			t.Error("another org")
 		}
-		if _, _, err := s.verifyShardChange("00000000-0000-4000-8000-000000000002", "org-1", c, h, p); err == nil {
+		if _, _, err := s.verifyShardChange(context.Background(), "00000000-0000-4000-8000-000000000002", "org-1", c, h, p); err == nil {
 			t.Error("the row is another change than the bytes")
 		}
-		if _, _, err := s.verifyShardChange(id, "org-1", c, h, strings.Replace(p, "\"use\":\"withdrawals\"", "\"use\":\"gate\"", 1)); err == nil {
+		if _, _, err := s.verifyShardChange(context.Background(), id, "org-1", c, h, strings.Replace(p, "\"use\":\"withdrawals\"", "\"use\":\"gate\"", 1)); err == nil {
 			t.Error("a row payload that is not the signed payload")
 		}
 	}
@@ -230,7 +230,7 @@ func TestVerifyShardChangeRefusals(t *testing.T) {
 		d.Partitions = append([]string{}, good.Partitions...)
 		f(&d)
 		id, c, h, p := mk(1, d, "org-1")
-		if _, _, err := s.verifyShardChange(id, "org-1", c, h, p); err == nil {
+		if _, _, err := s.verifyShardChange(context.Background(), id, "org-1", c, h, p); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
