@@ -81,9 +81,12 @@ P0="$(jq -r '.signers | to_entries[] | select(.value.scheme == "ecdsa-2of3") | .
 NSTATIC="$(jq '.chain.hot_shards | length' "$d/custody.json")"; NREG="$(db shards | jq length)"
 IDX=$((NSTATIC + NREG)); NEWP="${P0%/*}/$IDX"; CHAIN="$(cut -d/ -f2 <<< "$P0")"
 echo "the core has $NSTATIC configured and $NREG registered shards: the new one is shard $IDX"
-jq -n --argjson v "$VER" --arg chain "$CHAIN" --argjson idx "$IDX" --arg ks "$KS" --arg pub "$PUB" --arg addr "$ADDR" --arg p "$NEWP" \
-  '{version: $v, shard: {chain: $chain, use: "withdrawals", index: $idx, keyset_id: $ks, scheme: "ecdsa-2of3", public_key: $pub, address: $addr, partitions: [$p]}}' > "$d/payload.json"
-echo "partition $NEWP (template $P0)"
+# the record covers EVERY asset of the chain (the core refuses a partial set): one hot omnibus partition per asset of the custody config, at the new index
+ENT="${P0%%/*}"
+PARTS="$(jq -c --arg ent "$ENT" --arg chain "$CHAIN" --argjson idx "$IDX" '[.chain.assets | keys[] | "\($ent)/\($chain)/\(.)/hot/omnibus/\($idx)"]' "$d/custody.json")"
+jq -n --argjson v "$VER" --arg chain "$CHAIN" --argjson idx "$IDX" --arg ks "$KS" --arg pub "$PUB" --arg addr "$ADDR" --argjson parts "$PARTS" \
+  '{version: $v, shard: {chain: $chain, use: "withdrawals", index: $idx, keyset_id: $ks, scheme: "ecdsa-2of3", public_key: $pub, address: $addr, partitions: $parts}}' > "$d/payload.json"
+echo "partitions $PARTS (template $P0)"
 
 echo "-- console login (console-admin-1)"
 CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
