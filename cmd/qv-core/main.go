@@ -233,6 +233,8 @@ func run(log *slog.Logger) error {
 	if err := svc.Bootstrap(ctx); err != nil {
 		return err
 	}
+	// The core registers the shards the signing zone added by a signed record, once the zone reports each in force (gateway, replicas, both cosigners), and keeps its Config on the registry.
+	go svc.RunShardRegistry(ctx, 5*time.Second, true, log)
 	// The Gate wallets live in the database (the Gate registry); the config's gate.wallets are imported once, idempotently, and never overwrite a row. A failed
 	// import does not stop the core: the config's entries that the database lacks still serve (bound to the legacy client).
 	if err := svc.CheckGateRegistryOrg(ctx); err != nil {

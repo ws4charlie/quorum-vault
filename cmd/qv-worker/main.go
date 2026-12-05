@@ -236,6 +236,8 @@ func run(log *slog.Logger) error {
 		if err := flowReg.Register(consoleflows.GateSetting(svc)); err != nil {
 			return err
 		}
+		// The worker only READS the shard registry (the core writes it): its flows (withdrawals, refills, reconcile) see the shards the core registered. The registry is the org's, so it needs the org.
+		go svc.RunShardRegistry(ctx, 5*time.Second, false, log)
 		if *dkgThreshold > 0 {
 			ceremony.RegisterChangeKinds()
 			svc.ChangeCfg.DKG = custody.DKGSettings{AdminKeys: [][]byte{make([]byte, 32)}, Threshold: *dkgThreshold, Domain: *dkgDomain, MaxWindow: *dkgWindow} // the worker proposes and follows; the admin set is the core's

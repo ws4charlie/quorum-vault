@@ -188,6 +188,9 @@ func (s *Service) addressIsNew(ctx context.Context, addr common.Address) error {
 	for i, a := range c.HotShards {
 		known[a] = fmt.Sprintf("hot shard %d", i)
 	}
+	for _, r := range c.regShards() { // the registry's shards (shardreg.go) are ours too
+		known[r.Address] = fmt.Sprintf("registered hot shard %d", r.Index)
+	}
 	for k, a := range c.EVM.ColdAddresses {
 		known[a] = "the cold address " + k
 	}

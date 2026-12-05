@@ -255,8 +255,10 @@ type Config struct {
 	Gate *GateConfig
 	// gateShards are the hot shards a Gate wallet pays from (GateShard), derived from Gate.Wallets.
 	gateShards map[int]bool
-	Assets     map[string]Asset
-	AssetList  []string // sorted
+	// reg is the registry's shards (shardreg.go): replaced as a whole, so the Config stays safe to share. nil in a Config no Service made.
+	reg       *shardReg
+	Assets    map[string]Asset
+	AssetList []string // sorted
 
 	SweepK           int
 	SweepRetryAfter  time.Duration
@@ -941,7 +943,13 @@ func (c *Config) ShardAddress(partitionID string) (common.Address, int, error) {
 	if err != nil {
 		return common.Address{}, 0, err
 	}
-	if k.Chain != c.Chain || k.Shard >= len(c.HotShards) {
+	if k.Chain != c.Chain {
+		return common.Address{}, 0, fmt.Errorf("custody: unknown partition %q", partitionID)
+	}
+	if k.Shard >= len(c.HotShards) { // a shard of the registry (shardreg.go) continues the numbering
+		if r, ok := c.regShardAt(k.Shard); ok {
+			return r.Address, k.Shard, nil
+		}
 		return common.Address{}, 0, fmt.Errorf("custody: unknown partition %q", partitionID)
 	}
 	return c.HotShards[k.Shard], k.Shard, nil
@@ -1110,7 +1118,15 @@ func (c *Config) buildCold(cf ColdFile, hot map[string]common.Address) error {
 
 // GateShard reports whether hot shard i is Gate-governed: a wallet of the gate section pays from it. The signing zone governs the whole shard, every
 // asset, so only a request with a Gate credential spends from it: Vault's own flows (withdrawals, sweeps, rebalances, moves to cold) never use it.
-func (c *Config) GateShard(i int) bool { return c.gateShards[i] }
+func (c *Config) GateShard(i int) bool {
+	if c.gateShards[i] {
+		return true
+	}
+	if r, ok := c.regShardAt(i); ok { // a registry shard of use gate is Gate's (the zone governs it: V14a shardUseRule)
+		return r.Use == "gate"
+	}
+	return false
+}
 
 // checkGateShards refuses a configuration whose own flows would need a Gate shard: the sweep destination, or no shard left for Vault.
 func (c *Config) checkGateShards() error {
@@ -1169,7 +1185,7 @@ func (c *Config) shardCount() int {
 	if c.Family == FamilySOL {
 		return len(c.SOLHot)
 	}
-	return len(c.HotShards)
+	return len(c.HotShards) + len(c.regShards())
 }
 
 // ShardIndex is the shard of a partition ID of this chain, for any family.
