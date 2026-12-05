@@ -32,6 +32,10 @@ go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; 
 echo "-- onboard Gate (the zone's operators and the signer template come with it)"
 ci/kind/gate.sh --pubkey "$d/key/gate.pub" --kid "shard-rec-$RUN" --namespace "$GNS" --fund 1000000 --out "$d/out" || { bad "gate.sh failed"; exit 1; }
 
+# The business pods read the custody config (a Secret) at start only. After earlier cases (their rollbacks and their own writers of the Secret) the lane's record of "the pods run this config" can be
+# wrong, and the core's shard numbering must be the Secret's: restart them so they run what the Secret says (no Helm value changes).
+kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null
+for x in core worker relay; do kn "$NS_BIZ" rollout status "deploy/qv-business-$x" --timeout=180s > /dev/null || { bad "qv-business-$x did not come back"; exit 1; }; done
 # the core's custody config as it runs (the Secret the core and the worker read): its org-independent shard list says how many shards the core has, and the case needs the EVM one
 kn "$NS_BIZ" get secret qv-custody-config -o jsonpath='{.data.config\.json}' | base64 -d > "$d/custody.json"
 FAM="$(jq -r '.chain.family // "evm"' "$d/custody.json")"
