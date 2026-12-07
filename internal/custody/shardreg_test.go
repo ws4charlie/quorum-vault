@@ -148,6 +148,10 @@ func TestRegisterShardsOnlyWhenTheZoneHoldsTheRecord(t *testing.T) {
 		t.Fatal("a live gateway replica that is behind did not hold the registration back")
 	}
 	s.report(t, "gateway/gw-1", 1, good)
+	// the row a replaced pod left (no heartbeat for over 60 s, behind): it holds nothing back
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO zone_status (name, heartbeat, shard_version, shard_hash) VALUES ('gateway/gw-replaced', now() - interval '2 minutes', 0, '')`); err != nil {
+		t.Fatal(err)
+	}
 	rep, err = s.RegisterShards(ctx, quietLog())
 	if err != nil || len(rep.Registered) != 1 || s.registered(t) != 1 {
 		t.Fatalf("all checkers in force: %+v %v", rep, err)

@@ -168,6 +168,8 @@ for x in core worker relay; do kn "$NS_BIZ" rollout status deploy/qv-business-$x
 forwards
 adminlogin || { bad "login after the restart"; exit 1; }
 code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"; [ "$code" = 200 ] || { bad "the confirmation after the patch: $code $(head -c 300 "$d/c.json")"; exit 1; }
+# the shard is in the books now: record it, so a later gate.sh keeps it in the configs it writes
+mkdir -p "$G/added-shards" && cp "$d/hot-new.json" "$G/added-shards/$(jq -r .shard "$d/addshard.json").json" || bad "recording the added shard"
 await_step setting_await_approval waiting 80 || { bad "the flow did not reach setting_await_approval after the patch: $(failed_why)"; exit 1; }
 jq -e '[.steps[] | select(.name=="shard_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_apply and register: $(failed_why)"
 WALLET="$(jq -r '.steps[] | select(.name=="register") | .result.wallet_id' "$d/f.json")"; CLIENT_ID="$(jq -r '.steps[] | select(.name=="register") | .result.client_id' "$d/f.json")"

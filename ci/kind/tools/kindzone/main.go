@@ -59,6 +59,8 @@ func main() {
 		err = approve(os.Args[2:])
 	case "shards":
 		err = shardsCmd(os.Args[2:])
+	case "keyset":
+		err = keysetCmd(os.Args[2:])
 	case "wdpart":
 		err = wdPart(os.Args[2:])
 	case "balance":
@@ -287,6 +289,26 @@ func status(args []string) error {
 		zs[n] = v
 	}
 	out := map[string]any{"zone_status": zs}
+	// every row with the inputs of shard_change_in_force (age of the heartbeat, version, whether the hash is the core's chain hash at that version): what says why a record is not in force
+	rr, err := pool.Query(ctx, `SELECT name, round(extract(epoch FROM now() - heartbeat))::bigint, coalesce(shard_version, -1), coalesce(shard_hash = shard_chain_hash(shard_version), false) FROM zone_status ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	defer rr.Close()
+	var all []map[string]any
+	for rr.Next() {
+		var n string
+		var age, v int64
+		var ok bool
+		if err := rr.Scan(&n, &age, &v, &ok); err != nil {
+			return err
+		}
+		all = append(all, map[string]any{"name": n, "age_s": age, "shard_version": v, "hash_ok": ok})
+	}
+	if err := rr.Err(); err != nil {
+		return err
+	}
+	out["rows"] = all
 	if *change != "" {
 		var st string
 		var handed, inForce bool
@@ -372,6 +394,28 @@ func shardsCmd(args []string) error {
 	b, _ := json.Marshal(out)
 	fmt.Println(string(b))
 	return rows.Err()
+}
+
+// keysetCmd prints the active address the keyset registry holds for a shard ("" when it holds none).
+func keysetCmd(args []string) error {
+	fs := flag.NewFlagSet("keyset", flag.ExitOnError)
+	shard := fs.String("shard", "", "the shard id (entity/chain/pool/index)")
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	fs.Parse(args)
+	pool, ctx, cancel, err := connect(*dsn)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer pool.Close()
+	var a string
+	if err := pool.QueryRow(ctx, `SELECT coalesce(max(address), '') FROM keysets WHERE shard_id = $1`, *shard).Scan(&a); err != nil {
+		return err
+	}
+	if a != "" {
+		fmt.Println(a)
+	}
+	return nil
 }
 
 func wdPart(args []string) error {

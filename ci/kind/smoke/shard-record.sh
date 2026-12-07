@@ -80,6 +80,9 @@ P0="$(jq -r '.signers | to_entries[] | select(.value.scheme == "ecdsa-2of3") | .
 # the new shard's index continues the core's numbering: the configuration's shards, then the registry's (a rerun of the case finds the earlier runs' shards there)
 NSTATIC="$(jq '.chain.hot_shards | length' "$d/custody.json")"; NREG="$(db shards | jq length)"
 IDX=$((NSTATIC + NREG)); NEWP="${P0%/*}/$IDX"; CHAIN="$(cut -d/ -f2 <<< "$P0")"
+# the books must not already hold a keyset at this index (a shard an earlier case added and a later config lost): the core would refuse the record
+HELD="$(db keyset -shard "${P0%%/*}/$CHAIN/omnibus/$IDX")" || { bad "reading the keyset registry"; exit 1; }
+[ -z "$HELD" ] || { bad "the keyset registry already holds shard $IDX ($HELD), but the core's configuration and registry end before it: a case dropped a shard from the lane's configs"; exit 1; }
 echo "the core has $NSTATIC configured and $NREG registered shards: the new one is shard $IDX"
 # the record covers EVERY asset of the chain (the core refuses a partial set): one hot omnibus partition per asset of the custody config, at the new index
 ENT="${P0%%/*}"
@@ -144,7 +147,7 @@ for _ in $(seq 1 40); do
   if jq -e --argjson i "$IDX" --arg a "$ADDR" --arg c "$CHG" 'any(.[]; .idx == $i and (.address | ascii_downcase) == ($a | ascii_downcase) and .use == "withdrawals" and .change == $c)' "$d/shards.json" > /dev/null; then registered=1; break; fi
   sleep 3
 done
-[ -n "$registered" ] && echo "registered: $(jq -c --argjson i "$IDX" '.[] | select(.idx == $i)' "$d/shards.json")" || bad "the core did not register shard $IDX: $(cat "$d/shards.json")"
+[ -n "$registered" ] && echo "registered: $(jq -c --argjson i "$IDX" '.[] | select(.idx == $i)' "$d/shards.json")" || { bad "the core did not register shard $IDX: $(cat "$d/shards.json")"; echo "zone status: $(db status -change "$CHG")"; echo "core log:"; kn "$NS_BIZ" logs deploy/qv-business-core --tail=-1 2>&1 | grep -i 'shard\|panic\|"level":"ERROR"' | tail -20; kn "$NS_BIZ" get pods; }
 sleep 8   # the worker reads the registry every 5 s
 
 echo "-- 6. a customer's withdrawal through the core is paid from the new shard"

@@ -173,6 +173,14 @@ if [ -z "$CHAIN" ]; then
 
   # ---- 3. the configs: the zone's and the core's, and the gate setting (validated by the services' own parsers)
   "$G/kindgate" cfg -in "$C" -out "$G" -usdc "$USDC" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" -hot1 "$G/hot-1.json" > "$G/tmp/cfg.json"
+  # `cfg` starts from the lane's base configs (shards 0 and 1). A shard added to this lane later (smoke/gate-onboarding.sh records it in $G/added-shards/<index>.json) is added again, in index order: the
+  # core's books keep its keyset and partitions for good, so a config without it would give its index to the next shard and the core could not register that one.
+  i=2
+  while [ -s "$G/added-shards/$i.json" ]; do
+    "$G/kindgate" addshard -in "$G" -out "$G/tmp/added" -hot "$G/added-shards/$i.json" > /dev/null
+    cp "$G/tmp/added/signing.json" "$G/tmp/added/cosigner.json" "$G/tmp/added/custody.json" "$G/"
+    i=$((i + 1))
+  done
 else
   # base-sepolia: shard 0 is Vault's own sweep destination there, a keyset of its own (sep-0, never funded, never kept), not the lane's hot-0 that signs
   # on anvil
