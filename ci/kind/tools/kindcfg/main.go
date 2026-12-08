@@ -5,6 +5,8 @@
 //	                                                          prints {"factory","height"} (JSON)
 //	kindcfg gen    -keys keys.json -factory ADDR -height N -btc-height N -auto-seed FILE -out DIR -pins pins.json -btc-rpc URL -btc-user U -btc-pass-file F
 //	                                                          writes signing.json (gateway), cosigner.json (the same rules without signers), custody-evm.json and custody-btc.json
+//	kindcfg fundshard -cfg custody-evm.json -rpc URL -dsn DSN -shard N -eth M     puts M ETH on a shard of the core's REGISTRY (V14b: its index continues the config's) on the local chain (anvil_setBalance) and in
+//	                                                          the books (FundHot), after reading the registry: the operator's funding step of a shard the zone and the core added at run time
 //	kindcfg fundhot -cfg custody-evm.json -rpc URL -dsn DSN -eth N     books N ETH of gas money on the hot shard in the ledger (the operator's step; the e2e suite calls the same service method)
 //
 // Each file is parsed by the same code the services use before it is written, so a mistake fails here and not in a pod.
@@ -81,6 +83,8 @@ func main() {
 		err = gen(os.Args[2:])
 	case "fundhot":
 		err = fundhot(os.Args[2:])
+	case "fundshard":
+		err = fundshard(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -367,5 +371,60 @@ func fundhot(args []string) error {
 		return err
 	}
 	fmt.Printf("booked %d ETH of gas money on the hot shard\n", *n)
+	return nil
+}
+
+// ---- fundshard ----
+
+func fundshard(args []string) error {
+	fs := flag.NewFlagSet("fundshard", flag.ExitOnError)
+	cfgPath := fs.String("cfg", "", "the EVM custody config (the core's own file: its org and chain)")
+	rpcURL := fs.String("rpc", "", "the chain's RPC address as this machine sees it")
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	shard := fs.Int("shard", 0, "the shard's index")
+	n := fs.Int64("eth", 100, "ETH to put on it")
+	org := fs.String("org", "", "the core's org (the registry's rows are read for it)")
+	id := fs.String("id", "kind-fundshard", "the booking's idempotency id")
+	fs.Parse(args)
+	cfg, err := custody.LoadConfig(*cfgPath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, *dsn)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	svc := custody.New(pool, cfg, nil, nil)
+	svc.ChangeCfg.Org = *org
+	if err := svc.SyncShards(ctx, nil); err != nil {
+		return err
+	}
+	addr, _, err := svc.ShardAddressOf(cfg.PartitionKey(cfg.Native, *shard).String())
+	if err != nil {
+		return fmt.Errorf("shard %d is not a shard of this core (config or registry): %w", *shard, err)
+	}
+	rc, err := rpc.DialContext(ctx, *rpcURL)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	ec := ethclient.NewClient(rc)
+	if cid, err := ec.ChainID(ctx); err != nil || cid.Uint64() != chainID {
+		return fmt.Errorf("refusing to fund: chain id %v (want %d, anvil of the lane): %v", cid, chainID, err)
+	}
+	var info map[string]any
+	if err := rc.CallContext(ctx, &info, "anvil_nodeInfo"); err != nil {
+		return fmt.Errorf("refusing to fund: not an anvil node: %w", err)
+	}
+	if err := rc.CallContext(ctx, nil, "anvil_setBalance", common.HexToAddress(addr), (*hexutil.Big)(eth(*n))); err != nil {
+		return err
+	}
+	if err := svc.FundHot(ctx, *id, *shard, eth(*n)); err != nil {
+		return err
+	}
+	fmt.Printf("shard %d (%s): %d ETH on the chain and in the books\n", *shard, addr, *n)
 	return nil
 }

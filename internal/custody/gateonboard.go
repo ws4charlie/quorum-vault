@@ -46,7 +46,7 @@ func (s *Service) HotShardCount() int {
 	if s.Cfg == nil {
 		return 0
 	}
-	return len(s.Cfg.HotShards)
+	return len(s.Cfg.HotShards) + len(s.Cfg.regShards()) // the configuration's shards, then the registry's
 }
 
 // HotPartition is the partition id of hot shard i for asset.
@@ -167,6 +167,11 @@ func (s *Service) HotShardIndexOf(address string) (int, bool) {
 	for i, a := range s.Cfg.HotShards {
 		if strings.EqualFold(a.Hex(), address) {
 			return i, true
+		}
+	}
+	for _, r := range s.Cfg.regShards() {
+		if strings.EqualFold(r.Address.Hex(), address) {
+			return r.Index, true
 		}
 	}
 	return 0, false

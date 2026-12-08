@@ -264,7 +264,7 @@ func (s *Service) RequestX402(ctx context.Context, r X402Request) (a X402Authori
 
 // isHotPartitionOf reports whether id is one of this chain's hot shards of asset.
 func (c *Config) isHotPartitionOf(id, asset string) bool {
-	for i := range c.HotShards {
+	for i := 0; i < c.shardCount(); i++ {
 		if c.PartitionKey(asset, i).String() == id {
 			return true
 		}

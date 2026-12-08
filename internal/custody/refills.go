@@ -634,7 +634,7 @@ func (s *Service) RequestAction(ctx context.Context, kind, param, signer string)
 	}
 	if kind == coldsign.KindSetDestination {
 		ok, gate := false, false
-		for i := range s.Cfg.HotShards {
+		for i := 0; i < s.Cfg.shardCount(); i++ {
 			h, _, err := s.ShardAddressOf(s.Cfg.PartitionKey(s.Cfg.Native, i).String())
 			if err != nil {
 				return Refill{}, err

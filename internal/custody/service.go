@@ -66,6 +66,9 @@ type Service struct {
 
 // New returns a Service. Led defaults to the Postgres ledger.
 func New(pool *pgxpool.Pool, cfg *Config, adapter chain.Adapter, reader Reader) *Service {
+	if cfg != nil && cfg.reg == nil {
+		cfg.reg = &shardReg{}
+	}
 	return &Service{Pool: pool, Led: ledger.New(), Chain: adapter, Reader: reader, Cfg: cfg, Now: time.Now}
 }
 

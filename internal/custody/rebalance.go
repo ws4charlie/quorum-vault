@@ -140,7 +140,8 @@ func (s *Service) PlanRebalances(ctx context.Context, log *slog.Logger) ([]Rebal
 	// Gate shards take no part: only a Gate credential spends from one, and Vault's moves have none (GateShard). The config gives them no target.
 	var own []int
 	for i := 0; i < c.shardCount(); i++ {
-		if !s.GateShard(i) {
+		// a shard of the registry (shardreg.go) has no rebalance target in the configuration: it takes no part (like a config shard with no target it is never moved to or from by Vault's own planner)
+		if !s.GateShard(i) && c.hasRebalanceTarget(i) {
 			own = append(own, i)
 		}
 	}
@@ -435,4 +436,14 @@ func (s *Service) FailRebalanceBeforeBroadcast(ctx context.Context, id, reason, 
 func (s *Service) ParkRebalance(ctx context.Context, id, reason string) error {
 	_, err := s.Pool.Exec(ctx, `UPDATE rebalance_moves SET failure_reason=$2, updated_at=now() WHERE id=$1 AND status NOT IN ('confirmed','failed')`, id, ParkedPrefix+" "+reason)
 	return err
+}
+
+// hasRebalanceTarget reports whether the configuration gives shard i a rebalance target (for any asset).
+func (c *Config) hasRebalanceTarget(i int) bool {
+	for _, sym := range c.AssetList {
+		if _, ok := c.RebalanceTargets[c.PartitionKey(sym, i).String()]; ok {
+			return true
+		}
+	}
+	return false
 }

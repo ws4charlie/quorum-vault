@@ -56,6 +56,9 @@ func (s *Service) ensureCustomerAccount(ctx context.Context, tx pgx.Tx, customer
 // It is idempotent and safe to run from every process at start.
 func (s *Service) Bootstrap(ctx context.Context) error {
 	c := s.Cfg
+	if err := s.SyncShards(ctx, nil); err != nil { // the registry's shards are shards of this core from the start (shardreg.go)
+		return fmt.Errorf("custody: shard registry: %w", err)
+	}
 	if err := s.checkColdNotForwarder(ctx); err != nil {
 		return err
 	}

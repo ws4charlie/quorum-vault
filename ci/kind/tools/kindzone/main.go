@@ -7,6 +7,9 @@
 //	    an APPROVER of withdrawals (the zone's approver set, not an operator) approves a change: it signs the change's hash with the lane's approver seed and adds the approval to the change as the
 //	    core's role would. The lane's dev realm has no approver user apart from bob and carol, who are the zone's operators (the two sets of people are separate), so the approval page's route
 //	    (POST /v2/changes/{id}/approvals, which takes a console identity) cannot carry this one; the zone verifies the signature itself, whoever stored it.
+//	kindzone shards -dsn DSN                     prints the core's shard registry (JSON rows: idx, use, address, keyset, change)
+//	kindzone wdpart -id WITHDRAWAL -dsn DSN      prints the partition a withdrawal was pinned to
+//	kindzone balance -rpc URL -addr ADDR         prints the address's balance in wei
 //	kindzone next -dsn DSN                       prints the version the next shard record should carry (shard_next_version)
 //	kindzone status -dsn DSN [-change ID]        prints the zone_status rows (name, shard_version) and, for a change, where it stands (JSON, one line each)
 //	kindzone wait -id ID -from ADDR -dsn DSN [-timeout 2m]
@@ -30,6 +33,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -53,6 +57,14 @@ func main() {
 		err = wait(os.Args[2:])
 	case "approve":
 		err = approve(os.Args[2:])
+	case "shards":
+		err = shardsCmd(os.Args[2:])
+	case "keyset":
+		err = keysetCmd(os.Args[2:])
+	case "wdpart":
+		err = wdPart(os.Args[2:])
+	case "balance":
+		err = balance(os.Args[2:])
 	case "next":
 		err = next(os.Args[2:])
 	case "status":
@@ -75,6 +87,7 @@ func job(args []string) error {
 	to := fs.String("to", "", "the destination")
 	amount := fs.String("amount", "1000000000000000", "wei to send")
 	id := fs.String("id", "", "the job id")
+	nonce := fs.Uint64("nonce", 0, "the transaction's nonce (the zone signs a nonce of an address once)")
 	dsn := fs.String("dsn", "", "business database DSN of the core's role")
 	fs.Parse(args)
 	raw, err := os.ReadFile(*signing)
@@ -109,11 +122,11 @@ func job(args []string) error {
 	chainID := cc.EVM.ChainID
 	tip, feeCap := big.NewInt(1e9), big.NewInt(3e9)
 	dest := common.HexToAddress(*to)
-	_, digest, err := eth.BuildTx(eth.TxParams{ChainID: new(big.Int).SetUint64(chainID), Nonce: 0, To: dest, Value: amt, Data: nil, Gas: 21000, GasTipCap: tip, GasFeeCap: feeCap})
+	_, digest, err := eth.BuildTx(eth.TxParams{ChainID: new(big.Int).SetUint64(chainID), Nonce: *nonce, To: dest, Value: amt, Data: nil, Gas: 21000, GasTipCap: tip, GasFeeCap: feeCap})
 	if err != nil {
 		return err
 	}
-	payload, _ := json.Marshal(evm.Payload{ChainID: chainID, From: common.HexToAddress(*from).Hex(), Nonce: 0, To: dest.Hex(), Value: amt.String(), Data: hexutil.Encode(nil), Gas: 21000, Tip: tip.String(), FeeCap: feeCap.String()})
+	payload, _ := json.Marshal(evm.Payload{ChainID: chainID, From: common.HexToAddress(*from).Hex(), Nonce: *nonce, To: dest.Hex(), Value: amt.String(), Data: hexutil.Encode(nil), Gas: 21000, Tip: tip.String(), FeeCap: feeCap.String()})
 	in := signjob.Intent{Kind: "withdrawal", ID: "w-" + *id, PartitionID: *part, Chain: pk.Chain, Asset: pk.Asset, To: dest.Hex(), Amount: amt.String(), NotAfter: time.Now().Add(30 * time.Minute).Unix(), RequestedBy: "kind-shard-record"}
 	h := in.Hash()
 	j := signjob.Job{ID: *id, PartitionID: *part, KeyRef: "m/0", Chain: pk.Chain, Intent: mustJSON(in), Digest: digest[:], Payload: payload,
@@ -276,6 +289,26 @@ func status(args []string) error {
 		zs[n] = v
 	}
 	out := map[string]any{"zone_status": zs}
+	// every row with the inputs of shard_change_in_force (age of the heartbeat, version, whether the hash is the core's chain hash at that version): what says why a record is not in force
+	rr, err := pool.Query(ctx, `SELECT name, round(extract(epoch FROM now() - heartbeat))::bigint, coalesce(shard_version, -1), coalesce(shard_hash = shard_chain_hash(shard_version), false) FROM zone_status ORDER BY name`)
+	if err != nil {
+		return err
+	}
+	defer rr.Close()
+	var all []map[string]any
+	for rr.Next() {
+		var n string
+		var age, v int64
+		var ok bool
+		if err := rr.Scan(&n, &age, &v, &ok); err != nil {
+			return err
+		}
+		all = append(all, map[string]any{"name": n, "age_s": age, "shard_version": v, "hash_ok": ok})
+	}
+	if err := rr.Err(); err != nil {
+		return err
+	}
+	out["rows"] = all
 	if *change != "" {
 		var st string
 		var handed, inForce bool
@@ -330,5 +363,96 @@ func approve(args []string) error {
 		return fmt.Errorf("the change was not updated")
 	}
 	fmt.Printf("%s approved %s as an approver\n", *actor, *change)
+	return nil
+}
+
+func shardsCmd(args []string) error {
+	fs := flag.NewFlagSet("shards", flag.ExitOnError)
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	fs.Parse(args)
+	pool, ctx, cancel, err := connect(*dsn)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer pool.Close()
+	rows, err := pool.Query(ctx, `SELECT idx, use, address, keyset_id, change_id::text, version FROM shards ORDER BY idx`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	out := []map[string]any{}
+	for rows.Next() {
+		var idx int
+		var use, addr, ks, ch string
+		var v int64
+		if err := rows.Scan(&idx, &use, &addr, &ks, &ch, &v); err != nil {
+			return err
+		}
+		out = append(out, map[string]any{"idx": idx, "use": use, "address": addr, "keyset": ks, "change": ch, "version": v})
+	}
+	b, _ := json.Marshal(out)
+	fmt.Println(string(b))
+	return rows.Err()
+}
+
+// keysetCmd prints the active address the keyset registry holds for a shard ("" when it holds none).
+func keysetCmd(args []string) error {
+	fs := flag.NewFlagSet("keyset", flag.ExitOnError)
+	shard := fs.String("shard", "", "the shard id (entity/chain/pool/index)")
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	fs.Parse(args)
+	pool, ctx, cancel, err := connect(*dsn)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer pool.Close()
+	var a string
+	if err := pool.QueryRow(ctx, `SELECT coalesce(max(address), '') FROM keysets WHERE shard_id = $1`, *shard).Scan(&a); err != nil {
+		return err
+	}
+	if a != "" {
+		fmt.Println(a)
+	}
+	return nil
+}
+
+func wdPart(args []string) error {
+	fs := flag.NewFlagSet("wdpart", flag.ExitOnError)
+	id := fs.String("id", "", "the withdrawal id")
+	dsn := fs.String("dsn", "", "business database DSN of the core's role")
+	fs.Parse(args)
+	pool, ctx, cancel, err := connect(*dsn)
+	if err != nil {
+		return err
+	}
+	defer cancel()
+	defer pool.Close()
+	var p string
+	if err := pool.QueryRow(ctx, `SELECT partition_id FROM withdrawals WHERE id = $1`, *id).Scan(&p); err != nil {
+		return err
+	}
+	fmt.Println(p)
+	return nil
+}
+
+func balance(args []string) error {
+	fs := flag.NewFlagSet("balance", flag.ExitOnError)
+	rpcURL := fs.String("rpc", "", "the chain's RPC address")
+	addr := fs.String("addr", "", "the address")
+	fs.Parse(args)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	c, err := ethclient.DialContext(ctx, *rpcURL)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	b, err := c.BalanceAt(ctx, common.HexToAddress(*addr), nil)
+	if err != nil {
+		return err
+	}
+	fmt.Println(b.String())
 	return nil
 }
