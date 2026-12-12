@@ -3,13 +3,13 @@
 #   1. the lane enables the ceremony runner and the core's DKG settings (overlays, as dkg-flow) and takes the new Gate's client as a service client (overlay values-business-zonb.yaml)
 #   2. a console-admin starts the flow gate_onboarding (slug, Gate's credential key, a CSR whose key stays here, limits, sealed delivery, await_funding)
 #   3. two dev admin keys sign the DKG offline and upload their signatures; the RUNNER runs it; verify_key passes (the address re-derived, the public key checked against party A's report)
-#   4. shard_apply (assisted): the flow shows the config patch; confirming BEFORE the patch is applied is REFUSED (409 shard_not_applied: the confirmation registers the Gate in the core); the patch
-#      is applied with the lane's tools (kindgate addshard, helm upgrades of the signing core and both cosigners, the custody config, restarts: the worker restarts in the middle of the flow);
-#      then the confirmation registers the Gate and the step goes on
+#   4. shard_propose: the flow proposes the shard record (a `shard_activation` change, use gate, bound to the DKG change); bob and carol (operators) and the lane's approver approve it; the signing zone
+#      applies it at the gateway and both cosigners with NO restart and no config patch; shard_await_apply (irreversible) sees it in force and the CORE registers the shard (nothing else can: the worker has no path
+#      into the registry)
 #   5. register (client and wallet on the new partition), the gate setting (bob and carol approve with their passkeys, the zone applies it), idp (sealed delivery, Keycloak), cert (OpenBao)
 #   6. await_funding: the new address is funded from anvil (mock USDC) and the flow waits for the balance poll to see it; finish has wallet, address, client, certificate, setting version, keyset
 #   7. a Gate-style call with the NEW client's certificate and token and a credential signed with the NEW Gate key, for the NEW wallet, reaches the zone and is signed (x402 USDC payment on anvil)
-#   8. the release values are put back (overlays removed, ceremony off); the shard's config stays (as gate.sh's shard 1: the registry holds the wallet)
+#   8. the release values are put back (overlays removed, ceremony off); the shard lives in the core's registry and the zone's applied records: no config of the lane changed
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 chart=deploy/helm/qv-business; sigchart=deploy/helm/qv-signing-core; partychart=deploy/helm/qv-party
@@ -18,29 +18,17 @@ GNS=agentgate POD=kind-onb-smoke img=nginx:1.27-alpine
 d="$WORK/gate-onboarding-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 G="$WORK/gate"
 PFS=()
-restore() { # the release values as the case found them
+REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core" "$NS_B/qv-party-b" "$NS_C/qv-party-c")"
+restore() { # the release values as the case found them (the revisions before gate.sh and the overlays)
   rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml" "$WORK/values-business-zonb.yaml"
-  if [ -n "${DID_UP:-}" ]; then
-    hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null 2>&1
-    hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set ceremony.enabled=false --wait --timeout 6m > /dev/null 2>&1
-  fi
+  rel_rollback "$REL0"
 }
-# a run that fails after the patch is applied puts the zone and the core back on the configs gate.sh made (a broken shard config must not break the cases after this one)
-unpatch() {
-  [ -n "${PATCHED:-}" ] && [ "$rc" != 0 ] || return 0
-  echo "putting the zone and the core back on gate.sh's configs"
-  jq '{cosigner:{config:.}}' "$G/cosigner.json" > "$d/cosigner-config.base.yaml"
-  hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set-file config.signing="$G/signing.json" --wait --timeout 6m > /dev/null 2>&1
-  for r in b c; do ns="$NS_B"; [ "$r" = c ] && ns="$NS_C"
-    hm upgrade --install "qv-party-$r" $partychart -n "$ns" --set role="$(echo $r | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$ns") -f "$WORK/party-$r.yaml" -f "$d/cosigner-config.base.yaml" --wait --timeout 6m > /dev/null 2>&1; done
-  kn "$NS_BIZ" create secret generic qv-custody-config --from-file=config.json="$G/custody.json" --dry-run=client -o yaml | k apply -f - > /dev/null 2>&1
-  kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null 2>&1
-}
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; unpatch; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-onb-out kind-onb-key >/dev/null 2>&1; restore; rm -rf "$d"' EXIT
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; kn "$GNS" delete pod "$POD" --wait=false >/dev/null 2>&1; kn "$GNS" delete secret kind-onb-out kind-onb-key >/dev/null 2>&1; restore; rm -rf "$d"' EXIT
 t0=$SECONDS
 for i in 0 1 2; do [ -s "$S/admin.seed.$i" ] || { bad "no $S/admin.seed.$i (the lane's admin seeds)"; exit 1; }; done
 KEYS=(); while read -r k; do KEYS+=("$k"); done < <(go run ./ci/kind/tools/kindctl adminkey -seed "$S/admin.seed")
 ( cd mpc-party && go build -o "$d/qpa" ./cmd/qv-party-admin ) || { bad "build qv-party-admin"; exit 1; }
+go build -o "$d/kindzone" ./ci/kind/tools/kindzone || { bad "build kindzone"; exit 1; }
 go build -o "$d/qv-seal" ./cmd/qv-seal || { bad "build qv-seal"; exit 1; }
 CGO_ENABLED=0 GOOS=linux GOARCH="$(arch)" go build -o "$d/kindgatepay" ./ci/kind/tools/kindgatepay || { bad "build kindgatepay"; exit 1; }
 
@@ -55,7 +43,6 @@ PA="$(pin "$NS_SIGN" qv-signing-mpc-party-a-tls)"; PB="$(pin "$NS_B" qv-signing-
   echo "  parties:"; echo "    - \"A=qv-party-a-caller.$NS_SIGN.svc:7001@$PA\""; echo "    - \"B=qv-party-b-caller.$NS_B.svc:7001@$PB\""; echo "    - \"C=qv-party-c-caller.$NS_C.svc:7001@$PC\""; } > "$WORK/values-signing-dkg.yaml"
 { echo "dkg:"; echo "  threshold: 2"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done; } > "$WORK/values-business-zdkg.yaml"
 printf 'oidc: { serviceClients: "agentgate,agentgate-%s" }\n' "$SLUG" > "$WORK/values-business-zonb.yaml"
-DID_UP=1
 hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade qv-business"; exit 1; }
 hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values -f "$WORK/values-signing-dkg.yaml" --wait --timeout 6m > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "helm upgrade qv-signing-core"; exit 1; }
 for x in core worker; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=180s > /dev/null; done
@@ -120,9 +107,9 @@ echo "-- 2. start the flow (console-admin)"
 code="$(con -o "$d/flow.json" -w '%{http_code}' -H "Idempotency-Key: onb-$RUN" -H 'Content-Type: application/json' -d "{\"kind\":\"gate_onboarding\",\"params\":$PARAMS}" "$API/flows")"
 [ "$code" = 201 ] || { bad "POST /flows: $code $(head -c 600 "$d/flow.json")"; exit 1; }
 FLOW="$(jq -r .id "$d/flow.json")"
-# dev and test: only shard_apply is assisted (the IdP adapter makes the client); in production idp is too
-jq -e '.steps | map(select(.assisted)) | map(.name) == ["shard_apply"]' "$d/flow.json" > /dev/null || bad "the assisted steps of the flow: $(jq -c '[.steps[] | select(.assisted) | .name]' "$d/flow.json")"
-jq -e '.steps | map(select(.irreversible)) | map(.name) == ["dkg_ceremony","setting_await_apply"]' "$d/flow.json" > /dev/null || bad "the irreversible steps of the flow: $(jq -c '[.steps[] | select(.irreversible) | .name]' "$d/flow.json")"
+# dev and test: only idp is assisted (the IdP adapter makes the client); no step asks for a config patch any more (V14c)
+jq -e '.steps | map(select(.assisted)) | map(.name) == ["idp"]' "$d/flow.json" > /dev/null || bad "the assisted steps of the flow: $(jq -c '[.steps[] | select(.assisted) | .name]' "$d/flow.json")"
+jq -e '.steps | map(select(.irreversible)) | map(.name) == ["dkg_ceremony","shard_await_apply","setting_await_apply"]' "$d/flow.json" > /dev/null || bad "the irreversible steps of the flow: $(jq -c '[.steps[] | select(.irreversible) | .name]' "$d/flow.json")"
 # an operator cannot start it (console-admin only): not tried here (console-operator-1 would need a second login); the console's unit test holds it
 
 echo "-- 3. the party admins sign the DKG; the runner runs it; verify_key"
@@ -136,44 +123,33 @@ for i in 0 1; do
   jq -nc --arg p "$(jq -r '.signatures[0].public_key' "$d/signed-$i.json")" --arg s "$(jq -r '.signatures[0].signature' "$d/signed-$i.json")" '{admin_pubkey:$p, signature:$s}' > "$d/up.json"
   c="$(v2 POST "/v2/changes/$CHG/party-signatures" "$d/up.json")"; { [ "$c" = 200 ] || [ "$c" = 201 ]; } || bad "admin $i's signature: $c $(head -c 200 "$d/v2.body")"
 done
-await_step shard_apply waiting 80 || { bad "the flow did not reach shard_apply: $(failed_why)"; exit 1; }
+await_step shard_await_approval waiting 80 || { bad "the flow did not reach shard_await_approval: $(failed_why)"; exit 1; }
 jq -e '[.steps[] | select(.name=="dkg_ceremony" or .name=="verify_key") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "the ceremony and verify_key: $(failed_why)"
 jq -e '.steps[] | select(.name=="dkg_ceremony") | .result | (.health != null and .health.resolved == true and .health.public_key != null)' "$d/f.json" > /dev/null || bad "the runner's result has no party A report: $(jq -c '.steps[] | select(.name=="dkg_ceremony") | .result' "$d/f.json")"
 ADDR="$(jq -r '.steps[] | select(.name=="verify_key") | .result.address' "$d/f.json")"
-jq -r '.steps[] | select(.name=="shard_patch") | .result | {keyset: .keyset_id, public_key: .signer_public_key, address: .address}' "$d/f.json" > "$d/hot-new.json"
-PART="$(jq -r '.steps[] | select(.name=="shard_patch") | .result.partition' "$d/f.json")"
-echo "address $ADDR, partition $PART; patch: $(jq -c '.steps[] | select(.name=="shard_patch") | .result.patch.then' "$d/f.json")"
-[ "$(jq -r '.address' "$d/hot-new.json" | tr A-Z a-z)" = "$ADDR" ] || bad "the shard patch has another address than verify_key"
+SCHG0="$(jq -r '.steps[] | select(.name=="shard_propose") | .result.change_id' "$d/f.json")"; IDX="$(jq -r '.steps[] | select(.name=="shard_propose") | .result.index' "$d/f.json")"
+echo "address $ADDR, shard $IDX, shard record change $SCHG0"
+jq -e '.steps[] | select(.name=="shard_propose") | .result | (.use == "gate" and (.dkg_change_id | length > 0))' "$d/f.json" > /dev/null || bad "the shard record: $(jq -c '.steps[] | select(.name=="shard_propose") | .result' "$d/f.json")"
 
-echo "-- 4. shard_apply: the confirmation REGISTERS the Gate in the core: refused while the core does not run the new config; then the patch is applied and the step goes on"
-code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"
-{ [ "$code" = 409 ] && jq -e '.error == "shard_not_applied"' "$d/c.json" > /dev/null; } || bad "a confirmation before the patch is applied: $code $(head -c 300 "$d/c.json") (want 409 shard_not_applied)"
+echo "-- 4. the shard record: bob, carol and the lane's approver approve it; the zone applies it with no restart; the core registers the shard"
+# the core's database as qv_core (the approver's approval is stored as the core's role, as in shard-record.sh)
+g() { kn "$NS_BIZ" get secret qv-core-tls -o jsonpath="{.data.$1}" | base64 -d; }
+g 'tls\.crt' > "$d/c.crt"; g 'tls\.key' > "$d/c.key"; g 'ca\.crt' > "$d/ca.crt"; chmod 600 "$d/c.key"
+db() { local sub="$1" pid port rc; shift; pf_start "$NS_BIZ" svc/qv-business-db-rw 5432; pid="$PF_PID"; port="$PF_PORT"
+  "$d/kindzone" "$sub" "$@" -dsn "postgres://qv_core@127.0.0.1:$port/quorumvault?sslmode=verify-ca&sslrootcert=$d/ca.crt&sslcert=$d/c.crt&sslkey=$d/c.key"; rc=$?; kill "$pid" 2> /dev/null; return $rc; }
 code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/validate/confirm")"; [ "$code" = 409 ] && jq -e '.error == "step_not_assisted"' "$d/c.json" > /dev/null || bad "confirm of a step that is not assisted: $code $(head -c 200 "$d/c.json")"
-getflow; [ "$(stepst shard_apply)" = waiting ] || bad "shard_apply is $(stepst shard_apply) after a refused confirmation"
-echo "applying the patch (kindgate addshard, helm upgrades, the custody config, restarts)"
-PATCHED=1
-NEW="$G/shard-$RUN"; "$G/kindgate" addshard -in "$G" -out "$NEW" -hot "$d/hot-new.json" > "$d/addshard.json" || { bad "kindgate addshard"; exit 1; }
-[ "$(jq -r .partition "$d/addshard.json")" = "$PART" ] || bad "the lane's tool made partition $(jq -r .partition "$d/addshard.json"), the flow said $PART"
-jq '{cosigner:{config:.}}' "$NEW/cosigner.json" > "$NEW/cosigner-config.yaml"
-pids=()
-hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values --set-file config.signing="$NEW/signing.json" --wait --timeout 6m > /dev/null & pids+=("$!")
-for r in b c; do
-  ns="$NS_B"; [ "$r" = c ] && ns="$NS_C"
-  hm upgrade --install "qv-party-$r" $partychart -n "$ns" --set role="$(echo $r | tr a-z A-Z)" $(kind_values qv-party) $(trust_args "$ns") -f "$WORK/party-$r.yaml" -f "$NEW/cosigner-config.yaml" --wait --timeout 6m > /dev/null & pids+=("$!")
-done
-wait_all "${pids[@]}" || { bad "applying the patch (helm upgrades)"; kn "$NS_SIGN" get pods; kn "$NS_SIGN" logs deploy/qv-signing-core-gateway --tail=20 2>&1 | cut -c1-400; exit 1; }
-kn "$NS_BIZ" create secret generic qv-custody-config --from-file=config.json="$NEW/custody.json" --dry-run=client -o yaml | k apply -f - > /dev/null
-kn "$NS_BIZ" rollout restart deploy/qv-business-core deploy/qv-business-worker deploy/qv-business-relay > /dev/null
-for x in core worker relay; do kn "$NS_BIZ" rollout status deploy/qv-business-$x --timeout=240s > /dev/null; done
-forwards
-adminlogin || { bad "login after the restart"; exit 1; }
-code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_apply/confirm")"; [ "$code" = 200 ] || { bad "the confirmation after the patch: $code $(head -c 300 "$d/c.json")"; exit 1; }
-# the shard is in the books now: record it, so a later gate.sh keeps it in the configs it writes
-mkdir -p "$G/added-shards" && cp "$d/hot-new.json" "$G/added-shards/$(jq -r .shard "$d/addshard.json").json" || bad "recording the added shard"
+code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/shard_await_approval/confirm")"; [ "$code" = 409 ] || bad "confirm of the shard approval step: $code (want 409)"
+kw approve-change -id "$SCHG0" -user bob -passkey "$S/op-bob.passkey" || bad "bob's approval of the shard record"
+kw approve-change -id "$SCHG0" -user carol -passkey "$S/op-carol.passkey" || bad "carol's approval of the shard record"
+db approve -change "$SCHG0" -seed "$S/auto-approver.seed" -actor auto || bad "the approver's approval of the shard record"
+pods0="$(for ns in "$NS_SIGN" "$NS_B" "$NS_C"; do kn "$ns" get pods -o json | jq -c --arg ns "$ns" '.items[] | {ns: $ns, name: .metadata.name, uid: .metadata.uid, restarts: ([.status.containerStatuses[]?.restartCount] | add // 0)}'; done | sort)"
 await_step setting_await_approval waiting 80 || { bad "the flow did not reach setting_await_approval after the patch: $(failed_why)"; exit 1; }
-jq -e '[.steps[] | select(.name=="shard_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_apply and register: $(failed_why)"
+jq -e '[.steps[] | select(.name=="shard_await_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_apply and register: $(failed_why)"
 WALLET="$(jq -r '.steps[] | select(.name=="register") | .result.wallet_id' "$d/f.json")"; CLIENT_ID="$(jq -r '.steps[] | select(.name=="register") | .result.client_id' "$d/f.json")"
 echo "registered: wallet $WALLET, client $CLIENT_ID"
+pods1="$(for ns in "$NS_SIGN" "$NS_B" "$NS_C"; do kn "$ns" get pods -o json | jq -c --arg ns "$ns" '.items[] | {ns: $ns, name: .metadata.name, uid: .metadata.uid, restarts: ([.status.containerStatuses[]?.restartCount] | add // 0)}'; done | sort)"
+[ "$pods0" = "$pods1" ] && echo "the zone's pods are the same pods: no restart for the new shard" || bad "a pod of the zone changed while the shard was added"
+db shards | jq -e --argjson i "$IDX" --arg a "$ADDR" 'any(.[]; .idx == $i and (.address | ascii_downcase) == $a and .use == "gate")' > /dev/null || bad "the core's registry has no gate shard $IDX at $ADDR"
 
 echo "-- 5. the gate setting: bob and carol approve with their passkeys; the zone applies it"
 SCHG="$(jq -r '.steps[] | select(.name=="setting_propose") | .result.change_id' "$d/f.json")"
@@ -204,7 +180,7 @@ grep -q "PRIVATE KEY" "$d/worker.log" && bad "private key material in the worker
 echo "-- the books follow the chain: the human's funding of the new address is booked as the operator's seed (the flow does not book: B6's open question on how a funded address enters the books)"
 fwd P_DB "$NS_BIZ" svc/qv-business-db-rw 5432
 mkdir -p "$d/core"; for f in tls.crt tls.key ca.crt; do kn "$NS_BIZ" get secret qv-core-tls -o jsonpath="{.data.${f//./\\.}}" | base64 -d > "$d/core/$f"; done; chmod 600 "$d/core/tls.key"
-"$G/kindgate" book -cfg "$NEW/custody.json" -shard "$(jq -r .shard "$d/addshard.json")" -rpc "http://127.0.0.1:$P_ANVIL" -pending "$d/usdc-mints" \
+"$G/kindgate" book -cfg "$G/custody.json" -org "$CORG" -shard "$IDX" -rpc "http://127.0.0.1:$P_ANVIL" -pending "$d/usdc-mints" \
   -dsn "postgres://qv_core@127.0.0.1:$P_DB/quorumvault?sslmode=verify-ca&sslrootcert=$d/core/ca.crt&sslcert=$d/core/tls.crt&sslkey=$d/core/tls.key" || bad "booking the funding"
 
 echo "-- 7. a Gate-style call with the new client's certificate, token and credential reaches the zone and is signed"
