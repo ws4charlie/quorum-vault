@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"math/big"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -28,8 +27,8 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/idp"
-	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/pki"
+	"github.com/ws4charlie/quorum-vault/internal/shardrec"
 )
 
 // Kind gate_onboarding (V13b): one resumable flow that onboards a new Gate wallet, composing V9 to V13a. Console-admin starts it (console.kindRoles).
@@ -45,10 +44,12 @@ import (
 //	dkg_ceremony           I  waits for the ceremony runner's marker; the keyset exists once it starts. A refusal or a failed ceremony fails the step
 //	verify_key             R  re-derives the address from the public key itself and compares the public key with party A's own report (VerifyResult); a mismatch fails the flow
 //	                          with key_mismatch and an ALERT. Nothing later uses an address this step did not pass
-//	shard_patch            R  computes the config patch for the new hot shard (the signing config of the gateway and both cosigners, the business config) and shows it in its result
-//	shard_apply            A  waits for a console-admin's confirmation; THE CONFIRMATION REGISTERS THE GATE, in the core (onboardingOnConfirm: the runner's marker, the core's config); refused with 409 shard_not_applied
-//	                          while the core does not run the new config. The worker's half waits until its own config knows the registered partition
-//	register               R  waits until the registry holds this flow's wallet (registered by the core at the confirmation) and reads it; later steps take the address and partition from the registry row
+//	shard_propose          R  the shard_activation change (V14a/V14c), use gate: the next index, one hot partition per asset of the chain, the verified key and dkg_change_id (the DKG result the
+//	                          core binds the record to). The core refuses at propose time a record it would refuse to register (invalid_shard)
+//	shard_await_approval   R  waits for the zone's operators AND the approvers of withdrawals; cancelling the flow before this ends WITHDRAWS the change
+//	shard_await_apply      I  waits until the gateway, its replicas and both cosigners hold the record (no restart, no config patch)
+//	register               R  waits until the CORE registered the shard and, in the same transaction, this flow's Gate client and wallet (OnboardingShardHook: from the zone-applied record, its
+//	                          DKG result and the flow's own records, never from a step result); later steps take the address and partition from the registry row
 //	setting_propose        R  the gate_setting change (V9): the setting in force plus Gate's key and kid, the wallet and its limits
 //	setting_await_approval R  waits for two operators; cancelling before this ends withdraws the change
 //	setting_await_apply    I  waits until the signing zone applied it and every checker reports the version
@@ -59,7 +60,7 @@ import (
 //	await_funding          R  (optional) waits until the new address holds the minimum
 //	finish                    the result: wallet_id, address, client_id, certificate serial and not_after, gate_setting version, keyset
 //
-// Irreversible steps: dkg_ceremony (a key exists once the ceremony has started) and setting_await_apply (the setting is in force once the operators approved it). Cancel is refused (409
+// Irreversible steps: dkg_ceremony (a key exists once the ceremony has started), shard_await_apply (the shard exists in the zone for good) and setting_await_apply (the setting is in force once the operators approved it). Cancel is refused (409
 // flow_irreversible) once either has started and, before that, when a change of the flow is already approved. Before them cancel withdraws the pending changes in its own transaction.
 // Every step is idempotent by the flow's id; the flow resumes from its rows after any crash. The flow holds public data only: no seed, share, signing key, client secret or
 // private key (the sealed secret, when Gate asks for sealed delivery, is the V11 step's ciphertext).
@@ -216,6 +217,7 @@ func validateOnboarding(svc *custody.Service) func(json.RawMessage) (json.RawMes
 // onbKeys are the change keys of the flow's two changes (beside flow-<id>, which the kinds dkg and gate_setting use).
 const (
 	onbDKGSuffix     = "-dkg"
+	onbShardSuffix   = "-shard"
 	onbSettingSuffix = "-setting"
 )
 
@@ -234,17 +236,6 @@ func walletIDOfFlow(id uuid.UUID) string {
 	b[6] = b[6]&0x0f | 0x40
 	b[8] = b[8]&0x3f | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
-type onbShard struct {
-	Partition string `json:"partition"`
-	Shard     int    `json:"shard"`
-	KeysetID  string `json:"keyset_id"`
-	PublicKey string `json:"public_key"` // as the ceremony and party A report it (compressed)
-	// SignerPublicKey is the key as the signing zone's config wants it: the 65-byte uncompressed secp256k1 point (signers.<partition>.public_key)
-	SignerPublicKey string          `json:"signer_public_key"`
-	Address         string          `json:"address"`
-	Patch           json.RawMessage `json:"patch"`
 }
 
 type onbVerified struct {
@@ -281,6 +272,8 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 		next: func(ctx context.Context, in *flow.In) (gateway.GateSettingFile, error) {
 			return onboardingSetting(ctx, svc, in)
 		}}
+	shw := shardWiring{propose: "shard_propose", approval: "shard_await_approval", apply: "shard_await_apply", verify: "verify_key", dkgPropose: "dkg_propose", keySuffix: onbShardSuffix,
+		use: func(*flow.In) string { return shardrec.UseGate }}
 	need := func() error {
 		if svc == nil {
 			return &flow.StepError{Code: "not_configured", Message: "this worker cannot run the onboarding flow (no custody service)"}
@@ -298,34 +291,18 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 	}
 	steps = append(steps, dkgSteps(svc, dw)...)
 	steps = append(steps,
-		flow.Step{Name: "verify_key", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
-			res, err := onbResult[ceremony.Result](in, "dkg_ceremony")
-			if err != nil {
-				return nil, err
-			}
-			if err := ceremony.VerifyResult(res); err != nil {
-				// the runner's word does not match the key, or party A's report does not: the flow stops here and nothing later uses this address
-				in.Audit("console.onboarding.key_mismatch", map[string]any{"keyset_id": res.KeysetID, "reason": err.Error()})
-				if d != nil && d.Log != nil {
-					d.Log.Error("ALERT gate onboarding: the key does not check out", "flow", in.FlowID.String(), "requested_by", in.RequestedBy, "keyset", res.KeysetID, "reason", err.Error())
-				}
-				return nil, &flow.StepError{Code: "key_mismatch", Message: err.Error()}
-			}
-			addr := strings.ToLower(res.Addresses["evm"])
-			in.Audit("console.onboarding.key_verified", map[string]any{"keyset_id": res.KeysetID, "address": addr})
-			return json.Marshal(onbVerified{KeysetID: res.KeysetID, PublicKey: res.PublicKey, Address: addr, Generation: res.Generation, Verified: true})
-		}},
-		flow.Step{Name: "shard_patch", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+		flow.Step{Name: "verify_key", Run: verifyKeyStep(logOf(d), "dkg_ceremony", "console.onboarding")},
+		flow.Step{Name: shw.propose, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 			if err := need(); err != nil {
 				return nil, err
 			}
-			return onboardingShardPatch(svc, in)
+			return proposeShard(ctx, svc, in, shw)
 		}},
-		flow.Step{Name: "shard_apply", Assisted: true, OnConfirm: onboardingOnConfirm(svc), Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
-			if err := need(); err != nil {
-				return nil, err
-			}
-			return onboardingShardApply(ctx, svc, in)
+		flow.Step{Name: shw.approval, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+			return awaitApprovalW(ctx, svc, in, shw.propose)
+		}},
+		flow.Step{Name: shw.apply, Irreversible: true, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
+			return awaitShardApply(ctx, svc, in, shw)
 		}},
 		flow.Step{Name: "register", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingRegister(ctx, in) }},
 		flow.Step{Name: sw.propose, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
@@ -348,22 +325,14 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 		}},
 		flow.Step{Name: "finish", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingFinish(ctx, in) }},
 	)
-	return flow.Kind{Name: "gate_onboarding", Validate: validateOnboarding(svc), Steps: steps, OnCancel: func(ctx context.Context, tx pgx.Tx, c flow.CancelCtx) error {
-		if svc == nil {
-			return errors.New("no custody service")
-		}
-		// the DKG's change first (a ceremony that is approved is past the point of no return), then the setting's; an approved one of either refuses the whole cancel (the transaction rolls back)
-		for _, suffix := range []string{onbDKGSuffix, onbSettingSuffix} {
-			err := svc.WithdrawFlowChange(ctx, tx, c.RequestedBy, "flow-"+c.FlowID.String()+suffix, c.FlowID.String(), c.Actor)
-			if errors.Is(err, custody.ErrChangeApproved) {
-				return flow.ErrIrreversible
-			}
-			if err != nil {
-				return err
-			}
-		}
+	return flow.Kind{Name: "gate_onboarding", Validate: validateOnboarding(svc), Steps: steps, OnCancel: shardOnCancel(svc, onbDKGSuffix, onbShardSuffix, onbSettingSuffix)}
+}
+
+func logOf(d *OnboardingDeps) *slog.Logger {
+	if d == nil {
 		return nil
-	}}
+	}
+	return d.Log
 }
 
 // onboardingValidate is step 1: the slug is free or held by this flow's own earlier run, and no EARLIER onboarding of the org is unfinished (two at once would both pick the next
@@ -377,13 +346,12 @@ func onboardingValidate(ctx context.Context, svc *custody.Service, in *flow.In) 
 	if err != nil {
 		return nil, &flow.StepError{Code: "invalid", Message: err.Error()}
 	}
-	var other int
-	if err := in.Q.QueryRow(ctx, `SELECT count(*) FROM flows WHERE kind = 'gate_onboarding' AND org = $1 AND id <> $2 AND status IN ('running', 'waiting')
-		AND (created_at, id) < (SELECT created_at, id FROM flows WHERE id = $2)`, in.Org, in.FlowID).Scan(&other); err != nil {
+	other, err := shardFlowsInProgress(ctx, in)
+	if err != nil {
 		return nil, err
 	}
 	if other > 0 {
-		return nil, &flow.StepError{Code: "onboarding_in_progress", Message: "another Gate onboarding is unfinished: finish or cancel it first (one at a time: each takes the next hot shard)"}
+		return nil, &flow.StepError{Code: "onboarding_in_progress", Message: "another Gate onboarding or hot shard flow is unfinished: finish or cancel it first (one at a time: each takes the next hot shard)"}
 	}
 	var held int
 	// the slug is held by a registered client, or by an unfinished flow of another start (a finished onboarding of this flow is this flow's own)
@@ -397,165 +365,7 @@ func onboardingValidate(ctx context.Context, svc *custody.Service, in *flow.In) 
 	return json.Marshal(map[string]any{"client": name, "wallet_id": onboardingWalletID(in)})
 }
 
-// onboardingShardPatch is step shard_patch: the hot shard Gate's wallet will use, and the patch of the configs.
-func onboardingShardPatch(svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	p, err := onbParams(in)
-	if err != nil {
-		return nil, err
-	}
-	v, err := onbResult[onbVerified](in, "verify_key")
-	if err != nil || !v.Verified {
-		return nil, &flow.StepError{Code: "key_not_verified", Message: "the key was not verified: the shard patch is made from a verified key only"}
-	}
-	assets := make([]string, 0, len(p.Limits))
-	for a := range p.Limits {
-		assets = append(assets, a)
-	}
-	sort.Strings(assets)
-	signerPub, err := uncompressedKey(v.PublicKey)
-	if err != nil {
-		return nil, &flow.StepError{Code: "key_mismatch", Message: err.Error()}
-	}
-	shard := svc.HotShardCount()
-	if i, ok := svc.HotShardIndexOf(v.Address); ok { // a rerun after the config already has the shard: the same index, not the next one
-		shard = i
-	}
-	part := svc.HotPartition(assets[0], shard)
-	signers, hot := map[string]any{}, map[string]string{}
-	for _, a := range svc.GateTokenSymbols() { // every token the zone serves has a signer on the new shard (the config's other shards do)
-		pa := svc.HotPartition(a, shard)
-		signers[pa] = map[string]any{"backend": "mpc", "scheme": p.DKG.Scheme, "keyset_id": v.KeysetID, "public_key": signerPub, "coordinators": "copy the `coordinators` of the existing hot shard's signer"}
-		hot[pa] = v.Address
-	}
-	patch, _ := json.Marshal(map[string]any{
-		"signing_zone": map[string]any{
-			"file":        "the signing config of the gateway AND the copy of both cosigners (qv-signing-core config.signing, qv-party cosigner.config)",
-			"signers":     signers,
-			"hot_address": hot,
-		},
-		"business": map[string]any{
-			"file":       "the custody config (chain.hot_shards)",
-			"hot_shards": map[string]any{"append_at_index": shard, "address": v.Address},
-		},
-		"then": []string{"upgrade the signing core and both cosigners with the new config", "upgrade the business chart with the new custody config", "wait until the pods are ready", "confirm the shard_apply step"},
-	})
-	in.Audit("console.onboarding.shard_patch", map[string]any{"partition": part, "shard": shard, "keyset_id": v.KeysetID, "address": v.Address})
-	return json.Marshal(onbShard{Partition: part, Shard: shard, KeysetID: v.KeysetID, PublicKey: v.PublicKey, SignerPublicKey: signerPub, Address: v.Address, Patch: patch})
-}
-
-// onboardingShardApply is the assisted step's WORKER half. The console-admin's confirmation is recorded by the CORE, which at that moment registers the Gate's client and wallet from its own
-// records (onboardingOnConfirm). This waits for the confirmation (the database holds that the step cannot be done without one) and for THIS process's config to know the partition the core
-// registered, at the address the core registered: both from the registry row, never from a step result. It stays waiting while the worker has not restarted with the new config.
-func onboardingShardApply(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {
-	c, ok, err := flow.Confirmation(ctx, in.Q, in.FlowID, in.Step)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, flow.ErrNotYet // waiting for the console-admin: the patch is in the shard_patch step's result
-	}
-	w, found, err := custody.GateWalletOf(ctx, in.Q, in.Org, walletIDOfFlow(in.FlowID))
-	if err != nil {
-		return nil, err
-	}
-	if !found || w.Address == nil {
-		return nil, &flow.StepError{Code: "not_registered", Message: "the core confirmed this step but the registry has no wallet of this flow: this must not happen"}
-	}
-	if !svc.HotPartitionKnown(w.Partition) {
-		return nil, flow.ErrNotYet // confirmed, but this process's config does not have the shard yet (not restarted with the new config): stays waiting, not failed
-	}
-	if idx, known := svc.HotShardIndexOf(*w.Address); !known || svc.HotPartition(firstAsset(w.Partition), idx) != w.Partition {
-		return nil, &flow.StepError{Code: "shard_mismatch", Message: "this Vault's config does not have the registered wallet's address on the registered partition " + w.Partition}
-	}
-	in.Audit("console.onboarding.shard_applied", map[string]any{"partition": w.Partition, "confirmed_by": c.By})
-	return json.Marshal(map[string]any{"partition": w.Partition, "confirmed_by": c.By, "confirmed_at": c.At.UTC().Format(time.RFC3339), "verified": "the core registered the wallet at the confirmation; this process's config knows its partition and address"})
-}
-
-// firstAsset is the asset of a partition id ("" when it does not parse).
-func firstAsset(part string) string {
-	k, err := partition.Parse(part)
-	if err != nil {
-		return ""
-	}
-	return k.Asset
-}
-
-// onboardingOnConfirm is what the CORE does when a console-admin confirms shard_apply, in the transaction that records the confirmation. Nothing here comes from the worker:
-//   - the keyset's result is the one the ceremony RUNNER marked on this flow's dkg_authorization change (zone_result, written only by zone_dkg_change_mark);
-//   - it is bound to the flow: the keyset id is the one made from the flow's id, the scheme and curve are the flow's params;
-//   - the address is re-derived and the public key compared with party A's report (ceremony.VerifyResult, Health.Scheme included);
-//   - the partition is computed from THIS core's own config, which must already hold the new shard at that address (else: apply the patch and restart first);
-//   - the client and wallet are registered by the core's registry code, bound to this flow (the wallet id is made from the flow's id).
-//
-// Refusals are 409 with stable codes: ceremony_not_marked, keyset_mismatch, params_mismatch, key_mismatch, shard_not_applied, partition_format, slug_taken, partition_taken, register_refused.
-func onboardingOnConfirm(svc *custody.Service) func(ctx context.Context, tx pgx.Tx, c flow.ConfirmCtx) error {
-	return func(ctx context.Context, tx pgx.Tx, c flow.ConfirmCtx) error {
-		refuse := func(code, msg string) error { return &flow.ConfirmError{Code: code, Message: msg} }
-		if svc == nil || svc.Cfg == nil {
-			return refuse("not_configured", "this core cannot register a Gate")
-		}
-		var p OnboardingParams
-		if err := json.Unmarshal(c.Params, &p); err != nil {
-			return err
-		}
-		payload, zr, marked, err := svc.DKGChangeIn(ctx, tx, c.RequestedBy, "flow-"+c.FlowID.String()+onbDKGSuffix)
-		if err != nil {
-			return refuse("ceremony_not_marked", "this flow has no DKG change yet")
-		}
-		if !marked || len(zr) == 0 {
-			return refuse("ceremony_not_marked", "the ceremony runner has not reported a result for this flow's DKG")
-		}
-		pl, err := ceremony.ParsePayload(payload)
-		if err != nil {
-			return err
-		}
-		if pl.KeysetID != ceremony.MintKeysetID(c.FlowID.String()) {
-			return refuse("keyset_mismatch", "the DKG change is for another keyset than this flow's")
-		}
-		if pl.Scheme != p.DKG.Scheme || pl.Curve != p.DKG.Curve {
-			return refuse("params_mismatch", "the DKG change's scheme or curve is not the flow's")
-		}
-		var res ceremony.Result
-		if err := json.Unmarshal(zr, &res); err != nil {
-			return refuse("key_mismatch", "the runner's result is unreadable")
-		}
-		if res.KeysetID != pl.KeysetID || res.Scheme != pl.Scheme || (res.Health != nil && res.Health.Scheme != pl.Scheme) {
-			return refuse("key_mismatch", "the runner's result is for another keyset or scheme than the DKG change")
-		}
-		if err := ceremony.VerifyResult(res); err != nil {
-			return refuse("key_mismatch", err.Error())
-		}
-		addr := strings.ToLower(res.Addresses["evm"])
-		idx, known := svc.HotShardIndexOf(addr)
-		if !known {
-			return refuse("shard_not_applied", "this Vault's core does not run the new config yet: apply the patch and restart first")
-		}
-		assets := make([]string, 0, len(p.Limits))
-		for a := range p.Limits {
-			assets = append(assets, a)
-		}
-		sort.Strings(assets)
-		part := svc.HotPartition(assets[0], idx)
-		if k, err := partition.Parse(part); err != nil || k.Shard != idx || k.Asset != assets[0] || k.String() != part || !svc.HotPartitionKnown(part) {
-			return refuse("partition_format", "the partition "+part+" is not a hot shard of this core's config")
-		}
-		w := custody.GateWalletReg{ID: walletIDOfFlow(c.FlowID), Name: p.Name, Chain: p.Chain, Partition: part, Address: &addr}
-		cn, wn, err := svc.OnboardGateIn(ctx, tx, custody.OnboardIn{FlowID: c.FlowID, Slug: p.Slug, Wallet: w, RequestedBy: c.RequestedBy})
-		switch {
-		case errors.Is(err, custody.ErrOnboardSlugTaken):
-			return refuse("slug_taken", "the Gate client for this slug is already registered and is not this flow's: an onboarding never attaches a wallet to an existing client")
-		case errors.Is(err, custody.ErrOnboardPartitionTaken):
-			return refuse("partition_taken", "another Gate wallet holds the partition "+part)
-		case errors.Is(err, custody.ErrInvalid):
-			return refuse("register_refused", err.Error())
-		case err != nil:
-			return err
-		}
-		return flow.Audit(ctx, tx, "console.onboarding.registered", c.FlowID, c.RequestedBy, c.Actor, map[string]any{"wallet_id": w.ID, "partition": part, "address": addr, "new_client": cn, "new_wallet": wn, "keyset_id": pl.KeysetID})
-	}
-}
-
-// onboardingRegister is the worker's register step: the registration was done by the core at the confirmation, so this only waits until the registry holds this flow's wallet and reads it.
+// onboardingRegister is the worker's register step: the registration is done by the core when it registers the shard (OnboardingShardHook), so this only waits until the registry holds this flow's wallet and reads it.
 // Everything later takes the address and partition from the registry row.
 func onboardingRegister(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 	w, found, err := custody.GateWalletOf(ctx, in.Q, in.Org, walletIDOfFlow(in.FlowID))

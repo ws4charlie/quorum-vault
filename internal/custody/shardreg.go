@@ -166,7 +166,7 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 	if c == nil || c.reg == nil || (c.Family != "" && c.Family != FamilyEVM) {
 		return rep, nil
 	}
-	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, hash, org, payload::text FROM change_requests
+	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, hash, org, payload::text, requested_by, idempotency_key FROM change_requests
 		WHERE kind = 'shard_activation' AND zone_applied_at IS NOT NULL AND apply_error IS NULL AND org = $1
 		  AND payload -> 'shard' ->> 'chain' = $2
 		  AND NOT EXISTS (SELECT 1 FROM shards s WHERE s.change_id = change_requests.id)
@@ -175,13 +175,13 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 		return rep, err
 	}
 	type cand struct {
-		id, org, payload string
-		canonical, hash  []byte
+		id, org, payload, requestedBy, key string
+		canonical, hash                    []byte
 	}
 	var cands []cand
 	for rows.Next() {
 		var x cand
-		if err := rows.Scan(&x.id, &x.canonical, &x.hash, &x.org, &x.payload); err != nil {
+		if err := rows.Scan(&x.id, &x.canonical, &x.hash, &x.org, &x.payload, &x.requestedBy, &x.key); err != nil {
 			rows.Close()
 			return rep, err
 		}
@@ -211,7 +211,11 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 			}
 			continue
 		}
-		if err := s.registerShard(ctx, x.id, def, version); err != nil {
+		hookErr, err := s.registerShard(ctx, ShardChange{ID: x.id, RequestedBy: x.requestedBy, Key: x.key}, def, version)
+		if hookErr != nil && log != nil {
+			log.Error("ALERT a shard was registered but what hangs on it was refused: it stays registered", "change", x.id, "index", def.Index, "error", hookErr.Error())
+		}
+		if err != nil {
 			if errors.Is(err, errShardRegistered) {
 				if serr := s.SyncShards(ctx, log); serr != nil { // the next change is checked against the registry as it is now, not a stale replica of it
 					return rep, serr
@@ -242,7 +246,6 @@ var errShardRegistered = errors.New("custody: shard already registered")
 // verifyShardChange is the core's own check of a shard_activation change, from its bytes.
 func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
 	var zero shardrec.ShardDef
-	c := s.Cfg
 	h := change.Hash(canonical)
 	if !bytes.Equal(h[:], hash) {
 		return zero, 0, errors.New("the canonical bytes do not hash to the row's hash")
@@ -268,34 +271,24 @@ func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonic
 		return zero, 0, errors.New("the row's payload is not the payload of the signed bytes")
 	}
 	d := bytesP.Shard
-	if d.Chain != c.Chain {
-		return zero, 0, fmt.Errorf("the shard is of chain %q, this core serves %q", d.Chain, c.Chain)
-	}
-	if want := c.shardCount(); d.Index != want {
-		return zero, 0, fmt.Errorf("the shard has index %d, the next shard of this core is %d", d.Index, want)
-	}
-	expect := map[string]bool{}
-	for _, sym := range c.AssetList {
-		expect[c.PartitionKey(sym, d.Index).String()] = true
-	}
-	if len(d.Partitions) != len(expect) {
-		return zero, 0, fmt.Errorf("the record has %d partitions, this core has %d assets on %s: a record covers every asset of the chain or none", len(d.Partitions), len(expect), c.Chain)
-	}
-	for _, p := range d.Partitions {
-		if !expect[p] {
-			return zero, 0, fmt.Errorf("partition %q is not this core's partition of an asset of this chain at index %d", p, d.Index)
-		}
-	}
-	if err := s.addressIsNew(ctx, common.HexToAddress(d.Address)); err != nil {
+	if err := s.checkShardDef(ctx, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
 		return zero, 0, err
 	}
 	return d, bytesP.Version, nil
 }
 
-// registerShard writes the registry row, the shard's partitions and ledger accounts, its keyset generation 1 and an audit event, in one transaction.
-func (s *Service) registerShard(ctx context.Context, changeID string, d shardrec.ShardDef, version int64) error {
+// ShardChange is the change a shard was registered for.
+type ShardChange struct{ ID, RequestedBy, Key string }
+
+// ShardHook is what the core does in the transaction that registers a shard, for the flow that asked for it (V14c: gate_onboarding registers its Gate client and wallet here, in the core, from the
+// shard record the zone applied). It runs in a savepoint: when it refuses, the shard stays registered (the zone has the record for good) and the refusal is returned to be logged as an ALERT.
+type ShardHook func(ctx context.Context, tx pgx.Tx, ch ShardChange, d shardrec.ShardDef) error
+
+// registerShard writes the registry row, the shard's partitions and ledger accounts, its keyset generation 1 and an audit event, in one transaction. The second result is the hook's refusal.
+func (s *Service) registerShard(ctx context.Context, ch ShardChange, d shardrec.ShardDef, version int64) (hookErr error, err error) {
+	changeID := ch.ID
 	c := s.Cfg
-	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-shard-registry'))`); err != nil {
 			return err
 		}
@@ -328,13 +321,37 @@ func (s *Service) registerShard(ctx context.Context, changeID string, d shardrec
 		if _, err := partition.RegisterInitial(ctx, tx, "system", c.PartitionKey(c.Native, d.Index).ShardID(), common.HexToAddress(d.Address).Hex(), "", nil); err != nil {
 			return err
 		}
-		return auditEvent(ctx, tx, changeID, "shard.registered", map[string]any{"change": changeID, "index": d.Index, "use": d.Use, "keyset": d.KeysetID, "address": common.HexToAddress(d.Address).Hex(),
-			"partitions": parts, "version": version})
+		if err := auditEvent(ctx, tx, changeID, "shard.registered", map[string]any{"change": changeID, "index": d.Index, "use": d.Use, "keyset": d.KeysetID, "address": common.HexToAddress(d.Address).Hex(),
+			"partitions": parts, "version": version}); err != nil {
+			return err
+		}
+		hookErr = nil
+		if s.OnShardRegistered != nil {
+			// the hook is part of this transaction, and what it checks (the Gate registry's partition rule) reads the Config: it must know the shard now. SyncShards below puts the Config back on the
+			// table, whatever this transaction does.
+			// Only a gate shard has such a hook, and no withdrawal is ever pinned to a gate shard, so a reader that sees it a moment before the commit cannot use it.
+			if d.Use == shardrec.UseGate {
+				s.Cfg.setRegShards(append(append([]RegShard(nil), c.regShards()...), RegShard{Index: d.Index, Version: version, Use: d.Use, KeysetID: d.KeysetID, PublicKey: d.PublicKey,
+					Address: common.HexToAddress(d.Address), Partitions: parts, ChangeID: changeID}))
+			}
+			sp, err := tx.Begin(ctx) // a savepoint: a refusing hook undoes only its own writes
+			if err != nil {
+				return err
+			}
+			if herr := s.OnShardRegistered(ctx, sp, ch, d); herr != nil {
+				_ = sp.Rollback(ctx)
+				hookErr = herr
+				return auditEvent(ctx, tx, changeID, "shard.hook_refused", map[string]any{"change": changeID, "index": d.Index, "reason": herr.Error()})
+			}
+			return sp.Commit(ctx)
+		}
+		return nil
 	})
 	if err != nil {
-		return err
+		_ = s.SyncShards(ctx, nil) // a failed registration leaves the Config as the table says
+		return nil, err
 	}
-	return s.SyncShards(ctx, nil)
+	return hookErr, s.SyncShards(ctx, nil)
 }
 
 // RunShardRegistry keeps this process on the registry: every interval it reads the table into the Config and, with register (the core), registers the shards whose changes the zone applied. A failure
