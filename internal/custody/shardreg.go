@@ -246,18 +246,8 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 				}
 				continue
 			}
-			if errors.Is(err, partition.ErrKeysetAddressChange) {
-				if log != nil {
-					log.Error("ALERT a shard activation change cannot be registered: the keyset registry already holds another address for its shard; it is skipped", "change", x.id, "error", err.Error())
-				}
-				if rerr := s.recordShardRefusal(ctx, s.Pool, x.id, "core", err.Error()); rerr != nil {
-					return rep, rerr
-				}
-				if rep.Waiting == "" {
-					rep.Waiting = "change " + x.id + ": " + err.Error()
-				}
-				continue
-			}
+			// partition.ErrKeysetAddressChange (the keyset registry holds another address for the shard) is not recorded here: checkShardDef decided it under the lock, from the same books, before this
+			// transaction; if it still happens it was a race, and the registration is undone and tried again.
 			return rep, err
 		}
 		rep.Registered = append(rep.Registered, def.KeysetID)

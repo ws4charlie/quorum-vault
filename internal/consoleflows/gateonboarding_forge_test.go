@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
@@ -205,7 +206,9 @@ func TestCoreRefusesForgedOrMismatchedResults(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		f2 = r.until(t, f2.ID, func(h *flow.Flow) bool { return stepOf(h, "validate").Status == flow.StepDone || h.Status == flow.FlowFailed })
+		f2 = r.until(t, f2.ID, func(h *flow.Flow) bool {
+			return stepOf(h, "validate").Status == flow.StepDone || h.Status == flow.FlowFailed
+		})
 		if f2.Status == flow.FlowFailed {
 			t.Errorf("a new flow after the refused onboarding: %s", stepsOf(f2))
 		}
@@ -324,4 +327,107 @@ func mustGet(t *testing.T, r *onbRig, id uuid.UUID) *flow.Flow {
 		t.Fatal(err)
 	}
 	return g
+}
+
+// failingTx makes the queries that mention a table fail like a timeout does (the connection lives; the statement is cancelled).
+type failingTx struct {
+	pgx.Tx
+	on   string
+	fail *int
+}
+
+func (f failingTx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if *f.fail > 0 && strings.Contains(sql, f.on) {
+		*f.fail--
+		return failRow{errors.New("canceling statement due to statement timeout")}
+	}
+	return f.Tx.QueryRow(ctx, sql, args...)
+}
+
+type failRow struct{ err error }
+
+func (r failRow) Scan(...any) error { return r.err }
+
+func (r *onbRig) refusalRows(t *testing.T) (n int) {
+	t.Helper()
+	r.pool.QueryRow(context.Background(), `SELECT count(*) FROM shard_refusals`).Scan(&n)
+	return
+}
+
+// Guard (V14c fix4, P1): an error of the hook that is not a decision (a statement timeout on its DKG lookup, any other error) is not a refusal: nothing is recorded, the registration is undone
+// whole and tried again, and the next pass registers the shard and the Gate. Run through RegisterShards.
+func TestHookErrorThatIsNoDecisionIsRetriedNotRecorded(t *testing.T) {
+	for name, inject := range map[string]func(real custody.ShardHook, n *int) custody.ShardHook{
+		"a timeout on the DKG lookup": func(real custody.ShardHook, n *int) custody.ShardHook {
+			return func(ctx context.Context, tx pgx.Tx, ch custody.ShardChange, d shardrec.ShardDef) error {
+				return real(ctx, failingTx{tx, "idempotency_key", n}, ch, d)
+			}
+		},
+		"another error": func(real custody.ShardHook, n *int) custody.ShardHook {
+			return func(ctx context.Context, tx pgx.Tx, ch custody.ShardChange, d shardrec.ShardDef) error {
+				if *n > 0 {
+					*n--
+					return errors.New("something that is not a decision")
+				}
+				return real(ctx, tx, ch, d)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newOnbRig(t)
+			ctx := context.Background()
+			f, _ := r.start(t, "carol", "onb-tr", r.params(t, nil))
+			f, cid, keyset := r.toCeremony(t, f)
+			r.mark(t, cid, r.ceremonyResult(keyset, nil))
+			f = r.until(t, f.ID, waitingAt("shard_await_approval"))
+			n := 1
+			r.svc.OnShardRegistered = inject(OnboardingShardHook(r.svc), &n)
+			r.shardToZone(t, f)
+			if _, err := r.svc.RegisterShards(ctx, slog.New(slog.NewTextHandler(r.logs, nil))); err == nil {
+				t.Fatal("the registration went on after a hook error that is no decision")
+			}
+			if r.refusalRows(t) != 0 || r.registryShardRows(t) != 0 {
+				t.Fatalf("recorded or registered after an undecided error: %d refusals, %d shards", r.refusalRows(t), r.registryShardRows(t))
+			}
+			r.registerLoop(t) // the next pass
+			if r.refusalRows(t) != 0 || r.registryShardRows(t) != 1 {
+				t.Fatalf("the retry: %d refusals, %d shards", r.refusalRows(t), r.registryShardRows(t))
+			}
+			var w int
+			r.pool.QueryRow(ctx, `SELECT count(*) FROM gate_wallets`).Scan(&w)
+			if w != 1 {
+				t.Errorf("%d Gate wallets after the retry", w)
+			}
+		})
+	}
+}
+
+// Guard (V14c fix4, P2): flow params that cannot be read, or that have no limits, are DECIDED from the signed record's flow: the hook refuses (params_invalid) and the registry goes on (no panic, no
+// loop that blocks every later shard).
+func TestHookRefusesUnusableFlowParams(t *testing.T) {
+	for name, set := range map[string]string{
+		"no limits":  `UPDATE flows SET params = jsonb_set(params, '{limits}', '{}')`,
+		"bad params": `UPDATE flows SET params = '"x"'::jsonb`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newOnbRig(t)
+			ctx := context.Background()
+			f, _ := r.start(t, "carol", "onb-pi", r.params(t, nil))
+			f, cid, keyset := r.toCeremony(t, f)
+			r.mark(t, cid, r.ceremonyResult(keyset, nil))
+			f = r.until(t, f.ID, waitingAt("shard_await_approval"))
+			r.shardToZone(t, f)
+			if _, err := r.pool.Exec(ctx, set+` WHERE id = $1`, f.ID); err != nil {
+				t.Skipf("the flow's params cannot be changed here: %v", err)
+			}
+			r.registerLoop(t)
+			var src, reason string
+			if err := r.pool.QueryRow(ctx, `SELECT source, reason FROM shard_refusals`).Scan(&src, &reason); err != nil || src != "hook" || !strings.Contains(reason, "params_invalid") {
+				t.Fatalf("the refusal: %v %q %q", err, src, reason)
+			}
+			if r.registryShardRows(t) != 1 {
+				t.Errorf("%d shard rows: the shard stays registered", r.registryShardRows(t))
+			}
+		})
+	}
 }

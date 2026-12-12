@@ -452,9 +452,14 @@ func OnboardingShardHook(svc *custody.Service) custody.ShardHook {
 			return err
 		}
 		refuse := func(code, msg string) error { return &custody.HookRefusal{Msg: code + ": " + msg} }
+		// Only a DECIDED answer is a refusal: signed or committed data that says no (unreadable flow params, no limits, a key that is not this flow's, a taken slug). Any error of a query is not: it is
+		// returned as it is, the whole registration is undone and tried again.
 		var p OnboardingParams
 		if err := json.Unmarshal(params, &p); err != nil {
-			return err
+			return refuse("params_invalid", "the flow's params cannot be read: "+err.Error())
+		}
+		if len(p.Limits) == 0 {
+			return refuse("params_invalid", "the flow has no limits, so no asset to name the wallet's partition")
 		}
 		if d.Use != shardrec.UseGate {
 			return refuse("use_mismatch", "an onboarding flow's shard is a gate shard")
@@ -463,7 +468,12 @@ func OnboardingShardHook(svc *custody.Service) custody.ShardHook {
 			return refuse("keyset_mismatch", "the record's keyset is not the one made from this flow's id")
 		}
 		var dkgID string
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM change_requests WHERE requested_by = $1 AND idempotency_key = $2 AND kind = $3`, ch.RequestedBy, "flow-"+fid.String()+onbDKGSuffix, ceremony.ChangeKind).Scan(&dkgID); err != nil || dkgID != d.DKGChangeID {
+		switch err := tx.QueryRow(ctx, `SELECT id::text FROM change_requests WHERE requested_by = $1 AND idempotency_key = $2 AND kind = $3`, ch.RequestedBy, "flow-"+fid.String()+onbDKGSuffix, ceremony.ChangeKind).Scan(&dkgID); {
+		case errors.Is(err, pgx.ErrNoRows):
+			return refuse("keyset_mismatch", "this flow has no DKG change")
+		case err != nil:
+			return err // a timeout, a cancel, a reset: not a decision
+		case dkgID != d.DKGChangeID:
 			return refuse("keyset_mismatch", "the record's DKG change is not this flow's")
 		}
 		assets := make([]string, 0, len(p.Limits))
@@ -483,9 +493,10 @@ func OnboardingShardHook(svc *custody.Service) custody.ShardHook {
 			return refuse("slug_taken", "the Gate client for this slug is already registered and is not this flow's")
 		case errors.Is(err, custody.ErrOnboardPartitionTaken):
 			return refuse("partition_taken", "another Gate wallet holds the partition "+part)
-		case errors.Is(err, custody.ErrInvalid):
-			return refuse("register_refused", err.Error())
 		case err != nil:
+			// including ErrInvalid (the Gate registry's partition rules): those are decided from the in-memory Config (isHotPartitionOf, checkShardFitsGate, the shard the registering transaction pre-set),
+			// not from committed state, so they are NOT recorded as a refusal: the registration is undone and tried again. The checks that matter for this record (partition_format above, the slug and the
+			// partition's holder) are decided from the data.
 			return err
 		}
 		return flow.Audit(ctx, tx, "console.onboarding.registered", fid, ch.RequestedBy, "system", map[string]any{"wallet_id": w.ID, "partition": part, "address": addr, "new_client": cn, "new_wallet": wn, "keyset_id": d.KeysetID})
