@@ -163,6 +163,12 @@ func proposeShard(ctx context.Context, svc *custody.Service, in *flow.In, w shar
 	} else if !errors.Is(err, custody.ErrNotFound) {
 		return nil, err
 	}
+	// one shard flow at a time, checked again here: validate ran once, and a failed flow that is retried later skipped it (a newer flow may have been validated while it was failed)
+	if n, err := shardFlowRacing(ctx, in); err != nil {
+		return nil, err
+	} else if n > 0 {
+		return nil, &flow.StepError{Code: "shard_flow_in_progress", Message: "another hot shard or Gate onboarding flow is unfinished: it takes the same shard index; finish or cancel it first"}
+	}
 	v, err := onbResult[onbVerified](in, w.verify)
 	if err != nil || !v.Verified {
 		return nil, &flow.StepError{Code: "key_not_verified", Message: "the key was not verified: the shard record is made from a verified key only"}
@@ -245,9 +251,22 @@ func shardRegistryStep(ctx context.Context, svc *custody.Service, in *flow.In, w
 		return nil, err
 	}
 	if !ok {
-		return nil, flow.ErrNotYet
+		return nil, shardRefusedOrWait(ctx, in, p.ChangeID)
 	}
 	return json.Marshal(map[string]any{"index": r.Index, "use": r.Use, "address": strings.ToLower(r.Address), "keyset_id": r.KeysetID, "partitions": r.Partitions, "change_id": p.ChangeID})
+}
+
+// shardRefusedOrWait is what a step that waits for the core's registration does when the row is not there: the core's permanent refusal of the record fails the step (registration_refused, with the
+// reason: the key stays on the zone and the index is taken, the operators start a new flow), else it waits. Only the core writes the refusal.
+func shardRefusedOrWait(ctx context.Context, in *flow.In, changeID string) error {
+	r, refused, err := custody.ShardRefusalOf(ctx, in.Q, changeID)
+	if err != nil {
+		return err
+	}
+	if refused {
+		return &flow.StepError{Code: "registration_refused", Message: "the core refused to register the shard (" + r.Source + "): " + r.Reason + ". The key stays on the signing zone and its index is taken: start a new flow"}
+	}
+	return flow.ErrNotYet
 }
 
 type shardRegistered struct {
@@ -283,6 +302,17 @@ func shardFlowsInProgress(ctx context.Context, in *flow.In) (int, error) {
 	var n int
 	err := in.Q.QueryRow(ctx, `SELECT count(*) FROM flows WHERE kind IN ('gate_onboarding', 'hot_shard') AND org = $1 AND id <> $2 AND status IN ('running', 'waiting')
 		AND (created_at, id) < (SELECT created_at, id FROM flows WHERE id = $2)`, in.Org, in.FlowID).Scan(&n)
+	return n, err
+}
+
+// shardFlowRacing counts the other shard flows that would take the same index as this one, for the propose step (the validate step's count does not see a failed flow that is retried later): a flow
+// older than this one that is unfinished, and any unfinished flow that is newer and already past its validate (it was validated while this one was failed, and this one was retried since).
+// Failed flows are not counted (a flow that failed with registration_refused is over), nor cancelled ones.
+func shardFlowRacing(ctx context.Context, in *flow.In) (int, error) {
+	var n int
+	err := in.Q.QueryRow(ctx, `SELECT count(*) FROM flows g WHERE g.kind IN ('gate_onboarding', 'hot_shard') AND g.org = $1 AND g.id <> $2 AND g.status IN ('running', 'waiting')
+		AND ((g.created_at, g.id) < (SELECT created_at, id FROM flows WHERE id = $2)
+		     OR EXISTS (SELECT 1 FROM flow_steps s WHERE s.flow_id = g.id AND s.name = 'validate' AND s.status = 'done'))`, in.Org, in.FlowID).Scan(&n)
 	return n, err
 }
 

@@ -192,8 +192,22 @@ func TestCoreRefusesForgedOrMismatchedResults(t *testing.T) {
 		if !strings.Contains(r.logs.String(), "ALERT a shard was registered but what hangs on it was refused") || !strings.Contains(r.logs.String(), "slug_taken") {
 			t.Errorf("no ALERT naming slug_taken: %s", r.logs.String())
 		}
-		if g, _ := flow.Get(ctx, r.pool, onbOrg, f.ID); stepOf(g, "register").Status == flow.StepDone {
-			t.Error("the register step is done without a wallet")
+		// P2 (V14c fix1): the core recorded the hook's refusal, so the flow fails with registration_refused (it does not wait for ever and does not hold the next flow)
+		g := r.until(t, f.ID, status(flow.FlowFailed))
+		if s := stepOf(g, "register"); s.Status != flow.StepFailed || s.ErrorCode == nil || *s.ErrorCode != "registration_refused" || s.ErrorMsg == nil || !strings.Contains(*s.ErrorMsg, "slug_taken") {
+			t.Errorf("the register step: %s", stepsOf(g))
+		}
+		var src string
+		if err := r.pool.QueryRow(ctx, `SELECT source FROM shard_refusals`).Scan(&src); err != nil || src != "hook" {
+			t.Errorf("the hook's refusal row: %v %q", err, src)
+		}
+		f2, err := r.startHot(t, "carol", "hot-after", r.hotParams(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f2 = r.until(t, f2.ID, func(h *flow.Flow) bool { return stepOf(h, "validate").Status == flow.StepDone || h.Status == flow.FlowFailed })
+		if f2.Status == flow.FlowFailed {
+			t.Errorf("a new flow after the refused onboarding: %s", stepsOf(f2))
 		}
 	})
 	t.Run("another wallet holds the partition", func(t *testing.T) {

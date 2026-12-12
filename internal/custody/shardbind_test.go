@@ -153,6 +153,47 @@ func TestRecordWithoutItsDKGResultGivesNoRow(t *testing.T) {
 			t.Fatalf("%s: a registry row: %+v %v", name, rep, err)
 		}
 	}
+	// V14c fix1 (P2): every refusal that is for good is recorded by the core, so the flow that proposed the record fails instead of waiting; a DKG that is only not applied YET is not
+	var n int
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM shard_refusals WHERE source = 'core'`).Scan(&n); err != nil || n != len(cases)-1 {
+		t.Fatalf("%d refusals recorded for %d refused records (the not-yet-applied DKG is not refused for good): %v", n, len(cases), err)
+	}
+	var pending string
+	s.Pool.QueryRow(ctx, `SELECT c.id::text FROM change_requests c WHERE c.kind = 'shard_activation' AND NOT EXISTS (SELECT 1 FROM shard_refusals r WHERE r.change_id = c.id)`).Scan(&pending)
+	if _, found, err := ShardRefusalOf(ctx, s.Pool, pending); err != nil || found {
+		t.Fatalf("the record whose DKG is not applied yet has a refusal: %v %v", found, err)
+	}
+}
+
+// Guard (V14c fix1, P3-2): the propose-time check and the insert are one step: concurrent proposals that name the same DKG result store ONE change (the others are refused).
+func TestConcurrentProposalsOfOneDKGResultStoreOneChange(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newRegSvc(t)
+	idx := s.HotShardCount()
+	d := s.shardDef(t, newRegKey(t), idx, shardrec.UseWithdrawals)
+	v, _ := s.NextShardVersion(ctx)
+	const n = 8
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			<-start
+			_, err := propose(t, s, "k-race-"+strconv.Itoa(i), v, d)
+			errs <- err
+		}(i)
+	}
+	close(start)
+	ok := 0
+	for i := 0; i < n; i++ {
+		if err := <-errs; err == nil {
+			ok++
+		} else if !errors.Is(err, ErrInvalid) {
+			t.Errorf("a refusal that is not a refusal: %v", err)
+		}
+	}
+	if ok != 1 || shardChanges(t, s) != 1 {
+		t.Fatalf("%d proposals passed, %d changes stored", ok, shardChanges(t, s))
+	}
 }
 
 // Guard (V14c, one use): a DKG result feeds at most one shard. A second proposal that names a result a live shard change already names is refused; so is one that names a registered shard's.

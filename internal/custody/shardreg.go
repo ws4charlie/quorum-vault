@@ -206,6 +206,13 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 			if log != nil {
 				log.Error("ALERT a shard activation change the zone applied cannot be registered: the core's own checks refuse it; it is skipped", "change", x.id, "error", err.Error())
 			}
+			if permanentShardRefusal(err) {
+				// for good: the flow that proposed it fails with registration_refused instead of waiting for a registry row that never comes
+				if rerr := s.recordShardRefusal(ctx, s.Pool, x.id, "core", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")); rerr != nil {
+					return rep, rerr
+				}
+				continue
+			}
 			if rep.Waiting == "" {
 				rep.Waiting = "change " + x.id + ": " + err.Error()
 			}
@@ -225,6 +232,9 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 			if errors.Is(err, partition.ErrKeysetAddressChange) {
 				if log != nil {
 					log.Error("ALERT a shard activation change cannot be registered: the keyset registry already holds another address for its shard; it is skipped", "change", x.id, "error", err.Error())
+				}
+				if rerr := s.recordShardRefusal(ctx, s.Pool, x.id, "core", err.Error()); rerr != nil {
+					return rep, rerr
 				}
 				if rep.Waiting == "" {
 					rep.Waiting = "change " + x.id + ": " + err.Error()
@@ -248,27 +258,27 @@ func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonic
 	var zero shardrec.ShardDef
 	h := change.Hash(canonical)
 	if !bytes.Equal(h[:], hash) {
-		return zero, 0, errors.New("the canonical bytes do not hash to the row's hash")
+		return zero, 0, shardRefusal("%v", errors.New("the canonical bytes do not hash to the row's hash"))
 	}
 	f, err := change.Parse(canonical)
 	if err != nil {
-		return zero, 0, fmt.Errorf("the canonical bytes: %w", err)
+		return zero, 0, shardRefusal("%v", fmt.Errorf("the canonical bytes: %w", err))
 	}
 	if f.Kind != shardrec.ChangeKind || f.Org != org || f.Org != s.Org() || f.ID != id {
-		return zero, 0, errors.New("the canonical bytes are not this shard_activation change of this org")
+		return zero, 0, shardRefusal("%v", errors.New("the canonical bytes are not this shard_activation change of this org"))
 	}
 	if err := shardrec.Validate(f.Payload); err != nil {
-		return zero, 0, err
+		return zero, 0, shardRefusal("%v", err)
 	}
 	var rowP, bytesP shardrec.ShardPayload
 	if err := json.Unmarshal([]byte(payload), &rowP); err != nil {
-		return zero, 0, fmt.Errorf("the row's payload: %w", err)
+		return zero, 0, shardRefusal("%v", fmt.Errorf("the row's payload: %w", err))
 	}
 	if err := json.Unmarshal(f.Payload, &bytesP); err != nil {
-		return zero, 0, err
+		return zero, 0, shardRefusal("%v", err)
 	}
 	if fmt.Sprint(rowP) != fmt.Sprint(bytesP) {
-		return zero, 0, errors.New("the row's payload is not the payload of the signed bytes")
+		return zero, 0, shardRefusal("%v", errors.New("the row's payload is not the payload of the signed bytes"))
 	}
 	d := bytesP.Shard
 	if err := s.checkShardDef(ctx, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
@@ -341,6 +351,9 @@ func (s *Service) registerShard(ctx context.Context, ch ShardChange, d shardrec.
 			if herr := s.OnShardRegistered(ctx, sp, ch, d); herr != nil {
 				_ = sp.Rollback(ctx)
 				hookErr = herr
+				if err := s.recordShardRefusal(ctx, tx, changeID, "hook", herr.Error()); err != nil {
+					return err
+				}
 				return auditEvent(ctx, tx, changeID, "shard.hook_refused", map[string]any{"change": changeID, "index": d.Index, "reason": herr.Error()})
 			}
 			return sp.Commit(ctx)

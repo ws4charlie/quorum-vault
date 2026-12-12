@@ -373,6 +373,9 @@ func onboardingRegister(ctx context.Context, in *flow.In) (json.RawMessage, erro
 		return nil, err
 	}
 	if !found || w.Address == nil {
+		if p, perr := proposalOf(in, "shard_propose"); perr == nil { // the core's permanent refusal (of the record, or of the Gate registration that hangs on it) fails the step
+			return nil, shardRefusedOrWait(ctx, in, p.ChangeID)
+		}
 		return nil, flow.ErrNotYet
 	}
 	return json.Marshal(onbRegistered{WalletID: w.ID, ClientID: w.Client, Partition: w.Partition, Address: *w.Address})

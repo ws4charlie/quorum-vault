@@ -298,5 +298,118 @@ func TestHotShardWorkerHasNoPathIntoTheRegistry(t *testing.T) {
 	}
 }
 
+// ghostKeyset puts a keyset row into the books at the index the next shard will take, at an address that is not any shard's: the books then refuse a record for that index.
+func (r *onbRig) ghostKeyset(t *testing.T, idx int) {
+	t.Helper()
+	ctx := context.Background()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := partition.RegisterInitial(ctx, tx, "system", r.svc.Cfg.PartitionKey(r.svc.Cfg.Native, idx).ShardID(), "0x00000000000000000000000000000000000000dd", "", nil); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Guard (V14c fix1, P2): a record the core refuses at registration (after the zone applied it) fails the flow with registration_refused and the reason, instead of waiting for ever; the failed flow no
+// longer holds "one shard flow at a time", so a new flow starts. Only the core writes the refusal: the worker role cannot.
+func TestHotShardRefusedRegistrationFailsTheFlowAndFreesTheNext(t *testing.T) {
+	r := newOnbRig(t)
+	ctx := context.Background()
+	f, err := r.startHot(t, "carol", "hot-rr", r.hotParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, cid, keyset := r.toCeremony(t, f)
+	r.mark(t, cid, r.ceremonyResult(keyset, nil))
+	f = r.until(t, f.ID, waitingAt("shard_await_approval"))
+	// after the proposal passed, the books come to hold the index at another address: the core's registration refuses the record for good
+	r.ghostKeyset(t, r.svc.HotShardCount())
+	r.shardToZone(t, f)
+	f = r.until(t, f.ID, status(flow.FlowFailed))
+	s := stepOf(f, "registry")
+	if s.Status != flow.StepFailed || s.ErrorCode == nil || *s.ErrorCode != "registration_refused" || s.ErrorMsg == nil || !strings.Contains(*s.ErrorMsg, "books") {
+		t.Fatalf("the registry step: %s", stepsOf(f))
+	}
+	var src string
+	if err := r.pool.QueryRow(ctx, `SELECT source FROM shard_refusals WHERE change_id = $1`, r.changeID(t, f, "shard_propose")).Scan(&src); err != nil || src != "core" {
+		t.Fatalf("the core's refusal row: %v %q", err, src)
+	}
+	if n := r.registryShardRows(t); n != 0 {
+		t.Errorf("%d shard rows", n)
+	}
+	// the worker cannot write a refusal (it could fail another flow), nor change one
+	for name, q := range map[string]string{
+		"insert": `INSERT INTO shard_refusals (change_id, org, source, reason) SELECT id, org, 'core', 'x' FROM change_requests WHERE kind = 'shard_activation' LIMIT 1 ON CONFLICT DO NOTHING`,
+		"update": `UPDATE shard_refusals SET reason = 'x'`,
+		"delete": `DELETE FROM shard_refusals`,
+	} {
+		if _, err := r.worker.Exec(ctx, q); err == nil {
+			t.Errorf("the worker could %s a refusal", name)
+		}
+	}
+	if _, err := r.pool.Exec(ctx, `DELETE FROM shard_refusals`); err == nil {
+		t.Error("a refusal was deleted (even by the owner)")
+	}
+	// the next flow is not held by the failed one
+	f2, err := r.startHot(t, "carol", "hot-rr-2", r.hotParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2 = r.until(t, f2.ID, func(g *flow.Flow) bool { return stepOf(g, "validate").Status == flow.StepDone || g.Status == flow.FlowFailed })
+	if f2.Status == flow.FlowFailed {
+		t.Fatalf("the next flow failed at validate: %s", stepsOf(f2))
+	}
+}
+
+// Guard (V14c fix1, P3-1): a failed flow that is retried later does not skip "one shard flow at a time": the propose step checks again, and a newer flow that is unfinished holds the index.
+func TestHotShardRetriedFlowIsRefusedWhileANewerOneRuns(t *testing.T) {
+	r := newOnbRig(t)
+	ctx := context.Background()
+	a, err := r.startHot(t, "carol", "hot-a", r.hotParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.ghostKeyset(t, r.svc.HotShardCount()) // A's proposal is refused by the books: A fails past its DKG steps
+	a, cid, keyset := r.toCeremony(t, a)
+	r.mark(t, cid, r.ceremonyResult(keyset, nil))
+	a = r.until(t, a.ID, status(flow.FlowFailed))
+	if s := stepOf(a, "shard_propose"); s.ErrorCode == nil || *s.ErrorCode != "invalid_shard" {
+		t.Fatalf("flow A: %s", stepsOf(a))
+	}
+	// B is started while A is failed (validate does not count a failed flow) and is unfinished
+	b, err := r.startHot(t, "carol", "hot-b", r.hotParams(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = r.until(t, b.ID, waitingAt("dkg_await_approval"))
+	// A is retried: its propose step sees B
+	if _, err := flow.Retry(ctx, r.pool, onbOrg, a.ID, "shard_propose", "carol"); err != nil {
+		t.Fatal(err)
+	}
+	a = r.until(t, a.ID, status(flow.FlowFailed))
+	if s := stepOf(a, "shard_propose"); s.ErrorCode == nil || *s.ErrorCode != "shard_flow_in_progress" {
+		t.Fatalf("the retried flow A: %s", stepsOf(a))
+	}
+	if g := mustGet(t, r, b.ID); g.Status == flow.FlowFailed {
+		t.Errorf("the newer flow was stopped: %s", stepsOf(g))
+	}
+	var n int
+	r.pool.QueryRow(ctx, `SELECT count(*) FROM change_requests WHERE kind = 'shard_activation'`).Scan(&n)
+	if n != 0 {
+		t.Errorf("%d shard changes stored", n)
+	}
+}
+
+func (r *onbRig) registryShardRows(t *testing.T) (n int) {
+	t.Helper()
+	r.pool.QueryRow(context.Background(), `SELECT count(*) FROM shards`).Scan(&n)
+	return
+}
+
 var _ = pgx.ErrNoRows
 var _ = shardrec.UseGate

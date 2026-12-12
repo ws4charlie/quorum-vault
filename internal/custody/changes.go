@@ -200,22 +200,6 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 	if err != nil {
 		return Change{}, false, &InvalidChange{"payload", err.Error()}
 	}
-	if r.Kind == shardrec.ChangeKind {
-		// V14c: a shard record the core would refuse at registration is refused here, before the zone sees it (it would take a version and an index there for good). A repeat of a request the core
-		// already stored (same requester and key) is the idempotent answer, not checked again against its own earlier self.
-		var seen bool
-		if err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM change_requests WHERE requested_by = $1 AND idempotency_key = $2)`, r.RequestedBy, r.IdempotencyKey).Scan(&seen); err != nil {
-			return Change{}, false, err
-		}
-		if !seen {
-			if err := s.CheckShardProposal(ctx, pj); err != nil {
-				if errors.Is(err, ErrShardRefused) {
-					return Change{}, false, &InvalidChange{"payload", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")}
-				}
-				return Change{}, false, err
-			}
-		}
-	}
 	rh := sha256.Sum256(append([]byte(r.Kind+"\x00"), pj...))
 	var out Change
 	created := false
@@ -224,6 +208,26 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 		if r.Guard != nil {
 			if err := r.Guard(ctx, tx); err != nil {
 				return err
+			}
+		}
+		if r.Kind == shardrec.ChangeKind {
+			// V14c: a shard record the core would refuse at registration is refused here, before the zone sees it (it would take a version and an index there for good). The check and the insert are
+			// one step under the registry's lock: two proposals for the same DKG result or the same index cannot both pass (the second finds the first's committed change). A repeat of a request the
+			// core already stored (same requester and key) is the idempotent answer, not checked again against its own earlier self.
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-shard-registry'))`); err != nil {
+				return err
+			}
+			var seen bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM change_requests WHERE requested_by = $1 AND idempotency_key = $2)`, r.RequestedBy, r.IdempotencyKey).Scan(&seen); err != nil {
+				return err
+			}
+			if !seen {
+				if err := s.CheckShardProposal(ctx, pj); err != nil {
+					if errors.Is(err, ErrShardRefused) {
+						return &InvalidChange{"payload", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")}
+					}
+					return err
+				}
 			}
 		}
 		now := s.Now().UTC().Truncate(time.Second)

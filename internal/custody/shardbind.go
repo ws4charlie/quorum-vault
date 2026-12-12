@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
@@ -30,6 +31,19 @@ var ErrShardRefused = errors.New("custody: the core refuses this shard record")
 
 func shardRefusal(format string, a ...any) error {
 	return fmt.Errorf("%w: %s", ErrShardRefused, fmt.Sprintf(format, a...))
+}
+
+// errShardWaiting marks a refusal that is not for good: the record may pass later (the DKG change is not marked applied yet). It is still ErrShardRefused for a proposal, and never recorded as a
+// permanent refusal at registration.
+var errShardWaiting = errors.New("custody: not yet")
+
+func shardWait(format string, a ...any) error {
+	return fmt.Errorf("%w: %w: %s", ErrShardRefused, errShardWaiting, fmt.Sprintf(format, a...))
+}
+
+// permanentShardRefusal says whether the core's refusal of an applied record is for good: its own checks said no and nothing that can change says otherwise.
+func permanentShardRefusal(err error) bool {
+	return errors.Is(err, ErrShardRefused) && !errors.Is(err, errShardWaiting)
 }
 
 // checkShardDef is the check of a record's definition against this core: its chain and family, the next index, the full asset list, an address that is new, an index the books do not
@@ -125,7 +139,7 @@ func (s *Service) checkShardDKG(ctx context.Context, d shardrec.ShardDef) error 
 		return shardRefusal("the DKG change is of another org")
 	}
 	if status != ChangeApplied || !marked || len(zr) == 0 {
-		return shardRefusal("the DKG change %s is not applied: the ceremony runner has not reported a result for it", d.DKGChangeID)
+		return shardWait("the DKG change %s is not applied: the ceremony runner has not reported a result for it", d.DKGChangeID)
 	}
 	var res ceremony.Result
 	if err := json.Unmarshal(zr, &res); err != nil {
@@ -300,4 +314,28 @@ func (s *Service) MarkShardChangeApplied(ctx context.Context, id string) error {
 		}
 		return auditOnce(ctx, tx, id, id, "console.change.applied", map[string]any{"actor": "system", "change": id, "kind": c.Kind, "hash": fmt.Sprintf("%x", c.Hash[:])})
 	})
+}
+
+// ShardRefusal is the core's permanent refusal of an applied shard record.
+type ShardRefusal struct {
+	Source string // "core": its checks refused the record; "hook": the shard is registered and what hangs on it was refused
+	Reason string
+}
+
+// recordShardRefusal writes the refusal (only the core can: the table grants the worker SELECT). A refusal is written once; the first reason stays.
+func (s *Service) recordShardRefusal(ctx context.Context, q interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}, changeID, source, reason string) error {
+	_, err := q.Exec(ctx, `INSERT INTO shard_refusals (change_id, org, source, reason) VALUES ($1::uuid, $2, $3, $4) ON CONFLICT (change_id) DO NOTHING`, changeID, s.Org(), source, reason)
+	return err
+}
+
+// ShardRefusalOf reads the core's refusal of a shard change, if it recorded one. A flow's registry step fails from it.
+func ShardRefusalOf(ctx context.Context, q kq, changeID string) (ShardRefusal, bool, error) {
+	var r ShardRefusal
+	err := q.QueryRow(ctx, `SELECT source, reason FROM shard_refusals WHERE change_id = $1::uuid`, changeID).Scan(&r.Source, &r.Reason)
+	if isNoRows(err) {
+		return r, false, nil
+	}
+	return r, err == nil, err
 }
