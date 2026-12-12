@@ -280,7 +280,7 @@ func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonic
 		return zero, 0, shardRefusal("%v", errors.New("the row's payload is not the payload of the signed bytes"))
 	}
 	d := bytesP.Shard
-	if err := s.checkShardDef(ctx, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
+	if err := s.checkShardDef(ctx, s.Pool, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
 		return zero, 0, err
 	}
 	return d, bytesP.Version, nil

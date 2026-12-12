@@ -48,7 +48,7 @@ func permanentShardRefusal(err error) bool {
 
 // checkShardDef is the check of a record's definition against this core: its chain and family, the next index, the full asset list, an address that is new, an index the books do not
 // hold, and a DKG result that made the key and feeds no other shard. except is the change being registered ("" when proposing): a registered shard of that change is not another's.
-func (s *Service) checkShardDef(ctx context.Context, d shardrec.ShardDef, except string) error {
+func (s *Service) checkShardDef(ctx context.Context, q kq, d shardrec.ShardDef, except string) error {
 	c := s.Cfg
 	if c == nil || c.reg == nil {
 		return shardRefusal("this core has no shard registry")
@@ -74,21 +74,21 @@ func (s *Service) checkShardDef(ctx context.Context, d shardrec.ShardDef, except
 			return shardRefusal("partition %q is not this core's partition of an asset of this chain at index %d", p, d.Index)
 		}
 	}
-	if err := s.addressIsNew(ctx, common.HexToAddress(d.Address)); err != nil {
+	if err := s.addressIsNewQ(ctx, q, common.HexToAddress(d.Address)); err != nil {
 		return shardRefusal("%v", err)
 	}
 	// the books: the keyset registry already holds another address for this shard (a shard an earlier run added and a later configuration lost): registering would fail for good
 	var held string
-	if err := s.Pool.QueryRow(ctx, `SELECT coalesce(max(address), '') FROM keysets WHERE shard_id = $1`, c.PartitionKey(c.Native, d.Index).ShardID()).Scan(&held); err != nil {
+	if err := q.QueryRow(ctx, `SELECT coalesce(max(address), '') FROM keysets WHERE shard_id = $1`, c.PartitionKey(c.Native, d.Index).ShardID()).Scan(&held); err != nil {
 		return err
 	}
 	if held != "" && !strings.EqualFold(held, common.HexToAddress(d.Address).Hex()) {
 		return shardRefusal("the core's books already hold shard %d at %s (it is in the keyset registry but in neither the configuration nor the shard registry): bring the configuration level first", d.Index, held)
 	}
-	if err := s.checkShardDKG(ctx, d); err != nil {
+	if err := s.checkShardDKG(ctx, q, d); err != nil {
 		return err
 	}
-	return s.dkgResultFree(ctx, d.DKGChangeID, except)
+	return s.dkgResultFreeQ(ctx, q, d.DKGChangeID, except)
 }
 
 // samePublicKey compares two secp256k1 public keys in hex, compressed or not.
@@ -117,7 +117,7 @@ func parsePub(h string) *ecdsa.PublicKey {
 // checkShardDKG binds the record's key to a DKG result the core itself holds: the dkg_authorization change named by dkg_change_id is of this org, applied (the ceremony runner marked it and the flow
 // or an operator moved it to applied), and its zone_result (written only by the runner) carries the record's keyset id, scheme and public key, and passes ceremony.VerifyResult (the address re-derived,
 // party A's own report).
-func (s *Service) checkShardDKG(ctx context.Context, d shardrec.ShardDef) error {
+func (s *Service) checkShardDKG(ctx context.Context, q kq, d shardrec.ShardDef) error {
 	if d.DKGChangeID == "" {
 		return shardRefusal("the record has no dkg_change_id: its key must come from a DKG authorization of this Vault")
 	}
@@ -127,7 +127,7 @@ func (s *Service) checkShardDKG(ctx context.Context, d shardrec.ShardDef) error 
 	var org, status string
 	var zr []byte
 	var marked bool
-	err := s.Pool.QueryRow(ctx, `SELECT org, status, zone_result::text, zone_applied_at IS NOT NULL AND apply_error IS NULL FROM change_requests WHERE id = $1::uuid AND kind = $2`,
+	err := q.QueryRow(ctx, `SELECT org, status, zone_result::text, zone_applied_at IS NOT NULL AND apply_error IS NULL FROM change_requests WHERE id = $1::uuid AND kind = $2`,
 		d.DKGChangeID, ceremony.ChangeKind).Scan(&org, &status, &zr, &marked)
 	if isNoRows(err) {
 		return shardRefusal("dkg_change_id %s is no dkg_authorization change", d.DKGChangeID)
@@ -160,11 +160,16 @@ func (s *Service) checkShardDKG(ctx context.Context, d shardrec.ShardDef) error 
 // dkgResultFree: a DKG result feeds at most one shard. A registered shard of another change that names it, or (when proposing: live) another shard_activation change that names it and is still
 // pending, approved or applied, makes it used. except is the change that may name it (the one being registered; "" when proposing).
 func (s *Service) dkgResultFree(ctx context.Context, dkgID, except string) error {
+	return s.dkgResultFreeQ(ctx, s.Pool, dkgID, except)
+}
+
+// dkgResultFreeQ is dkgResultFree on q: a transaction that holds the registry lock reads through itself, never through the pool (every other proposal holds a pool connection while it waits for the lock).
+func (s *Service) dkgResultFreeQ(ctx context.Context, q kq, dkgID, except string) error {
 	if except == "" {
 		except = uuid.Nil.String()
 	}
 	var other string
-	err := s.Pool.QueryRow(ctx, `SELECT coalesce(min(x.id), '') FROM (
+	err := q.QueryRow(ctx, `SELECT coalesce(min(x.id), '') FROM (
 		SELECT s.change_id::text AS id FROM shards s JOIN change_requests c ON c.id = s.change_id WHERE c.payload -> 'shard' ->> 'dkg_change_id' = $1 AND s.change_id <> $2::uuid
 		UNION ALL
 		SELECT id::text FROM change_requests WHERE kind = $3 AND id <> $2::uuid AND payload -> 'shard' ->> 'dkg_change_id' = $1
@@ -182,11 +187,16 @@ func (s *Service) dkgResultFree(ctx context.Context, dkgID, except string) error
 // CheckShardProposal is the propose-time check of a shard_activation payload: the checks verifyShardChange makes when it registers, so a record the core would refuse is refused before the
 // zone sees it and spends a version and an index. The structure (no configuration needed) is shardrec.Validate's, already done by the kind registry.
 func (s *Service) CheckShardProposal(ctx context.Context, payload []byte) error {
+	return s.checkShardProposalQ(ctx, s.Pool, payload)
+}
+
+// checkShardProposalQ is CheckShardProposal reading through q (the proposal's own transaction, which holds the registry lock).
+func (s *Service) checkShardProposalQ(ctx context.Context, q kq, payload []byte) error {
 	var p shardrec.ShardPayload
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return shardRefusal("payload: %v", err)
 	}
-	return s.checkShardDef(ctx, p.Shard, "")
+	return s.checkShardDef(ctx, q, p.Shard, "")
 }
 
 // NextShardVersion is the version a new shard_activation change should carry (one above what the zone's gateway reports).

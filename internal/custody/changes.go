@@ -222,7 +222,7 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 				return err
 			}
 			if !seen {
-				if err := s.CheckShardProposal(ctx, pj); err != nil {
+				if err := s.checkShardProposalQ(ctx, tx, pj); err != nil {
 					if errors.Is(err, ErrShardRefused) {
 						return &InvalidChange{"payload", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")}
 					}

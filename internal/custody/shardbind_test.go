@@ -8,9 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/shardrec"
@@ -167,28 +169,48 @@ func TestRecordWithoutItsDKGResultGivesNoRow(t *testing.T) {
 
 // Guard (V14c fix1, P3-2): the propose-time check and the insert are one step: concurrent proposals that name the same DKG result store ONE change (the others are refused).
 func TestConcurrentProposalsOfOneDKGResultStoreOneChange(t *testing.T) {
-	ctx := context.Background()
+	// a deadline of its own: a proposal that cannot get a connection while the lock holder needs one (every waiter holds a pool connection) fails here with a clear message, not as a
+	// package timeout. The pool is SMALLER than the number of proposals: that is the case that wedged (V14c fix2).
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
 	s, _ := newRegSvc(t)
 	idx := s.HotShardCount()
 	d := s.shardDef(t, newRegKey(t), idx, shardrec.UseWithdrawals)
 	v, _ := s.NextShardVersion(ctx)
+	pc := s.Pool.Config().Copy()
+	pc.MaxConns = 3
+	small, err := pgxpool.NewWithConfig(ctx, pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer small.Close()
+	s.Pool = small
+	pj, err := jsonMarshal(shardrec.ShardPayload{Version: v, Shard: d})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const n = 8
 	errs := make(chan error, n)
 	start := make(chan struct{})
 	for i := 0; i < n; i++ {
 		go func(i int) {
 			<-start
-			_, err := propose(t, s, "k-race-"+strconv.Itoa(i), v, d)
+			_, _, err := s.CreateChange(ctx, ChangeRequest{Kind: shardrec.ChangeKind, Payload: pj, RequestedBy: "req", IdempotencyKey: "k-race-" + strconv.Itoa(i)})
 			errs <- err
 		}(i)
 	}
 	close(start)
 	ok := 0
 	for i := 0; i < n; i++ {
-		if err := <-errs; err == nil {
-			ok++
-		} else if !errors.Is(err, ErrInvalid) {
-			t.Errorf("a refusal that is not a refusal: %v", err)
+		select {
+		case err := <-errs:
+			if err == nil {
+				ok++
+			} else if !errors.Is(err, ErrInvalid) {
+				t.Errorf("a refusal that is not a refusal: %v", err)
+			}
+		case <-ctx.Done():
+			t.Fatalf("the proposals deadlocked: %d of %d answered in 60 s (a lock holder that reads through the pool while every connection waits for the lock)", i, n)
 		}
 	}
 	if ok != 1 || shardChanges(t, s) != 1 {
