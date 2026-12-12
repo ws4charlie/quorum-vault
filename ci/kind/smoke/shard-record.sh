@@ -17,6 +17,7 @@
 #   7. the record cannot be undone; the releases gate.sh touched (business, signing core, parties B and C) are rolled back to the revisions the case found, so the lane's values are as they were
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
+chart=deploy/helm/qv-business; sigchart=deploy/helm/qv-signing-core
 GNS=agentgate
 RUN="$(date +%s)"
 d="$WORK/shard-record-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
@@ -40,8 +41,8 @@ PA="$(pin "$NS_SIGN" qv-signing-mpc-party-a-tls)"; PB="$(pin "$NS_B" qv-signing-
 { echo "ceremony:"; echo "  enabled: true"; echo "  adminThreshold: 2"; echo "  pollSeconds: 3"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done
   echo "  parties:"; echo "    - \"A=qv-party-a-caller.$NS_SIGN.svc:7001@$PA\""; echo "    - \"B=qv-party-b-caller.$NS_B.svc:7001@$PB\""; echo "    - \"C=qv-party-c-caller.$NS_C.svc:7001@$PC\""; } > "$WORK/values-signing-dkg.yaml"
 { echo "dkg:"; echo "  threshold: 2"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done; } > "$WORK/values-business-zdkg.yaml"
-hm upgrade --install qv-business deploy/helm/qv-business -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade qv-business"; exit 1; }
-hm upgrade qv-signing-core deploy/helm/qv-signing-core -n "$NS_SIGN" --reuse-values -f "$WORK/values-signing-dkg.yaml" --wait --timeout 6m > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "helm upgrade qv-signing-core"; exit 1; }
+hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade qv-business"; exit 1; }
+hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values -f "$WORK/values-signing-dkg.yaml" --wait --timeout 6m > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "helm upgrade qv-signing-core"; exit 1; }
 kn "$NS_SIGN" rollout status deploy/qv-signing-core-ceremony --timeout=180s > /dev/null || { bad "the ceremony runner did not start"; exit 1; }
 
 # The business pods read the custody config (a Secret) at start only. After earlier cases (their rollbacks and their own writers of the Secret) the lane's record of "the pods run this config" can be

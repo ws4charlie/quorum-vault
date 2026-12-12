@@ -30,3 +30,5 @@ ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	same reason (kind.y
 ci/kind/smoke/gate-cert.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
 ci/kind/smoke/dkg-flow.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
 ci/kind/smoke/gate-onboarding.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
+ci/kind/smoke/hot-shard.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
+ci/kind/smoke/shard-record.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
