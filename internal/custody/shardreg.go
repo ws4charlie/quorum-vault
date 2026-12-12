@@ -166,6 +166,10 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 	if c == nil || c.reg == nil || (c.Family != "" && c.Family != FamilyEVM) {
 		return rep, nil
 	}
+	// fail closed: with the registry unread nothing is decided (and nothing recorded)
+	if err := s.SyncShards(ctx, log); err != nil {
+		return rep, err
+	}
 	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, hash, org, payload::text, requested_by, idempotency_key FROM change_requests
 		WHERE kind = 'shard_activation' AND zone_applied_at IS NOT NULL AND apply_error IS NULL AND org = $1
 		  AND payload -> 'shard' ->> 'chain' = $2
@@ -200,17 +204,31 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 			rep.Waiting = "change " + x.id + " is not in force at the gateway, every gateway replica and both cosigners yet"
 			return rep, nil
 		}
-		def, version, err := s.verifyShardChange(ctx, x.id, x.org, x.canonical, x.hash, x.payload)
+		// The check and, when the core refuses for good, the refusal's row are one transaction under the registry's lock, read from committed state: a refusal is decided from the signed bytes and the
+		// database, never from the in-memory Config and never from an error.
+		var def shardrec.ShardDef
+		var version int64
+		var err error
+		if txerr := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+			if _, e := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-shard-registry'))`); e != nil {
+				return e
+			}
+			def, version, err = s.verifyShardChangeQ(ctx, tx, x.id, x.org, x.canonical, x.hash, x.payload)
+			if err != nil && permanentShardRefusal(err) {
+				return s.recordShardRefusal(ctx, tx, x.id, "core", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": "))
+			}
+			return nil
+		}); txerr != nil {
+			return rep, txerr
+		}
 		if err != nil {
 			// The record is skipped, not waited behind: versions form one zone chain shared by every chain's cores, so a refusal here must not stop the changes after it.
+			// An error that is not a refusal (a database error) is returned: nothing is skipped on a guess.
+			if !errors.Is(err, ErrShardRefused) {
+				return rep, err
+			}
 			if log != nil {
 				log.Error("ALERT a shard activation change the zone applied cannot be registered: the core's own checks refuse it; it is skipped", "change", x.id, "error", err.Error())
-			}
-			if permanentShardRefusal(err) {
-				// for good: the flow that proposed it fails with registration_refused instead of waiting for a registry row that never comes
-				if rerr := s.recordShardRefusal(ctx, s.Pool, x.id, "core", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")); rerr != nil {
-					return rep, rerr
-				}
 			}
 			if rep.Waiting == "" {
 				rep.Waiting = "change " + x.id + ": " + err.Error()
@@ -254,6 +272,11 @@ var errShardRegistered = errors.New("custody: shard already registered")
 
 // verifyShardChange is the core's own check of a shard_activation change, from its bytes.
 func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
+	return s.verifyShardChangeQ(ctx, s.Pool, id, org, canonical, hash, payload)
+}
+
+// verifyShardChangeQ is verifyShardChange reading the books and the registry through q.
+func (s *Service) verifyShardChangeQ(ctx context.Context, q kq, id, org string, canonical, hash []byte, payload string) (shardrec.ShardDef, int64, error) {
 	var zero shardrec.ShardDef
 	h := change.Hash(canonical)
 	if !bytes.Equal(h[:], hash) {
@@ -280,11 +303,17 @@ func (s *Service) verifyShardChange(ctx context.Context, id, org string, canonic
 		return zero, 0, shardRefusal("%v", errors.New("the row's payload is not the payload of the signed bytes"))
 	}
 	d := bytesP.Shard
-	if err := s.checkShardDef(ctx, s.Pool, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
+	if err := s.checkShardDef(ctx, q, d, id); err != nil { // the check the proposal passed (CheckShardProposal), made again from the bytes
 		return zero, 0, err
 	}
 	return d, bytesP.Version, nil
 }
+
+// HookRefusal is a shard hook's DECIDED refusal (the data says no: a slug that is taken, a partition another wallet holds). Any other error of a hook (a reset connection, a timeout) is not a refusal: the
+// registration is rolled back whole and tried again, and nothing is recorded.
+type HookRefusal struct{ Msg string }
+
+func (e *HookRefusal) Error() string { return e.Msg }
 
 // ShardChange is the change a shard was registered for.
 type ShardChange struct{ ID, RequestedBy, Key string }
@@ -349,6 +378,10 @@ func (s *Service) registerShard(ctx context.Context, ch ShardChange, d shardrec.
 			}
 			if herr := s.OnShardRegistered(ctx, sp, ch, d); herr != nil {
 				_ = sp.Rollback(ctx)
+				var hr *HookRefusal
+				if !errors.As(herr, &hr) {
+					return herr // not a decision: the whole registration is undone and tried again
+				}
 				hookErr = herr
 				if err := s.recordShardRefusal(ctx, tx, changeID, "hook", herr.Error()); err != nil {
 					return err

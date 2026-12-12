@@ -193,7 +193,11 @@ func (s *Service) addressIsNewQ(ctx context.Context, q kq, addr common.Address) 
 	for i, a := range c.HotShards {
 		known[a] = fmt.Sprintf("hot shard %d", i)
 	}
-	for _, r := range c.regShards() { // the registry's shards (shardreg.go) are ours too
+	regRows, err := s.loadRegShards(ctx, q) // the registry's shards (shardreg.go) are ours too: read from the database, not from a Config a failed sync left stale
+	if err != nil {
+		return err
+	}
+	for _, r := range regRows {
 		known[r.Address] = fmt.Sprintf("registered hot shard %d", r.Index)
 	}
 	for k, a := range c.EVM.ColdAddresses {

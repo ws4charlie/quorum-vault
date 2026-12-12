@@ -297,3 +297,82 @@ func TestCheckShardBooksNamesTheIndexAndBothAddresses(t *testing.T) {
 		t.Fatalf("a shard at another address: %d %v %q", n, err, out)
 	}
 }
+
+// failingQ is a reader whose queries that mention a table fail the way a reset connection does.
+type failingQ struct {
+	kq
+	on string
+}
+
+type errRow struct{ err error }
+
+func (r errRow) Scan(...any) error { return r.err }
+
+func (f failingQ) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if strings.Contains(sql, f.on) {
+		return errRow{errors.New("read tcp: connection reset by peer")}
+	}
+	return f.kq.QueryRow(ctx, sql, args...)
+}
+
+func (f failingQ) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if strings.Contains(sql, f.on) {
+		return nil, errors.New("read tcp: connection reset by peer")
+	}
+	return f.kq.Query(ctx, sql, args...)
+}
+
+// Guard (V14c fix3, P1-1): a refusal is decided from the signed bytes and the database, never from the in-memory Config. A Config that lost the registry (a failed sync) must neither refuse a good
+// record nor leave a refusal row; the registration begins with a sync and fails closed when it cannot.
+func TestStaleConfigIsNeverARefusal(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newRegSvc(t)
+	i1 := s.HotShardCount()
+	_, h1 := s.proposeShard(t, 1, s.shardDef(t, newRegKey(t), i1, shardrec.UseWithdrawals))
+	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
+		s.report(t, n, 1, chainHashOf(h1))
+	}
+	if rep, err := s.RegisterShards(ctx, quietLog()); err != nil || len(rep.Registered) != 1 {
+		t.Fatalf("%+v %v", rep, err)
+	}
+	// the process lost its view of the registry (a failed SyncShards leaves the Config like this)
+	s.Cfg.setRegShards(nil)
+	if s.HotShardCount() != i1 {
+		t.Fatalf("the Config was not made stale: %d", s.HotShardCount())
+	}
+	d2 := s.shardDef(t, newRegKey(t), i1+1, shardrec.UseWithdrawals) // the next REAL index
+	if err := s.checkShardDef(ctx, s.Pool, d2, ""); err != nil {
+		t.Fatalf("a good record is refused on a stale Config: %v", err)
+	}
+	_, h2 := s.proposeShard(t, 2, d2)
+	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
+		s.report(t, n, 2, chainHashOf(h1, h2))
+	}
+	if rep, err := s.RegisterShards(ctx, quietLog()); err != nil || len(rep.Registered) != 1 {
+		t.Fatalf("the second record: %+v %v", rep, err)
+	}
+	var n int
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM shard_refusals`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d refusal rows (%v)", n, err)
+	}
+	// the registry unreadable: nothing is decided
+	s.Cfg.setRegShards(nil)
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := s.RegisterShards(cctx, quietLog()); err == nil {
+		t.Fatal("a registration that could not read the registry went on")
+	}
+}
+
+// Guard (V14c fix3, P1-2): an error that is not a decision (a reset connection) is an error, never a refusal of the record: no ErrShardRefused, so no refusal row.
+func TestTransientErrorIsNotARefusal(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newRegSvc(t)
+	d := s.shardDef(t, newRegKey(t), s.HotShardCount(), shardrec.UseWithdrawals)
+	for _, on := range []string{"FROM shards", "FROM keysets", "FROM change_requests"} {
+		err := s.checkShardDef(ctx, failingQ{s.Pool, on}, d, "")
+		if err == nil || errors.Is(err, ErrShardRefused) || permanentShardRefusal(err) {
+			t.Errorf("%s fails: %v (want a plain error)", on, err)
+		}
+	}
+}

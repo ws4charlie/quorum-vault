@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -59,7 +60,20 @@ func (s *Service) checkShardDef(ctx context.Context, q kq, d shardrec.ShardDef, 
 	if d.Chain != c.Chain {
 		return shardRefusal("the shard is of chain %q, this core serves %q", d.Chain, c.Chain)
 	}
-	if want := c.shardCount(); d.Index != want {
+	// The registry is read from the database, through q (under the registry's lock when a refusal is to be recorded), never from the in-memory Config: a Config that a failed SyncShards left
+	// behind must not turn a good record into a permanent refusal.
+	regRows, err := s.loadRegShards(ctx, q)
+	if err != nil {
+		return err
+	}
+	want := len(c.HotShards)
+	sort.Slice(regRows, func(i, j int) bool { return regRows[i].Index < regRows[j].Index })
+	for _, r := range regRows {
+		if r.Index == want {
+			want++
+		}
+	}
+	if d.Index != want {
 		return shardRefusal("the shard has index %d, the next shard of this core is %d", d.Index, want)
 	}
 	expect := map[string]bool{}
@@ -75,7 +89,10 @@ func (s *Service) checkShardDef(ctx context.Context, q kq, d shardrec.ShardDef, 
 		}
 	}
 	if err := s.addressIsNewQ(ctx, q, common.HexToAddress(d.Address)); err != nil {
-		return shardRefusal("%v", err)
+		if errors.Is(err, ErrInvalid) { // decided: the address is one the core uses. Anything else (a reset connection, a timeout) is not a refusal of the record
+			return shardRefusal("%v", err)
+		}
+		return err
 	}
 	// the books: the keyset registry already holds another address for this shard (a shard an earlier run added and a later configuration lost): registering would fail for good
 	var held string

@@ -451,7 +451,7 @@ func OnboardingShardHook(svc *custody.Service) custody.ShardHook {
 		if err != nil {
 			return err
 		}
-		refuse := func(code, msg string) error { return fmt.Errorf("%s: %s", code, msg) }
+		refuse := func(code, msg string) error { return &custody.HookRefusal{Msg: code + ": " + msg} }
 		var p OnboardingParams
 		if err := json.Unmarshal(params, &p); err != nil {
 			return err
