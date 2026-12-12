@@ -211,7 +211,6 @@ func (s *Service) RegisterShards(ctx context.Context, log *slog.Logger) (Registe
 				if rerr := s.recordShardRefusal(ctx, s.Pool, x.id, "core", strings.TrimPrefix(err.Error(), ErrShardRefused.Error()+": ")); rerr != nil {
 					return rep, rerr
 				}
-				continue
 			}
 			if rep.Waiting == "" {
 				rep.Waiting = "change " + x.id + ": " + err.Error()
