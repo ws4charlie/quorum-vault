@@ -53,6 +53,8 @@ func main() {
 		err = keysetStatus(os.Args[2:])
 	case "rpc":
 		err = rpcCall(os.Args[2:])
+	case "uncompress":
+		err = uncompress(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}
@@ -315,5 +317,26 @@ func rpcCall(args []string) error {
 	}
 	st, _ := status.FromError(e)
 	fmt.Printf("%s %s\n", st.Code(), st.Message())
+	return nil
+}
+
+// uncompress prints the 65-byte uncompressed form (hex) of a secp256k1 public key given in hex (compressed or not): a shard record carries the uncompressed key, a DKG flow's result the
+// compressed one.
+func uncompress(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: kindctl uncompress HEXKEY")
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(args[0], "0x"))
+	if err != nil {
+		return err
+	}
+	pk, err := crypto.DecompressPubkey(b)
+	if len(b) == 65 {
+		pk, err = crypto.UnmarshalPubkey(b)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println(hex.EncodeToString(crypto.FromECDSAPub(pk)))
 	return nil
 }

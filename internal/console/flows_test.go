@@ -453,7 +453,7 @@ func TestGateCertNeedsConsoleAdmin(t *testing.T) {
 	if w := g.post("/console/v1/flows", op, "gc3", `{"kind":"other"}`); w.Code != 201 {
 		t.Fatalf("an operator on another kind: %d %s", w.Code, w.Body.String())
 	}
-	if n := len(kindRoles); n != 2 { // gate_cert and gate_onboarding
+	if n := len(kindRoles); n != 3 { // gate_cert, gate_onboarding and hot_shard
 		t.Errorf("%d kind rules: one entry per kind", n)
 	}
 	// gate_onboarding (V13b) is console-admin too
@@ -463,6 +463,14 @@ func TestGateCertNeedsConsoleAdmin(t *testing.T) {
 	errCode(t, g.post("/console/v1/flows", op, "go1", `{"kind":"gate_onboarding"}`), 403, CodeForbidden)
 	if w := g.post("/console/v1/flows", adm, "go2", `{"kind":"gate_onboarding"}`); w.Code != 201 {
 		t.Fatalf("an admin starts gate_onboarding: %d %s", w.Code, w.Body.String())
+	}
+	// hot_shard (V14c) is console-admin too
+	if err := g.reg.Register(flowtest.Kind("hot_shard", flowtest.Step{Name: "a"})); err != nil {
+		t.Fatal(err)
+	}
+	errCode(t, g.post("/console/v1/flows", op, "hs1", `{"kind":"hot_shard"}`), 403, CodeForbidden)
+	if w := g.post("/console/v1/flows", adm, "hs2", `{"kind":"hot_shard"}`); w.Code != 201 {
+		t.Fatalf("an admin starts hot_shard: %d %s", w.Code, w.Body.String())
 	}
 }
 

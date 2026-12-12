@@ -299,6 +299,11 @@ func run(log *slog.Logger) error {
 			return err
 		}
 	}
+	if *consoleOrg != "" && *dkgThreshold > 0 { // hot_shard composes the DKG steps: it runs where the DKG flow does
+		if err := flowReg.Register(consoleflows.HotShard(&consoleflows.OnboardingDeps{Svc: svc, Log: log})); err != nil {
+			return err
+		}
+	}
 	fe := &flow.Engine{Pool: pool, Reg: flowReg, Log: log, Metrics: &flowMetrics, Poll: *flowPoll, WaitPoll: *flowWaitPoll, Lease: *flowLease, Claimers: *flowClaimers,
 		StopGrace: *stopTimeout, Unknown: flowMetrics.Unknown}
 	flowDone := make(chan struct{})

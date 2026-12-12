@@ -45,8 +45,10 @@ type Service struct {
 	// ChangeCfg is the org, environment and lifetime of change requests (changes.go); set by qv-core before serving.
 	ChangeCfg ChangeSettings
 
-	gateReg        gateRegistryCache // the Gate registry as last read from the database (gateregistry.go)
-	gateUnimported atomic.Int64      // config gate wallets the last import could not register (gateregistry.go)
+	// OnShardRegistered, set by the core before it runs the registry loop, is what a flow's shard registration adds in the registering transaction (ShardHook).
+	OnShardRegistered ShardHook
+	gateReg           gateRegistryCache // the Gate registry as last read from the database (gateregistry.go)
+	gateUnimported    atomic.Int64      // config gate wallets the last import could not register (gateregistry.go)
 
 	keysets atomic.Pointer[map[partition.ShardID]partition.Keyset] // the active keyset of every shard of this chain, from the registry (nil until Bootstrap)
 
