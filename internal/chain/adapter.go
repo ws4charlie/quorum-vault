@@ -105,6 +105,11 @@ type Outcome struct {
 	// Refusal is the node's last refusal of an attempt for a reason a higher fee does not cure (Bitcoin), or "". The fee is not raised for it: an
 	// operator looks.
 	Refusal string
+	// Resent: the node knew none of the owner's attempts (a restart with an empty mempool, an eviction) and this call sent one again, which the node took
+	// (Bitcoin). Forgotten: the node knows none of them still (none was due to be sent again, or the node refused what was). Either way the node has not
+	// had the transaction for a while, so it is not "stuck" in it: the workflow gives it the stuck time again, once, before a bump, so that a forgotten
+	// transaction comes back as it was instead of a bump taking its place at a higher fee. Absent (false) in histories recorded before.
+	Resent, Forgotten bool
 }
 
 // Reservation is what an owner's transaction holds on the chain side.

@@ -407,10 +407,12 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 				return chain.Outcome{}, err
 			}
 			if serr == nil {
+				out.Resent = true
 				break
 			}
 			// A refusal leaves it as it was; the next older attempt is offered.
 		}
+		out.Forgotten = !out.Resent
 	}
 	// A CPFP child the node forgot while the transaction it spends is known (or in a block) is sent again, newest first, at most every resendEvery.
 	known := map[string]bool{}

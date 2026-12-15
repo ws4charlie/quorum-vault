@@ -332,6 +332,44 @@ func TestOutcomeRebroadcastsAForgottenTransaction(t *testing.T) {
 	}
 }
 
+// Outcome says when the node had forgotten every attempt (Forgotten) and when it took one sent again (Resent), so that the workflow gives a forgotten
+// transaction the stuck time again before it bumps it (driveTx, lookBeforeBump). A node that knows an attempt says neither.
+func TestOutcomeReportsResentAndForgotten(t *testing.T) {
+	e := newWEnv(t)
+	e.fund(100_000)
+	txid, raw := e.broadcastOne("w1", 40_000)
+	ctx := context.Background()
+	flags := func() (bool, bool) {
+		t.Helper()
+		o, err := e.a.Outcome(ctx, "withdrawal", "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o.Resent, o.Forgotten
+	}
+	// The node does not know it and it was sent just now: forgotten, not sent again yet.
+	if r, f := flags(); r || !f {
+		t.Fatalf("just sent, unknown to the node: resent=%v forgotten=%v", r, f)
+	}
+	// The node refuses it when it is sent again: still forgotten, not resent.
+	e.node.refuse = map[string]bool{fmt.Sprintf("%x", raw): true}
+	e.a.pool.Exec(ctx, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	if r, f := flags(); r || !f {
+		t.Fatalf("refused when sent again: resent=%v forgotten=%v", r, f)
+	}
+	// The node takes it: resent, not forgotten.
+	e.node.refuse = nil
+	e.a.pool.Exec(ctx, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	if r, f := flags(); !r || f {
+		t.Fatalf("taken when sent again: resent=%v forgotten=%v", r, f)
+	}
+	// The node knows it: neither.
+	e.node.txs[txid] = 0
+	if r, f := flags(); r || f {
+		t.Fatalf("known to the node: resent=%v forgotten=%v", r, f)
+	}
+}
+
 func TestClassifySend(t *testing.T) {
 	for _, tc := range []struct {
 		code int

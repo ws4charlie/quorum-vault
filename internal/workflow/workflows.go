@@ -356,6 +356,12 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 	wantChild := false
 	var exhaustedAt time.Time
 	cpfpN := 0
+	// Look before bumping (Bitcoin): a wait that a stopping worker handed back is not acted on, and a transaction the node had forgotten and gets
+	// again (or is about to) is given the stuck time again before any bump. Without it, a worker restarted together with the node (empty mempool)
+	// went straight to a bump when the deadline had passed, the node took the bump, and the original was never sent again: the owner paid a higher
+	// fee than needed. Executions that started before this see DefaultVersion and keep the old steps (replay-safe).
+	look := workflow.GetVersion(ctx, "btc-resend-before-bump", workflow.DefaultVersion, 1) >= 1
+	forgotten := false // the node knew none of the attempts at the last look (look only)
 	cpfpStep := func() error {
 		cpfpN++
 		var cj string
@@ -410,6 +416,12 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 				return txResult{}, err
 			}
 			return txResult{}, temporal.NewNonRetryableApplicationError("nonce consumed by an unknown transaction", "nonce_consumed", nil)
+		}
+		if look {
+			var act bool
+			if act, stuckAt, forgotten = lookBeforeBump(n, workflow.Now(ctx), stuckAt, t.StuckAfter, forgotten); !act {
+				continue // seen by a worker that was stopping: look again, on whichever worker runs next, before deciding anything
+			}
 		}
 		if watchCancel {
 			var req bool
@@ -497,6 +509,22 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
 		}
 	}
+}
+
+// lookBeforeBump is driveTx's look at a wait's result before it may bump (version btc-resend-before-bump). act is false for a result a stopping
+// worker handed back: it may predate a restart of the node, so nothing is decided on it and the wait runs again. When the node had forgotten the
+// transaction, from when it has it again (Resent) or is first found to have lost it (Forgotten), the transaction gets the full stuck time before a
+// bump; once per forgetting, so that a node that keeps refusing it still gets the bump after that time, as for any stuck transaction.
+func lookBeforeBump(n NonceResult, now, stuckAt time.Time, stuckAfter time.Duration, forgotten bool) (act bool, nextStuckAt time.Time, nowForgotten bool) {
+	if n.Handback {
+		return false, stuckAt, forgotten
+	}
+	if n.Resent || (n.Forgotten && !forgotten) {
+		if next := now.Add(stuckAfter); next.After(stuckAt) {
+			stuckAt = next
+		}
+	}
+	return true, stuckAt, n.Forgotten
 }
 
 // cancelNonce frees what the owner reserved (EVM: its nonce) with a cancel transaction and returns
