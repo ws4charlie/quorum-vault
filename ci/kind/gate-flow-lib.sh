@@ -141,8 +141,8 @@ gf_settle_setting_flow() { # FLOW of kind gate_setting: bob and carol approve it
   local rf="$1" rchg="" i s
   for i in $(seq 1 40); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; rchg="$(jq -r '.steps[0].result.change_id // empty' "$d/rf.json")"; [ -n "$rchg" ] && break; sleep 3; done
   [ -n "$rchg" ] || { echo "gate-flow: gate_setting flow $rf made no change: $(jq -c '[.status, [.steps[] | {name,status,error_code,error_msg}]]' "$d/rf.json")" >&2; return 1; }
-  kw approve-change -id "$rchg" -user bob -passkey "$S/op-bob.passkey" || { echo "gate-flow: bob's approval of change $rchg" >&2; return 1; }
-  kw approve-change -id "$rchg" -user carol -passkey "$S/op-carol.passkey" || { echo "gate-flow: carol's approval of change $rchg" >&2; return 1; }
+  kw approve-change -id "$rchg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of change $rchg" >&2; return 1; }
+  kw approve-change -id "$rchg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of change $rchg" >&2; return 1; }
   for i in $(seq 1 60); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; s="$(jq -r .status "$d/rf.json")"; [ "$s" = succeeded ] && return 0; [ "$s" = failed ] && break; sleep 3; done
   echo "gate-flow: gate_setting flow $rf is $(jq -r .status "$d/rf.json")" >&2; return 1
 }
@@ -193,16 +193,16 @@ gf_db() { # SUBCOMMAND ARGS...: kindzone against the business database as qv_cor
 gf_shard_approve() {
   local chg rc=0
   chg="$(stepres shard_propose change_id)"; [ -n "$chg" ] || { echo "gate-flow: shard_propose has no change" >&2; return 1; }
-  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" || { echo "gate-flow: bob's approval of the shard record" >&2; rc=1; }
-  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" || { echo "gate-flow: carol's approval of the shard record" >&2; rc=1; }
-  gf_db approve -change "$chg" -seed "$S/auto-approver.seed" -actor auto || { echo "gate-flow: the approver's approval of the shard record" >&2; rc=1; }
+  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of the shard record" >&2; rc=1; }
+  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of the shard record" >&2; rc=1; }
+  gf_db approve -change "$chg" -seed "$S/auto-approver.seed" -actor auto >&2 || { echo "gate-flow: the approver's approval of the shard record" >&2; rc=1; }
   return $rc
 }
 gf_setting_approve() {
   local chg rc=0
   chg="$(stepres setting_propose change_id)"; [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
-  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" || { echo "gate-flow: bob's approval of the gate setting" >&2; rc=1; }
-  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" || { echo "gate-flow: carol's approval of the gate setting" >&2; rc=1; }
+  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of the gate setting" >&2; rc=1; }
+  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of the gate setting" >&2; rc=1; }
   return $rc
 }
 gf_fund() { # FLOW FUND JOURNAL
