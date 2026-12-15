@@ -465,7 +465,7 @@ func TestGateSettingSupersededBeforeApproval(t *testing.T) {
 		return r, f, c
 	}
 	t.Run("approval", func(t *testing.T) {
-		r, _, c := setup(t, "k-sup-1")
+		r, f, c := setup(t, "k-sup-1")
 		ctx := context.Background()
 		got, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "eve", Signature: make([]byte, 64)})
 		if !errors.Is(err, custody.ErrGateChangeSuperseded) {
@@ -480,6 +480,38 @@ func TestGateSettingSupersededBeforeApproval(t *testing.T) {
 		}
 		if _, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "alice", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrChangeNotPending) {
 			t.Errorf("a second approval: %v", err)
+		}
+		// the flow's next poll finds the change cancelled by the approval and says why: setting_superseded, not change_cancelled
+		f = r.until(t, f.ID, status(flow.FlowFailed))
+		if st := f.Steps[1]; st.ErrorCode == nil || *st.ErrorCode != "setting_superseded" {
+			t.Fatalf("step %+v", st)
+		}
+	})
+	t.Run("a plain cancel stays change_cancelled", func(t *testing.T) {
+		// a change withdrawn for another reason (its requester, here) has no superseded record: the flow says change_cancelled
+		r := newRig(t)
+		r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+		f := r.until(t, r.start(t, "carol", "k-sup-4").ID, waitingAt("await_approval"))
+		c := r.changeOf(t, f)
+		if _, err := r.svc.CancelChange(context.Background(), c.ID, "carol"); err != nil {
+			t.Fatal(err)
+		}
+		f = r.until(t, f.ID, status(flow.FlowFailed))
+		if st := f.Steps[1]; st.ErrorCode == nil || *st.ErrorCode != "change_cancelled" {
+			t.Fatalf("step %+v", st)
+		}
+	})
+	t.Run("the record cannot be planted", func(t *testing.T) {
+		// a withdrawal row for a change the gateway does not report is refused by the database
+		r := newRig(t)
+		r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+		f := r.until(t, r.start(t, "carol", "k-sup-5").ID, waitingAt("await_approval"))
+		c := r.changeOf(t, f)
+		if _, err := r.svc.CancelChange(context.Background(), c.ID, "carol"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.pool.Exec(context.Background(), `INSERT INTO gate_change_withdrawals (change_id, reason, zone_version) VALUES ($1, 'superseded', 9)`, c.ID); err == nil {
+			t.Fatal("a superseded record for a change the gateway does not report was stored")
 		}
 	})
 	t.Run("flow", func(t *testing.T) {

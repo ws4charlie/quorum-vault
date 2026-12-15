@@ -37,7 +37,8 @@ echo "-- the draft, edited"
 # gate.sh has just applied a setting to the zone (version A, its $WORK/gate/applied.json) and the checkers report it on their own clock (every 15 s). consistent=true
 # is not enough: right after the apply all three may still agree on the OLD version, and a draft built on it proposes version A, which the zone refuses as stale
 # (H-gate-change-race). So the case waits until the console's draft is consistent AND at version A or later.
-A="$(jq -r .version "$WORK/gate/applied.json")"
+A="$(jq -r '.version // empty' "$WORK/gate/applied.json" 2>/dev/null)"
+[[ "$A" =~ ^[0-9]+$ ]] || { bad "gate.sh left no applied version in $WORK/gate/applied.json (got '${A:-nothing}'): cannot tell which version to wait for"; exit 1; }
 for _ in $(seq 1 40); do
   [ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] && jq -e --argjson a "$A" '.consistent == true and .version >= $a' "$d/draft.json" > /dev/null && break
   sleep 3

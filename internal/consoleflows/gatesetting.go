@@ -197,7 +197,17 @@ func awaitApprovalW(ctx context.Context, svc *custody.Service, in *flow.In, prop
 			return nil, err
 		}
 		if withdrawn {
-			return nil, &flow.StepError{Code: "setting_superseded", Message: fmt.Sprintf("the signing zone already holds gate setting version %d or a newer one (applied outside this flow after it proposed), so the change was withdrawn before the operators signed it; start a new change from the current draft", p.Version)}
+			return nil, supersededError(p.Version)
+		}
+	}
+	if c.EffectiveStatus(time.Now()) == custody.ChangeCancelled && c.Kind == gateway.ChangeKindGateSetting {
+		// withdrawn by an operator's approval (409 superseded on the approval route): the database recorded why
+		sup, err := svc.GateChangeSuperseded(ctx, p.ChangeID)
+		if err != nil {
+			return nil, err
+		}
+		if sup {
+			return nil, supersededError(p.Version)
 		}
 	}
 	switch st := c.EffectiveStatus(time.Now()); st {
@@ -207,6 +217,10 @@ func awaitApprovalW(ctx context.Context, svc *custody.Service, in *flow.In, prop
 		return nil, &flow.StepError{Code: "change_" + st, Message: "the change request was " + st + " before enough operators approved it"}
 	}
 	return nil, flow.ErrNotYet
+}
+
+func supersededError(version int64) error {
+	return &flow.StepError{Code: "setting_superseded", Message: fmt.Sprintf("the signing zone already holds gate setting version %d or a newer one (applied outside this flow after it proposed), so the change was withdrawn before the operators signed it; start a new change from the current draft", version)}
 }
 
 func awaitApply(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMessage, error) {

@@ -57,6 +57,9 @@ func (s *Service) withdrawSupersededGateChange(ctx context.Context, tx pgx.Tx, c
 		return false, err
 	}
 	c.Status = ChangeCancelled
+	if _, err := tx.Exec(ctx, `INSERT INTO gate_change_withdrawals (change_id, reason, zone_version) VALUES ($1, 'superseded', $2)`, c.ID, *zone); err != nil {
+		return false, err
+	}
 	return true, auditEvent(ctx, tx, c.ID, "change.cancelled", map[string]any{"actor": "system", "change": c.ID, "change_id": c.ID, "requested_by": c.RequestedBy,
 		"reason": "superseded", "zone_version": *zone})
 }
@@ -74,6 +77,14 @@ func (s *Service) WithdrawGateChangeIfSuperseded(ctx context.Context, id string)
 		return err
 	})
 	return did, err
+}
+
+// GateChangeSuperseded says whether a gate_setting change was withdrawn as superseded (by an approval or by the flow), as the database recorded it
+// (gate_change_withdrawals, migration 0054): the flow reports setting_superseded for it, not change_cancelled.
+func (s *Service) GateChangeSuperseded(ctx context.Context, id string) (bool, error) {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gate_change_withdrawals WHERE change_id = $1::uuid AND reason = 'superseded')`, id).Scan(&ok)
+	return ok, err
 }
 
 // GateProgress reads where a gate_setting change stands.
