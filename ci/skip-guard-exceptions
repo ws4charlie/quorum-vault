@@ -29,6 +29,7 @@ ci/kind/issuer_test.sh	3	*	whole file, bounded by count: the kind lane's Keycloa
 ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
 ci/kind/smoke/gate-cert.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
 ci/kind/smoke/dkg-flow.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
-ci/kind/smoke/gate-onboarding.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
+ci/kind/gate-flow.sh	2	deploy/helm	run only by make kind-gate-flow (people, the env repo); the zone base on a lane with no gate.sh Gate (qv-signing-core, qv-party b and c); ci.yml and the make targets of the heavy jobs never run it
+ci/kind/gate-flow-lib.sh	2	deploy/helm	sourced only by ci/kind/gate-flow.sh and smoke/gate-onboarding.sh (kind.yml): the overlays (qv-business, qv-signing-core)
 ci/kind/smoke/hot-shard.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)
 ci/kind/smoke/shard-record.sh	1	chart=deploy/helm/qv-business	same reason (kind.yml)

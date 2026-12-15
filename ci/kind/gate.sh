@@ -60,6 +60,9 @@ cd "$QV_KIND_ROOT"
 S="$WORK/secrets"; C="$WORK/cfg"; G="$WORK/gate"; mkdir -p "$G"; chmod 700 "$G"
 [ -d "$OUT" ] || { mkdir -p "$OUT"; chmod 700 "$OUT"; }   # a directory the caller made keeps its own mode
 [ -s "$C/signing.json" ] && [ -s "$C/custody-evm.json" ] || { echo "gate.sh: no lane configs in $C: run make kind-up first (cluster $QV_KIND_NAME)" >&2; exit 1; }
+# a lane whose zone base kind-gate-flow made (gate-flow.sh, no gate.sh Gate): gate.sh's shard 1 would take the index of the flow's first shard, which the core's
+# registry already holds (a flow's shards come after the config's). One lane is one or the other
+[ ! -s "$WORK/gate-flow/base.json" ] || { echo "gate.sh: kind-gate-flow onboarded this lane's Gates without gate.sh ($WORK/gate-flow/base.json): gate.sh refuses here; kind-down and kind-up for kind-gate" >&2; exit 1; }
 # one run at a time per cluster (macOS has no flock): a lock dir with the owner's pid; a lock whose owner is gone is taken over
 LOCK="$G/lock"
 # a stale lock is first renamed to a name of this run's own, then removed: two waiters that both see it stale cannot remove each other's fresh lock
