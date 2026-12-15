@@ -371,8 +371,9 @@ helm-check:
 KIND_KEEP_ENV := $(if $(filter 1,$(KEEP)),QV_KIND_KEEP_GATE=1 )
 kind-up:
 	ci/kind/up.sh
+# GROUP=<name>: one group of ci/kind/smoke/groups (what one CI job runs on its own fresh lane); no GROUP: every group in order on this lane
 kind-smoke:
-	$(KIND_KEEP_ENV)ci/kind/smoke/run.sh
+	$(KIND_KEEP_ENV)ci/kind/smoke/run.sh $(if $(GROUP),--group $(GROUP))
 kind-down:
 	ci/kind/down.sh
 # Onboards an AgentGate into the kind cluster (after kind-up) and writes its connection files into OUT (ci/kind/README.md, "AgentGate onboarding"). Idempotent.

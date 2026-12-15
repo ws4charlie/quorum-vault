@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # The smoke set (design note K8s-deployment.md §9). Each case is a script here; this runs them in order and says which failed.
-#   ci/kind/smoke/run.sh [case ...]       cases: install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim  (default: all that exist; gate after the cases that withdraw
-#                                         ETH and after upgrade, see smoke/gate.sh; teesim last, it replaces the three parties)
+#   ci/kind/smoke/run.sh                  every group of smoke/groups, in its order, on this lane (teesim's group last: it replaces the three parties)
+#   ci/kind/smoke/run.sh --group NAME     one group's cases, in order: what one CI job runs on its own fresh lane (make kind-smoke GROUP=NAME)
+#   ci/kind/smoke/run.sh case ...         these cases, in this order
+#   ci/kind/smoke/run.sh --list [--group NAME]  print the cases that would run, run nothing
+# Without explicit cases, every case must be in exactly one group (smoke/groups-lib.sh groups_check): a case left out fails the run, it is never skipped.
 # Each case's whole output also goes to its own log file (QV_KIND_SMOKE_LOGS, default the lane's work dir), and the full output of every failed case is printed
 # again at the end, so a CI log that shows only the tail still has the cause.
 set -uo pipefail
@@ -13,13 +16,34 @@ pending (not implemented, on purpose):
 P
   exit 0
 fi
+. "$here/groups-lib.sh"
+list=0 group=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --list) list=1; shift ;;
+    --group) group="${2:?--group NAME}"; shift 2 ;;
+    *) break ;;
+  esac
+done
+if [ $# -gt 0 ]; then
+  [ -z "$group" ] || { echo "run.sh: give a group or cases, not both" >&2; exit 2; }
+  cases=("$@")
+else
+  groups_check "$here" "$here/groups" >&2 || { echo "smoke: FAILED: the groups do not cover the cases exactly (above)" >&2; exit 1; }
+  if [ -n "$group" ]; then
+    names="$(group_cases "$here/groups" "$group")" || { echo "run.sh: no group $group (groups: $(groups_names "$here/groups" | tr '\n' ' '))" >&2; exit 2; }
+  else
+    names="$(for g in $(groups_names "$here/groups"); do group_cases "$here/groups" "$g"; done)"
+  fi
+  cases=(); while read -r c; do cases+=("$c"); done <<< "$names"
+fi
+if [ "$list" = 1 ]; then printf '%s\n' "${cases[@]}"; exit 0; fi
 logs="${QV_KIND_SMOKE_LOGS:-}"
 if [ -z "$logs" ]; then logs="$(. "$here/../lib.sh" && echo "$WORK/smoke-logs")"; fi
 mkdir -p "$logs"
 # Around every case the Helm releases' values are recorded and compared (values-lib.sh): a case leaves the lane as it found it, or lists the change in values-changes with a reason.
 . "$here/values-lib.sh"
 snap() ( . "$here/../lib.sh"; . "$here/values-lib.sh"; values_snapshot "$1" )
-cases=("$@"); [ ${#cases[@]} -gt 0 ] || cases=(install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim)
 fail=()
 for c in "${cases[@]}"; do
   echo "=== $c"
