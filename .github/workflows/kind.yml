@@ -23,9 +23,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: base, timeout: 36 }
-          - { group: shards, timeout: 36 }
-          - { group: gates, timeout: 36 }
+          - { group: base, timeout: 40 }
+          - { group: shards, timeout: 37 }
+          - { group: gates, timeout: 34 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

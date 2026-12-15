@@ -59,15 +59,16 @@ The cases are split into groups in `ci/kind/smoke/groups`, one line per group: i
 
 | Group | Cases, in order | Why together |
 |---|---|---|
-| `base` | `install console netpol withdraw upgrade admission gate gate-change gate-cert zone` | the lane's basics, then `gate` and the cases that need it before them. CI runs the keep-mode `gate` before it, in this job only |
+| `base` | `install console netpol withdraw admission gate gate-change gate-cert zone` | the lane's basics, then `gate` and the cases that need it before them. CI runs the keep-mode `gate` before it, in this job only |
 | `shards` | `certs gate-onboarding shard-record hot-shard` | the cases that add a shard by a DKG (each runs `gate.sh` itself) |
-| `gates` | `crash gate-client dkg-flow gate-sepolia teesim` | cases that stand alone; `teesim` last: it replaces the three parties, and no DKG works after it |
+| `gates` | `crash upgrade gate-client dkg-flow gate-sepolia teesim` | cases that stand alone (`upgrade` after `crash`, as in the single run); `teesim` last: it replaces the three parties, and no DKG works after it |
 
 What each case needs before it, on a fresh lane:
 
 - Stated to stand alone: `crash` (books its own gas), `gate` (any order), `gate-sepolia` (alone or after `gate`). The others have no known dependency; each group keeps the relative order the single run had, and each group passed on its own fresh lane.
 - Needs `gate`: `zone`, `gate-change` and `gate-cert`. The last two run `gate.sh` but do not put the release values back; the first `gate.sh` on a lane changes them, and only `gate` may (`smoke/values-changes`). Alone on a fresh lane they fail the values check (`gate-change` in CI run 49653670367, `gate-cert` locally).
 - Runs `gate.sh` and puts the values back itself: `gate-onboarding`, `shard-record`, `hot-shard`.
+- Kept after `crash`: `upgrade`. On a loaded machine it saw one refused connection during the roll without `crash` before it (2 of 2) and none after it; CI passed it either way.
 - Must be last on its lane: `teesim`.
 
 Run one group on a lane, as one CI job does (best on a fresh `make kind-up`):
