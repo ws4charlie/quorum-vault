@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/auth"
@@ -17,6 +18,8 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/pki"
+	"github.com/ws4charlie/quorum-vault/internal/pki/pkitest"
 )
 
 const (
@@ -445,5 +448,186 @@ func TestCancelDuringProposeWithdrawsTheChange(t *testing.T) {
 	got := r.changesOfFlow(t, f)
 	if len(got) != 1 || got[0] != custody.ChangeCancelled {
 		t.Errorf("changes of the cancelled flow: %v, want one cancelled", got)
+	}
+}
+
+// roleRig is the rig with the services' real database roles, as production runs them: the core (qv_core) records approvals and cancels, the worker
+// (qv_worker) runs the flow's steps. The superuser pool (r.pool) only seeds what the zone would write (zone_status) and reads what a test checks.
+type roleRig struct {
+	*rig
+	core, worker *pgxpool.Pool
+	wsvc         *custody.Service
+}
+
+func newRoleRig(t *testing.T) *roleRig {
+	t.Helper()
+	gateway.RegisterChangeKinds()
+	pool := dbtest.New(t)
+	rolePool := func(cert, role string) *pgxpool.Pool {
+		p, err := pgxpool.New(context.Background(), pkitest.WithCert(dbtest.ServiceDSN(t, dbtest.DSN(pool), role), pki.ZoneBusiness, cert, pki.ZoneBusiness))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(p.Close)
+		return p
+	}
+	core, worker := rolePool("core", dbtest.RoleCore), rolePool("worker", dbtest.RoleWorker)
+	cfg := &custody.Config{Chain: "eth", Tiers: map[string][]custody.Tier{"USDC": {{Min: big.NewInt(0), Approvals: 1}}}}
+	svc, wsvc := custody.New(core, cfg, nil, nil), custody.New(worker, cfg, nil, nil)
+	for _, x := range []*custody.Service{svc, wsvc} {
+		x.ChangeCfg = custody.ChangeSettings{Org: org, Production: true, TTL: time.Hour, GateSettingApprovals: 2}
+	}
+	reg := flow.NewRegistry(auth.Production)
+	if err := reg.Register(GateSetting(wsvc)); err != nil {
+		t.Fatal(err)
+	}
+	r := &rig{pool: pool, svc: svc, reg: reg, e: &flow.Engine{Pool: worker, Reg: reg, Poll: 10 * time.Millisecond, WaitPoll: 10 * time.Millisecond}}
+	return &roleRig{rig: r, core: core, worker: worker, wsvc: wsvc}
+}
+
+func (r *roleRig) withdrawals(t *testing.T, id string) int {
+	t.Helper()
+	var n int
+	if err := r.pool.QueryRow(context.Background(), `SELECT count(*) FROM gate_change_withdrawals WHERE change_id = $1`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// The kind gate-change race (H-gate-change-race): the zone reports version 1, the flow proposes version 2, then a setting is applied OUTSIDE the console (gate.sh's
+// qv-approvers gate-apply) and the gateway reports version 2 before the operators sign. Before the fix the change took both approvals and the gateway burnt it
+// (ErrGateVersionStale: "version 2, the zone holds 2"). Now the change is withdrawn (by the approval in the core, or by await_approval in the worker) and the
+// flow fails with setting_superseded. Everything runs under the services' own roles.
+func TestGateSettingSupersededBeforeApproval(t *testing.T) {
+	ctx := context.Background()
+	// setup proposes version 2 over a zone at 1; superseded moves the gateway to 2 (the cosigners' reports still lag)
+	setup := func(t *testing.T, key string, superseded bool) (*roleRig, *flow.Flow, custody.Change) {
+		r := newRoleRig(t)
+		r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+		f := r.until(t, r.start(t, "carol", key).ID, waitingAt("await_approval"))
+		c := r.changeOf(t, f)
+		var pl gateway.GatePayload
+		if err := json.Unmarshal(c.Payload, &pl); err != nil || pl.Version != 2 {
+			t.Fatalf("payload %s %v", c.Payload, err)
+		}
+		if superseded {
+			r.zone(t, 2, "gateway")
+		}
+		return r, f, c
+	}
+	stepCode := func(t *testing.T, f *flow.Flow, want string) {
+		t.Helper()
+		if st := f.Steps[1]; st.ErrorCode == nil || *st.ErrorCode != want {
+			t.Fatalf("await_approval %+v, want error %s", st, want)
+		}
+	}
+	t.Run("approval (core)", func(t *testing.T) {
+		r, f, c := setup(t, "k-sup-1", true)
+		got, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "eve", Signature: make([]byte, 64)})
+		if !errors.Is(err, custody.ErrGateChangeSuperseded) {
+			t.Fatalf("approval of a superseded change: %v (status %s)", err, got.Status)
+		}
+		got, _ = r.svc.GetChange(ctx, c.ID)
+		if got.Status != custody.ChangeCancelled || len(got.Approvals) != 0 {
+			t.Fatalf("change %s with %d approvals", got.Status, len(got.Approvals))
+		}
+		if r.audit(t, "change.cancelled", c.ID) != 1 || r.withdrawals(t, c.ID) != 1 {
+			t.Errorf("%d change.cancelled events, %d withdrawal rows", r.audit(t, "change.cancelled", c.ID), r.withdrawals(t, c.ID))
+		}
+		if _, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "alice", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrChangeNotPending) {
+			t.Errorf("a second approval: %v", err)
+		}
+		// the worker's next poll finds the change cancelled by the approval and reads why: setting_superseded, not change_cancelled
+		stepCode(t, r.until(t, f.ID, status(flow.FlowFailed)), "setting_superseded")
+	})
+	t.Run("await_approval (worker)", func(t *testing.T) {
+		r, f, c := setup(t, "k-sup-2", true)
+		stepCode(t, r.until(t, f.ID, status(flow.FlowFailed)), "setting_superseded")
+		if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangeCancelled {
+			t.Fatalf("change %s", got.Status)
+		}
+		if r.audit(t, "change.cancelled", c.ID) != 1 || r.withdrawals(t, c.ID) != 1 {
+			t.Errorf("%d change.cancelled events, %d withdrawal rows", r.audit(t, "change.cancelled", c.ID), r.withdrawals(t, c.ID))
+		}
+	})
+	t.Run("a plain cancel stays change_cancelled and gets no record", func(t *testing.T) {
+		// the requester cancels; the zone passes the version afterwards: the function acts only on pending changes
+		r, f, c := setup(t, "k-sup-3", false)
+		if _, err := r.svc.CancelChange(ctx, c.ID, "carol"); err != nil {
+			t.Fatal(err)
+		}
+		r.zone(t, 2, "gateway")
+		for _, p := range []*pgxpool.Pool{r.core, r.worker} {
+			var zv *int64
+			if err := p.QueryRow(ctx, `SELECT withdraw_superseded_gate_change($1::uuid)`, c.ID).Scan(&zv); err != nil || zv != nil {
+				t.Fatalf("on a cancelled change: %v %v", zv, err)
+			}
+		}
+		stepCode(t, r.until(t, f.ID, status(flow.FlowFailed)), "change_cancelled")
+		if n := r.withdrawals(t, c.ID); n != 0 {
+			t.Errorf("%d withdrawal rows for a change its requester cancelled", n)
+		}
+	})
+	t.Run("no service writes the record directly", func(t *testing.T) {
+		// a change the requester cancelled and the zone then passed: the trigger alone would accept a row for it; the roles may not insert at all
+		r, _, c := setup(t, "k-sup-4", false)
+		if _, err := r.svc.CancelChange(ctx, c.ID, "carol"); err != nil {
+			t.Fatal(err)
+		}
+		r.zone(t, 2, "gateway")
+		for name, p := range map[string]*pgxpool.Pool{"core": r.core, "worker": r.worker} {
+			_, err := p.Exec(ctx, `INSERT INTO gate_change_withdrawals (change_id, reason, zone_version) VALUES ($1, 'superseded', 2)`, c.ID)
+			var pe *pgconn.PgError
+			if !errors.As(err, &pe) || pe.Code != "42501" {
+				t.Errorf("%s inserted a withdrawal: %v", name, err)
+			}
+		}
+		if n := r.withdrawals(t, c.ID); n != 0 {
+			t.Errorf("%d withdrawal rows", n)
+		}
+	})
+	t.Run("not superseded or not gate_setting: nothing changes", func(t *testing.T) {
+		r, _, c := setup(t, "k-sup-5", false)
+		r.zone(t, 5, "cosigner-b") // a cosigner ahead counts for nothing: the gateway's row is the measure
+		// another kind of change, pending, with a "version" the gateway passes
+		dev := custody.New(r.core, &custody.Config{Chain: "eth"}, nil, nil)
+		dev.ChangeCfg = custody.ChangeSettings{Org: org, Production: false, TTL: time.Hour}
+		other, _, err := dev.CreateChange(ctx, custody.ChangeRequest{Kind: "noop", Payload: []byte(`{"note":"x"}`), RequestedBy: "carol", IdempotencyKey: "k-noop"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, p := range map[string]*pgxpool.Pool{"core": r.core, "worker": r.worker} {
+			for _, id := range []string{c.ID, other.ID, uuid.NewString()} {
+				var zv *int64
+				if err := p.QueryRow(ctx, `SELECT withdraw_superseded_gate_change($1::uuid)`, id).Scan(&zv); err != nil || zv != nil {
+					t.Fatalf("%s on %s: %v %v", name, id, zv, err)
+				}
+			}
+		}
+		for _, id := range []string{c.ID, other.ID} {
+			if got, _ := r.svc.GetChange(ctx, id); got.Status != custody.ChangePending || r.withdrawals(t, id) != 0 {
+				t.Errorf("change %s is %s with %d withdrawal rows", id, got.Status, r.withdrawals(t, id))
+			}
+		}
+		r.approve(t, c.ID, "eve") // the core records it: not superseded
+		if got, _ := r.svc.GetChange(ctx, c.ID); got.Status != custody.ChangePending || len(got.Approvals) != 1 {
+			t.Fatalf("change %s with %d approvals", got.Status, len(got.Approvals))
+		}
+	})
+}
+
+// Guard: withdraw_superseded_gate_change runs as its owner, and zone_status is FORCE ROW LEVEL SECURITY, so the owner reads the gateway's row only through a
+// policy of its own. Where the owner is a superuser (compose, these tests) the policy is never needed and the tests above cannot miss it; where it is a plain
+// role (CloudNativePG's initdb owner in kind and production) the function would see no gateway row and never withdraw. So the policy is checked here.
+func TestSupersededWithdrawalOwnerReadsTheGatewayRow(t *testing.T) {
+	pool := dbtest.New(t)
+	var n int
+	err := pool.QueryRow(context.Background(), `SELECT count(*) FROM pg_policies p JOIN pg_proc f ON f.proname = 'withdraw_superseded_gate_change'
+		WHERE p.tablename = 'zone_status' AND p.cmd IN ('SELECT', 'ALL') AND pg_get_userbyid(f.proowner) = ANY (p.roles) AND p.qual LIKE '%''gateway''::text%' AND p.qual NOT LIKE '%LIKE%'`).Scan(&n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("%d read policies on zone_status's gateway row for the owner of withdraw_superseded_gate_change, want 1", n)
 	}
 }

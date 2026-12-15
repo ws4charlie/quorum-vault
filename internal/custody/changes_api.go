@@ -53,6 +53,8 @@ func (a *API) failChange(w http.ResponseWriter, err error) {
 		status, code, msg = http.StatusForbidden, "self_approval", "the requester of a change cannot approve it"
 	case errors.Is(err, ErrChangeExpired):
 		status, code, msg = http.StatusConflict, "expired", "the change request has expired"
+	case errors.Is(err, ErrGateChangeSuperseded):
+		status, code, msg = http.StatusConflict, "superseded", "the signing zone already holds this gate setting version or a newer one, so the change was withdrawn; propose a new one"
 	case errors.Is(err, ErrChangeNotPending):
 		status, code, msg = http.StatusConflict, "not_pending", "the change request is no longer awaiting approval"
 	case errors.Is(err, ErrNotFound):

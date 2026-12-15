@@ -38,6 +38,49 @@ func (s *Service) NextGateVersion(ctx context.Context) (int64, error) {
 	return v, err
 }
 
+// withdrawSupersededGateChange withdraws a PENDING gate_setting change whose version the gateway already reports in force (or passed), in the caller's
+// transaction, and says so. The database decides and writes (withdraw_superseded_gate_change, migration 0054: it cancels the change and records the withdrawal;
+// no service may write either on its own); this adds the audit event (change.cancelled, actor system, reason superseded). The reports lag the zone (a checker
+// reports every 15 s), so this narrows the window in which operators sign a change the zone will refuse; the zone's own refusal stays the last word.
+func (s *Service) withdrawSupersededGateChange(ctx context.Context, tx pgx.Tx, c *Change) (bool, error) {
+	if c.Kind != "gate_setting" || c.Status != ChangePending {
+		return false, nil
+	}
+	var zone *int64
+	if err := tx.QueryRow(ctx, `SELECT withdraw_superseded_gate_change($1::uuid)`, c.ID).Scan(&zone); err != nil {
+		return false, err
+	}
+	if zone == nil {
+		return false, nil
+	}
+	c.Status = ChangeCancelled
+	return true, auditEvent(ctx, tx, c.ID, "change.cancelled", map[string]any{"actor": "system", "change": c.ID, "change_id": c.ID, "requested_by": c.RequestedBy,
+		"reason": "superseded", "zone_version": *zone})
+}
+
+// WithdrawGateChangeIfSuperseded is withdrawSupersededGateChange in its own transaction, for the gate_setting flow's await_approval step: a change nobody may
+// approve any more must not keep the flow waiting until it expires.
+func (s *Service) WithdrawGateChangeIfSuperseded(ctx context.Context, id string) (bool, error) {
+	var did bool
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		did, err = s.withdrawSupersededGateChange(ctx, tx, &c)
+		return err
+	})
+	return did, err
+}
+
+// GateChangeSuperseded says whether a gate_setting change was withdrawn as superseded (by an approval or by the flow), as the database recorded it
+// (gate_change_withdrawals, migration 0054): the flow reports setting_superseded for it, not change_cancelled.
+func (s *Service) GateChangeSuperseded(ctx context.Context, id string) (bool, error) {
+	var ok bool
+	err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM gate_change_withdrawals WHERE change_id = $1::uuid AND reason = 'superseded')`, id).Scan(&ok)
+	return ok, err
+}
+
 // GateProgress reads where a gate_setting change stands.
 func (s *Service) GateProgress(ctx context.Context, id string) (GateChangeProgress, error) {
 	if _, err := uuid.Parse(id); err != nil {
