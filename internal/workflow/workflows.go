@@ -356,8 +356,8 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 	wantChild := false
 	var exhaustedAt time.Time
 	cpfpN := 0
-	// Look before bumping (Bitcoin): a wait that a stopping worker handed back is not acted on, and a transaction the node had forgotten and gets
-	// again (or is about to) is given the stuck time again before any bump. Without it, a worker restarted together with the node (empty mempool)
+	// Look before bumping: a wait that a stopping worker handed back is not acted on (every chain), and a transaction the node had forgotten (Bitcoin:
+	// sent again, or found lost) is given the stuck time again before any bump. Without it, a worker restarted together with the node (empty mempool)
 	// went straight to a bump when the deadline had passed, the node took the bump, and the original was never sent again: the owner paid a higher
 	// fee than needed. Executions that started before this see DefaultVersion and keep the old steps (replay-safe).
 	look := workflow.GetVersion(ctx, "btc-resend-before-bump", workflow.DefaultVersion, 1) >= 1
