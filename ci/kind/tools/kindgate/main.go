@@ -11,6 +11,9 @@
 //	                                                 to -out (Gate's hot shard 1 with keyset hot-1, USDC with x402 on it, the operators section, the core's gate section)
 //	                                                 and the gate setting (setting.json).
 //	                                                 The two zone operators' keys are made in -ops once. Prints {"partition","wallet_address"}.
+//	kindgate cfg-base -in DIR -out DIR -usdc ADDR -audience A -ops DIR [-per-payment N]
+//	                                                 the zone base of gate-flow.sh on a lane with no gate.sh Gate (base.go): USDC with x402, the operators and the change
+//	                                                 org in the zone's configs, the core's gate section with no wallet; no shard 1, no gate setting. Prints {"usdc"}.
 //	kindgate addshard -in DIR -out DIR -hot FILE
 //	                                                 the config patch of V13b's gate_onboarding flow, as an admin applies it: from the Gate versions of the configs in -in (signing.json,
 //	                                                 cosigner.json, custody.json: gate.sh's output) writes the same with ONE more hot shard (-hot: {keyset, public_key, address}, the keyset
@@ -73,7 +76,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|book|direct|chaininfo|simchain|cfg-sepolia|seed|urlinfo ...")
+		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|cfg-base|book|direct|chaininfo|simchain|cfg-sepolia|seed|urlinfo ...")
 		os.Exit(2)
 	}
 	var err error
@@ -85,6 +88,8 @@ func main() {
 		err = usdc(args)
 	case "cfg":
 		err = cfg(args)
+	case "cfg-base":
+		err = cfgBase(args)
 	case "addshard":
 		err = addShard(args)
 	case "book":
@@ -396,7 +401,6 @@ func cfg(args []string) error {
 		return fmt.Errorf("custody.json: %w", err)
 	}
 	part := c.PartitionKey(asset, gateShard).String()
-	ethPart := c.PartitionKey(c.Native, 0).String()
 	wallet := addr1
 	if c.SinkShard != 0 {
 		return fmt.Errorf("custody.json: sweeps land on shard %d, want 0 (shard 1 is Gate's)", c.SinkShard)
@@ -414,44 +418,7 @@ func cfg(args []string) error {
 	if err != nil {
 		return err
 	}
-	zone := func(f *gateway.File) error {
-		for name, ch := range f.Chains {
-			if ch.EVM == nil {
-				continue
-			}
-			e := ch.EVM
-			if e.Tokens == nil {
-				e.Tokens = map[string]gateway.TokenFile{}
-			}
-			e.Tokens[asset] = gateway.TokenFile{Address: token, Decimals: 6}
-			e.X402 = map[string]gateway.X402File{asset: {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: *perPayment}}
-			hot, ok := e.HotAddresses[ethPart]
-			if !ok {
-				return fmt.Errorf("zone config: chain %s has no hot address for %s", name, ethPart)
-			}
-			for _, sym := range []string{c.Native, asset} { // shard 0: the lane's key for every asset; shard 1: Gate's
-				e.HotAddresses[c.PartitionKey(sym, 0).String()] = hot
-				e.HotAddresses[c.PartitionKey(sym, gateShard).String()] = addr1
-			}
-			if _, ok := e.ColdAddresses["omnibus/token"]; !ok {
-				e.ColdAddresses["omnibus/token"] = e.ColdAddresses["omnibus/native"]
-			}
-			ch.Assets[asset] = gateway.AssetFile{AnyDestination: true, PerTxCap: "10000000", DailyCap: "100000000", ToColdDailyCap: "0", RebalanceDailyCap: "0",
-				Tiers: []gateway.TierFile{{MinAmount: "0", Approvals: 1}}}
-			f.Chains[name] = ch
-		}
-		if s, ok := f.Signers[ethPart]; ok { // the gateway's (the cosigner has no signers): shard 0 with the lane's keyset, shard 1 with hot-1, same parties
-			s1 := s
-			s1.KeysetID, s1.PublicKey = hot1.Keyset, hot1.PublicKey
-			for _, sym := range []string{c.Native, asset} {
-				f.Signers[c.PartitionKey(sym, 0).String()] = s
-				f.Signers[c.PartitionKey(sym, gateShard).String()] = s1
-			}
-		}
-		f.Operators = opf
-		f.ChangeOrg = changeOrg
-		return nil
-	}
+	zone := func(f *gateway.File) error { return zoneUSDC(f, c, token, *perPayment, opf, &hot1Keyset{hot1.Keyset, hot1.PublicKey, addr1}) }
 	for name, f := range map[string]*gateway.File{"signing.json": &gf, "cosigner.json": &cos} {
 		if err := zone(f); err != nil {
 			return err
@@ -471,6 +438,56 @@ func cfg(args []string) error {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"partition": part, "wallet_address": common.HexToAddress(wallet).Hex()})
+}
+
+// hot1Keyset is Gate's hot shard 1 as gate.sh made it (keyset hot-1): its keyset id, public key and address.
+type hot1Keyset struct{ Keyset, PublicKey, Address string }
+
+// zoneUSDC adds to one zone config (the gateway's or a cosigner's) what a Gate needs of the zone: the token, its x402 domain and bounds, the USDC partition of hot
+// shard 0 (the same key as its ETH partition), an asset policy, the operators and the console's change org. With hot1 (gate.sh) it adds shard 1 with that keyset
+// too; without (gate-flow.sh's base, cfg-base) the zone has shard 0 only, and the flow's shards come later as signed records (V14c), never by config.
+func zoneUSDC(f *gateway.File, c *custody.Config, token, perPayment string, opf *gateway.OperatorsFile, hot1 *hot1Keyset) error {
+	ethPart := c.PartitionKey(c.Native, 0).String()
+	for name, ch := range f.Chains {
+		if ch.EVM == nil {
+			continue
+		}
+		e := ch.EVM
+		if e.Tokens == nil {
+			e.Tokens = map[string]gateway.TokenFile{}
+		}
+		e.Tokens[asset] = gateway.TokenFile{Address: token, Decimals: 6}
+		e.X402 = map[string]gateway.X402File{asset: {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: perPayment}}
+		hot, ok := e.HotAddresses[ethPart]
+		if !ok {
+			return fmt.Errorf("zone config: chain %s has no hot address for %s", name, ethPart)
+		}
+		for _, sym := range []string{c.Native, asset} { // shard 0: the lane's key for every asset; shard 1: Gate's
+			e.HotAddresses[c.PartitionKey(sym, 0).String()] = hot
+			if hot1 != nil {
+				e.HotAddresses[c.PartitionKey(sym, gateShard).String()] = hot1.Address
+			}
+		}
+		if _, ok := e.ColdAddresses["omnibus/token"]; !ok {
+			e.ColdAddresses["omnibus/token"] = e.ColdAddresses["omnibus/native"]
+		}
+		ch.Assets[asset] = gateway.AssetFile{AnyDestination: true, PerTxCap: "10000000", DailyCap: "100000000", ToColdDailyCap: "0", RebalanceDailyCap: "0",
+			Tiers: []gateway.TierFile{{MinAmount: "0", Approvals: 1}}}
+		f.Chains[name] = ch
+	}
+	if s, ok := f.Signers[ethPart]; ok { // the gateway's (the cosigner has no signers): shard 0 with the lane's keyset, shard 1 with hot-1, same parties
+		for _, sym := range []string{c.Native, asset} {
+			f.Signers[c.PartitionKey(sym, 0).String()] = s
+			if hot1 != nil {
+				s1 := s
+				s1.KeysetID, s1.PublicKey = hot1.Keyset, hot1.PublicKey
+				f.Signers[c.PartitionKey(sym, gateShard).String()] = s1
+			}
+		}
+	}
+	f.Operators = opf
+	f.ChangeOrg = changeOrg
+	return nil
 }
 
 // The passkey operator of the lane (op3): a software authenticator (throwaway, SIMULATED: no hardware, no real user verification), its key in -ops/op3.passkey.

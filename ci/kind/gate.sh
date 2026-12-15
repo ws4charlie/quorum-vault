@@ -73,6 +73,11 @@ until mkdir "$LOCK" 2>/dev/null; do
   echo "gate.sh: another run (pid ${owner:-?}) holds $LOCK; waiting" >&2; sleep 2
 done
 echo $$ > "$LOCK/pid"
+# a lane whose zone base kind-gate-flow made or began (gate-flow.sh, no gate.sh Gate; checked under the lock gate-flow.sh takes too): gate.sh's shard 1 would take
+# the index of the flow's first shard, which the core's registry already holds (a flow's shards come after the config's). One lane is one or the other
+for m in base.json base.pending; do
+  [ ! -e "$WORK/gate-flow/$m" ] || { echo "gate.sh: kind-gate-flow onboarded this lane's Gates without gate.sh, or began to ($WORK/gate-flow/$m): gate.sh refuses here; kind-down and kind-up for kind-gate" >&2; rm -rf "$LOCK"; exit 1; }
+done
 AUDIENCE=qv-kind CLIENT=agentgate
 PF_PIDS=() PF_LOGS=()
 fwd() { pf_start "$2" "$3" "$4"; PF_PIDS+=("$PF_PID"); PF_LOGS+=("$PF_LOG"); printf -v "$1" %s "$PF_PORT"; }

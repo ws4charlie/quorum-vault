@@ -10,3 +10,13 @@ coverage.out
 /qv-*
 /mpc-party/qv-*
 /mpc-party/mpc-party
+# binaries of `go build ./ci/kind/tools/<name>` run in the repository root (V15 committed one by `git add -A`)
+/cfgcheck
+/kindcert
+/kindcfg
+/kindctl
+/kindgate
+/kindgatepay
+/kindwd
+/kindzone
+/mkbucket

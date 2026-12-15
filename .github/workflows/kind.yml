@@ -14,7 +14,9 @@ concurrency:
 jobs:
   kind:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The full smoke takes about 44-46 minutes with V15 (run 49518286704 was cancelled at the old 45-minute limit with every case that ran passing).
+    # 60 leaves room; the next step is to split the smoke into several jobs.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
