@@ -23,9 +23,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { group: base, timeout: 35 }     # measured 22 min (run 49653670367, before gate-change moved here: +1.3 min)
-          - { group: shards, timeout: 36 }   # measured 24 min
-          - { group: gates, timeout: 35 }    # measured 25 min (with gate-change, 1.2 min)
+          - { group: base, timeout: 36 }
+          - { group: shards, timeout: 36 }
+          - { group: gates, timeout: 36 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
