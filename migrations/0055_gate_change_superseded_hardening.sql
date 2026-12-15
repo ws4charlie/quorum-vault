@@ -6,7 +6,8 @@
 --     await_approval on every poll. Now such a change is not superseded (NULL: nothing is withdrawn) and withdraw_superseded_gate_change logs a WARNING in the
 --     server log naming the change; the zone stays the last word on it.
 
--- the payload's version as a bigint, or NULL when it is not a whole number in bigint's range (18 digits always fit)
+-- the payload's version as a bigint when it is a JSON number whose text, as jsonb keeps it, is 1 to 18 decimal digits (non-negative, no sign or fraction;
+-- 18 digits always fit a bigint), else NULL: a negative, fractional or 19-digit value is NULL even where a bigint could hold it (jsonb keeps 1e3 as 1000)
 CREATE FUNCTION gate_change_payload_version(p jsonb) RETURNS bigint LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, public, pg_temp AS $$
     SELECT CASE WHEN jsonb_typeof(p -> 'version') = 'number' AND (p ->> 'version') ~ '^[0-9]{1,18}$' THEN (p ->> 'version')::bigint END
 $$;

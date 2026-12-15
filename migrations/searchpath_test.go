@@ -21,7 +21,7 @@ func TestDefinerFunctionsPinSearchPath(t *testing.T) {
 	pool := dbtest.New(t)
 	rows, err := pool.Query(context.Background(), `SELECT p.proname, p.prosecdef, coalesce(array_to_string(p.proconfig, ';'), '')
 		FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname IN ('gate_change_superseded', 'gate_change_withdrawals_guard', 'gate_change_payload_version', 'withdraw_superseded_gate_change'))`)
+		WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname IN ('gate_change_superseded', 'gate_change_withdrawals_guard', 'gate_change_payload_version', 'withdraw_superseded_gate_change', 'gate_change_in_force'))`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestDefinerFunctionsPinSearchPath(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []string{"gate_change_superseded", "gate_change_withdrawals_guard", "gate_change_payload_version", "withdraw_superseded_gate_change", "outbox_prune"} {
+	for _, n := range []string{"gate_change_superseded", "gate_change_withdrawals_guard", "gate_change_payload_version", "withdraw_superseded_gate_change", "gate_change_in_force", "outbox_prune"} {
 		if !seen[n] {
 			t.Errorf("function %s not found: the check did not see the schema", n)
 		}

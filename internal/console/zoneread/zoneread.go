@@ -83,6 +83,8 @@ var ErrBaseUnknown = errors.New("zoneread: the setting in force cannot be told: 
 // worker writes them, and InForce picks the lowest). It is, in this order:
 //  1. the payload of the last APPLIED gate_setting change (the core's own record, written only through the approval and the zone's marker), provided the GATEWAY's report (a row the
 //     worker cannot write) says that version is in force; another version is ErrBaseUnknown;
+//     the version is read as the database reads it everywhere (gate_change_payload_version, migration 0055): a change whose payload has no whole-number version
+//     is never the base (it cannot become applied either: gate_change_in_force, 0056), so it neither fails this read nor is taken;
 //  2. when no change was ever applied (the zone started from its bootstrap setting), the gateway's own published setting.
 //
 // The gateway must be up. A cosigner that lags or lies changes nothing here.
@@ -97,7 +99,7 @@ func GateBase(ctx context.Context, pool *pgxpool.Pool) (gateway.PublicGateSettin
 		return zero, ErrZoneSilent
 	}
 	var payload []byte
-	err = pool.QueryRow(ctx, `SELECT payload::text FROM change_requests WHERE kind = 'gate_setting' AND status = 'applied' ORDER BY (payload ->> 'version')::bigint DESC LIMIT 1`).Scan(&payload)
+	err = pool.QueryRow(ctx, `SELECT payload::text FROM change_requests WHERE kind = 'gate_setting' AND status = 'applied' AND gate_change_payload_version(payload) IS NOT NULL ORDER BY gate_change_payload_version(payload) DESC LIMIT 1`).Scan(&payload)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		var pub gateway.PublicGateSetting

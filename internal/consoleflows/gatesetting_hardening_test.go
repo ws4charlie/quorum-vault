@@ -170,3 +170,51 @@ func TestSupersededWithdrawalMalformedVersion(t *testing.T) {
 		})
 	}
 }
+
+// V16d fix1: an APPROVED change whose payload version is malformed (forced past the triggers) is never in force (gate_change_in_force, 0056), whatever the zone
+// reports: the worker's await_apply keeps waiting without an error (it raised 22P02 on every poll), GateProgress reads, and MarkGateChangeApplied says ErrNotYet.
+func TestAwaitApplyMalformedVersion(t *testing.T) {
+	ctx := context.Background()
+	for i, bad := range []string{`"2"`, `2.5`, `99999999999999999999`} {
+		t.Run(bad, func(t *testing.T) {
+			r := newRoleRig(t)
+			r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+			f := r.until(t, r.start(t, "carol", fmt.Sprintf("k-apply-bad-%d", i)).ID, waitingAt("await_approval"))
+			c := r.changeOf(t, f)
+			r.approve(t, c.ID, "eve", "alice")
+			r.until(t, f.ID, waitingAt("await_apply"))
+			tx, err := r.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range []string{`SET LOCAL session_replication_role = replica`, `UPDATE change_requests SET payload = jsonb_set(payload, '{version}', '` + bad + `'::jsonb) WHERE id = '` + c.ID + `'`} {
+				if _, err := tx.Exec(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.pool.Exec(ctx, `SELECT zone_gate_change_mark($1::uuid, true, NULL)`, c.ID); err != nil { // the gateway handed it over
+				t.Fatal(err)
+			}
+			r.zone(t, 1_000_000, "gateway", "cosigner-b", "cosigner-c")
+			for k := 0; k < 10; k++ {
+				if _, err := r.e.Once(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := r.until(t, f.ID, waitingAt("await_apply"))
+			if st := got.Steps[2]; st.ErrorCode != nil || st.ErrorMsg != nil {
+				t.Fatalf("await_apply recorded an error: %+v", st)
+			}
+			p, err := r.wsvc.GateProgress(ctx, c.ID)
+			if err != nil || p.InForce || !p.HandedOver || p.Status != custody.ChangeApproved {
+				t.Fatalf("progress as the worker: %+v %v", p, err)
+			}
+			if err := r.wsvc.MarkGateChangeApplied(ctx, c.ID); !errors.Is(err, custody.ErrNotYet) {
+				t.Fatalf("mark applied as the worker: %v", err)
+			}
+		})
+	}
+}

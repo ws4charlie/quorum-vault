@@ -198,7 +198,7 @@ log "drive the flow: the admins sign the DKG, bob, carol and the approver approv
 gf_drive "$FLOW" "$FUND" "$KST/usdc-mints" || {
   s="$(jq -r '.status // empty' "$d/f.json" 2>/dev/null || true)"
   case "$s" in
-    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over with this kid: cancel the flow in the console if it can be, then remove $KST and $OUT (a new flow; the kid's keys and its slug's client are made again), or use another KID and SLUG" ;;
+    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over: cancel the flow in the console if it can be, then run again with another KID and another SLUG (the core keeps the key kind-gate-flow-$SLUG of this flow, so the same slug is answered 409 even after $KST and $OUT are removed)" ;;
     *) die "the flow did not finish (status ${s:-unknown}): run again to resume it" ;;
   esac
 }
