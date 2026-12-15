@@ -29,6 +29,7 @@
 #   gf_network GNS                NetworkPolicies: GNS may reach core:8443, keycloak:8443, anvil:8545; Service qv-core (as gate.sh step 8)
 #   gf_pay OUT GATEKEY KID GNS    a Gate-style call from a pod in GNS with OUT and Gate's key: an x402 USDC payment the zone signs; prints kindgatepay's JSON
 #   gf_contract A B               compares two OUT dirs: the same file names, each file of the same format (values are not compared)
+: "${d:?gate-flow-lib.sh: the caller sets d, its 0700 scratch dir, before sourcing}"
 GF_PFS=() GF_PFLOGS=()
 API=https://qv-core.qv.svc:8443/console/v1
 CORG=tenant-kind-smoke
@@ -355,7 +356,7 @@ gf_format() { # FILE: one word for its format
 }
 gf_contract() { # A B: 0 when both dirs have the same file names (flow_id only in B) and each file the same format
   local a="$1" b="$2" rc=0 f fa fb
-  diff <(cd "$a" && ls | sort) <(cd "$b" && ls | grep -vx flow_id | sort) > "$d/names.diff" || { echo "gate-flow: OUT file names differ: $(tr '\n' ' ' < "$d/names.diff")" >&2; rc=1; }
+  diff <(find "$a" -mindepth 1 -maxdepth 1 -exec basename {} \; | sort) <(find "$b" -mindepth 1 -maxdepth 1 ! -name flow_id -exec basename {} \; | sort) > "$d/names.diff" || { echo "gate-flow: OUT file names differ: $(tr '\n' ' ' < "$d/names.diff")" >&2; rc=1; }
   [ -s "$b/flow_id" ] || { echo "gate-flow: no flow_id in $b" >&2; rc=1; }
   for f in $(cd "$a" && ls); do
     [ -e "$b/$f" ] || continue
