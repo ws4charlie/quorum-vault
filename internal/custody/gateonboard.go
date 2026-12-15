@@ -83,7 +83,7 @@ var (
 	ErrOnboardPartitionTaken = errors.New("custody: the partition already belongs to another Gate wallet")
 )
 
-// OnboardIn is what the core registers for an onboarding flow at the admin's confirmation of shard_apply.
+// OnboardIn is what the core registers for an onboarding flow (client and wallet) when it registers the flow's shard record.
 type OnboardIn struct {
 	FlowID      uuid.UUID
 	Slug        string

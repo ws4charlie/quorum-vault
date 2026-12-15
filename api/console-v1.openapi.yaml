@@ -494,19 +494,15 @@ paths:
       operationId: confirmFlowStep
       summary: Confirm an assisted step
       description: |
-        An assisted step (`"assisted": true` in the flow's steps) waits for a console-admin to say that something was done outside the Vault: the onboarding flow's `shard_apply` (the config
-        patch applied and the pods restarted) and, in production, its `idp` (the IdP client made by hand). The step's result while it waits (the previous step: `shard_patch`, `idp_spec`)
-        says what to do. This records WHO said it and writes the audit event `console.flow.step_confirmed` (flow_id, requested_by, step, actor); the step then looks again and
-        verifies what it can (`shard_apply`: this Vault's config knows the new partition at the verified address; it stays waiting until it does, and fails with `shard_mismatch` on another
-        address). The same confirmation again changes nothing. A step that is not assisted is 409 `step_not_assisted`; an assisted step that has not started waiting, or is over, is 409
-        `step_not_waiting`. Role: console-admin only.
+        An assisted step (`"assisted": true` in the flow's steps) waits for a console-admin to say that something was done outside the Vault. Today one step is assisted: the onboarding flow's
+        `idp` in production, where no IdP adapter is configured and the IdP client is made by hand (in dev and test the step runs unattended and is not assisted). The result of the step before it
+        (`idp_spec`) says what to make. The confirmation records WHO said it and writes the audit event `console.flow.step_confirmed` (flow_id, requested_by, step, actor); the step then goes on,
+        and its result says `verified: false`, because the Vault does not hold the client's secret and cannot check it. The same confirmation again changes nothing. A step that is not assisted is
+        409 `step_not_assisted`; an assisted step that has not started waiting, or is over, is 409 `step_not_waiting`. Role: console-admin only.
 
-        **The confirmation of `shard_apply` registers the Gate (V13b).** It runs in the core, in the transaction that records the confirmation: it reads the result the ceremony runner marked on the flow's
-        DKG change (never a step result), checks it is for this flow's keyset and params, re-derives the address and compares the key with party A's report, takes the partition from the core's OWN
-        config (which must already hold the new shard) and registers the Gate client and wallet. It is refused with 409 and one of: `ceremony_not_marked` (the runner has not reported), `keyset_mismatch`,
-        `params_mismatch`, `key_mismatch` (the result does not check out), `shard_not_applied` (this core does not run the new config yet: apply the patch and restart first), `partition_format`,
-        `slug_taken` (the client already exists and is not this flow's), `partition_taken` (another wallet holds the partition), `register_refused` (the registry's own rules), `not_configured`.
-        Nothing is recorded when it is refused.
+        **The confirmation registers nothing.** The Gate's shard, client and wallet are not registered by a confirmation. After the flow's `shard_await_apply` step sees the zone hold the shard
+        record (`shard_propose`, then `shard_await_approval`), the core registers the shard in its own registry and, in the same transaction, the flow's Gate client and wallet; the
+        `register` step only waits for that and reads the registry row. No config patch and no restart are involved.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: name, in: path, required: true, schema: { type: string } }
@@ -631,7 +627,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, idempotency_conflict, rate_limited, internal, unavailable, step_not_failed, flow_finished, flow_irreversible, step_not_assisted, step_not_waiting, ceremony_not_marked, keyset_mismatch, params_mismatch, key_mismatch, shard_not_applied, partition_format, slug_taken, partition_taken, register_refused, not_configured]
+          enum: [invalid_request, unauthenticated, forbidden, org_mismatch, not_found, idempotency_conflict, rate_limited, internal, unavailable, step_not_failed, flow_finished, flow_irreversible, step_not_assisted, step_not_waiting, keyset_mismatch, key_mismatch, partition_format, slug_taken, partition_taken, not_configured]
         message: { type: string }
         field: { type: string, description: The query parameter or body field (400 only). }
     ZoneChecker:
