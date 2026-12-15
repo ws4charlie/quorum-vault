@@ -38,28 +38,22 @@ func (s *Service) NextGateVersion(ctx context.Context) (int64, error) {
 	return v, err
 }
 
-// withdrawSupersededGateChange cancels a PENDING gate_setting change whose version the gateway already reports in force (or passed), in the caller's transaction,
-// with its audit event (change.cancelled, actor system, reason superseded), and says so. The database decides from the gateway's report (gate_change_superseded,
-// migration 0054). The reports lag the zone (a checker reports every 15 s), so this narrows the window in which operators sign a change the zone will refuse; the
-// zone's own refusal stays the last word.
+// withdrawSupersededGateChange withdraws a PENDING gate_setting change whose version the gateway already reports in force (or passed), in the caller's
+// transaction, and says so. The database decides and writes (withdraw_superseded_gate_change, migration 0054: it cancels the change and records the withdrawal;
+// no service may write either on its own); this adds the audit event (change.cancelled, actor system, reason superseded). The reports lag the zone (a checker
+// reports every 15 s), so this narrows the window in which operators sign a change the zone will refuse; the zone's own refusal stays the last word.
 func (s *Service) withdrawSupersededGateChange(ctx context.Context, tx pgx.Tx, c *Change) (bool, error) {
 	if c.Kind != "gate_setting" || c.Status != ChangePending {
 		return false, nil
 	}
 	var zone *int64
-	if err := tx.QueryRow(ctx, `SELECT gate_change_superseded($1)`, c.ID).Scan(&zone); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT withdraw_superseded_gate_change($1::uuid)`, c.ID).Scan(&zone); err != nil {
 		return false, err
 	}
 	if zone == nil {
 		return false, nil
 	}
-	if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='cancelled', updated_at=now() WHERE id=$1 AND status='pending'`, c.ID); err != nil {
-		return false, err
-	}
 	c.Status = ChangeCancelled
-	if _, err := tx.Exec(ctx, `INSERT INTO gate_change_withdrawals (change_id, reason, zone_version) VALUES ($1, 'superseded', $2)`, c.ID, *zone); err != nil {
-		return false, err
-	}
 	return true, auditEvent(ctx, tx, c.ID, "change.cancelled", map[string]any{"actor": "system", "change": c.ID, "change_id": c.ID, "requested_by": c.RequestedBy,
 		"reason": "superseded", "zone_version": *zone})
 }
