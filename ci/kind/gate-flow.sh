@@ -66,7 +66,8 @@ if [ -s "$OUT/flow_id" ] && { [ ! -s "$KST/flow_id" ] || [ "$(cat "$OUT/flow_id"
   echo "gate-flow.sh: $OUT holds flow $(cat "$OUT/flow_id"), not this kid's ($KID): give another OUT" >&2; exit 1
 fi
 # an OUT with files but no flow_id is another Gate's output (kind-gate's, or another tool's): never written over; an empty or missing OUT is fine
-if [ -d "$OUT" ] && [ ! -e "$OUT/flow_id" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+# (a run of this kid that was stopped before OUT/flow_id existed: the kid's record says the flow is its own, and OUT is taken up)
+if [ -d "$OUT" ] && [ ! -e "$OUT/flow_id" ] && [ ! -s "$KST/flow_id" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
   echo "gate-flow.sh: $OUT holds files but no flow_id (another Gate's output?): give an empty or new OUT" >&2; exit 1
 fi
 # one run at a time per cluster, and never next to gate.sh: gate.sh's lock (a lock dir with the owner's pid; one whose owner is gone is taken over, as gate.sh does)
@@ -153,7 +154,7 @@ gf_network "$GNS" || die "the network"
 # ---- 3. the console: login, the setting's record, the flow
 log "console login (console-admin-1)"
 gf_login || die "console login"
-gf_reconcile "$KID" || die "the gate setting's record"
+gf_reconcile "$ST/reconcile" || die "the gate setting's record"
 gf_bootstrap_setting "$KID" "$(tr -d '\n' < "$PUBKEY")" || die "the zone's first gate setting"
 FLOW=""
 [ ! -s "$KST/flow_id" ] || FLOW="$(cat "$KST/flow_id")"
@@ -191,7 +192,7 @@ log "drive the flow: the admins sign the DKG, bob, carol and the approver approv
 gf_drive "$FLOW" "$FUND" "$KST/usdc-mints" || {
   s="$(jq -r '.status // empty' "$d/f.json" 2>/dev/null || true)"
   case "$s" in
-    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over with this kid: cancel the flow in the console if it can be, then remove $KST and $OUT/flow_id (a new flow; the kid's keys and its slug's client are made again), or use another KID and SLUG" ;;
+    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over with this kid: cancel the flow in the console if it can be, then remove $KST and $OUT (a new flow; the kid's keys and its slug's client are made again), or use another KID and SLUG" ;;
     *) die "the flow did not finish (status ${s:-unknown}): run again to resume it" ;;
   esac
 }

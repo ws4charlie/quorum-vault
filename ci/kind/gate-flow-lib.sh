@@ -12,12 +12,13 @@
 #   gf_stop                       ends the forwards gf_login and the others opened
 #   con, kw, v2                   the console API as console-admin, kindwd, the v2 API as the lane's ops user
 #   getflow FLOW / stepst NAME / await_step FLOW NAME STATUS [TRIES] / gf_failed_why
-#   gf_reconcile TAG              when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
+#   gf_reconcile STATEFILE        when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
 #                                 flow that the operators approve brings it up to date; nothing when the base is confirmed or there is no setting
 #   gf_bootstrap_setting KID PUBKEY   a zone with no gate setting gets its first one (audience, this Gate's key, no wallet) through a console change; nothing otherwise
 #   gf_params OUTFILE SLUG KID PUBFILE CSRFILE SEALPUB FUND
 #   gf_start PARAMSFILE IDEMKEY   POST /flows (gate_onboarding): sets FLOW; the same key and params give back the same flow
 #   gf_dkg_sign FLOW              the two dev admin keys sign the DKG's party request offline and upload the signatures (a second upload counts once)
+#   gf_approve_change KIND CHG WHO...  the approvals still missing (bob, carol, auto), read first from the console's approvals queue
 #   gf_shard_approve FLOW         bob and carol (operators, passkeys) and the lane's approver approve the shard record
 #   gf_setting_approve FLOW       bob and carol approve the gate setting
 #   gf_fund FLOW FUND JOURNAL     mints USDC on anvil so the flow's new address holds FUND (the mints go to JOURNAL, for gf_book)
@@ -104,8 +105,8 @@ await_step() { # FLOW NAME STATUS [TRIES]: waits (3 s apart) until the step has 
 gf_failed_why() { { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; } || true; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
 
 # ---- the gate setting: the core's record brought up to date when the zone's setting was applied outside the console
-gf_reconcile() { # TAG: names the caller in the flow's Idempotency-Key (the entry: its kid)
-  local i rf code tag="${1:?gf_reconcile TAG}"
+gf_reconcile() { # STATEFILE: keeps the retry count of this lane's reconcile (the entry: in the lane's gate-flow dir)
+  local i rf code st="${1:?gf_reconcile STATEFILE}" n=1 base key rc
   for i in $(seq 1 40); do
     code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"
     [ "$code" = 200 ] && { jq -e '.version == 0 or .base_confirmed == true' "$d/draft.json" > /dev/null && return 0; jq -e '.consistent == true' "$d/draft.json" > /dev/null && break; }
@@ -115,11 +116,26 @@ gf_reconcile() { # TAG: names the caller in the flow's Idempotency-Key (the entr
   echo "gate-flow: the core's record of the gate setting is behind the zone (applied outside the console): one gate_setting flow brings it up to date" >&2
   # a change must differ from the setting in force: every wallet's per_payment one unit up
   jq -c '{kind:"gate_setting", params: {setting: (.setting | .wallets |= map(.limits |= with_entries(.value.per_payment = ((.value.per_payment | tonumber) + 1 | tostring))))}}' "$d/draft.json" > "$d/recon.json"
-  code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: kind-recon-$QV_KIND_NAME-$tag-v$(jq -r .version "$d/draft.json")" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
-  # the key is the lane's, the caller's and the version's: a run stopped after the POST gets its flow back (200) and finishes it, it never posts a second one
-  { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
-  rf="$(jq -r .id "$d/rf.json")"
-  gf_settle_setting_flow "$rf"
+  # The key is the lane's and the zone version's only (any caller, any kid: one reconcile per version). A run stopped after the POST gets its flow back (200)
+  # and finishes it. A flow that ended failed or cancelled is never replayed for good: the next key has a retry suffix (-r2, -r3), counted in STATEFILE.
+  base="kind-recon-$QV_KIND_NAME-v$(jq -r .version "$d/draft.json")"
+  if [ -s "$st" ] && [ "$(head -1 "$st")" = "$base" ]; then n="$(sed -n 2p "$st")"; [[ "$n" =~ ^[0-9]+$ ]] || n=1; fi
+  for _ in 1 2 3; do
+    key="$base"; [ "$n" -le 1 ] || key="$base-r$n"
+    code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: $key" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
+    if [ "$code" = 409 ]; then   # the key was used with another body: a new key
+      n=$((n + 1)); printf '%s\n%s\n' "$base" "$n" > "$st"; echo "gate-flow: reconcile key $key was used with another setting: retrying as $base-r$n" >&2; continue
+    fi
+    { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
+    rf="$(jq -r .id "$d/rf.json")"
+    # test hook (V15 fix2): stop as a Ctrl-C would, right after the reconcile's POST
+    [ "${QV_KIND_GATE_FLOW_STOP_AFTER:-}" != recon-post ] || { echo "gate-flow: stopping after the reconcile's POST, flow $rf (QV_KIND_GATE_FLOW_STOP_AFTER=recon-post)" >&2; exit 3; }
+    rc=0; gf_settle_setting_flow "$rf" || rc=$?
+    [ "$rc" = 2 ] || return "$rc"
+    n=$((n + 1)); printf '%s\n%s\n' "$base" "$n" > "$st"
+    echo "gate-flow: the reconciling flow $rf ($key) is $(jq -r .status "$d/rf.json"): retrying with a new flow ($base-r$n)" >&2
+  done
+  echo "gate-flow: the reconcile failed 3 times in this run" >&2; return 1
 }
 
 # ---- the zone's first gate setting: the onboarding flow's setting is the setting in force plus its Gate's key and wallet, and its audience, skew and TTL come from
@@ -137,16 +153,42 @@ gf_bootstrap_setting() { # KID GATE_PUBKEY_STRING
   code="$(con -o "$d/bf.json" -w '%{http_code}' -H "Idempotency-Key: kind-gate-first-setting-$1" -H 'Content-Type: application/json' -d @"$d/boot.json" "$API/flows")"
   { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the first gate_setting flow: $code $(head -c 400 "$d/bf.json")" >&2; return 1; }
   rf="$(jq -r .id "$d/bf.json")"
-  gf_settle_setting_flow "$rf"
+  gf_settle_setting_flow "$rf" && return 0
+  echo "gate-flow: the first gate_setting flow $rf did not succeed ($(jq -r .status "$d/rf.json")): cancel it if it runs, then run again with another KID" >&2; return 1
 }
-gf_settle_setting_flow() { # FLOW of kind gate_setting: bob and carol approve its change; waits until it succeeded
+gf_settle_setting_flow() { # FLOW of kind gate_setting: bob and carol approve its change; waits until it succeeded. 2: the flow is failed or cancelled
   local rf="$1" rchg="" i s
-  for i in $(seq 1 40); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; rchg="$(jq -r '.steps[0].result.change_id // empty' "$d/rf.json")"; [ -n "$rchg" ] && break; sleep 3; done
+  for i in $(seq 1 40); do
+    gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; s="$(jq -r .status "$d/rf.json")"
+    case "$s" in failed|cancelled) return 2 ;; esac
+    rchg="$(jq -r '.steps[0].result.change_id // empty' "$d/rf.json")"; [ -n "$rchg" ] && break; sleep 3
+  done
   [ -n "$rchg" ] || { echo "gate-flow: gate_setting flow $rf made no change: $(jq -c '[.status, [.steps[] | {name,status,error_code,error_msg}]]' "$d/rf.json")" >&2; return 1; }
-  kw approve-change -id "$rchg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of change $rchg" >&2; return 1; }
-  kw approve-change -id "$rchg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of change $rchg" >&2; return 1; }
-  for i in $(seq 1 60); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; s="$(jq -r .status "$d/rf.json")"; [ "$s" = succeeded ] && return 0; [ "$s" = failed ] && break; sleep 3; done
+  gf_approve_change gate_setting "$rchg" bob carol || return 1
+  for i in $(seq 1 60); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; s="$(jq -r .status "$d/rf.json")"; [ "$s" = succeeded ] && return 0; case "$s" in failed|cancelled) return 2 ;; esac; sleep 3; done
   echo "gate-flow: gate_setting flow $rf is $(jq -r .status "$d/rf.json")" >&2; return 1
+}
+# gf_approve_change KIND CHANGE WHO...: each of WHO (bob, carol: passkeys in the console; auto: the lane's approver) approves the change unless it already did or the
+# change is no longer pending. The change's approvals are read first (GET /console/v1/approvals/KIND/ID): the core takes a repeat of bob's or carol's approval (2xx), but
+# the lane's approver writes the row itself and refuses a change that is not pending, so a rerun after a stop between two approvals asks only those still missing.
+gf_approve_change() {
+  local kind="$1" chg="$2" who st n=0; shift 2
+  for who in "$@"; do
+    gf_adminlogin
+    if [ "$(con -o "$d/appr.json" -w '%{http_code}' "$API/approvals/$kind/$chg")" = 200 ]; then
+      st="$(jq -r .status "$d/appr.json")"
+      if jq -e --arg w "$who" 'any(.approvals[]; .approver == $w)' "$d/appr.json" > /dev/null; then echo "gate-flow: $who already approved $kind $chg" >&2; continue; fi
+      [ "$st" = pending ] || { echo "gate-flow: $kind $chg is $st: $who does not approve" >&2; continue; }
+    fi
+    case "$who" in
+      auto) gf_db approve -change "$chg" -seed "$S/auto-approver.seed" -actor auto >&2 || { echo "gate-flow: the approver's approval of $kind $chg" >&2; return 1; } ;;
+      *) kw approve-change -id "$chg" -user "$who" -passkey "$S/op-$who.passkey" >&2 || { echo "gate-flow: $who's approval of $kind $chg" >&2; return 1; } ;;
+    esac
+    n=$((n + 1))
+    # test hook (V15 fix2): stop as a Ctrl-C would, after the first approval this call gave
+    [ "${QV_KIND_GATE_FLOW_STOP_AFTER:-}" != one-approval ] || [ "$n" != 1 ] || { echo "gate-flow: stopping after $who's approval of $kind $chg (QV_KIND_GATE_FLOW_STOP_AFTER=one-approval)" >&2; exit 3; }
+  done
+  return 0
 }
 
 # ---- the flow's params and start
@@ -193,19 +235,14 @@ gf_db() { # SUBCOMMAND ARGS...: kindzone against the business database as qv_cor
   gf_pf_end "$pid" "$plog"; return $rc
 }
 gf_shard_approve() {
-  local chg rc=0
+  local chg
   chg="$(stepres shard_propose change_id)"; [ -n "$chg" ] || { echo "gate-flow: shard_propose has no change" >&2; return 1; }
-  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of the shard record" >&2; rc=1; }
-  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of the shard record" >&2; rc=1; }
-  gf_db approve -change "$chg" -seed "$S/auto-approver.seed" -actor auto >&2 || { echo "gate-flow: the approver's approval of the shard record" >&2; rc=1; }
-  return $rc
+  gf_approve_change shard_activation "$chg" bob carol auto
 }
 gf_setting_approve() {
-  local chg rc=0
+  local chg
   chg="$(stepres setting_propose change_id)"; [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
-  kw approve-change -id "$chg" -user bob -passkey "$S/op-bob.passkey" >&2 || { echo "gate-flow: bob's approval of the gate setting" >&2; rc=1; }
-  kw approve-change -id "$chg" -user carol -passkey "$S/op-carol.passkey" >&2 || { echo "gate-flow: carol's approval of the gate setting" >&2; rc=1; }
-  return $rc
+  gf_approve_change gate_setting "$chg" bob carol
 }
 gf_fund() { # FLOW FUND JOURNAL
   local addr p
@@ -289,6 +326,10 @@ gf_out() { # OUT DIR TLSKEY: the contract of gate.sh step 9 (one file per value)
   usdc="$(jq -r '.address // empty' "$WORK/gate/usdc.json" 2>/dev/null)"
   [ -n "$aud" ] && [ -n "$usdc" ] || { echo "gate-flow: no gate audience in the core's config or no USDC in $WORK/gate/usdc.json" >&2; return 1; }
   [ -d "$out" ] || { mkdir -p "$out"; chmod 700 "$out"; }
+  # flow_id FIRST: an OUT a stopped run left half-written says whose it is, so the next run (same kid) takes it up
+  printf '%s\n' "$FLOW" > "$out/flow_id"
+  # test hook (V15 fix2): stop as a Ctrl-C would, in the middle of OUT
+  [ "${QV_KIND_GATE_FLOW_STOP_AFTER:-}" != out ] || { cp "$2/tls.crt" "$out/tls.crt"; echo "gate-flow: stopping while OUT is written (QV_KIND_GATE_FLOW_STOP_AFTER=out)" >&2; exit 3; }
   cp "$2/tls.crt" "$out/tls.crt"; ( umask 077; cp "$3" "$out/tls.key"; cp "$2/client_secret" "$out/client_secret" ); chmod 600 "$out/tls.key" "$out/client_secret"
   cp "$S/ca-business.crt" "$out/ca.crt"; cp "$S/ca-business.crt" "$out/token_ca.crt"
   w() { printf '%s\n' "$2" > "$out/$1"; }
@@ -301,7 +342,6 @@ gf_out() { # OUT DIR TLSKEY: the contract of gate.sh step 9 (one file per value)
   w chain_id "$QV_KIND_CHAIN_ID"
   w rpc_url "http://anvil.$NS_BIZ.svc:8545"
   w usdc_address "$usdc"
-  w flow_id "$FLOW"
 }
 
 # ---- the Gate namespace's network (gate.sh step 8, anvil mode): the same objects, so gate.sh and this entry agree on them
