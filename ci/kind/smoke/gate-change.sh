@@ -67,8 +67,16 @@ echo "change $CHG (version $(jq -r '.steps[0].result.version' "$d/f.json"))"
 
 echo "-- the change's detail shows what it changes, before anyone approves"
 con -o "$d/a.json" "$API/approvals/gate_setting/$CHG"
-jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and (.diff.changed_wallets | any(.wallet_id == $w and (.limits | length) == 1))' "$d/a.json" > /dev/null \
-  && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 2000 "$d/a.json")"
+# The diff is made against the core's record of the last applied change, confirmed by the gateway. On a lane where a console change was applied before and gate.sh
+# then applied another outside the console (this case run again), the base is unconfirmed: the draft says base_confirmed=false and the item carries no diff, by design
+# (console/approvals.go gateDiff). The first run in a lane, as in the CI order, has a confirmed base and must show the diff.
+if jq -e '.base_confirmed == true' "$d/draft.json" > /dev/null; then
+  jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and (.diff.changed_wallets | any(.wallet_id == $w and (.limits | length) == 1))' "$d/a.json" > /dev/null \
+    && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 2000 "$d/a.json")"
+else
+  jq -e '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and .diff == null' "$d/a.json" > /dev/null \
+    && echo "no diff: the base is unconfirmed ($(jq -r .base_note "$d/draft.json"))" || bad "the approval item (base unconfirmed, so no diff): $(head -c 2000 "$d/a.json")"
+fi
 echo "-- the operators approve with their passkeys"
 kw approve-change -id "$CHG" -user bob -passkey "$S/op-bob.passkey" || bad "bob's approval"
 con -o "$d/f.json" "$API/flows/$FLOW"; jq -e '.steps[1].status=="waiting"' "$d/f.json" > /dev/null || bad "the flow went on after one approval of two"
