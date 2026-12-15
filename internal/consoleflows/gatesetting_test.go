@@ -447,3 +447,63 @@ func TestCancelDuringProposeWithdrawsTheChange(t *testing.T) {
 		t.Errorf("changes of the cancelled flow: %v, want one cancelled", got)
 	}
 }
+
+// The kind gate-change race (H-gate-change-race): the zone reports version 1, the flow proposes version 2, then a setting is applied OUTSIDE the console (gate.sh's
+// qv-approvers gate-apply) and the gateway reports version 2 before the operators sign. Before the fix the change took both approvals and the gateway burnt it
+// (ErrGateVersionStale: "version 2, the zone holds 2"). Now the approval is refused, the change withdrawn, and the flow fails with setting_superseded.
+func TestGateSettingSupersededBeforeApproval(t *testing.T) {
+	setup := func(t *testing.T, key string) (*rig, *flow.Flow, custody.Change) {
+		r := newRig(t)
+		r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+		f := r.until(t, r.start(t, "carol", key).ID, waitingAt("await_approval"))
+		c := r.changeOf(t, f)
+		var pl gateway.GatePayload
+		if err := json.Unmarshal(c.Payload, &pl); err != nil || pl.Version != 2 {
+			t.Fatalf("payload %s %v", c.Payload, err)
+		}
+		r.zone(t, 2, "gateway") // applied outside the console; the cosigners' reports still lag
+		return r, f, c
+	}
+	t.Run("approval", func(t *testing.T) {
+		r, _, c := setup(t, "k-sup-1")
+		ctx := context.Background()
+		got, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "eve", Signature: make([]byte, 64)})
+		if !errors.Is(err, custody.ErrGateChangeSuperseded) {
+			t.Fatalf("approval of a superseded change: %v (status %s)", err, got.Status)
+		}
+		got, _ = r.svc.GetChange(ctx, c.ID)
+		if got.Status != custody.ChangeCancelled || len(got.Approvals) != 0 {
+			t.Fatalf("change %s with %d approvals", got.Status, len(got.Approvals))
+		}
+		if n := r.audit(t, "change.cancelled", c.ID); n != 1 {
+			t.Errorf("%d change.cancelled events", n)
+		}
+		if _, err := r.svc.AddChangeApproval(ctx, c.ID, custody.ChangeApproval{Actor: "alice", Signature: make([]byte, 64)}); !errors.Is(err, custody.ErrChangeNotPending) {
+			t.Errorf("a second approval: %v", err)
+		}
+	})
+	t.Run("flow", func(t *testing.T) {
+		r, f, c := setup(t, "k-sup-2")
+		f = r.until(t, f.ID, status(flow.FlowFailed))
+		st := f.Steps[1]
+		if st.ErrorCode == nil || *st.ErrorCode != "setting_superseded" {
+			t.Fatalf("step %+v", st)
+		}
+		if got, _ := r.svc.GetChange(context.Background(), c.ID); got.Status != custody.ChangeCancelled {
+			t.Fatalf("change %s", got.Status)
+		}
+	})
+	t.Run("a cosigner ahead does not withdraw it", func(t *testing.T) {
+		// the gateway's row is the measure (the cosigners' rows are written by the worker): a cosigner alone at 2 changes nothing
+		r := newRig(t)
+		r.zone(t, 1, "gateway", "cosigner-b", "cosigner-c")
+		f := r.until(t, r.start(t, "carol", "k-sup-3").ID, waitingAt("await_approval"))
+		c := r.changeOf(t, f)
+		r.zone(t, 5, "cosigner-b")
+		r.approve(t, c.ID, "eve")
+		r.until(t, f.ID, waitingAt("await_approval"))
+		if got, _ := r.svc.GetChange(context.Background(), c.ID); got.Status != custody.ChangePending || len(got.Approvals) != 1 {
+			t.Fatalf("change %s with %d approvals", got.Status, len(got.Approvals))
+		}
+	})
+}

@@ -38,6 +38,44 @@ func (s *Service) NextGateVersion(ctx context.Context) (int64, error) {
 	return v, err
 }
 
+// withdrawSupersededGateChange cancels a PENDING gate_setting change whose version the gateway already reports in force (or passed), in the caller's transaction,
+// with its audit event (change.cancelled, actor system, reason superseded), and says so. The database decides from the gateway's report (gate_change_superseded,
+// migration 0054). The reports lag the zone (a checker reports every 15 s), so this narrows the window in which operators sign a change the zone will refuse; the
+// zone's own refusal stays the last word.
+func (s *Service) withdrawSupersededGateChange(ctx context.Context, tx pgx.Tx, c *Change) (bool, error) {
+	if c.Kind != "gate_setting" || c.Status != ChangePending {
+		return false, nil
+	}
+	var zone *int64
+	if err := tx.QueryRow(ctx, `SELECT gate_change_superseded($1)`, c.ID).Scan(&zone); err != nil {
+		return false, err
+	}
+	if zone == nil {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE change_requests SET status='cancelled', updated_at=now() WHERE id=$1 AND status='pending'`, c.ID); err != nil {
+		return false, err
+	}
+	c.Status = ChangeCancelled
+	return true, auditEvent(ctx, tx, c.ID, "change.cancelled", map[string]any{"actor": "system", "change": c.ID, "change_id": c.ID, "requested_by": c.RequestedBy,
+		"reason": "superseded", "zone_version": *zone})
+}
+
+// WithdrawGateChangeIfSuperseded is withdrawSupersededGateChange in its own transaction, for the gate_setting flow's await_approval step: a change nobody may
+// approve any more must not keep the flow waiting until it expires.
+func (s *Service) WithdrawGateChangeIfSuperseded(ctx context.Context, id string) (bool, error) {
+	var did bool
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		did, err = s.withdrawSupersededGateChange(ctx, tx, &c)
+		return err
+	})
+	return did, err
+}
+
 // GateProgress reads where a gate_setting change stands.
 func (s *Service) GateProgress(ctx context.Context, id string) (GateChangeProgress, error) {
 	if _, err := uuid.Parse(id); err != nil {

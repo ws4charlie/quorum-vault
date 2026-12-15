@@ -23,7 +23,9 @@ import (
 //	params  {"setting": <the whole next setting, as the zone parses it: audience, keys, retired, skew_seconds, max_ttl_seconds, wallets>}
 //	propose         records the change request (kind gate_setting, version = one above what the signing zone reports) for the zone operators; idempotent (keyed
 //	                by the flow). Reversible: nothing has left the business side.
-//	await_approval  waits for the operators' approvals (recorded by the core as for any change); a rejected, cancelled or expired change fails the step.
+//	await_approval  waits for the operators' approvals (recorded by the core as for any change); a rejected, cancelled or expired change fails the step. A pending
+//	                change whose version the gateway already reports in force (a setting applied outside the console after the proposal) is withdrawn and fails
+//	                the step with setting_superseded, before the operators sign a change the zone would refuse as stale.
 //	await_apply     waits until the signing zone has the setting: the gateway applied it and forwarded it, and the gateway and every cosigner report its version.
 //	                Then the change is marked applied. A change the zone refused (its reason is on the change) fails the step. IRREVERSIBLE: once the operators have
 //	                approved, the flow cannot be cancelled from the console.
@@ -188,6 +190,15 @@ func awaitApprovalW(ctx context.Context, svc *custody.Service, in *flow.In, prop
 	c, err := svc.GetChange(ctx, p.ChangeID)
 	if err != nil {
 		return nil, err
+	}
+	if c.EffectiveStatus(time.Now()) == custody.ChangePending && c.Kind == gateway.ChangeKindGateSetting {
+		withdrawn, err := svc.WithdrawGateChangeIfSuperseded(ctx, p.ChangeID)
+		if err != nil {
+			return nil, err
+		}
+		if withdrawn {
+			return nil, &flow.StepError{Code: "setting_superseded", Message: fmt.Sprintf("the signing zone already holds gate setting version %d or a newer one (applied outside this flow after it proposed), so the change was withdrawn before the operators signed it; start a new change from the current draft", p.Version)}
+		}
 	}
 	switch st := c.EffectiveStatus(time.Now()); st {
 	case custody.ChangeApproved, custody.ChangeApplied:
