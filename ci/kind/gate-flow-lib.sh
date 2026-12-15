@@ -163,7 +163,7 @@ gf_recon_next() {
   gf_adminlogin
   live="$(for s in running waiting; do con "$API/flows?kind=gate_setting&status=$s" | jq -r '.flows[].id'; done)"
   if [ -n "$live" ]; then
-    echo "gate-flow: reconcile key $key was used with another setting, no flow is recorded for it, and gate_setting flows are live: $(echo "$live" | tr '\n' ' '); finish or cancel them in the console, then run again" >&2; return 1
+    echo "gate-flow: reconcile key $key was used with another setting, no flow is recorded for it, and gate_setting flows are live: $(echo "$live" | paste -sd " " -); finish or cancel them in the console, then run again" >&2; return 1
   fi
   printf '%s\n%s\n' "$base" "$((n + 1))" > "$st"; echo "gate-flow: reconcile key $key was used with another setting and no gate_setting flow is live: retrying as $base-r$((n + 1))" >&2; echo next
 }
