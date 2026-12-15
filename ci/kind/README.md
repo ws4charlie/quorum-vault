@@ -89,6 +89,44 @@ What it changes, all from the gitignored work dir (`.work/<name>/gate/`): a DKG 
 
 Gate governs its whole shard (every asset), so it has its own: Vault's shard 0 keeps paying Vault's withdrawals (a withdrawal takes the shard with the most free balance of its asset, the first on a tie; nothing books ETH on shard 1) and receives the sweeps (`sweep_destination`). One gap the config cannot close: a Vault **USDC** withdrawal would pick shard 1 while it holds the most USDC, and the zone refuses it (the lane has no Vault USDC flow). `make kind-up` again puts the lane's own configs back on the zone; run `kind-gate` again after it.
 
+## AgentGate onboarding by the console flow
+
+`make kind-gate-flow` onboards a Gate the way an operator does: a console-admin starts the flow `gate_onboarding` (`POST /console/v1/flows`), and the lane's approvers approve each step. It writes the same output directory as `kind-gate`, plus `flow_id`, so a caller can switch with no other change. Mock lane only.
+
+```bash
+make kind-gate-flow PUBKEY=/abs/gate.pub KID=gate-1 OUT=/abs/out    # NAMESPACE=agentgate FUND=1000000 SLUG=<from KID> by default
+"$QV_REPO/ci/kind/gate-flow.sh" --pubkey gate.pub --kid gate-1 --out out [--namespace agentgate] [--fund 1000000] [--slug gate-1]
+```
+
+| Input | Meaning |
+|---|---|
+| `PUBKEY`, `KID`, `NAMESPACE` | as for `kind-gate` |
+| `FUND` | the flow's `await_funding` minimum in USDC base units (default 1 USDC); the lane mints it on anvil to the flow's new address. `0`: no `await_funding` |
+| `SLUG` | the Gate's name in the flow (1-32 of `a-z0-9-`; default: the kid in lower case, `.` and `_` as `-`). Its client is `agentgate-<slug>`, its certificate `business/agentgate-<slug>` |
+| `OUT` | the output directory |
+
+**The contract.** The files and formats of `kind-gate` (the table above); the values are the flow's:
+
+| File | Value from the flow |
+|---|---|
+| `tls.crt`, `tls.key` | the `cert` step's certificate (OpenBao, `spiffe://quorumvault/business/agentgate-<slug>`); its key is made here with the CSR and never leaves (0600) |
+| `client_id`, `client_secret` | `agentgate-<slug>`; the secret comes sealed to a key made here (`delivery.mode=sealed`) and is opened into `OUT/client_secret` (0600) only, never printed |
+| `wallet_id`, `wallet_address` | the flow's new wallet and the address of its new shard (a DKG the dev admin keys sign, a shard record the zone applies with no restart) |
+| `audience`, `ca.crt`, `token_ca.crt`, `vault_url`, `token_url`, `chain_id`, `rpc_url`, `usdc_address` | the same as `kind-gate` |
+| `flow_id` | the flow's id (also printed on stdout) |
+
+The smoke case `gate-onboarding` checks the contract: it runs `gate.sh` and the flow on one lane and compares the two directories' file names and each file's format (`gate-flow-lib.sh` `gf_contract`), not the values.
+
+**Idempotent.** The flow is recorded per kid in the work dir (`.work/<name>/gate-flow/kid-<KID>/`: the TLS key, the sealing key, the params, the flow id) and in `OUT/flow_id`. A second run with the same `OUT` and `KID` starts no second flow: a finished flow rewrites `OUT` from its result; a running one is resumed from the step it is in. A different public key or slug for a recorded kid is refused, and so is an `OUT` that holds another kid's flow.
+
+**It needs no `gate.sh` Gate.** The flow needs of the lane: the zone's operators bob and carol (passkeys) and the change org, USDC with x402 on the zone and the core, the core's gate section, the realm role `gate`, the Gate namespace with its NetworkPolicies, the service-client overlay, and the ceremony and DKG overlays. On a lane where `kind-gate` never ran, the entry sets all of it up itself (`kindgate cfg-base`: no shard 1, no gate setting, a gate section with no wallet; a flow's wallets live in the core's registry). The ceremony and DKG overlays (`values-signing-zgateflow.yaml`, `values-business-zgateflow.yaml` in the work dir) stay on while the entry's Gates live, unlike in the smoke. On a lane where `kind-gate` onboarded a Gate (anvil mode), that Gate's zone is the base, and the entry first records the setting in force through one console change (the core's record is behind the zone, which `gate.sh` set outside the console).
+
+**Limits.**
+
+- `CHAIN=base-sepolia` is refused (exit 2): Sepolia stays on `kind-gate` in keep mode. A funded address must survive `kind-down` / `kind-up`, which keep mode handles for `gate.sh`'s shard 1; a flow-made shard in keep mode is its own design and a later task.
+- A lane is one or the other: after `kind-gate-flow` made the zone base, `kind-gate` refuses on that lane (its shard 1 would take the index of the flow's first shard, which the core's registry holds). `kind-down` and `kind-up` to switch.
+- A lane in base-sepolia mode, or whose core no longer serves `gate.sh`'s config (the `gate-sepolia` smoke case leaves it so), is refused: run `make kind-gate` (anvil) first.
+
 ## Console login (AgentGate's console)
 
 One idempotent command, after `make kind-up`, sets up the login of AgentGate's console (a public single-page app: authorization code flow with PKCE, no client secret) in the lane's Keycloak realm and writes what the console needs into a directory:

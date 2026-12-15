@@ -14,25 +14,28 @@
 #   getflow FLOW / stepst NAME / await_step FLOW NAME STATUS [TRIES] / gf_failed_why
 #   gf_reconcile                  when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
 #                                 flow that the operators approve brings it up to date; nothing when the base is confirmed or there is no setting
+#   gf_bootstrap_setting KID PUBKEY   a zone with no gate setting gets its first one (audience, this Gate's key, no wallet) through a console change; nothing otherwise
 #   gf_params OUTFILE SLUG KID PUBFILE CSRFILE SEALPUB FUND
 #   gf_start PARAMSFILE IDEMKEY   POST /flows (gate_onboarding): sets FLOW; the same key and params give back the same flow
 #   gf_dkg_sign FLOW              the two dev admin keys sign the DKG's party request offline and upload the signatures (a second upload counts once)
 #   gf_shard_approve FLOW         bob and carol (operators, passkeys) and the lane's approver approve the shard record
 #   gf_setting_approve FLOW       bob and carol approve the gate setting
 #   gf_fund FLOW FUND JOURNAL     mints USDC on anvil so the flow's new address holds FUND (the mints go to JOURNAL, for gf_book)
-#   gf_drive FLOW FUND JOURNAL    runs the flow to its end from whatever step it is in (resumable): acts on each waiting step once, waits; 0 when it succeeded
+#   gf_drive FLOW FUND JOURNAL    runs the flow to its end from whatever step it is in (resumable): acts on each waiting step once, retries a failed step once,
+#                                 waits; 0 when it succeeded
 #   gf_collect FLOW SEALKEY DIR   from the finished flow: DIR/tls.crt (the cert step's), DIR/client_secret (the idp step's sealed secret, opened with SEALKEY), GF_WALLET, GF_ADDR, GF_CLIENT, GF_SHARD
 #   gf_book JOURNAL               books the mints of JOURNAL on the flow's shard (the operator's seed: the flow does not book a funding)
 #   gf_out OUT DIR TLSKEY         writes the OUT contract (gate.sh step 9's files and flow_id) from DIR (gf_collect) and the CSR's key
 #   gf_network GNS                NetworkPolicies: GNS may reach core:8443, keycloak:8443, anvil:8545; Service qv-core (as gate.sh step 8)
 #   gf_pay OUT GATEKEY KID GNS    a Gate-style call from a pod in GNS with OUT and Gate's key: an x402 USDC payment the zone signs; prints kindgatepay's JSON
 #   gf_contract A B               compares two OUT dirs: the same file names, each file of the same format (values are not compared)
-GF_PFS=()
+GF_PFS=() GF_PFLOGS=()
 API=https://qv-core.qv.svc:8443/console/v1
 CORG=tenant-kind-smoke
 GF_REDIRECT=http://localhost:5173/callback
-gf_fwd() { pf_start "$2" "$3" "$4"; GF_PFS+=("$PF_PID"); printf -v "$1" %s "$PF_PORT"; }
-gf_stop() { local p; for p in "${GF_PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; GF_PFS=(); return 0; }
+gf_fwd() { pf_start "$2" "$3" "$4"; GF_PFS+=("$PF_PID"); GF_PFLOGS+=("$PF_LOG"); printf -v "$1" %s "$PF_PORT"; }
+gf_stop() { local p; for p in "${GF_PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null || true; done; for p in "${GF_PFLOGS[@]:-}"; do [ -z "$p" ] || rm -f "$p"; done; GF_PFS=() GF_PFLOGS=(); return 0; }
+gf_pf_end() { kill "$1" 2>/dev/null; [ -z "${2:-}" ] || rm -f "$2"; return 0; }   # PID LOG: a forward of one call
 
 gf_tools() {
   GFB="$1"; mkdir -p "$GFB"
@@ -68,11 +71,17 @@ gf_apply_overlays() {
 
 # ---- the console as console-admin-1, the forwards
 gf_login() {
-  ci/kind/console.sh --redirects "$GF_REDIRECT" --org "$CORG" --out "$d/console" > "$d/console.log" 2>&1 || { cat "$d/console.log" >&2; echo "gate-flow: console.sh failed" >&2; return 1; }
+  local i
   ISS=https://keycloak.localhost:8443/realms/quorumvault R1="$GF_REDIRECT"
   . "$QV_KIND_ROOT/ci/kind/smoke/console-lib.sh"
   kc() { curl -sS --cacert "$d/console/ca.crt" --connect-to "keycloak.localhost:8443:127.0.0.1:$P_KC" "$@"; }   # console-lib's, with this lib's dir
-  gf_forwards && gf_adminlogin || { echo "gate-flow: could not log in as console-admin-1" >&2; return 1; }
+  # tried three times: once (V15, a lane under load) the first TLS call to Keycloak right after the business release's upgrade was refused and the next run passed
+  for i in 1 2 3; do
+    ci/kind/console.sh --redirects "$GF_REDIRECT" --org "$CORG" --out "$d/console" > "$d/console.log" 2>&1 || { cat "$d/console.log" >&2; echo "gate-flow: console.sh failed" >&2; return 1; }
+    gf_forwards && gf_adminlogin && return 0
+    echo "gate-flow: console login attempt $i failed; trying again" >&2; sleep 10
+  done
+  echo "gate-flow: could not log in as console-admin-1" >&2; return 1
 }
 gf_forwards() { # (re)start the port-forwards of core and Keycloak (a core restart ends the first)
   gf_stop; gf_fwd P_KC "$NS_BIZ" svc/keycloak 8443; gf_fwd P_CORE "$NS_BIZ" svc/qv-business-core 8443
@@ -91,11 +100,11 @@ stepres() { jq -r --arg n "$1" --arg k "$2" '.steps[] | select(.name==$n) | .res
 await_step() { # FLOW NAME STATUS [TRIES]: waits (3 s apart) until the step has the status; stops early when the flow failed
   local i; for i in $(seq 1 "${4:-60}"); do getflow "$1"; [ "$(stepst "$2")" = "$3" ] && return 0; [ "$(jq -r .status "$d/f.json")" = failed ] && return 1; sleep 3; done; return 1
 }
-gf_failed_why() { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
+gf_failed_why() { { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; } || true; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
 
 # ---- the gate setting: the core's record brought up to date when the zone's setting was applied outside the console
 gf_reconcile() {
-  local i rf rchg s code
+  local i rf code
   for i in $(seq 1 40); do
     code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"
     [ "$code" = 200 ] && { jq -e '.version == 0 or .base_confirmed == true' "$d/draft.json" > /dev/null && return 0; jq -e '.consistent == true' "$d/draft.json" > /dev/null && break; }
@@ -107,13 +116,35 @@ gf_reconcile() {
   jq -c '{kind:"gate_setting", params: {setting: (.setting | .wallets |= map(.limits |= with_entries(.value.per_payment = ((.value.per_payment | tonumber) + 1 | tostring))))}}' "$d/draft.json" > "$d/recon.json"
   code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: kind-recon-$(jq -r .version "$d/draft.json")-$(date +%s)" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
   [ "$code" = 201 ] || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
-  rf="$(jq -r .id "$d/rf.json")"; rchg=""
+  rf="$(jq -r .id "$d/rf.json")"
+  gf_settle_setting_flow "$rf"
+}
+
+# ---- the zone's first gate setting: the onboarding flow's setting is the setting in force plus its Gate's key and wallet, and its audience, skew and TTL come from
+# that setting only; a zone with no setting yet (no gate.sh, no earlier flow) gets one first, through the console as every later one: the audience (the core's gate
+# section's) and the Gate's own key, no wallet (a setting needs one key at least). bob and carol approve it. Nothing when a setting is in force.
+gf_bootstrap_setting() { # KID GATE_PUBKEY_STRING
+  local i code aud rf s
+  for i in $(seq 1 40); do code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"; [ "$code" = 200 ] && break; sleep 3; gf_adminlogin; done
+  [ "$code" = 200 ] || { echo "gate-flow: GET gate-settings/draft: $code $(head -c 300 "$d/draft.json")" >&2; return 1; }
+  jq -e '.version == 0' "$d/draft.json" > /dev/null || return 0
+  aud="$(kn "$NS_BIZ" get secret qv-custody-config -o jsonpath='{.data.config\.json}' | base64 -d | jq -r '.gate.audience // empty')"
+  [ -n "$aud" ] || { echo "gate-flow: the core's config has no gate audience" >&2; return 1; }
+  echo "gate-flow: the zone has no gate setting yet: the first one (audience $aud, key $1, no wallet) through a console gate_setting change" >&2
+  jq -nc --arg a "$aud" --arg kid "$1" --arg pk "$2" '{kind:"gate_setting", params:{setting:{audience:$a, skew_seconds:30, max_ttl_seconds:600, keys:[{kid:$kid, public_key:$pk}], wallets:[]}}}' > "$d/boot.json"
+  code="$(con -o "$d/bf.json" -w '%{http_code}' -H "Idempotency-Key: kind-gate-first-setting-$1" -H 'Content-Type: application/json' -d @"$d/boot.json" "$API/flows")"
+  { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the first gate_setting flow: $code $(head -c 400 "$d/bf.json")" >&2; return 1; }
+  rf="$(jq -r .id "$d/bf.json")"
+  gf_settle_setting_flow "$rf"
+}
+gf_settle_setting_flow() { # FLOW of kind gate_setting: bob and carol approve its change; waits until it succeeded
+  local rf="$1" rchg="" i s
   for i in $(seq 1 40); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; rchg="$(jq -r '.steps[0].result.change_id // empty' "$d/rf.json")"; [ -n "$rchg" ] && break; sleep 3; done
-  [ -n "$rchg" ] || { echo "gate-flow: the reconciling flow made no change" >&2; return 1; }
-  kw approve-change -id "$rchg" -user bob -passkey "$S/op-bob.passkey" || { echo "gate-flow: bob's approval of the reconciling change" >&2; return 1; }
-  kw approve-change -id "$rchg" -user carol -passkey "$S/op-carol.passkey" || { echo "gate-flow: carol's approval of the reconciling change" >&2; return 1; }
+  [ -n "$rchg" ] || { echo "gate-flow: gate_setting flow $rf made no change: $(jq -c '[.status, [.steps[] | {name,status,error_code,error_msg}]]' "$d/rf.json")" >&2; return 1; }
+  kw approve-change -id "$rchg" -user bob -passkey "$S/op-bob.passkey" || { echo "gate-flow: bob's approval of change $rchg" >&2; return 1; }
+  kw approve-change -id "$rchg" -user carol -passkey "$S/op-carol.passkey" || { echo "gate-flow: carol's approval of change $rchg" >&2; return 1; }
   for i in $(seq 1 60); do gf_adminlogin; con -o "$d/rf.json" "$API/flows/$rf"; s="$(jq -r .status "$d/rf.json")"; [ "$s" = succeeded ] && return 0; [ "$s" = failed ] && break; sleep 3; done
-  echo "gate-flow: the reconciling flow is $(jq -r .status "$d/rf.json")" >&2; return 1
+  echo "gate-flow: gate_setting flow $rf is $(jq -r .status "$d/rf.json")" >&2; return 1
 }
 
 # ---- the flow's params and start
@@ -155,9 +186,9 @@ gf_core_certs() { # the core's client certificate for the business database, int
 gf_db() { # SUBCOMMAND ARGS...: kindzone against the business database as qv_core (the approver's approval is stored as the core's role, as in shard-record.sh)
   local sub="$1" pid port rc=0; shift
   gf_core_certs
-  pf_start "$NS_BIZ" svc/qv-business-db-rw 5432; pid="$PF_PID"; port="$PF_PORT"
+  pf_start "$NS_BIZ" svc/qv-business-db-rw 5432 || return 1; pid="$PF_PID"; port="$PF_PORT"; local plog="$PF_LOG"
   "$GFB/kindzone" "$sub" "$@" -dsn "postgres://qv_core@127.0.0.1:$port/quorumvault?sslmode=verify-ca&sslrootcert=$d/core/ca.crt&sslcert=$d/core/tls.crt&sslkey=$d/core/tls.key" || rc=$?
-  kill "$pid" 2> /dev/null; return $rc
+  gf_pf_end "$pid" "$plog"; return $rc
 }
 gf_shard_approve() {
   local chg rc=0
@@ -178,22 +209,32 @@ gf_fund() { # FLOW FUND JOURNAL
   local addr p
   addr="$(stepres verify_key address)"; [ -n "$addr" ] || { echo "gate-flow: verify_key has no address" >&2; return 1; }
   [ "$2" != 0 ] || return 0
-  pf_start "$NS_BIZ" svc/anvil 8545; p="$PF_PID"
+  pf_start "$NS_BIZ" svc/anvil 8545 || return 1; p="$PF_PID"; local plog="$PF_LOG"
   "$GFB/kindgate" usdc -rpc "http://127.0.0.1:$PF_PORT" -chain-id "$QV_KIND_CHAIN_ID" -state "$WORK/gate/usdc.json" -to "$addr" -fund "$2" -pending "$3" > "$d/usdc.addr" \
-    || { kill "$p" 2>/dev/null; echo "gate-flow: kindgate usdc (funding $addr)" >&2; return 1; }
-  kill "$p" 2>/dev/null; return 0
+    || { gf_pf_end "$p" "$plog"; echo "gate-flow: kindgate usdc (funding $addr)" >&2; return 1; }
+  gf_pf_end "$p" "$plog"; return 0
 }
 
 # gf_drive FLOW FUND JOURNAL: the flow to its end, from any step (a run that died resumes here). Each waiting step's action runs once per call; an action that
 # fails because it was already done (an approval given before the crash) is fine: the flow moves on or the wait below runs out and says where it stopped.
 gf_drive() {
-  local flow="$1" i s did=" " n
+  local flow="$1" i s did=" " n fs retried=" "
   for i in $(seq 1 600); do
     getflow "$flow" || { sleep 3; gf_forwards; continue; }
     s="$(jq -r '.status // empty' "$d/f.json")"
     case "$s" in
       succeeded) return 0 ;;
-      failed|cancelled) echo "gate-flow: flow $flow is $s: $(gf_failed_why)" >&2; return 1 ;;
+      failed)
+        # a resumed run retries the failed step once (POST .../retry: every step is idempotent by the flow's id); a second failure ends the run
+        fs="$(jq -r '[.steps[] | select(.status=="failed") | .name][0] // empty' "$d/f.json")"
+        case "$retried" in *" $fs "*) fs="" ;; esac
+        if [ -n "$fs" ]; then
+          echo "gate-flow: step $fs failed ($(jq -r --arg n "$fs" '.steps[] | select(.name==$n) | .error_code + ": " + .error_msg' "$d/f.json")): retrying it once" >&2
+          retried="$retried$fs "
+          con -o "$d/retry.json" -X POST "$API/flows/$flow/steps/$fs/retry" > /dev/null; sleep 3; continue
+        fi
+        echo "gate-flow: flow $flow is failed: $(gf_failed_why)" >&2; return 1 ;;
+      cancelled) echo "gate-flow: flow $flow is cancelled" >&2; return 1 ;;
     esac
     for n in dkg_await_approval shard_await_approval setting_await_approval await_funding; do
       case "$did" in *" $n "*) continue ;; esac
@@ -232,11 +273,11 @@ gf_book() { # JOURNAL: needs GF_SHARD
   local pa pd rc=0
   kn "$NS_BIZ" get secret qv-custody-config -o jsonpath='{.data.config\.json}' | base64 -d > "$d/custody.json"
   gf_core_certs
-  pf_start "$NS_BIZ" svc/anvil 8545; pa="$PF_PID"; local P_A="$PF_PORT"
-  pf_start "$NS_BIZ" svc/qv-business-db-rw 5432; pd="$PF_PID"
+  pf_start "$NS_BIZ" svc/anvil 8545 || return 1; pa="$PF_PID"; local P_A="$PF_PORT" la="$PF_LOG"
+  pf_start "$NS_BIZ" svc/qv-business-db-rw 5432 || { gf_pf_end "$pa" "$la"; return 1; }; pd="$PF_PID"; local ld="$PF_LOG"
   "$GFB/kindgate" book -cfg "$d/custody.json" -org "$CORG" -shard "$GF_SHARD" -rpc "http://127.0.0.1:$P_A" -pending "$1" \
     -dsn "postgres://qv_core@127.0.0.1:$PF_PORT/quorumvault?sslmode=verify-ca&sslrootcert=$d/core/ca.crt&sslcert=$d/core/tls.crt&sslkey=$d/core/tls.key" >&2 || rc=1
-  kill "$pa" "$pd" 2>/dev/null
+  gf_pf_end "$pa" "$la"; gf_pf_end "$pd" "$ld"
   [ $rc = 0 ] || echo "gate-flow: booking the funding" >&2
   return $rc
 }

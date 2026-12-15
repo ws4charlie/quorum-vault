@@ -17,7 +17,6 @@ rc=0; bad() { echo "FAIL: $*"; rc=1; }
 RUN="$(date +%s)"; SLUG="onb$RUN"; KID0="onb-first-$RUN"; KID="onb-$RUN"
 GNS=agentgate
 d="$WORK/gate-onboarding-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
-G="$WORK/gate"
 . "$QV_KIND_ROOT/ci/kind/gate-flow-lib.sh"   # the flow's driving, shared with the entry ci/kind/gate-flow.sh (make kind-gate-flow)
 REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core" "$NS_B/qv-party-b" "$NS_C/qv-party-c")"
 restore() { # the release values as the case found them (the revisions before gate.sh and the overlays)

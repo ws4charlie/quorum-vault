@@ -14,6 +14,8 @@
 #     configs, and the core's gate section (audience qv-kind, no wallet: a flow's wallets live in the core's registry); the realm role gate. The base is marked in the
 #     work dir (gate-flow/base.json): gate.sh then refuses on this lane (its shard 1 would take the index of the flow's first shard). On a lane where gate.sh
 #     onboarded a Gate (anvil mode) that Gate's zone is the base, and the core's record of the gate setting is first brought up to date by a console change.
+#   - the zone's first gate setting, when it has none: the flow's setting is the one in force plus its Gate (audience, skew and TTL come from it), so a console
+#     gate_setting change first puts in force the audience and THIS Gate's key with no wallet; bob and carol approve it
 #   - the overlays, kept while the Gate lives: the ceremony runner (values-signing-zgateflow.yaml) and the core's DKG settings, agentgate on and every client of
 #     this entry a service client (values-business-zgateflow.yaml)
 #   - the Gate namespace's NetworkPolicies and the Service qv-core, as gate.sh makes them
@@ -137,6 +139,7 @@ gf_network "$GNS" || die "the network"
 log "console login (console-admin-1)"
 gf_login || die "console login"
 gf_reconcile || die "the gate setting's record"
+gf_bootstrap_setting "$KID" "$(tr -d '\n' < "$PUBKEY")" || die "the zone's first gate setting"
 FLOW=""
 [ ! -s "$KST/flow_id" ] || FLOW="$(cat "$KST/flow_id")"
 if [ -z "$FLOW" ]; then
