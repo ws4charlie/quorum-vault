@@ -117,25 +117,55 @@ gf_reconcile() { # STATEFILE: keeps the retry count of this lane's reconcile (th
   # a change must differ from the setting in force: every wallet's per_payment one unit up
   jq -c '{kind:"gate_setting", params: {setting: (.setting | .wallets |= map(.limits |= with_entries(.value.per_payment = ((.value.per_payment | tonumber) + 1 | tostring))))}}' "$d/draft.json" > "$d/recon.json"
   # The key is the lane's and the zone version's only (any caller, any kid: one reconcile per version). A run stopped after the POST gets its flow back (200)
-  # and finishes it. A flow that ended failed or cancelled is never replayed for good: the next key has a retry suffix (-r2, -r3), counted in STATEFILE.
+  # and finishes it. STATEFILE holds three lines: the base key, the retry count N (key suffix -rN from 2 on) and the flow posted under that key. The key moves on
+  # only when the flow under the current key is failed or cancelled, never while it is live (two live gate_setting changes at one version): see gf_recon_next.
   base="kind-recon-$QV_KIND_NAME-v$(jq -r .version "$d/draft.json")"
   if [ -s "$st" ] && [ "$(head -1 "$st")" = "$base" ]; then n="$(sed -n 2p "$st")"; [[ "$n" =~ ^[0-9]+$ ]] || n=1; fi
   for _ in 1 2 3; do
     key="$base"; [ "$n" -le 1 ] || key="$base-r$n"
     code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: $key" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
-    if [ "$code" = 409 ]; then   # the key was used with another body: a new key
-      n=$((n + 1)); printf '%s\n%s\n' "$base" "$n" > "$st"; echo "gate-flow: reconcile key $key was used with another setting: retrying as $base-r$n" >&2; continue
+    if [ "$code" = 409 ]; then   # the key holds a flow with another setting (the draft moved): what that flow is decides
+      rf="$(gf_recon_next "$st" "$base" "$n" "$key")" || return 1
+      if [ "$rf" = next ]; then n=$((n + 1)); continue; fi
+      echo "gate-flow: reconcile key $key holds the live flow $rf: resuming it" >&2
+    else
+      { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
+      rf="$(jq -r .id "$d/rf.json")"
+      printf '%s\n%s\n%s\n' "$base" "$n" "$rf" > "$st"
     fi
-    { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
-    rf="$(jq -r .id "$d/rf.json")"
     # test hook (V15 fix2): stop as a Ctrl-C would, right after the reconcile's POST
     [ "${QV_KIND_GATE_FLOW_STOP_AFTER:-}" != recon-post ] || { echo "gate-flow: stopping after the reconcile's POST, flow $rf (QV_KIND_GATE_FLOW_STOP_AFTER=recon-post)" >&2; exit 3; }
     rc=0; gf_settle_setting_flow "$rf" || rc=$?
     [ "$rc" = 2 ] || return "$rc"
+    # the flow under this key is failed or cancelled (gf_settle_setting_flow read it): the next key
     n=$((n + 1)); printf '%s\n%s\n' "$base" "$n" > "$st"
     echo "gate-flow: the reconciling flow $rf ($key) is $(jq -r .status "$d/rf.json"): retrying with a new flow ($base-r$n)" >&2
   done
   echo "gate-flow: the reconcile failed 3 times in this run" >&2; return 1
+}
+
+# gf_recon_next STATEFILE BASE N KEY: KEY (409) holds a flow with another body. Prints the flow's id when it is live (running, waiting: resume it), "next"
+# (and records N+1) when it is failed or cancelled; refuses (1) otherwise. The flow is the one STATEFILE records for KEY; with none recorded (a run stopped
+# between the POST and the record), the key moves on only when no gate_setting flow is live at all, else the live ones are named and the run stops.
+gf_recon_next() {
+  local st="$1" base="$2" n="$3" key="$4" prev="" s live
+  [ "$(sed -n 1p "$st" 2>/dev/null)" = "$base" ] && [ "$(sed -n 2p "$st")" = "$n" ] && prev="$(sed -n 3p "$st")"
+  if [ -n "$prev" ]; then
+    gf_adminlogin
+    [ "$(con -o "$d/prev.json" -w '%{http_code}' "$API/flows/$prev")" = 200 ] || { echo "gate-flow: reconcile key $key: its flow $prev cannot be read: $(head -c 300 "$d/prev.json")" >&2; return 1; }
+    s="$(jq -r .status "$d/prev.json")"
+    case "$s" in
+      running|waiting) echo "$prev"; return 0 ;;
+      failed|cancelled) printf '%s\n%s\n' "$base" "$((n + 1))" > "$st"; echo "gate-flow: reconcile key $key holds flow $prev, $s: retrying as $base-r$((n + 1))" >&2; echo next; return 0 ;;
+      *) echo "gate-flow: reconcile key $key holds flow $prev ($s), with another setting than the zone's now: the record and the zone disagree again; look at the console's gate_setting changes, then remove $st to start over" >&2; return 1 ;;
+    esac
+  fi
+  gf_adminlogin
+  live="$(for s in running waiting; do con "$API/flows?kind=gate_setting&status=$s" | jq -r '.flows[].id'; done)"
+  if [ -n "$live" ]; then
+    echo "gate-flow: reconcile key $key was used with another setting, no flow is recorded for it, and gate_setting flows are live: $(echo "$live" | tr '\n' ' '); finish or cancel them in the console, then run again" >&2; return 1
+  fi
+  printf '%s\n%s\n' "$base" "$((n + 1))" > "$st"; echo "gate-flow: reconcile key $key was used with another setting and no gate_setting flow is live: retrying as $base-r$((n + 1))" >&2; echo next
 }
 
 # ---- the zone's first gate setting: the onboarding flow's setting is the setting in force plus its Gate's key and wallet, and its audience, skew and TTL come from

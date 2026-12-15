@@ -66,8 +66,8 @@ if [ -s "$OUT/flow_id" ] && { [ ! -s "$KST/flow_id" ] || [ "$(cat "$OUT/flow_id"
   echo "gate-flow.sh: $OUT holds flow $(cat "$OUT/flow_id"), not this kid's ($KID): give another OUT" >&2; exit 1
 fi
 # an OUT with files but no flow_id is another Gate's output (kind-gate's, or another tool's): never written over; an empty or missing OUT is fine
-# (a run of this kid that was stopped before OUT/flow_id existed: the kid's record says the flow is its own, and OUT is taken up)
-if [ -d "$OUT" ] && [ ! -e "$OUT/flow_id" ] && [ ! -s "$KST/flow_id" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
+# (except the OUT this kid's last run began to write and was stopped in: its path is recorded in the kid dir, $KST/out_path, before gf_out writes a file)
+if [ -d "$OUT" ] && [ ! -e "$OUT/flow_id" ] && { [ ! -s "$KST/out_path" ] || [ "$(cat "$KST/out_path")" != "$(cd "$OUT" && pwd -P)" ]; } && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
   echo "gate-flow.sh: $OUT holds files but no flow_id (another Gate's output?): give an empty or new OUT" >&2; exit 1
 fi
 # one run at a time per cluster, and never next to gate.sh: gate.sh's lock (a lock dir with the owner's pid; one whose owner is gone is taken over, as gate.sh does)
@@ -201,6 +201,9 @@ gf_drive "$FLOW" "$FUND" "$KST/usdc-mints" || {
 log "output: $OUT"
 gf_collect "$FLOW" "$KST/seal.key" "$d/res" || die "collect"
 gf_book "$KST/usdc-mints" || die "book"
+# before any file: a stopped write is taken up by the next run with this OUT only (the path resolved: /tmp and /private/tmp are one)
+[ -d "$OUT" ] || { mkdir -p "$OUT"; chmod 700 "$OUT"; }
+(cd "$OUT" && pwd -P) > "$KST/out_path" || die "record OUT's path"
 gf_out "$OUT" "$d/res" "$KST/gate-tls.key" || die "write OUT"
 log "done: Gate $KID onboarded by flow $FLOW, wallet $GF_WALLET ($GF_ADDR) on shard $GF_SHARD, client $GF_CLIENT"
 echo "$FLOW"   # stdout: the flow id (also in OUT/flow_id)
