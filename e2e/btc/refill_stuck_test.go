@@ -402,10 +402,17 @@ func TestRefillStuckReplacementRefusedByTheNodeThenTheNodeIsRestarted(t *testing
 	s.ledgerOK()
 }
 
-// The same for a withdrawal: its fee bump is refused by the node, the original is the only attempt, and after a restart with an empty mempool the original
-// is sent again and settles with its own fee.
+// The same for a withdrawal: its fee bumps are refused by the node until no bump can be built any more (the next step is over the fee rate ceiling
+// and the fee market has not changed), so the original is the only attempt; after a restart with an empty mempool the original is sent again and
+// settles with its own fee.
+//
+// Why the bumps must have run out before the restart: a restarted node no longer prioritises the original, and while its mempool is empty it takes
+// any bump that arrives before the original does. When the bump deadline had passed by the time the new worker took over (a worker that stops hands
+// its WaitNonce back early, so the workflow's next step on the new worker is the bump, before any Outcome call could send the original again), the
+// node took a bump, the original conflicted with it and was never sent again, and this test timed out (CI run 47903579668). Here no bump can be
+// built after the restart, so only the original can come back; a bump the node takes anyway fails at once with the reason.
 func TestRefillStuckWithdrawalBumpRefusedByTheNodeThenTheNodeIsRestarted(t *testing.T) {
-	s := newSystem(t, opts{withdraw: true, noEstimate: true, fallbackRate: 1, stuckAfter: "6s"})
+	s := newSystem(t, opts{withdraw: true, noEstimate: true, fallbackRate: 1, maxFeeRate: 3, stuckAfter: "6s"})
 	s.fundHot(100_000_000)
 	s.deposit("c1", 30_000_000)
 	dest, err := s.acct.Address([]uint32{0, 900}) // not an address of the node's wallet: a wallet that sees a payment to it resubmits it itself
@@ -417,17 +424,29 @@ func TestRefillStuckWithdrawalBumpRefusedByTheNodeThenTheNodeIsRestarted(t *test
 	if err := s.node.root.Call(s.ctx, nil, "prioritisetransaction", b.Tx, 0, 100_000_000); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Second) // a few stuck intervals: each bump is built, signed and refused
+	// Each bump is built, signed and refused, up to the ceiling (2 and 3 sat/vB); then the next step is over it and the market has not moved.
+	s.waitFor(120*time.Second, "no bump can be built any more", func() bool { return s.workerLogHas("waiting for the fee market to change") })
+	if n := s.count(`SELECT count(*) FROM btc_refusals WHERE chain=$1 AND owner_kind='withdrawal' AND owner_id=$2 AND fee_refusals >= 1`, s.chain, w.ID); n != 1 {
+		t.Fatalf("the node refused no bump (%d refusal rows): the test did not test a refused bump", n)
+	}
 	if n := s.attempts("send"); n != 1 {
 		t.Fatalf("%d send attempts: a refused bump must leave no trace", n)
 	}
 	s.worker.stop()
+	// The worst case, every run: the bump deadline (stuckAfter, 6 s) has passed when the new worker takes over, so its first step would be a bump
+	// if one could be built. With the old test (bumps left) this ordering failed every time.
+	time.Sleep(8 * time.Second)
 	s.restartNode()
 	if s.nodeKnows(b.Tx) {
 		t.Fatal("the node still knows the original")
 	}
 	s.startWorker()
-	s.waitFor(150*time.Second, "the original is sent again", func() bool { return s.nodeKnows(b.Tx) })
+	s.waitFor(150*time.Second, "the original is sent again", func() bool {
+		if n := s.attempts("send"); n != 1 {
+			t.Fatalf("%d send attempts after the restart: a bump was built, so the original need not come back", n)
+		}
+		return s.nodeKnows(b.Tx)
+	})
 	s.node.mine(2, "")
 	s.waitWd(w.ID, "confirmed", 90*time.Second)
 	if got := s.withdrawalFee(w.ID); got != s.attemptFee(b.Tx) {
