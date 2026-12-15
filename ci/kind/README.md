@@ -59,15 +59,15 @@ The cases are split into groups in `ci/kind/smoke/groups`, one line per group: i
 
 | Group | Cases, in order | Why together |
 |---|---|---|
-| `base` | `install console netpol withdraw crash upgrade admission gate zone` | the lane's basics, then `gate`; `zone` needs a Gate setting in force (after `gate`). CI runs the keep-mode `gate` before it, in this job only |
+| `base` | `install console netpol withdraw crash upgrade admission gate gate-change zone` | the lane's basics, then `gate`; `gate-change` and `zone` after it. CI runs the keep-mode `gate` before it, in this job only |
 | `shards` | `certs gate-onboarding shard-record hot-shard` | the cases that add a shard by a DKG (each runs `gate.sh` itself) |
-| `gates` | `gate-change gate-client gate-cert dkg-flow gate-sepolia teesim` | the console's Gate flows; `teesim` last: it replaces the three parties, and no DKG works after it |
+| `gates` | `gate-client gate-cert dkg-flow gate-sepolia teesim` | the console's other Gate flows; `teesim` last: it replaces the three parties, and no DKG works after it |
 
 What each case needs before it, on a fresh lane:
 
 - Stated to stand alone: `crash` (books its own gas), `gate` (any order), `gate-sepolia` (alone or after `gate`). The others have no known dependency; each group keeps the relative order the single run had, and each group passed on its own fresh lane.
-- Runs `gate.sh` itself: `gate-change`, `gate-cert`, `gate-onboarding`, `shard-record`, `hot-shard`.
-- Needs `gate`: `zone`.
+- Needs `gate`: `zone`, and `gate-change`. `gate-change` runs `gate.sh` but does not put the release values back; the first `gate.sh` on a lane changes them, and only `gate` may (`smoke/values-changes`). Alone on a fresh lane it fails the values check (seen in CI run 49653670367).
+- Runs `gate.sh` and puts the values back itself: `gate-cert`, `gate-onboarding`, `shard-record`, `hot-shard`.
 - Must be last on its lane: `teesim`.
 
 Run one group on a lane, as one CI job does (best on a fresh `make kind-up`):
@@ -77,6 +77,8 @@ make kind-smoke GROUP=shards
 ```
 
 `make kind-smoke` with no `GROUP` runs every group in the file's order on one lane (`teesim`'s group is last). `ci/kind/smoke/run.sh --list [--group NAME]` prints what would run. Every case (a `smoke/*.sh` that is not `run.sh` or a `*-lib.sh`) must be in exactly one group: `run.sh` with no case named fails before running anything when one is left out, and `ci/kind/groups_test.sh` (in `ci/prepush.sh` and in every kind job) also checks that the CI matrix runs exactly the file's groups. A new case goes into a group's line; a new group needs a matrix entry with its timeout (about 1.5x its measured job time).
+
+Measured on CI (run 49653670367, each job with checkout, tools and `kind-up` of about 13 minutes): `base` 22 min, `shards` 24 min, `gates` 25 min. The single job took 44-46 min. Timeouts: 35, 36, 35 min.
 
 `smoke/run.sh --pending` lists what is not done. Each case's output also goes to `QV_KIND_SMOKE_LOGS` (default `.work/<name>/smoke-logs/<case>.log`), and the full output of every failed case is printed again at the end; CI uploads these logs and `up`'s as the artifact `kind-logs` on failure. `withdraw` and `crash` drive the pods from the host through port-forwards (`tools/kindwd`); the person tokens come from the dev realm's test-only login (`qv-e2e`, as `e2e/idp`), passwords from the gitignored work dir. kind's qv-core runs `QV_ENV=dev` (`core.env: dev` in `deploy/helm/qv-business/values-kind.yaml`) because the smoke logs in with the dev realm's e2e clients, which a production core refuses; TLS stays on everywhere (`QV_ALLOW_PLAINTEXT` is not set).
 
