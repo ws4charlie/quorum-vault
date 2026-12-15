@@ -12,7 +12,7 @@
 #   gf_stop                       ends the forwards gf_login and the others opened
 #   con, kw, v2                   the console API as console-admin, kindwd, the v2 API as the lane's ops user
 #   getflow FLOW / stepst NAME / await_step FLOW NAME STATUS [TRIES] / gf_failed_why
-#   gf_reconcile                  when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
+#   gf_reconcile TAG              when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
 #                                 flow that the operators approve brings it up to date; nothing when the base is confirmed or there is no setting
 #   gf_bootstrap_setting KID PUBKEY   a zone with no gate setting gets its first one (audience, this Gate's key, no wallet) through a console change; nothing otherwise
 #   gf_params OUTFILE SLUG KID PUBFILE CSRFILE SEALPUB FUND
@@ -103,8 +103,8 @@ await_step() { # FLOW NAME STATUS [TRIES]: waits (3 s apart) until the step has 
 gf_failed_why() { { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1 | grep -E 'flow step failed|ALERT' | tail -3 | cut -c1-500; } || true; jq -c '{status, steps: [.steps[] | select(.status != "pending" and .status != "done") | {name,status,error_code,error_msg}]}' "$d/f.json"; }
 
 # ---- the gate setting: the core's record brought up to date when the zone's setting was applied outside the console
-gf_reconcile() {
-  local i rf code
+gf_reconcile() { # TAG: names the caller in the flow's Idempotency-Key (the entry: its kid)
+  local i rf code tag="${1:?gf_reconcile TAG}"
   for i in $(seq 1 40); do
     code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"
     [ "$code" = 200 ] && { jq -e '.version == 0 or .base_confirmed == true' "$d/draft.json" > /dev/null && return 0; jq -e '.consistent == true' "$d/draft.json" > /dev/null && break; }
@@ -114,8 +114,9 @@ gf_reconcile() {
   echo "gate-flow: the core's record of the gate setting is behind the zone (applied outside the console): one gate_setting flow brings it up to date" >&2
   # a change must differ from the setting in force: every wallet's per_payment one unit up
   jq -c '{kind:"gate_setting", params: {setting: (.setting | .wallets |= map(.limits |= with_entries(.value.per_payment = ((.value.per_payment | tonumber) + 1 | tostring))))}}' "$d/draft.json" > "$d/recon.json"
-  code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: kind-recon-$(jq -r .version "$d/draft.json")-$(date +%s)" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
-  [ "$code" = 201 ] || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
+  code="$(con -o "$d/rf.json" -w '%{http_code}' -H "Idempotency-Key: kind-recon-$QV_KIND_NAME-$tag-v$(jq -r .version "$d/draft.json")" -H 'Content-Type: application/json' -d @"$d/recon.json" "$API/flows")"
+  # the key is the lane's, the caller's and the version's: a run stopped after the POST gets its flow back (200) and finishes it, it never posts a second one
+  { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the reconciling gate_setting flow: $code $(head -c 400 "$d/rf.json")" >&2; return 1; }
   rf="$(jq -r .id "$d/rf.json")"
   gf_settle_setting_flow "$rf"
 }

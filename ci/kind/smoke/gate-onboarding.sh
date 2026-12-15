@@ -42,7 +42,7 @@ echo "-- console login (console-admin-1)"
 gf_login || { bad "could not log in as console-admin-1"; exit 1; }
 
 echo "-- the lane applied settings outside the console (gate.sh signs them with qv-approvers): the core's record is behind the zone, and a proposal's base is the core's record, so an operator first records the setting in force through a console change"
-gf_reconcile || { bad "the reconciling gate_setting flow"; exit 1; }
+gf_reconcile "smoke-$RUN" || { bad "the reconciling gate_setting flow"; exit 1; }
 
 echo "-- Gate's credential key, a CSR whose key stays here, a sealing key"
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
