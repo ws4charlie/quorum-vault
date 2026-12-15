@@ -39,6 +39,10 @@ var (
 	ErrChangeApproved = errors.New("custody: the change request is already approved, so it can no longer be withdrawn")
 	// ErrNotRequester is returned when someone other than the requester withdraws a change.
 	ErrNotRequester = errors.New("custody: only the person who requested the change can withdraw it")
+	// ErrGateChangeSuperseded is returned when a pending gate_setting change is approved while the gateway already reports its version, or a newer one, in force
+	// (a setting applied outside the console after the change was proposed, as qv-approvers gate-apply does). The zone would refuse it as stale after the operators
+	// signed it, so it is withdrawn instead (cancelled, audit change.cancelled with reason superseded) and takes no approval. Propose a new change.
+	ErrGateChangeSuperseded = errors.New("custody: the signing zone already holds this gate setting version or a newer one, so the change was withdrawn; propose a new one")
 )
 
 // Change statuses as stored (change_requests.status). "expired" is also derived at read time (Change.EffectiveStatus).
@@ -295,9 +299,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		return Change{}, fmt.Errorf("%w: give exactly one of an Ed25519 signature of %d bytes or a WebAuthn assertion", ErrInvalid, ed25519.SignatureSize)
 	}
 	var out Change
-	var late bool
+	var late, superseded bool
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-		late = false
+		late, superseded = false, false
 		c, err := s.lockChange(ctx, tx, id)
 		if err != nil {
 			return err
@@ -310,6 +314,11 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 			return ErrSelfApproval
 		}
 		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
+			out = c
+			return err
+		}
+		// a gate_setting change the zone has already passed is withdrawn here, before one more operator signs it: committed, then refused (as a late change is)
+		if superseded, err = s.withdrawSupersededGateChange(ctx, tx, &c); err != nil || superseded {
 			out = c
 			return err
 		}
@@ -365,6 +374,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 	})
 	if err == nil && late {
 		return out, ErrChangeExpired
+	}
+	if err == nil && superseded {
+		return out, ErrGateChangeSuperseded
 	}
 	return out, err
 }

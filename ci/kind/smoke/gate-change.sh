@@ -34,13 +34,16 @@ API=https://qv-core.qv.svc:8443/console/v1
 kw() { go run ./ci/kind/tools/kindwd -core "127.0.0.1:$P_CORE" -kc "127.0.0.1:$P_KC" -ca "$S/ca-business.crt" -secrets "$S" -rpc http://127.0.0.1:1 -btc http://127.0.0.1:1 "$@"; }
 
 echo "-- the draft, edited"
-# gate.sh has just applied a setting to the zone and the checkers report it on their own clock: a draft read before they all agree is built from the version
-# some of them still hold (CI: version 2 in force, 3 applied, next 4). The console says so with consistent=false; an operator waits for true, and so does this case.
+# gate.sh has just applied a setting to the zone (version A, its $WORK/gate/applied.json) and the checkers report it on their own clock (every 15 s). consistent=true
+# is not enough: right after the apply all three may still agree on the OLD version, and a draft built on it proposes version A, which the zone refuses as stale
+# (H-gate-change-race). So the case waits until the console's draft is consistent AND at version A or later.
+A="$(jq -r '.version // empty' "$WORK/gate/applied.json" 2>/dev/null)"
+[[ "$A" =~ ^[0-9]+$ ]] || { bad "gate.sh left no applied version in $WORK/gate/applied.json (got '${A:-nothing}'): cannot tell which version to wait for"; exit 1; }
 for _ in $(seq 1 40); do
-  [ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] && jq -e '.consistent == true' "$d/draft.json" > /dev/null && break
+  [ "$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")" = 200 ] && jq -e --argjson a "$A" '.consistent == true and .version >= $a' "$d/draft.json" > /dev/null && break
   sleep 3
 done
-jq -e '.consistent == true' "$d/draft.json" > /dev/null || bad "the zone's checkers did not agree on the setting in force: $(head -c 400 "$d/draft.json")"
+jq -e --argjson a "$A" '.consistent == true and .version >= $a' "$d/draft.json" > /dev/null || bad "the zone's checkers did not all report version $A (applied by gate.sh): $(head -c 400 "$d/draft.json")"
 V="$(jq -r .version "$d/draft.json")"; NEXT="$(jq -r .next_version "$d/draft.json")"
 [ "$V" -ge 1 ] && [ "$NEXT" = "$((V + 1))" ] || bad "draft versions: $(jq -c '{version,next_version}' "$d/draft.json")"
 OLD="$(jq -r --arg w "$WALLET" '.setting.wallets[] | select(.wallet_id==$w) | .limits | to_entries[0] | .value.per_payment' "$d/draft.json")"
@@ -65,8 +68,16 @@ echo "change $CHG (version $(jq -r '.steps[0].result.version' "$d/f.json"))"
 
 echo "-- the change's detail shows what it changes, before anyone approves"
 con -o "$d/a.json" "$API/approvals/gate_setting/$CHG"
-jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and (.diff.changed_wallets | any(.wallet_id == $w and (.limits | length) == 1))' "$d/a.json" > /dev/null \
-  && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 2000 "$d/a.json")"
+# The diff is made against the core's record of the last applied change, confirmed by the gateway. On a lane where a console change was applied before and gate.sh
+# then applied another outside the console (this case run again), the base is unconfirmed: the draft says base_confirmed=false and the item carries no diff, by design
+# (console/approvals.go gateDiff). The first run in a lane, as in the CI order, has a confirmed base and must show the diff.
+if jq -e '.base_confirmed == true' "$d/draft.json" > /dev/null; then
+  jq -e --arg w "$WALLET" '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and (.diff.changed_wallets | any(.wallet_id == $w and (.limits | length) == 1))' "$d/a.json" > /dev/null \
+    && echo "diff: $(jq -c .diff "$d/a.json")" || bad "the approval item: $(head -c 2000 "$d/a.json")"
+else
+  jq -e '.kind=="gate_setting" and .status=="pending" and .approvals_required==2 and .diff == null' "$d/a.json" > /dev/null \
+    && echo "no diff: the base is unconfirmed ($(jq -r .base_note "$d/draft.json"))" || bad "the approval item (base unconfirmed, so no diff): $(head -c 2000 "$d/a.json")"
+fi
 echo "-- the operators approve with their passkeys"
 kw approve-change -id "$CHG" -user bob -passkey "$S/op-bob.passkey" || bad "bob's approval"
 con -o "$d/f.json" "$API/flows/$FLOW"; jq -e '.steps[1].status=="waiting"' "$d/f.json" > /dev/null || bad "the flow went on after one approval of two"
