@@ -364,7 +364,7 @@ helm-check:
 	ci/helm/check.sh
 
 # The kind lane (ci/kind/README.md): a local cluster for THIS checkout with the dependencies and the charts installed; `kind-smoke` runs the checks against it; `kind-down` removes it.
-.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-forget kind-console kind-console-forward
+.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-flow kind-gate-forget kind-console kind-console-forward
 # QV_KIND_PROFILE=small (environment or command line: make hands both to the scripts): lower CPU requests for a 2-vCPU machine
 # (ci/kind/README.md, "Small machines"); ci/kind/lib.sh reads and checks it
 # KEEP=1 (or QV_KIND_KEEP_GATE=1 in the environment): keep mode, Gate's keyset hot-1 survives kind-down in ~/.qv-kind-keep/<cluster> (ci/kind/README.md, "Keep mode")
@@ -389,6 +389,13 @@ kind-gate:
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }; \
 	  $(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"; \
 	fi
+# Onboards an AgentGate through the console flow gate_onboarding (after kind-up), as an operator does, and writes the same OUT as kind-gate plus flow_id
+# (ci/kind/README.md, "AgentGate onboarding by the console flow"). Mock lane only: CHAIN=base-sepolia stays on kind-gate. Idempotent per OUT and KID.
+#   make kind-gate-flow PUBKEY=/abs/gate.pub KID=gate-1 OUT=/abs/out [NAMESPACE=agentgate] [FUND=1000000] [SLUG=...]
+kind-gate-flow:
+	@if [ -n "$(CHAIN)" ] && [ "$(CHAIN)" != evm-kind ]; then echo "kind-gate-flow: Sepolia stays on kind-gate (keep mode); kind-gate-flow is mock only" >&2; exit 2; fi; \
+	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" || { echo "usage: make kind-gate-flow PUBKEY=<file> KID=<kid> OUT=<dir> [NAMESPACE=agentgate] [FUND=<atomic USDC>] [SLUG=<slug>]" >&2; exit 2; }; \
+	  ci/kind/gate-flow.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" $(if $(FUND),--fund "$(FUND)") $(if $(SLUG),--slug "$(SLUG)")
 # Sets up the login of AgentGate's console in the kind cluster's Keycloak (after kind-up): public PKCE client allowra-console, roles console-admin/-operator/
 # -approver/-viewer, one dev user per role, and writes issuer, client_id, ca.crt and users.json (0600) into OUT (ci/kind/README.md, "Console login"). Idempotent.
 #   make kind-console REDIRECTS=http://localhost:5173/callback[,URL...] ORG=<tenant id> OUT=/abs/out   (with make -C, give absolute paths)
