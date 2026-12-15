@@ -28,7 +28,7 @@ var (
 	ErrKeysetNotFound      = errors.New("partition: keyset not found")
 	ErrIllegalTransition   = errors.New("partition: keyset state change not allowed")
 	ErrActiveExists        = errors.New("partition: the shard already has an active keyset")
-	ErrKeysetAddressChange = errors.New("partition: the registered keyset of the shard has another address than the configuration")
+	ErrKeysetAddressChange = errors.New("partition: the registered keyset of the shard has another address than the one being registered")
 )
 
 // Keyset is one generation of the key that serves a shard.
@@ -86,7 +86,7 @@ func RegisterInitial(ctx context.Context, tx pgx.Tx, actor string, shard ShardID
 		return Keyset{}, err
 	}
 	if !sameAddress(k.Address, address) {
-		return Keyset{}, fmt.Errorf("%w: %s generation 1 is %s, the configuration says %s", ErrKeysetAddressChange, shard, k.Address, address)
+		return Keyset{}, fmt.Errorf("%w: the books hold %s generation 1 at %s, not at %s", ErrKeysetAddressChange, shard, k.Address, address)
 	}
 	return k, nil
 }

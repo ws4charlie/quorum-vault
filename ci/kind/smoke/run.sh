@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The smoke set (design note K8s-deployment.md §9). Each case is a script here; this runs them in order and says which failed.
-#   ci/kind/smoke/run.sh [case ...]       cases: install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record zone gate-sepolia teesim  (default: all that exist; gate after the cases that withdraw
+#   ci/kind/smoke/run.sh [case ...]       cases: install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim  (default: all that exist; gate after the cases that withdraw
 #                                         ETH and after upgrade, see smoke/gate.sh; teesim last, it replaces the three parties)
 # Each case's whole output also goes to its own log file (QV_KIND_SMOKE_LOGS, default the lane's work dir), and the full output of every failed case is printed
 # again at the end, so a CI log that shows only the tail still has the cause.
@@ -19,7 +19,7 @@ mkdir -p "$logs"
 # Around every case the Helm releases' values are recorded and compared (values-lib.sh): a case leaves the lane as it found it, or lists the change in values-changes with a reason.
 . "$here/values-lib.sh"
 snap() ( . "$here/../lib.sh"; . "$here/values-lib.sh"; values_snapshot "$1" )
-cases=("$@"); [ ${#cases[@]} -gt 0 ] || cases=(install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record zone gate-sepolia teesim)
+cases=("$@"); [ ${#cases[@]} -gt 0 ] || cases=(install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim)
 fail=()
 for c in "${cases[@]}"; do
   echo "=== $c"

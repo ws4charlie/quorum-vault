@@ -672,6 +672,7 @@ func book(args []string) error {
 	dsn := fs.String("dsn", "", "business database DSN of a role that may book transfers (the core's)")
 	pending := fs.String("pending", "", "the mints to book (usdc -pending)")
 	shard := fs.Int("shard", gateShard, "the hot shard the mints land on (default Gate's shard 1; V13b's onboarded Gate uses its own)")
+	org := fs.String("org", "", "the core's org: when set, the core's REGISTRY of shards is read for it (V14c: a shard a flow added is not in the config)")
 	fs.Parse(args)
 	b, err := os.ReadFile(*pending)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(b)) == "") {
@@ -687,6 +688,12 @@ func book(args []string) error {
 		return err
 	}
 	defer closeSvc()
+	if *org != "" {
+		svc.ChangeCfg.Org = *org
+		if err := svc.SyncShards(ctx, nil); err != nil {
+			return err
+		}
+	}
 	cfg := svc.Cfg
 	part := cfg.PartitionKey(asset, *shard).String()
 	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {

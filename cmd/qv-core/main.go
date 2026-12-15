@@ -234,6 +234,15 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	// The core registers the shards the signing zone added by a signed record, once the zone reports each in force (gateway, replicas, both cosigners), and keeps its Config on the registry.
+	// The books against the shards the core has: one plain ALERT per hot shard the books hold that the configuration and the registry do not (or hold at another address).
+	// With the registry unread the check would see no registry shard and ALERT on every one: it is skipped then (the registry loop reads it again and the next start checks).
+	if err := svc.SyncShards(ctx, log); err != nil {
+		log.Warn("shard registry not read at start: the books are not checked against the shards this time (without the registry every registered shard would look missing)", "error", err.Error())
+	} else if _, err := svc.CheckShardBooks(ctx, log); err != nil {
+		log.Warn("the books were not checked against the shards at start", "error", err.Error())
+	}
+	// A Gate onboarding flow's record also gets its client and wallet registered here, in the same transaction (V14c): the worker has no path into the registry.
+	svc.OnShardRegistered = consoleflows.OnboardingShardHook(svc)
 	go svc.RunShardRegistry(ctx, 5*time.Second, true, log)
 	// The Gate wallets live in the database (the Gate registry); the config's gate.wallets are imported once, idempotently, and never overwrite a row. A failed
 	// import does not stop the core: the config's entries that the database lacks still serve (bound to the legacy client).
@@ -270,6 +279,9 @@ func run(log *slog.Logger) error {
 			return err
 		}
 		if err := flowReg.Register(consoleflows.GateOnboarding(&consoleflows.OnboardingDeps{Svc: svc, IDPAssisted: consoleflows.IDPAssistedFor(auth.EnvironmentFromEnv())})); err != nil { // the core checks the params, the chain and the limits; the worker runs the steps
+			return err
+		}
+		if err := flowReg.Register(consoleflows.HotShard(&consoleflows.OnboardingDeps{Svc: svc})); err != nil { // the core checks the params and the chain; the worker runs the steps
 			return err
 		}
 		if err := flowReg.Register(consoleflows.GateCert(nil)); err != nil { // the core checks the params (the CSR included); the worker issues

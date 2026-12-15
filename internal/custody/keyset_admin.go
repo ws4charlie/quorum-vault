@@ -183,12 +183,21 @@ func (s *Service) solAddressIsNew(ctx context.Context, addr string) error {
 
 // addressIsNew refuses an address that is already one of ours.
 func (s *Service) addressIsNew(ctx context.Context, addr common.Address) error {
+	return s.addressIsNewQ(ctx, s.Pool, addr)
+}
+
+// addressIsNewQ is addressIsNew reading the keyset registry through q.
+func (s *Service) addressIsNewQ(ctx context.Context, q kq, addr common.Address) error {
 	c := s.Cfg
 	known := map[common.Address]string{c.EVM.Factory: "the factory"}
 	for i, a := range c.HotShards {
 		known[a] = fmt.Sprintf("hot shard %d", i)
 	}
-	for _, r := range c.regShards() { // the registry's shards (shardreg.go) are ours too
+	regRows, err := s.loadRegShards(ctx, q) // the registry's shards (shardreg.go) are ours too: read from the database, not from a Config a failed sync left stale
+	if err != nil {
+		return err
+	}
+	for _, r := range regRows {
 		known[r.Address] = fmt.Sprintf("registered hot shard %d", r.Index)
 	}
 	for k, a := range c.EVM.ColdAddresses {
@@ -203,7 +212,7 @@ func (s *Service) addressIsNew(ctx context.Context, addr common.Address) error {
 		return fmt.Errorf("%w: %s is %s", ErrInvalid, addr.Hex(), what)
 	}
 	var n int
-	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM keysets WHERE lower(address)=lower($1)`, addr.Hex()).Scan(&n); err != nil {
+	if err := q.QueryRow(ctx, `SELECT count(*) FROM keysets WHERE lower(address)=lower($1)`, addr.Hex()).Scan(&n); err != nil {
 		return err
 	}
 	if n > 0 {

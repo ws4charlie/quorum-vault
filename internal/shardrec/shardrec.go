@@ -42,6 +42,9 @@ type ShardDef struct {
 	PublicKey  string   `json:"public_key"` // 65-byte uncompressed secp256k1, hex
 	Address    string   `json:"address"`    // 0x, derived from the public key
 	Partitions []string `json:"partitions"` // one hot partition per asset, all with shard Index
+	// DKGChangeID is the dkg_authorization change whose ceremony made the keyset (V14c). The CORE binds the record to it: the change must be applied and its zone_result must carry this keyset id
+	// and this public key, and one DKG result feeds one shard. The zone does not check it (it checks the keyset against the parties itself); empty is allowed here and refused by the core.
+	DKGChangeID string `json:"dkg_change_id,omitempty"`
 }
 
 // ShardPayload is the payload of a shard_activation change.
@@ -49,6 +52,8 @@ type ShardPayload struct {
 	Version int64    `json:"version"`
 	Shard   ShardDef `json:"shard"`
 }
+
+var reUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 var reKeyset = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
@@ -84,6 +89,8 @@ func Validate(payload []byte) error {
 		return errors.New("shard.index is at least 1 (shard 0 is configuration)")
 	case !reKeyset.MatchString(d.KeysetID):
 		return errors.New("shard.keyset_id is 1-64 of [A-Za-z0-9._-]")
+	case d.DKGChangeID != "" && !reUUID.MatchString(d.DKGChangeID):
+		return errors.New("shard.dkg_change_id is the id of a dkg_authorization change (a lower-case UUID)")
 	case d.Scheme != SchemeECDSA2of3:
 		return fmt.Errorf("shard.scheme is %s: the only scheme of an EVM hot shard", SchemeECDSA2of3)
 	}

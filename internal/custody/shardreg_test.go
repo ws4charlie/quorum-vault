@@ -2,6 +2,7 @@ package custody
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,8 +13,10 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/ceremony"
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
@@ -51,36 +54,110 @@ func newRegSvc(t *testing.T) (*Service, *Config) {
 	return s, cfg
 }
 
+// dkgResult makes an applied dkg_authorization change whose zone_result is the keyset (the key, its address, party A's report), the way the ceremony runner and the flow leave it, and returns its id.
+func (s *Service) dkgResult(t *testing.T, keyset, pubHex string) string {
+	t.Helper()
+	ceremony.RegisterChangeKinds()
+	ctx := context.Background()
+	raw, _ := hex.DecodeString(pubHex)
+	k, err := crypto.UnmarshalPubkey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	comp := hex.EncodeToString(crypto.CompressPubkey(k))
+	p, err := ceremony.NewPayload(keyset, "ecdsa-2of3", "", "prod", time.Now(), time.Hour, func(b []byte) error { _, e := rand.Read(b); return e })
+	if err != nil {
+		t.Fatal(err)
+	}
+	pj, _ := json.Marshal(p)
+	c, _, err := s.CreateChange(ctx, ChangeRequest{Kind: ceremony.ChangeKind, Payload: pj, RequestedBy: "req", IdempotencyKey: "dkg-" + keyset})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, _ := json.Marshal(ceremony.Result{KeysetID: keyset, PublicKey: comp, Generation: 1, Scheme: "ecdsa-2of3", Addresses: ceremony.AddressesOf("ecdsa-2of3", comp),
+		Health: &ceremony.KeysetHealth{PublicKey: comp, Generation: 1, Resolved: true, Scheme: "ecdsa-2of3"}})
+	if _, err := s.Pool.Exec(ctx, `UPDATE change_requests SET status = 'approved' WHERE id = $1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	var ok bool
+	if err := s.Pool.QueryRow(ctx, `SELECT zone_dkg_change_mark($1::uuid, true, $2::jsonb, NULL)`, c.ID, string(res)).Scan(&ok); err != nil || !ok {
+		t.Fatalf("marker: %v %v", ok, err)
+	}
+	if err := s.MarkDKGChangeApplied(ctx, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	return c.ID
+}
+
+// pendingDKG is a dkg_authorization change the runner has not marked (not applied).
+func (s *Service) pendingDKG(t *testing.T, keyset string) string {
+	t.Helper()
+	ceremony.RegisterChangeKinds()
+	p, err := ceremony.NewPayload(keyset, "ecdsa-2of3", "", "prod", time.Now(), time.Hour, func(b []byte) error { _, e := rand.Read(b); return e })
+	if err != nil {
+		t.Fatal(err)
+	}
+	pj, _ := json.Marshal(p)
+	c, _, err := s.CreateChange(context.Background(), ChangeRequest{Kind: ceremony.ChangeKind, Payload: pj, RequestedBy: "req", IdempotencyKey: "dkgp-" + keyset})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c.ID
+}
+
 // shardDef is a record for the next shard of the core (index 2 here): the partitions of both assets.
-func (s *Service) shardDef(k regKey, idx int, use string) shardrec.ShardDef {
+func (s *Service) shardDef(t *testing.T, k regKey, idx int, use string) shardrec.ShardDef {
+	t.Helper()
 	d := shardrec.ShardDef{Chain: s.Cfg.Chain, Use: use, Index: idx, KeysetID: "ks-" + k.addr[2:8], Scheme: "ecdsa-2of3", PublicKey: k.pub, Address: k.addr}
+	d.DKGChangeID = s.dkgResult(t, d.KeysetID, k.pub)
 	for _, sym := range s.Cfg.AssetList {
 		d.Partitions = append(d.Partitions, s.Cfg.PartitionKey(sym, idx).String())
 	}
 	return d
 }
 
-// proposeShard stores a shard_activation change, approved and handed to the zone (zone_applied_at), the way the zone's marker leaves it.
-func (s *Service) proposeShard(t *testing.T, version int64, d shardrec.ShardDef) (id string, hash []byte) {
+// storeShardChange stores a shard_activation change WITHOUT the propose-time check of V14c (CreateChange makes it): what a change looks like that was stored before the check existed, or by a core
+// that did not make it. The registration must still refuse such a change on its own (verifyShardChange).
+func (s *Service) storeShardChange(t *testing.T, version int64, d shardrec.ShardDef) string {
 	t.Helper()
 	ctx := context.Background()
 	pj, err := json.Marshal(shardrec.ShardPayload{Version: version, Shard: d})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, _, err := s.CreateChange(ctx, ChangeRequest{Kind: shardrec.ChangeKind, Payload: pj, RequestedBy: "req", IdempotencyKey: "k-" + d.KeysetID})
+	cj, err := change.CanonicalJSON(pj)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rh := sha256.Sum256(append([]byte(shardrec.ChangeKind+"\x00"), cj...))
+	now := s.Now().UTC().Truncate(time.Second)
+	h := change.Header{ID: uuid.NewString(), Org: s.ChangeCfg.Org, Kind: shardrec.ChangeKind, RequestedBy: "req", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	canon, err := change.Canonical(h, cj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := change.Hash(canon)
+	if _, err := s.Pool.Exec(ctx, `SELECT change_propose($1::uuid, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)`,
+		h.ID, h.Org, h.Kind, string(cj), canon, hash[:], h.RequestedBy, h.CreatedAt, h.ExpiresAt, "k-"+d.KeysetID, rh[:]); err != nil {
+		t.Fatal(err)
+	}
+	return h.ID
+}
+
+// proposeShard stores a shard_activation change (storeShardChange), approved and handed to the zone (zone_applied_at), the way the zone's marker leaves it.
+func (s *Service) proposeShard(t *testing.T, version int64, d shardrec.ShardDef) (id string, hash []byte) {
+	t.Helper()
+	ctx := context.Background()
+	id = s.storeShardChange(t, version, d)
 	for _, q := range []string{`UPDATE change_requests SET status = 'approved' WHERE id = $1`, `UPDATE change_requests SET zone_applied_at = now() WHERE id = $1`} {
-		if _, err := s.Pool.Exec(ctx, q, c.ID); err != nil {
+		if _, err := s.Pool.Exec(ctx, q, id); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.Pool.QueryRow(ctx, `SELECT hash FROM change_requests WHERE id = $1`, c.ID).Scan(&hash); err != nil {
+	if err := s.Pool.QueryRow(ctx, `SELECT hash FROM change_requests WHERE id = $1`, id).Scan(&hash); err != nil {
 		t.Fatal(err)
 	}
-	return c.ID, hash
+	return id, hash
 }
 
 // chainHashOf is the zone's chain hash over records with these change hashes: sha256(previous || hash), from the empty string.
@@ -117,7 +194,7 @@ func TestRegisterShardsOnlyWhenTheZoneHoldsTheRecord(t *testing.T) {
 	ctx := context.Background()
 	s, cfg := newRegSvc(t)
 	k := newRegKey(t)
-	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
+	id, h := s.proposeShard(t, 1, s.shardDef(t, k, 2, shardrec.UseWithdrawals))
 	good := chainHashOf(h)
 
 	rep, err := s.RegisterShards(ctx, quietLog())
@@ -194,7 +271,7 @@ func TestRegisterShardsOnlyWhenTheZoneHoldsTheRecord(t *testing.T) {
 func TestVerifyShardChangeRefusals(t *testing.T) {
 	s, cfg := newRegSvc(t)
 	k := newRegKey(t)
-	good := s.shardDef(k, 2, shardrec.UseWithdrawals)
+	good := s.shardDef(t, k, 2, shardrec.UseWithdrawals)
 	mk := func(version int64, d shardrec.ShardDef, org string) (id string, canonical, hash []byte, payload string) {
 		pj, _ := json.Marshal(shardrec.ShardPayload{Version: version, Shard: d})
 		cj, err := change.CanonicalJSON(pj)
@@ -265,7 +342,7 @@ func TestShardRegistryTableRules(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newRegSvc(t)
 	k := newRegKey(t)
-	id, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
+	id, h := s.proposeShard(t, 1, s.shardDef(t, k, 2, shardrec.UseWithdrawals))
 	insertSQL := `INSERT INTO shards (org, chain, idx, use, keyset_id, public_key, address, partitions, version, change_id) VALUES ('org-1', $1, 2, 'withdrawals', $2, $3, $4, $5, 1, $6::uuid)`
 	args := []any{s.Cfg.Chain, "ks-" + k.addr[2:8], k.pub, k.addr, []string{s.Cfg.PartitionKey("ETH", 2).String(), s.Cfg.PartitionKey("USDT", 2).String()}, id}
 	asRole := func(role string, f func(tx pgx.Tx)) {
@@ -326,7 +403,7 @@ func TestRegistryShardsFollowTheSegregationRules(t *testing.T) {
 	s, cfg := newRegSvc(t)
 	reg := func(version int64, idx int, use string, hashes ...[]byte) []byte {
 		k := newRegKey(t)
-		_, h := s.proposeShard(t, version, s.shardDef(k, idx, use))
+		_, h := s.proposeShard(t, version, s.shardDef(t, k, idx, use))
 		hashes = append(hashes, h)
 		c := chainHashOf(hashes...)
 		for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
@@ -423,7 +500,7 @@ func TestReconcileIsCleanWithARegistryShard(t *testing.T) {
 		t.Fatal(err)
 	}
 	k := newRegKey(t)
-	_, h := s.proposeShard(t, 1, s.shardDef(k, 2, shardrec.UseWithdrawals))
+	_, h := s.proposeShard(t, 1, s.shardDef(t, k, 2, shardrec.UseWithdrawals))
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
 		s.report(t, n, 1, chainHashOf(h))
 	}

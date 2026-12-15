@@ -29,8 +29,8 @@ func TestAnotherChainsChangeDoesNotBlockThisChain(t *testing.T) {
 	a, _ := newRegSvc(t)
 	b := newRegSvcOn(t, a, "chain-b")
 	ka, kb := newRegKey(t), newRegKey(t)
-	_, h1 := a.proposeShard(t, 1, b.shardDef(kb, 2, shardrec.UseWithdrawals)) // v1: chain B's
-	_, h2 := a.proposeShard(t, 2, a.shardDef(ka, 2, shardrec.UseWithdrawals)) // v2: chain A's
+	_, h1 := a.proposeShard(t, 1, b.shardDef(t, kb, 2, shardrec.UseWithdrawals)) // v1: chain B's
+	_, h2 := a.proposeShard(t, 2, a.shardDef(t, ka, 2, shardrec.UseWithdrawals)) // v2: chain A's
 	c := chainHashOf(h1, h2)
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
 		a.report(t, n, 2, c)
@@ -55,10 +55,10 @@ func TestPartialPartitionSetIsRefusedAndSkipped(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newRegSvc(t)
 	kp, kg := newRegKey(t), newRegKey(t)
-	partial := s.shardDef(kp, 2, shardrec.UseWithdrawals)
+	partial := s.shardDef(t, kp, 2, shardrec.UseWithdrawals)
 	partial.Partitions = partial.Partitions[:1]
 	_, h1 := s.proposeShard(t, 1, partial)
-	_, h2 := s.proposeShard(t, 2, s.shardDef(kg, 2, shardrec.UseWithdrawals))
+	_, h2 := s.proposeShard(t, 2, s.shardDef(t, kg, 2, shardrec.UseWithdrawals))
 	c := chainHashOf(h1, h2)
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
 		s.report(t, n, 2, c)
@@ -79,7 +79,7 @@ func TestOnboardingIndexCountsTheRegistry(t *testing.T) {
 	s, _ := newRegSvc(t)
 	before := s.HotShardCount()
 	k := newRegKey(t)
-	_, h := s.proposeShard(t, 1, s.shardDef(k, before, shardrec.UseWithdrawals))
+	_, h := s.proposeShard(t, 1, s.shardDef(t, k, before, shardrec.UseWithdrawals))
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
 		s.report(t, n, 1, chainHashOf(h))
 	}

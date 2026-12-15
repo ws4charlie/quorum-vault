@@ -85,7 +85,9 @@ func TestGateShardConfigRefusals(t *testing.T) {
 				f.Gate.Wallets["aaaaaaaa-0000-4000-8000-000000000001"] = GateWalletFile{Partition: "qv-us/" + testChain + "/USDT/hot/omnibus/1"}
 			}, "at least two hot shards that are not Gate's"},
 		"cold limits name the Gate shard": {
-			func(f *File) { f.Cold.ShardLimits = map[string]LimitFile{"ETH/2": {Low: "100", High: "1000", Target: "500"}} }, "shard_limits ETH/2: shard 2 is Gate's"},
+			func(f *File) {
+				f.Cold.ShardLimits = map[string]LimitFile{"ETH/2": {Low: "100", High: "1000", Target: "500"}}
+			}, "shard_limits ETH/2: shard 2 is Gate's"},
 	} {
 		_, err := gateShardFile(tc.mut).Build()
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

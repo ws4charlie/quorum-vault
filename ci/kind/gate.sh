@@ -173,7 +173,7 @@ if [ -z "$CHAIN" ]; then
 
   # ---- 3. the configs: the zone's and the core's, and the gate setting (validated by the services' own parsers)
   "$G/kindgate" cfg -in "$C" -out "$G" -usdc "$USDC" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" -hot1 "$G/hot-1.json" > "$G/tmp/cfg.json"
-  # `cfg` starts from the lane's base configs (shards 0 and 1). A shard added to this lane later (smoke/gate-onboarding.sh records it in $G/added-shards/<index>.json) is added again, in index order: the
+  # `cfg` starts from the lane's base configs (shards 0 and 1). A shard recorded in $G/added-shards/<index>.json (kept for lanes that added one by a config patch before V14c; today's flows add shards by signed records, which live in the zone's and the core's registries and need no config) is added again, in index order: the
   # core's books keep its keyset and partitions for good, so a config without it would give its index to the next shard and the core could not register that one.
   i=2
   while [ -s "$G/added-shards/$i.json" ]; do

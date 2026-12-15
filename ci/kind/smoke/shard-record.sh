@@ -17,6 +17,7 @@
 #   7. the record cannot be undone; the releases gate.sh touched (business, signing core, parties B and C) are rolled back to the revisions the case found, so the lane's values are as they were
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
+chart=deploy/helm/qv-business; sigchart=deploy/helm/qv-signing-core
 GNS=agentgate
 RUN="$(date +%s)"
 d="$WORK/shard-record-smoke"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
@@ -24,13 +25,25 @@ PFS=()
 # gate.sh below re-applies the zone's and the business release's config (idempotent in content, but not in the values Helm records): the releases are put back to the revisions the case found
 REL0="$(rel_revs "$NS_BIZ/qv-business" "$NS_SIGN/qv-signing-core" "$NS_B/qv-party-b" "$NS_C/qv-party-c")"
 CUSTODY_CHANGED=""; FAM=evm
-trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; [ -z "$CUSTODY_CHANGED" ] || use_custody "$FAM" > /dev/null 2>&1; wd_down; rm -rf "$d"; rel_rollback "$REL0"' EXIT
+trap 'for p in "${PFS[@]:-}"; do [ -z "$p" ] || kill "$p" 2>/dev/null; done; wd_down; [ -z "$CUSTODY_CHANGED" ] || use_custody "$FAM" > /dev/null 2>&1; wd_down; rm -f "$WORK/values-signing-dkg.yaml" "$WORK/values-business-zdkg.yaml"; rm -rf "$d"; rel_rollback "$REL0"' EXIT
 t0=$SECONDS
 go build -o "$d/kindzone" ./ci/kind/tools/kindzone || { bad "build kindzone"; exit 1; }
-go build -o "$d/kindctl" ./ci/kind/tools/kindctl || { bad "build kindctl"; exit 1; }
 go run ./ci/kind/tools/kindgate keygen -out "$d/key" || { bad "keygen"; exit 1; }
 echo "-- onboard Gate (the zone's operators and the signer template come with it)"
 ci/kind/gate.sh --pubkey "$d/key/gate.pub" --kid "shard-rec-$RUN" --namespace "$GNS" --fund 1000000 --out "$d/out" || { bad "gate.sh failed"; exit 1; }
+
+echo "-- the runner and the DKG settings (overlays: the keyset of the record is made by a dkg_authorization change, as the core demands)"
+for i in 0 1 2; do [ -s "$S/admin.seed.$i" ] || { bad "no $S/admin.seed.$i (the lane's admin seeds)"; exit 1; }; done
+KEYS=(); while read -r k; do KEYS+=("$k"); done < <(go run ./ci/kind/tools/kindctl adminkey -seed "$S/admin.seed")
+( cd mpc-party && go build -o "$d/qpa" ./cmd/qv-party-admin ) || { bad "build qv-party-admin"; exit 1; }
+pin() { kn "$1" get secret "$2" -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}'; }
+PA="$(pin "$NS_SIGN" qv-signing-mpc-party-a-tls)"; PB="$(pin "$NS_B" qv-signing-mpc-party-b-tls)"; PC="$(pin "$NS_C" qv-signing-mpc-party-c-tls)"
+{ echo "ceremony:"; echo "  enabled: true"; echo "  adminThreshold: 2"; echo "  pollSeconds: 3"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done
+  echo "  parties:"; echo "    - \"A=qv-party-a-caller.$NS_SIGN.svc:7001@$PA\""; echo "    - \"B=qv-party-b-caller.$NS_B.svc:7001@$PB\""; echo "    - \"C=qv-party-c-caller.$NS_C.svc:7001@$PC\""; } > "$WORK/values-signing-dkg.yaml"
+{ echo "dkg:"; echo "  threshold: 2"; echo "  adminKeys:"; for k in "${KEYS[@]}"; do echo "    - \"$k\""; done; } > "$WORK/values-business-zdkg.yaml"
+hm upgrade --install qv-business $chart -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null || { bad "helm upgrade qv-business"; exit 1; }
+hm upgrade qv-signing-core $sigchart -n "$NS_SIGN" --reuse-values -f "$WORK/values-signing-dkg.yaml" --wait --timeout 6m > "$d/signing.log" 2>&1 || { cat "$d/signing.log"; bad "helm upgrade qv-signing-core"; exit 1; }
+kn "$NS_SIGN" rollout status deploy/qv-signing-core-ceremony --timeout=180s > /dev/null || { bad "the ceremony runner did not start"; exit 1; }
 
 # The business pods read the custody config (a Secret) at start only. After earlier cases (their rollbacks and their own writers of the Secret) the lane's record of "the pods run this config" can be
 # wrong, and the core's shard numbering must be the Secret's: restart them so they run what the Secret says (no Helm value changes).
@@ -61,18 +74,42 @@ db() { # kindzone SUBCOMMAND ARGS...: the subcommand with the core's DSN through
 VER="$(db next)" || { bad "shard_next_version"; exit 1; }
 echo "the next shard record carries version $VER"
 
-echo "-- 1. a fresh keyset on the parties"
-KS="shardrec-$RUN"
-gc() { kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath="{.data.$1}" | base64 -d; }
-gc 'tls\.crt' > "$d/gwp.crt"; gc 'tls\.key' > "$d/gwp.key"; chmod 600 "$d/gwp.key"
-PA="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
-pf_start "$NS_SIGN" svc/qv-party-a-caller 7001; PFS+=("$PF_PID"); PA_PORT="$PF_PORT"
-for i in 1 2 3 4 5 6; do
-  "$d/kindctl" dkg -addr "127.0.0.1:$PA_PORT" -cert "$d/gwp.crt" -key "$d/gwp.key" -pin "$PA" -id "$KS" -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$d/dkg.json" && break; sleep 10
+echo "-- 1. a fresh keyset: a DKG authorized by a dkg_authorization change (flow dkg), signed by two party admins, run by the ceremony runner"
+echo "-- console login (console-admin-1)"
+CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
+ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console.log" 2>&1 || { cat "$d/console.log"; bad "console.sh failed"; exit 1; }
+R1="$CR"; . "$(dirname "${BASH_SOURCE[0]}")/console-lib.sh"
+pwfile console-admin-1
+login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || { bad "could not log in as console-admin-1 (form $AUTH_STATUS, login $LOGIN_STATUS)"; exit 1; }
+jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
+con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
+API=https://qv-core.qv.svc:8443/console/v1
+kw() { go run ./ci/kind/tools/kindwd -core "127.0.0.1:$P_CORE" -kc "127.0.0.1:$P_KC" -ca "$S/ca-business.crt" -secrets "$S" -rpc http://127.0.0.1:1 -btc http://127.0.0.1:1 "$@"; }
+
+api_flow() { adminlogin; con -o "$d/f.json" "$API/flows/$FLOW"; }
+adminlogin() { pwfile console-admin-1; login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || return 1; jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"; }
+v2() { local o; o="$(kw v2 -user ops -method "$1" -path "$2" ${3:+-data "$3"} 2> "$d/v2.err")" || { cat "$d/v2.err" >&2; echo 000; return; }; printf '%s' "$o" | sed '1d' > "$d/v2.body"; printf '%s' "$o" | head -n1; }
+code="$(con -o "$d/flow.json" -w '%{http_code}' -H "Idempotency-Key: shard-rec-dkg-$RUN" -H 'Content-Type: application/json' -d '{"kind":"dkg","params":{"scheme":"ecdsa-2of3"}}' "$API/flows")"
+{ [ "$code" = 201 ] || [ "$code" = 200 ]; } || { bad "dkg flow create: $code $(head -c 300 "$d/flow.json")"; exit 1; }
+FLOW="$(jq -r .id "$d/flow.json")"; DKGCHG=""
+for _ in $(seq 1 30); do api_flow; DKGCHG="$(jq -r '.steps[0].result.change_id // empty' "$d/f.json")"; [ -n "$DKGCHG" ] && break; sleep 2; done
+[ -n "$DKGCHG" ] || { bad "the dkg flow made no change"; exit 1; }
+KS="$(jq -r '.steps[0].result.keyset_id' "$d/f.json")"
+c="$(v2 GET "/v2/changes/$DKGCHG/party-request")"; [ "$c" = 200 ] || { bad "party-request: $c $(head -c 300 "$d/v2.body")"; exit 1; }
+cp "$d/v2.body" "$d/request.json"
+for i in 0 1; do
+  "$d/qpa" sign -key "$S/admin.seed.$i" -in "$d/request.json" -out "$d/signed-$i.json" 2> /dev/null
+  jq -nc --arg p "$(jq -r '.signatures[0].public_key' "$d/signed-$i.json")" --arg s "$(jq -r '.signatures[0].signature' "$d/signed-$i.json")" '{admin_pubkey:$p, signature:$s}' > "$d/up.json"
+  c="$(v2 POST "/v2/changes/$DKGCHG/party-signatures" "$d/up.json")"; { [ "$c" = 200 ] || [ "$c" = 201 ]; } || bad "admin $i's signature: $c $(head -c 200 "$d/v2.body")"
 done
-PUB="$(jq -r .public_key "$d/dkg.json")"; ADDR="$(jq -r .address "$d/dkg.json")"
-[ "${#PUB}" = 130 ] && [ "${#ADDR}" = 42 ] || { bad "the DKG result: $(cat "$d/dkg.json")"; exit 1; }
-echo "keyset $KS: address $ADDR"
+ok=""; for _ in $(seq 1 60); do api_flow; s="$(jq -r .status "$d/f.json")"; [ "$s" = succeeded ] && { ok=1; break; }; [ "$s" = failed ] && break; sleep 3; done
+[ -n "$ok" ] || { bad "the dkg flow is $(jq -r .status "$d/f.json"): $(jq -c '.steps[] | {name,status,error_code,error_msg}' "$d/f.json")"; exit 1; }
+jq '.steps[3].result' "$d/f.json" > "$d/dkg.json"
+PUB="$(go run ./ci/kind/tools/kindctl uncompress "$(jq -r .public_key "$d/dkg.json")")"
+ADDR="$(jq -r '.addresses.evm // empty' "$d/dkg.json")"
+echo "dkg result: $(jq -c . "$d/dkg.json")"
+[ "${#ADDR}" = 42 ] || { bad "the DKG result has no EVM address: $(cat "$d/dkg.json")"; exit 1; }
+echo "keyset $KS: address $ADDR (DKG change $DKGCHG)"
 
 echo "-- the record"
 SIGNING="$C/signing.json"
@@ -87,20 +124,9 @@ echo "the core has $NSTATIC configured and $NREG registered shards: the new one 
 # the record covers EVERY asset of the chain (the core refuses a partial set): one hot omnibus partition per asset of the custody config, at the new index
 ENT="${P0%%/*}"
 PARTS="$(jq -c --arg ent "$ENT" --arg chain "$CHAIN" --argjson idx "$IDX" '[.chain.assets | keys[] | "\($ent)/\($chain)/\(.)/hot/omnibus/\($idx)"]' "$d/custody.json")"
-jq -n --argjson v "$VER" --arg chain "$CHAIN" --argjson idx "$IDX" --arg ks "$KS" --arg pub "$PUB" --arg addr "$ADDR" --argjson parts "$PARTS" \
-  '{version: $v, shard: {chain: $chain, use: "withdrawals", index: $idx, keyset_id: $ks, scheme: "ecdsa-2of3", public_key: $pub, address: $addr, partitions: $parts}}' > "$d/payload.json"
+jq -n --argjson v "$VER" --arg chain "$CHAIN" --argjson idx "$IDX" --arg ks "$KS" --arg dkg "$DKGCHG" --arg pub "$PUB" --arg addr "$ADDR" --argjson parts "$PARTS" \
+  '{version: $v, shard: {chain: $chain, use: "withdrawals", index: $idx, keyset_id: $ks, dkg_change_id: $dkg, scheme: "ecdsa-2of3", public_key: $pub, address: $addr, partitions: $parts}}' > "$d/payload.json"
 echo "partitions $PARTS (template $P0)"
-
-echo "-- console login (console-admin-1)"
-CR=http://localhost:5173/callback CORG=tenant-kind-smoke ISS=https://keycloak.localhost:8443/realms/quorumvault OUT="$d/console"
-ci/kind/console.sh --redirects "$CR" --org "$CORG" --out "$OUT" > "$d/console.log" 2>&1 || { cat "$d/console.log"; bad "console.sh failed"; exit 1; }
-R1="$CR"; . "$(dirname "${BASH_SOURCE[0]}")/console-lib.sh"
-pwfile console-admin-1
-login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || { bad "could not log in as console-admin-1 (form $AUTH_STATUS, login $LOGIN_STATUS)"; exit 1; }
-jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h"
-con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
-API=https://qv-core.qv.svc:8443/console/v1
-kw() { go run ./ci/kind/tools/kindwd -core "127.0.0.1:$P_CORE" -kc "127.0.0.1:$P_KC" -ca "$S/ca-business.crt" -secrets "$S" -rpc http://127.0.0.1:1 -btc http://127.0.0.1:1 "$@"; }
 
 echo "-- 2. proposed, then approved by two operators"
 code="$(con -o "$d/ch.json" -w '%{http_code}' -H "Idempotency-Key: shard-rec-$RUN" -H 'Content-Type: application/json' -d "$(jq -c '{kind:"shard_activation", payload: .}' "$d/payload.json")" "$API/changes")"
