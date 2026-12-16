@@ -414,7 +414,20 @@ func TestReleaseRefusesWhenTheChainLostAnOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.node.spent[gone+":0"] = true
-	e.commit(func(tx pgx.Tx) error { return e.a.ReleaseUnsigned(context.Background(), tx, "withdrawal", "w1") })
+	release := func() bool {
+		t.Helper()
+		var released bool
+		if err := e.commit(func(tx pgx.Tx) (err error) {
+			released, err = e.a.ReleaseUnsigned(context.Background(), tx, "withdrawal", "w1")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return released
+	}
+	if release() {
+		t.Fatal("ReleaseUnsigned reported released, but it kept the reservation")
+	}
 	if e.count("reserved") != 2 || e.count("available") != 0 {
 		t.Fatalf("reserved %d available %d: an output the chain lost must keep the reservation open", e.count("reserved"), e.count("available"))
 	}
@@ -422,7 +435,9 @@ func TestReleaseRefusesWhenTheChainLostAnOutput(t *testing.T) {
 		t.Fatal("the reservation closed")
 	}
 	delete(e.node.spent, gone+":0")
-	e.commit(func(tx pgx.Tx) error { return e.a.ReleaseUnsigned(context.Background(), tx, "withdrawal", "w1") })
+	if !release() {
+		t.Fatal("ReleaseUnsigned reported kept once the chain has the outputs")
+	}
 	if e.count("available") != 2 {
 		t.Fatalf("available %d once the chain has them", e.count("available"))
 	}

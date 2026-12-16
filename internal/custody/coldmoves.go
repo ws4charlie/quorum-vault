@@ -267,8 +267,10 @@ func (s *Service) BuildColdMoveJob(ctx context.Context, id string) (string, erro
 		if m.JobID != "" || m.Status != "planned" {
 			return nil
 		}
-		u, err := s.Chain.BuildWithdrawal(ctx, tx, chain.WithdrawalIntent{OwnerKind: OwnerKindToCold, ID: id, PartitionID: m.PartitionID,
-			Asset: m.Asset, To: m.To, Amount: m.Amount})
+		u, err := checkedBuild(ctx, s, tx, Owner{Kind: OwnerKindToCold, ID: id}, func(tx pgx.Tx) (chain.UnsignedTx, error) {
+			return s.Chain.BuildWithdrawal(ctx, tx, chain.WithdrawalIntent{OwnerKind: OwnerKindToCold, ID: id, PartitionID: m.PartitionID,
+				Asset: m.Asset, To: m.To, Amount: m.Amount})
+		}, sameTx)
 		if err != nil {
 			return err
 		}

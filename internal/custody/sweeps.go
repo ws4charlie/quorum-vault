@@ -343,7 +343,9 @@ func (s *Service) BuildSweepJob(ctx context.Context, id string) (string, error) 
 		if err != nil {
 			return err
 		}
-		u, err := s.Chain.BuildSweep(ctx, tx, chain.SweepIntent{ID: id, Asset: sw.Asset, From: sw.From, ToPartition: sw.PartitionID, Amount: sw.Amount, Legs: legs})
+		u, err := checkedBuild(ctx, s, tx, Owner{Kind: "sweep", ID: id}, func(tx pgx.Tx) (chain.UnsignedTx, error) {
+			return s.Chain.BuildSweep(ctx, tx, chain.SweepIntent{ID: id, Asset: sw.Asset, From: sw.From, ToPartition: sw.PartitionID, Amount: sw.Amount, Legs: legs})
+		}, sameTx)
 		if errors.Is(err, evm.ErrSweepFrozen) || errors.Is(err, evm.ErrDestinationMismatch) {
 			frozen = true
 			if errors.Is(err, evm.ErrSweepFrozen) {

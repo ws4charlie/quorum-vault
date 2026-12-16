@@ -543,7 +543,8 @@ func trackJobStates(ctx context.Context, tx pgx.Tx, t Track) (pending []string, 
 
 // ReleaseIfUnsigned gives back what an owner reserved when its attempt was refused and no signature of it can exist, so the money may be
 // released. Jobs still pending are marked rejected in the same transaction, so no gateway claims one afterwards. Without a Releaser (EVM), or
-// with a signature that may exist (then a cancel is needed, see EnqueueCancel), it does nothing and reports false.
+// with a signature that may exist (then a cancel is needed, see EnqueueCancel), it does nothing and reports false. It also reports false when the
+// cell kept the reservation (Bitcoin: the chain no longer has one of the outputs): nothing was given back.
 func (s *Service) ReleaseIfUnsigned(ctx context.Context, o Owner) (bool, error) {
 	if _, ok := s.Chain.(chain.Releaser); !ok {
 		return false, nil
@@ -578,10 +579,9 @@ func (s *Service) releaseIfUnsignedTx(ctx context.Context, tx pgx.Tx, o Owner) (
 			return false, err
 		}
 	}
-	if err := rel.ReleaseUnsigned(ctx, tx, o.Kind, o.ID); err != nil {
-		return false, err
-	}
-	return true, nil
+	// The cell may keep the reservation (Bitcoin: the chain lost one of the outputs): then nothing was given back, and the result says so. The
+	// callers keep the owner held (NothingToFree finds the reservation open; a batch is not discarded and goes the cancel way).
+	return rel.ReleaseUnsigned(ctx, tx, o.Kind, o.ID)
 }
 
 // CancelWindow is how long the zone may wait for a compromised generation's successor to be active before it refuses the cancel as expired.

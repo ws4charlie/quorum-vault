@@ -516,7 +516,9 @@ func (s *Service) BuildBatchJob(ctx context.Context, id string) (string, error) 
 			ws = append(ws, w)
 			members = append(members, chain.BatchMember{ID: w.ID, To: w.To, Amount: w.Amount.Uint64(), ResendOf: it.ResendOf})
 		}
-		built, err := bb.BuildBatch(ctx, tx, id, b.PartitionID, members)
+		built, err := checkedBuild(ctx, s, tx, Owner{Kind: OwnerKindBatch, ID: id}, func(tx pgx.Tx) (chain.BatchBuild, error) {
+			return bb.BuildBatch(ctx, tx, id, b.PartitionID, members)
+		}, func(b chain.BatchBuild) chain.UnsignedTx { return b.Tx })
 		if err != nil {
 			return err // a member that cannot be paid at all comes back as chain.BatchMemberError: see below
 		}

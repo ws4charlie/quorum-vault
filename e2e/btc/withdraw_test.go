@@ -497,3 +497,83 @@ func TestReorgRemovesASettledWithdrawalForAWhile(t *testing.T) {
 	s.ledgerOK()
 	_ = custody.AutoApprover
 }
+
+// An output the books hold but the chain has spent (books vs chain drift) is checked before signing: it is quarantined with an ALERT, and the
+// withdrawal is paid from the other outputs. The drift is made here with a books row for an outpoint of the node's own wallet, which the wallet then
+// spends outside the system, as a leaked key would spend a hot output. Without the check that input was signed, the node refused the transaction,
+// and the withdrawal was parked as a possible key compromise.
+func TestWithdrawalSkipsAHotOutputTheChainSpentAndQuarantinesIt(t *testing.T) {
+	s := withdrawalSystem(t, opts{}, 20_000_000, 20_000_000)
+	// The wallet's own output, recorded as the shard's oldest available output (so the build takes it first).
+	own := s.node.fresh()
+	ftx := s.node.pay(map[string]string{own: btcAmount(30_000_000)})
+	s.node.mine(1, "")
+	var raw struct {
+		Vout []struct {
+			N            int `json:"n"`
+			ScriptPubKey struct {
+				Address string `json:"address"`
+			} `json:"scriptPubKey"`
+		} `json:"vout"`
+	}
+	if err := s.node.root.Call(s.ctx, &raw, "getrawtransaction", ftx, true); err != nil {
+		t.Fatal(err)
+	}
+	vout := -1
+	for _, o := range raw.Vout {
+		if o.ScriptPubKey.Address == own {
+			vout = o.N
+		}
+	}
+	if vout < 0 {
+		t.Fatalf("%s does not pay %s", ftx, own)
+	}
+	var part, path string
+	if err := s.pool.QueryRow(s.ctx, `SELECT partition_id, path FROM btc_utxos WHERE chain=$1 AND NOT deposit AND NOT cold AND status='available' LIMIT 1`, s.chain).Scan(&part, &path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(s.ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, created_at) VALUES ($1,$2,$3,30000000,$4,$5, now() - interval '1 day')`,
+		s.chain, ftx, vout, part, path); err != nil {
+		t.Fatal(err)
+	}
+	// The wallet spends it, outside the system.
+	var unsigned, sent string
+	var signed struct {
+		Hex      string `json:"hex"`
+		Complete bool   `json:"complete"`
+	}
+	if err := s.node.w.Call(s.ctx, &unsigned, "createrawtransaction", []map[string]any{{"txid": ftx, "vout": vout}}, map[string]string{s.node.fresh(): btcAmount(29_990_000)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.node.w.Call(s.ctx, &signed, "signrawtransactionwithwallet", unsigned); err != nil || !signed.Complete {
+		t.Fatalf("sign the outside spend: %v (complete %v)", err, signed.Complete)
+	}
+	if err := s.node.w.Call(s.ctx, &sent, "sendrawtransaction", signed.Hex); err != nil {
+		t.Fatal(err)
+	}
+	s.node.mine(1, "")
+
+	dest := s.node.fresh()
+	w := s.withdraw("ini", "k1", "c1", dest, 5_000_000)
+	got := s.settle(w.ID)
+	if r := s.received(dest, 1); r != 5_000_000 {
+		t.Fatalf("received %d", r)
+	}
+	var st, kind, owner string
+	if err := s.pool.QueryRow(s.ctx, `SELECT status, owner_kind, owner_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, s.chain, ftx, vout).Scan(&st, &kind, &owner); err != nil {
+		t.Fatal(err)
+	}
+	if st != "reserved" || kind != btc.OwnerKindClaimed || owner != "drift:spent:withdrawal "+w.ID {
+		t.Fatalf("the spent output is %s %s %q, want quarantined", st, kind, owner)
+	}
+	var uses int
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM btc_attempts a, jsonb_array_elements(a.payload->'inputs') i WHERE a.chain=$1 AND i->>'txid' = $2`, s.chain, ftx).Scan(&uses); err != nil {
+		t.Fatal(err)
+	}
+	if uses != 0 {
+		t.Fatalf("%d attempts spend the output the chain had spent (the paying transaction is %s)", uses, got.Tx)
+	}
+	if want := fmt.Sprintf("ALERT: BTC books vs chain drift: %s:%d (withdrawal %s): spent", ftx, vout, w.ID); !s.workerLogHas(want) {
+		t.Fatalf("no %q in the worker log", want)
+	}
+}

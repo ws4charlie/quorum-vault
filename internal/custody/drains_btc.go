@@ -190,7 +190,9 @@ func (s *Service) buildBTCDrainJob(ctx context.Context, id, jobID string) (strin
 		if m.JobID != "" || m.Status != "planned" {
 			return nil
 		}
-		u, err := d.BuildDrain(ctx, tx, btc.DrainRequest{ID: id, PartitionID: m.PartitionID, From: m.From, To: m.To, Amount: m.Amount})
+		u, err := checkedBuild(ctx, s, tx, Owner{Kind: OwnerKindDrain, ID: id}, func(tx pgx.Tx) (chain.UnsignedTx, error) {
+			return d.BuildDrain(ctx, tx, btc.DrainRequest{ID: id, PartitionID: m.PartitionID, From: m.From, To: m.To, Amount: m.Amount})
+		}, sameTx)
 		if err != nil {
 			return err
 		}

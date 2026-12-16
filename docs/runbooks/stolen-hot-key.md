@@ -46,7 +46,8 @@ Two ways out, and what exists today:
 - **The record needs `min_operators` distinct operators (the default is two).** Two is right for an emergency: the record can only stop signing for one generation and
   let it move funds to a successor that is already registered; it cannot send money anywhere else, so a second signature costs minutes and prevents a single
   person from taking a key out of service by mistake or by force. Do not lower it for emergencies.
-- Evidence that is enough: a `nonce consumed` ALERT for a transaction we did not make; an outgoing transaction from the hot address with no withdrawal; Reconcile
+- Evidence that is enough: a `nonce consumed` ALERT (Bitcoin: `an input was spent by a transaction this system did not make`, naming the input) for a
+  transaction we did not make; an outgoing transaction from the hot address with no withdrawal; Reconcile
   showing a difference at the hot address; a leaked file or a lost host that held the key; a published flaw in the signing library. When in doubt, mark: a marked key
   that was not stolen costs a replacement; an unmarked stolen key costs the balance.
 

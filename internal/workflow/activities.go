@@ -993,8 +993,18 @@ func (a *Activities) NothingToFree(ctx context.Context, o OwnerArg) (FreeResult,
 	return FreeResult{Free: true}, nil
 }
 
-// ConsumedInfo describes what someone else used (EVM: a nonce), for the alert.
+// ConsumedInfo describes what someone else used, for the alert: EVM and Solana the reservation (a nonce); Bitcoin the input that a foreign
+// transaction spent ("<chain.ForeignSpend>: <txid>:<vout>", from the outcome), so the alert names it.
 func (a *Activities) ConsumedInfo(ctx context.Context, o OwnerArg) (string, error) {
+	if _, btcLike := a.D.Svc.Chain.(chain.InputChecker); btcLike {
+		oc, err := a.D.Svc.Chain.Outcome(ctx, o.Kind, o.ID)
+		if err != nil {
+			return "", err
+		}
+		if oc.State == chain.OutcomeConsumed && strings.HasPrefix(oc.Detail, chain.ForeignSpend) {
+			return oc.Detail, nil
+		}
+	}
 	r, err := a.D.Svc.Chain.Reservation(ctx, a.D.Svc.Pool, o.Kind, o.ID)
 	if err != nil {
 		return "", err

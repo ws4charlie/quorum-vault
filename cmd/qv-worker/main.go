@@ -127,6 +127,7 @@ func run(log *slog.Logger) error {
 	reg := workermetrics.New(*stopTimeout)
 	// qv_btc_fee_caps_zone_refusals_total is 0 from start, so a rule on its increase has a series (monitoring/fee-caps.rules.yml, docs/runbooks/btc-fee-caps.md).
 	reg.AddWriter(custody.WriteFeeCapsMetrics)
+	reg.AddWriter(custody.WritePresignMetrics)
 	var held custody.SweepHoldMetrics // qv_sweep_held_*: deposits left below the sweep threshold (docs/runbooks/unswept-deposits.md); it reads once the database is open
 	reg.AddWriter(held.Write)
 	var gateCerts custody.GateClientMetrics // qv_gate_cert_days_left{client}: from the stored rows, so an idle Gate still shows (monitoring/gate-cert.rules.yml)

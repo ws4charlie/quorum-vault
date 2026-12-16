@@ -390,7 +390,7 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 					}
 				}
 				return chain.Outcome{State: chain.OutcomeConsumed, Attempts: len(atts),
-					Detail: fmt.Sprintf("input %s:%d was spent on chain by a transaction this system did not make", in.TxID, in.Vout)}, nil
+					Detail: fmt.Sprintf("%s: %s:%d", chain.ForeignSpend, in.TxID, in.Vout)}, nil
 			}
 		}
 	}
@@ -548,10 +548,10 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no
 // longer has one of them, something else spent it (a key signed outside this system): nothing is released and the reservation stays open, so the
 // caller parks the owner with an alert instead of freeing money that is not there.
-func (a *Adapter) ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
+func (a *Adapter) ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error) {
 	rows, err := tx.Query(ctx, `SELECT txid, vout FROM btc_utxos WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`, a.cfg.Chain, ownerKind, ownerID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	type ref struct {
 		txid string
@@ -562,33 +562,33 @@ func (a *Adapter) ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, own
 		var r ref
 		if err := rows.Scan(&r.txid, &r.vout); err != nil {
 			rows.Close()
-			return err
+			return false, err
 		}
 		refs = append(refs, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return err
+		return false, err
 	}
 	for _, r := range refs {
 		var o json.RawMessage
 		if err := a.rpc.Call(ctx, &o, "gettxout", r.txid, r.vout, false); err != nil {
-			return err
+			return false, err
 		}
 		if string(o) == "null" || len(o) == 0 {
-			return nil
+			return false, nil // kept: the caller must not treat the owner as free
 		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
 		a.cfg.Chain, ownerKind, ownerID); err != nil {
-		return err
+		return false, err
 	}
 	// Nothing was signed, so nothing of the owner was ever sent: its built attempts go. The same outputs may be built into the very same transaction
 	// again (a sweep planned a second time), and a transaction has one row.
 	if _, err = tx.Exec(ctx, `DELETE FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND broadcast_at IS NULL`, a.cfg.Chain, ownerKind, ownerID); err != nil {
-		return err
+		return false, err
 	}
-	return a.forgetRefusals(ctx, tx, ownerKind, ownerID)
+	return true, a.forgetRefusals(ctx, tx, ownerKind, ownerID)
 }
 
 // RecordFunding stores an output paid to a hot address from outside; it reports whether it was new.

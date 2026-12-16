@@ -14,11 +14,15 @@ import (
 type releaseChain struct {
 	*fakeChain
 	released []string
+	keep     bool // the cell keeps the reservation (Bitcoin: the chain lost an output)
 }
 
-func (r *releaseChain) ReleaseUnsigned(_ context.Context, _ pgx.Tx, kind, id string) error {
+func (r *releaseChain) ReleaseUnsigned(_ context.Context, _ pgx.Tx, kind, id string) (bool, error) {
+	if r.keep {
+		return false, nil
+	}
 	r.released = append(r.released, kind+":"+id)
-	return nil
+	return true, nil
 }
 
 // A refused attempt gives back what it reserved only when no signature can exist: every job is rejected, or still pending (and then it is rejected
@@ -79,6 +83,12 @@ func TestReleaseIfUnsignedOnlyWhenNoSignatureCanExist(t *testing.T) {
 	if len(rc.released) != 2 {
 		t.Fatalf("released %v", rc.released)
 	}
+	// The cell keeps the reservation (an output is gone): the result is false, not "released" (it used to be true).
+	rc.keep = true
+	if ok, err := s.ReleaseIfUnsigned(ctx, mk("e", "rejected")); err != nil || ok {
+		t.Fatalf("kept by the cell: released=%v err=%v", ok, err)
+	}
+	rc.keep = false
 	// A chain without a Releaser (EVM) releases nothing.
 	s.Chain = fc
 	if ok, err := s.ReleaseIfUnsigned(ctx, mk("d", "rejected")); err != nil || ok {

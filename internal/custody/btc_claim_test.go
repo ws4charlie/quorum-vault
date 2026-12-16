@@ -54,7 +54,9 @@ func (f *btcClaimChain) HoldClaimed(_ context.Context, _ pgx.Tx, ops []string, _
 	f.held = append(f.held, ops...)
 	return len(ops), nil
 }
-func (f *btcClaimChain) ReleaseUnsigned(context.Context, pgx.Tx, string, string) error { return nil }
+func (f *btcClaimChain) ReleaseUnsigned(context.Context, pgx.Tx, string, string) (bool, error) {
+	return true, nil
+}
 
 func btcClaimWorld(t *testing.T, state string) (*Service, *btcClaimChain) {
 	t.Helper()

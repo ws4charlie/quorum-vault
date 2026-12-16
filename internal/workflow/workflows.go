@@ -3,12 +3,14 @@ package workflow
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
+	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 )
 
@@ -408,11 +410,18 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			// transaction we did not make used it, so the hot key signed something
 			// outside this system. Our transaction can never mine. Keep the hold,
 			// alert, park the row so the reconciler leaves it alone, and stop.
+			//
+			// Bitcoin has no nonce: what was used is an input, which ConsumedInfo names ("<chain.ForeignSpend>: <txid>:<vout>"), and the alert says
+			// so. The same steps either way (only text changes), so no version is needed: replay compares the commands, not the log or the
+			// activity's arguments.
 			var where string
 			_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
-			workflow.GetLogger(ctx).Error("ALERT: the hot wallet nonce was used by a transaction this system did not make; possible key compromise",
-				"owner", o.Kind+" "+o.ID, "where", where)
-			if err := call(ctx, opts(ctx), nil, a.Park, o, "nonce consumed by an unknown transaction ("+where+")"); err != nil {
+			what, reason := "the hot wallet nonce was used by a transaction this system did not make; possible key compromise", "nonce consumed by an unknown transaction ("+where+")"
+			if strings.HasPrefix(where, chain.ForeignSpend) {
+				what, reason = where+"; possible key compromise or books vs chain drift", where
+			}
+			workflow.GetLogger(ctx).Error("ALERT: "+what, "owner", o.Kind+" "+o.ID, "where", where)
+			if err := call(ctx, opts(ctx), nil, a.Park, o, reason); err != nil {
 				return txResult{}, err
 			}
 			return txResult{}, temporal.NewNonRetryableApplicationError("nonce consumed by an unknown transaction", "nonce_consumed", nil)

@@ -96,7 +96,7 @@ type Outcome struct {
 	Kind     string // AttemptSend or AttemptCancel, of that attempt
 	Failed   bool   // the deciding attempt confirmed but failed (EVM: reverted); it still paid its fee
 	Attempts int    // how many attempts were ever broadcast
-	Detail   string // for OutcomeConsumed: what was used, for the operator's alert
+	Detail   string // for OutcomeConsumed: what was used, for the operator's alert (Bitcoin: ForeignSpend and the input)
 	// FeeRefusals counts the replacements the node refused for a fee that was too low (Bitcoin). They were never in the mempool, so they do not count
 	// against the limit on replacements; the next fee is raised above the highest of them.
 	FeeRefusals int
@@ -322,10 +322,33 @@ type Settler interface {
 	Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txHash string) error
 }
 
+// InputChecker is implemented by a chain cell whose transactions spend outputs the books select (Bitcoin). Before an attempt is signed the core
+// asks which of its inputs the chain no longer has (books vs chain drift: missing, or spent by a transaction the books do not know), takes those out
+// of selection and builds again, so a transaction that cannot be valid is never signed.
+type InputChecker interface {
+	// MissingInputs looks at every input of u on chain (the mempool included). An error means it could not look: nothing is to be signed.
+	MissingInputs(ctx context.Context, u UnsignedTx) ([]MissingInput, error)
+	// QuarantineInput takes the input out of selection until a person looks, with the reason and the owner whose build found it. It reports
+	// whether it changed the row (false: the output was not available, so another writer has it).
+	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (bool, error)
+}
+
+// ForeignSpend begins the Detail of a consumed Bitcoin owner, "<ForeignSpend>: <txid>:<vout>": the input it names was spent by a transaction this
+// system did not make. The workflow's ALERT and park reason use it as it is, in place of the nonce wording of the account chains.
+const ForeignSpend = "an input was spent by a transaction this system did not make"
+
+// MissingInput is an input the chain does not have. Why is "missing" (the chain does not know the transaction that made it) or "spent" (a
+// transaction spent it, in a block or in the mempool).
+type MissingInput struct {
+	Outpoint string // "<txid>:<vout>"
+	Why      string
+}
+
 // Releaser is implemented by a chain cell whose reservation can be given back when the owner's attempt was refused and nothing was signed
-// (Bitcoin: reserved outputs become available again). The caller has already checked that no signature can exist.
+// (Bitcoin: reserved outputs become available again). The caller has already checked that no signature can exist. released is false when the cell
+// kept the reservation (Bitcoin: the chain no longer has one of the outputs): nothing was given back, and the owner is not free.
 type Releaser interface {
-	ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error
+	ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (released bool, err error)
 }
 
 // AddressNormalizer is implemented by a cell that validates withdrawal destinations for its network and returns the canonical form.
