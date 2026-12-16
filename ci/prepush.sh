@@ -18,6 +18,7 @@ step "go test ./ci/jobselect/..." go test -count=1 ./ci/jobselect/...
 step "jobselect check" go run ./ci/jobselect check
 step "ci/changes_test.sh" ci/changes_test.sh
 step "ci/kind/values_test.sh (a kind case that changes release values fails)" ci/kind/values_test.sh
+step "ci/kind/groups_test.sh (every kind smoke case is in exactly one CI group)" ci/kind/groups_test.sh
 step "ci/test-db_test.sh (a DB skip fails make test-db)" ci/test-db_test.sh
 step "ci/infra_test.sh (free host ports for the CI Postgres)" ci/infra_test.sh
 step "ci/e2e-groups-check.sh" ci/e2e-groups-check.sh

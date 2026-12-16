@@ -25,7 +25,7 @@ deploy/helm/	ci/kind/check-pins.sh	2	deploy/helm/*/values-kind*.yaml	-	the kind 
 deploy/helm/	ci/kind/smoke/gate-client.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
 deploy/helm/	ci/kind/smoke/gate-cert.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
 deploy/helm/	ci/kind/smoke/dkg-flow.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
-ci/kind/	ci/prepush.sh	1	ci/kind/values_test.sh	-	local pre-push check only (the kind workflow runs it in CI): the smoke runner's release-values compare, no cluster
+ci/kind/	ci/prepush.sh	2	_test.sh	-	local pre-push checks only (the kind workflow runs them in CI), no cluster: ci/kind/values_test.sh (the smoke runner's release-values compare) and ci/kind/groups_test.sh (every smoke case in exactly one group)
 deploy/helm/	ci/kind/gate-flow.sh	2	deploy/helm/qv-	-	same: the kind lane (make kind-gate-flow: the zone base)
 deploy/helm/	ci/kind/gate-flow-lib.sh	2	deploy/helm/qv-	-	same: the kind lane (make kind-gate-flow and smoke/gate-onboarding.sh: the overlays)
 deploy/helm/	ci/kind/smoke/hot-shard.sh	1	chart=deploy/helm/qv-business	-	same: the kind lane
