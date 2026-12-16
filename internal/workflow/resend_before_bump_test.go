@@ -18,7 +18,7 @@ import (
 
 // resendRun runs a withdrawal whose send is broadcast and then watched; waits answers the n-th WaitNonce. The bump deadline has always passed
 // (StuckAfter 0), so every step that may bump does. old makes the execution one that started before btc-resend-before-bump.
-func resendRun(t *testing.T, old bool, waits func(n int) NonceResult) (calls []string) {
+func resendRun(t *testing.T, old bool, waits func(n int) NonceResult) (calls []string, waitAt []time.Time) {
 	t.Helper()
 	var ts testsuite.WorkflowTestSuite
 	env := ts.NewTestWorkflowEnvironment()
@@ -42,6 +42,7 @@ func resendRun(t *testing.T, old bool, waits func(n int) NonceResult) (calls []s
 		mu.Lock()
 		nWait++
 		n := nWait
+		waitAt = append(waitAt, env.Now())
 		mu.Unlock()
 		rec("WaitNonce")
 		return waits(n), nil
@@ -60,12 +61,12 @@ func resendRun(t *testing.T, old bool, waits func(n int) NonceResult) (calls []s
 	if err := env.GetWorkflowError(); err != nil {
 		t.Fatalf("%v (calls %v)", err, calls)
 	}
-	return calls
+	return calls, waitAt
 }
 
 // A wait handed back by a stopping worker is not acted on: the next worker looks again (where a forgotten original is sent again) before any bump.
 func TestHandedBackWaitIsNotActedOn(t *testing.T) {
-	calls := resendRun(t, false, func(n int) NonceResult {
+	calls, waitAt := resendRun(t, false, func(n int) NonceResult {
 		if n == 1 {
 			return NonceResult{State: custody.AttemptPending, Handback: true}
 		}
@@ -74,11 +75,15 @@ func TestHandedBackWaitIsNotActedOn(t *testing.T) {
 	if count(calls, "Bump") != 0 || count(calls, "WaitNonce") != 2 || count(calls, "Settle") != 1 {
 		t.Fatalf("activities %v: a handed-back wait led to a bump", calls)
 	}
+	// The look after a handback waits a second first, so a worker that takes a while to stop cannot fill the history with waits.
+	if d := waitAt[1].Sub(waitAt[0]); d < time.Second {
+		t.Fatalf("the wait after a handback started %v after the handed-back one, want >= 1s", d)
+	}
 }
 
 // The same history on an execution that started before the change keeps the old steps: it bumps on the handed-back wait (replay-safe).
 func TestHandedBackWaitOnAnOldExecutionKeepsTheOldSteps(t *testing.T) {
-	calls := resendRun(t, true, func(n int) NonceResult {
+	calls, _ := resendRun(t, true, func(n int) NonceResult {
 		if n == 1 {
 			return NonceResult{State: custody.AttemptPending, Handback: true}
 		}
@@ -92,7 +97,7 @@ func TestHandedBackWaitOnAnOldExecutionKeepsTheOldSteps(t *testing.T) {
 // A wait that is not handed back still bumps a stuck send, with or without the version (no change for the common case).
 func TestStuckSendIsStillBumped(t *testing.T) {
 	for _, old := range []bool{false, true} {
-		calls := resendRun(t, old, func(n int) NonceResult {
+		calls, _ := resendRun(t, old, func(n int) NonceResult {
 			if n == 1 {
 				return NonceResult{State: custody.AttemptPending}
 			}
@@ -122,14 +127,15 @@ func TestLookBeforeBump(t *testing.T) {
 	}{
 		{"handback: not acted on, nothing changes", NonceResult{Handback: true, ResentAt: r}, fresh, false, due, fresh, false},
 		{"seen in the node: the deadline stays", NonceResult{}, fresh, true, due, fresh, false},
-		{"resent: the stuck time again from the resend", NonceResult{ResentAt: r}, fresh, true, r.Add(after), lookState{SeenResend: r, Forgets: 1}, false},
+		{"resent: the stuck time again from the resend", NonceResult{ResentAt: r}, fresh, true, r.Add(after), lookState{SeenResend: r, Forgets: 1, Resent: true}, false},
 		{"a resend from before the drive: ignored", NonceResult{ResentAt: start.Add(-time.Second)}, fresh, true, due, fresh, false},
-		{"the same resend again (a retried wait): nothing more", NonceResult{ResentAt: r}, lookState{SeenResend: r, Forgets: 1}, true, due, lookState{SeenResend: r, Forgets: 1}, false},
+		{"the same resend again (a retried wait): nothing more", NonceResult{ResentAt: r}, lookState{SeenResend: r, Forgets: 1, Resent: true}, true, due, lookState{SeenResend: r, Forgets: 1, Resent: true}, false},
 		{"first found forgotten: the stuck time again from now", NonceResult{Forgotten: true}, fresh, true, t0.Add(after), lookState{Forgotten: true, SeenResend: start, Forgets: 1}, false},
 		{"still forgotten (the node refuses it): the deadline stays", NonceResult{Forgotten: true}, lookState{Forgotten: true, SeenResend: start, Forgets: 1}, true, due, lookState{Forgotten: true, SeenResend: start, Forgets: 1}, false},
-		{"resent while forgotten: the same forgetting, from the resend", NonceResult{ResentAt: r}, lookState{Forgotten: true, SeenResend: start, Forgets: 1}, true, r.Add(after), lookState{SeenResend: r, Forgets: 1}, false},
-		{"forgotten again after a resend: no more time, ALERT", NonceResult{Forgotten: true, ResentAt: r}, lookState{SeenResend: r, Forgets: 1}, true, due, lookState{Forgotten: true, SeenResend: r, Forgets: 2}, true},
-		{"resent again after that: no more time, no second ALERT", NonceResult{ResentAt: t0}, lookState{SeenResend: r, Forgets: 2}, true, due, lookState{SeenResend: t0, Forgets: 3}, false},
+		{"resent while forgotten: the same forgetting, from the resend", NonceResult{ResentAt: r}, lookState{Forgotten: true, SeenResend: start, Forgets: 1}, true, r.Add(after), lookState{SeenResend: r, Forgets: 1, Resent: true}, false},
+		{"forgotten again after a resend: no more time, ALERT", NonceResult{Forgotten: true, ResentAt: r}, lookState{SeenResend: r, Forgets: 1, Resent: true}, true, due, lookState{Forgotten: true, SeenResend: r, Forgets: 2}, true},
+		{"a second resend taken within the same forgetting (taken, lost again, still Forgotten): no more time, ALERT", NonceResult{Forgotten: true, ResentAt: t0}, lookState{Forgotten: true, SeenResend: r, Forgets: 1, Resent: true}, true, due, lookState{Forgotten: true, SeenResend: t0, Forgets: 2, Resent: true}, true},
+		{"resent again after that: no more time, no second ALERT", NonceResult{ResentAt: t0}, lookState{SeenResend: r, Forgets: 2}, true, due, lookState{SeenResend: t0, Forgets: 3, Resent: true}, false},
 	}
 	for _, c := range cases {
 		act, at, next, again := lookBeforeBump(c.n, t0, due, after, c.s)
@@ -266,6 +272,25 @@ func TestForgottenAgainAfterAResendBumpsAtTheOldDeadline(t *testing.T) {
 		t.Fatalf("bumped at %v after the start, want between 35s and 50s (no second stuck time)", bumpAt.Sub(t0))
 	}
 	if len(alerts) != 1 || !strings.Contains(alerts[0], "withdrawal w1 original forgotten again after a resend; bumping") {
+		t.Fatalf("alerts %v", alerts)
+	}
+}
+
+// A node that takes every resend and loses it again before the next look (a crash loop; a balanced RPC endpoint whose send and query reach
+// different backends): every look says Forgotten with a new ResentAt. Only the first resend gives stuck time; the second is a second forgetting,
+// with the ALERT, and the bump comes at that first deadline.
+func TestResendTakenAndLostEverySliceBumpsAtTheFirstExtension(t *testing.T) {
+	bumpAt, t0, alerts := driveRun(t, func(n int, t0 time.Time) (NonceResult, error) {
+		if n <= 30 { // look n ends at n*10s; the resend in it at n*10s-5s
+			return NonceResult{State: custody.AttemptPending, Forgotten: true, ResentAt: t0.Add(time.Duration(n)*10*time.Second - 5*time.Second)}, nil
+		}
+		return NonceResult{State: custody.AttemptPending}, nil
+	})
+	// The first resend (5s) gives the deadline 35s; the bump must come within one StuckAfter of it.
+	if bumpAt.IsZero() || bumpAt.Before(t0.Add(35*time.Second)) || !bumpAt.Before(t0.Add(65*time.Second)) {
+		t.Fatalf("bumped at %v after the start, want between 35s and 65s", bumpAt.Sub(t0))
+	}
+	if len(alerts) != 1 || !strings.Contains(alerts[0], "original forgotten again after a resend; bumping") {
 		t.Fatalf("alerts %v", alerts)
 	}
 }

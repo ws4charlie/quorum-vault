@@ -524,7 +524,8 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 type lookState struct {
 	Forgotten  bool      // the node knew none of the attempts at the last look
 	SeenResend time.Time // the newest resend (NonceResult.ResentAt) already looked at
-	Forgets    int       // how often the node was found to have lost the transaction, after knowing it
+	Forgets    int       // how often the node was found to have lost the transaction, after knowing it, or took it back and lost it again
+	Resent     bool      // the current forgetting has had its resend (and its stuck time from it)
 }
 
 // lookBeforeBump is driveTx's look at a wait's result before it may bump (version btc-resend-before-bump). act is false for a result a stopping
@@ -534,14 +535,20 @@ type lookState struct {
 // forgetting. On the first forgetting of the drive the transaction gets the full stuck time again, from when it was found lost and from when the
 // node took it back (ResentAt, which comes from the database: a wait that failed after the resend and was retried still reports it), so that the
 // original comes back as it was instead of a bump taking its place at a higher fee. Only the first: a node that keeps forgetting (a crash loop,
-// a balanced RPC endpoint, an eviction) would otherwise put the bump off for ever. On the second forgetting again is true (the caller logs an
-// ALERT) and the deadline stays as it is.
+// a balanced RPC endpoint, an eviction) would otherwise put the bump off for ever. A second resend the node takes within the same forgetting (it
+// took the first and lost it again, while every look still says Forgotten) counts as a second forgetting. On the second forgetting again is true
+// (the caller logs an ALERT) and the deadline stays as it is.
 func lookBeforeBump(n NonceResult, now, stuckAt time.Time, stuckAfter time.Duration, s lookState) (act bool, nextStuckAt time.Time, next lookState, again bool) {
 	if n.Handback {
 		return false, stuckAt, s, false
 	}
 	newResend := n.ResentAt.After(s.SeenResend)
-	if (n.Forgotten || newResend) && !s.Forgotten {
+	switch {
+	case (n.Forgotten || newResend) && !s.Forgotten: // a new forgetting
+		s.Forgets++
+		s.Resent = false
+		again = s.Forgets == 2
+	case newResend && s.Resent: // taken back once already in this forgetting, and lost again
 		s.Forgets++
 		again = s.Forgets == 2
 	}
@@ -559,7 +566,7 @@ func lookBeforeBump(n NonceResult, now, stuckAt time.Time, stuckAfter time.Durat
 	}
 	s.Forgotten = n.Forgotten
 	if newResend {
-		s.SeenResend = n.ResentAt
+		s.SeenResend, s.Resent = n.ResentAt, true
 	}
 	return true, stuckAt, s, again
 }
