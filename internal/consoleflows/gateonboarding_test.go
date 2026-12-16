@@ -395,7 +395,7 @@ func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow 
 	return r.until(t, f.ID, status(flow.FlowSucceeded))
 }
 
-// The whole flow end to end, the runner and the operators played by their markers and approvals: the key is verified, the shard patch shown, the assisted steps confirmed, the Gate and
+// The whole flow end to end, the runner and the operators played by their markers and approvals: the key is verified, the shard record proposed and applied, the assisted step confirmed, the Gate and
 // its wallet registered, the setting applied, the certificate issued; the result has everything; every audit event carries flow_id and requested_by; no secret anywhere.
 func TestGateOnboardingEndToEnd(t *testing.T) {
 	r := newOnbRig(t)

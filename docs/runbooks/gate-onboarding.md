@@ -1,6 +1,6 @@
 # Runbook: onboarding a Gate wallet with one flow (`gate_onboarding`)
 
-One resumable flow of the console (`POST /console/v1/flows`, kind `gate_onboarding`, console-admin only) does what `gate.sh`, `qv-party-admin`, the IdP console and `qv-gate` did by hand. It composes the DKG flow (V13a), the Gate registry (V10), the Gate setting (V9), the IdP step (V11) and the certificate step (V12). Everything the flow does not do itself is an **assisted step**: it shows what to do and waits for a console-admin to say it was done.
+One resumable flow of the console (`POST /console/v1/flows`, kind `gate_onboarding`, console-admin only) does what `gate.sh`, `qv-party-admin`, the IdP console and `qv-gate` did by hand. It composes the DKG flow (V13a), the Gate registry (V10), the Gate setting (V9), the IdP step (V11) and the certificate step (V12). The one thing it cannot do itself, in production, is the IdP client: that step is **assisted**, it shows what to make and waits for a console-admin to say it was made.
 
 ## Start
 
