@@ -1,9 +1,11 @@
 # The smoke's groups (ci/kind/README.md "Smoke groups"). One line per group: its name, then its cases in the order they run.
 # CI (.github/workflows/kind.yml) runs each group as its own job on its own fresh lane, so a group holds every case its cases depend on, before them.
-# `make kind-smoke` (no GROUP) runs every group in this file's order on one lane: teesim replaces the parties (no DKG works after it), so its group is last and it ends it.
+# `make kind-smoke` (no GROUP) runs the line @all on one lane: the single-lane order main ran before the split (the cases' states build on each other in that order;
+# teesim, which replaces the parties, is last). @all is not a group: CI ignores it. It must hold every case exactly once, as the groups together must.
 # A case that runs gate.sh but does not restore the release values (gate-change, gate-cert) goes after `gate` in its group: the first gate.sh on a lane changes the values, and
 # only `gate` may (smoke/values-changes). upgrade stays right after crash, as in the single run: on a loaded machine it saw a refused connection during the roll
 # without crash before it (2 of 2) and none after it. Every case (a smoke/*.sh that is not run.sh or a *-lib.sh) is in exactly one group: run.sh and ci/kind/groups_test.sh fail otherwise.
 base    install console netpol withdraw admission gate gate-change gate-cert zone
 shards  certs gate-onboarding shard-record hot-shard
 gates   crash upgrade gate-client dkg-flow gate-sepolia teesim
+@all    install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The smoke set (design note K8s-deployment.md §9). Each case is a script here; this runs them in order and says which failed.
-#   ci/kind/smoke/run.sh                  every group of smoke/groups, in its order, on this lane (teesim's group last: it replaces the three parties)
+#   ci/kind/smoke/run.sh                  every case on this lane, in the order of the line @all of smoke/groups (the single-lane order; teesim last: it replaces the three parties)
 #   ci/kind/smoke/run.sh --group NAME     one group's cases, in order: what one CI job runs on its own fresh lane (make kind-smoke GROUP=NAME)
 #   ci/kind/smoke/run.sh case ...         these cases, in this order
 #   ci/kind/smoke/run.sh --list [--group NAME]  print the cases that would run, run nothing
@@ -33,7 +33,7 @@ else
   if [ -n "$group" ]; then
     names="$(group_cases "$here/groups" "$group")" || { echo "run.sh: no group $group (groups: $(groups_names "$here/groups" | tr '\n' ' '))" >&2; exit 2; }
   else
-    names="$(for g in $(groups_names "$here/groups"); do group_cases "$here/groups" "$g"; done)"
+    names="$(group_cases "$here/groups" @all)"   # the single-lane order main ran before the split
   fi
   cases=(); while read -r c; do cases+=("$c"); done <<< "$names"
 fi
