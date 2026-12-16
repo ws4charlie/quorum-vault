@@ -76,7 +76,7 @@ code="$(con -o "$d/c.json" -w '%{http_code}' -X POST "$API/flows/$FLOW/steps/sha
 gf_shard_approve "$FLOW" || bad "the approvals of the shard record"
 pods0="$(for ns in "$NS_SIGN" "$NS_B" "$NS_C"; do kn "$ns" get pods -o json | jq -c --arg ns "$ns" '.items[] | {ns: $ns, name: .metadata.name, uid: .metadata.uid, restarts: ([.status.containerStatuses[]?.restartCount] | add // 0)}'; done | sort)"
 await_step "$FLOW" setting_await_approval waiting 80 || { bad "the flow did not reach setting_await_approval after the patch: $(gf_failed_why)"; exit 1; }
-jq -e '[.steps[] | select(.name=="shard_await_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_apply and register: $(gf_failed_why)"
+jq -e '[.steps[] | select(.name=="shard_await_apply" or .name=="register") | .status] == ["done","done"]' "$d/f.json" > /dev/null || bad "shard_await_apply and register: $(gf_failed_why)"
 WALLET="$(stepres register wallet_id)"; CLIENT_ID="$(stepres register client_id)"
 echo "registered: wallet $WALLET, client $CLIENT_ID"
 pods1="$(for ns in "$NS_SIGN" "$NS_B" "$NS_C"; do kn "$ns" get pods -o json | jq -c --arg ns "$ns" '.items[] | {ns: $ns, name: .metadata.name, uid: .metadata.uid, restarts: ([.status.containerStatuses[]?.restartCount] | add // 0)}'; done | sort)"
