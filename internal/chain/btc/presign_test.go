@@ -85,4 +85,15 @@ func TestQuarantineInputAsTheWorkerRole(t *testing.T) {
 	if _, err := e.build("w2", 50_000, false); err == nil {
 		t.Fatal("a build took a quarantined output")
 	}
+	// An output the finding owner itself holds (its refused, never signed attempt's, given back when its rebuild step rolled back) is quarantined.
+	mine := e.fund(100_000)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE txid=$1`, mine); err != nil {
+		t.Fatal(err)
+	}
+	if !q(mine + ":0") {
+		t.Fatal("an output the finding owner holds was not quarantined")
+	}
+	if err := e.a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, mine).Scan(&kind, &owner); err != nil || kind != OwnerKindClaimed || owner != "drift:spent:withdrawal w1" {
+		t.Fatalf("the owner's output: %s %s %v", kind, owner, err)
+	}
 }

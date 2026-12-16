@@ -9,8 +9,10 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
@@ -47,8 +49,9 @@ func (d *driftChain) MissingInputs(_ context.Context, u chain.UnsignedTx) ([]cha
 
 func (d *driftChain) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.MissingInput, ownerKind, ownerID string) (bool, error) {
 	txid, vout, _ := strings.Cut(in.Outpoint, ":")
-	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$3, owner_id=$4, updated_at=now() WHERE chain='dx' AND txid=$1 AND vout=$2::int AND status='available'`,
-		txid, vout, btc.OwnerKindClaimed, btc.OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID)
+	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$3, owner_id=$4, updated_at=now() WHERE chain='dx' AND txid=$1 AND vout=$2::int
+		AND (status='available' OR (status='reserved' AND owner_kind=$5 AND owner_id=$6))`,
+		txid, vout, btc.OwnerKindClaimed, btc.OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID)
 	return tag.RowsAffected() == 1, err
 }
 
@@ -152,7 +155,7 @@ func TestCheckedBuildOnAnRPCErrorSignsNothingAndQuarantinesNothing(t *testing.T)
 		_, err := checkedBuild(context.Background(), s, tx, Owner{Kind: "withdrawal", ID: "w1"}, build, sameTx)
 		return err
 	})
-	if err == nil || !strings.Contains(err.Error(), "could not be checked on chain") {
+	if !errors.Is(err, ErrChainCheckUnavailable) || !strings.Contains(err.Error(), "connection refused") {
 		t.Fatalf("err %v", err)
 	}
 	if got, want := utxoRows(t, s), "a=available// b=available// c=available//"; got != want {
@@ -238,5 +241,144 @@ func TestCancelAndCPFPSkipThePresignCheck(t *testing.T) {
 	}
 	if c.checks != 0 {
 		t.Fatalf("%d presign checks on a cancel and a CPFP child", c.checks)
+	}
+}
+
+// The quarantine is written in the step's own transaction: it sees the output as the build did. A rebuild (RebuildWithdrawalJob after a fee-caps
+// refusal) gives the refused attempt's inputs back with UndoUnsent inside its transaction, so the drifted input is available only there; the
+// quarantine must take it there, or every build takes it again (the review's P1). Here the withdrawal's committed reservation of a is undone in the
+// outer transaction, as UndoUnsent does, and a is gone from the chain.
+func TestCheckedBuildQuarantinesAnInputOnlyTheStepsTransactionSeesAvailable(t *testing.T) {
+	s, d, build := driftEnv(t)
+	ctx := context.Background()
+	if _, err := s.Pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE chain='dx' AND txid='a'`); err != nil {
+		t.Fatal(err)
+	}
+	d.gone["a:0"] = "spent"
+	undo := func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL WHERE chain='dx' AND owner_kind='withdrawal' AND owner_id='w1'`)
+		return err
+	}
+	var u chain.UnsignedTx
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		if err := undo(tx); err != nil {
+			return err
+		}
+		u, err = checkedBuild(ctx, s, tx, Owner{Kind: "withdrawal", ID: "w1"}, build, sameTx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if string(u.Payload) != `["b:0"]` || d.checks != 2 {
+		t.Fatalf("built %s after %d checks, want b after 2", u.Payload, d.checks)
+	}
+	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+		t.Fatalf("outputs %s, want %s", got, want)
+	}
+
+	// No other output: the build fails (too few outputs) and the step rolls back, which gives a back to the refused attempt. The quarantine is made
+	// again once the step's transaction is over, so the next poll does not find a again (no retry loop, no second ALERT).
+	s2, d2, _ := driftEnv(t)
+	if _, err := s2.Pool.Exec(ctx, `DELETE FROM btc_utxos WHERE chain='dx' AND txid IN ('b','c')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.Pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE chain='dx' AND txid='a'`); err != nil {
+		t.Fatal(err)
+	}
+	d2.gone["a:0"] = "spent"
+	log := captureLog(t)
+	before := driftCount("withdrawal")
+	errNone := errors.New("too few outputs")
+	only := func(tx pgx.Tx) (chain.UnsignedTx, error) {
+		var id string
+		if err := tx.QueryRow(ctx, `SELECT txid FROM btc_utxos WHERE chain='dx' AND status='available' LIMIT 1`).Scan(&id); err != nil {
+			return chain.UnsignedTx{}, errNone
+		}
+		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE chain='dx' AND txid=$1`, id); err != nil {
+			return chain.UnsignedTx{}, err
+		}
+		p, _ := json.Marshal([]string{id + ":0"})
+		return chain.UnsignedTx{Chain: "dx", Payload: p}, nil
+	}
+	for i := 0; i < 2; i++ {
+		err := InTx(ctx, s2.Pool, func(tx pgx.Tx) error {
+			if err := undo(tx); err != nil {
+				return err
+			}
+			_, err := checkedBuild(ctx, s2, tx, Owner{Kind: "withdrawal", ID: "w1"}, only, sameTx)
+			return err
+		})
+		if !errors.Is(err, errNone) {
+			t.Fatalf("poll %d: err %v, want too few outputs", i, err)
+		}
+		if got, want := utxoRows(t, s2), "a=reserved/claimed/drift:spent:withdrawal w1"; got != want {
+			t.Fatalf("poll %d: outputs %s, want %s", i, got, want)
+		}
+	}
+	if n := strings.Count(log.String(), "ALERT: BTC books vs chain drift"); n != 1 || driftCount("withdrawal") != before+1 || d2.checks != 1 {
+		t.Fatalf("%d ALERTs, metric +%d, %d checks: want one of each", n, driftCount("withdrawal")-before, d2.checks)
+	}
+}
+
+// The quarantine holds no second connection while the step's holds one: with a pool of one connection, a drift is quarantined and the build made
+// again (a second connection would wait for ever).
+func TestCheckedBuildUsesOnlyTheStepsConnection(t *testing.T) {
+	s, d, build := driftEnv(t)
+	cfg := s.Pool.Config()
+	cfg.MaxConns = 1
+	one, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer one.Close()
+	all := s.Pool
+	s.Pool = one // the service's own pool is the one connection
+	d.gone["a:0"] = "spent"
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := InTx(ctx, one, func(tx pgx.Tx) error {
+		_, err := checkedBuild(ctx, s, tx, Owner{Kind: "withdrawal", ID: "w1"}, build, sameTx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Pool = all
+	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+		t.Fatalf("outputs %s, want %s", got, want)
+	}
+}
+
+// An output that another owner holds is not quarantined, and gives no ALERT and no count: only a quarantine that was made is reported.
+func TestCheckedBuildAlertsOnlyForAQuarantineMade(t *testing.T) {
+	s, d, _ := driftEnv(t)
+	ctx := context.Background()
+	log := captureLog(t)
+	before := driftCount("sweep")
+	d.gone["a:0"] = "spent"
+	if _, err := s.Pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='other' WHERE chain='dx' AND txid='a'`); err != nil {
+		t.Fatal(err)
+	}
+	// The build names a without taking it (as a stale read would), then b.
+	n := 0
+	build := func(tx pgx.Tx) (chain.UnsignedTx, error) {
+		n++
+		id := "a"
+		if n > 1 {
+			id = "b"
+		}
+		p, _ := json.Marshal([]string{id + ":0"})
+		return chain.UnsignedTx{Chain: "dx", Payload: p}, nil
+	}
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		_, err := checkedBuild(ctx, s, tx, Owner{Kind: "sweep", ID: "s1"}, build, sameTx)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(log.String(), "ALERT") || driftCount("sweep") != before {
+		t.Fatalf("an ALERT or a count for a quarantine not made: %q, metric +%d", log.String(), driftCount("sweep")-before)
+	}
+	if got := utxoRows(t, s); !strings.HasPrefix(got, "a=reserved/withdrawal/other ") {
+		t.Fatalf("outputs %s", got)
 	}
 }

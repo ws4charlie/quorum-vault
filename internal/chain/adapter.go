@@ -328,8 +328,8 @@ type Settler interface {
 type InputChecker interface {
 	// MissingInputs looks at every input of u on chain (the mempool included). An error means it could not look: nothing is to be signed.
 	MissingInputs(ctx context.Context, u UnsignedTx) ([]MissingInput, error)
-	// QuarantineInput takes the input out of selection until a person looks, with the reason and the owner whose build found it. It reports
-	// whether it changed the row (false: the output was not available, so another writer has it).
+	// QuarantineInput takes the input out of selection until a person looks, with the reason and the owner whose build found it: an output that is
+	// available, or reserved by that owner. It reports whether it changed the row (false: another owner holds it).
 	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (bool, error)
 }
 

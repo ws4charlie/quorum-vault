@@ -96,7 +96,9 @@ func nonRetry(err error) error {
 		typ = errCannotBump
 	case errors.Is(err, chain.ErrSweepFeePolicy):
 		typ = errSweepFee
-	case errors.Is(err, chain.ErrNotEnoughOutputs):
+	case errors.Is(err, chain.ErrNotEnoughOutputs), errors.Is(err, custody.ErrChainCheckUnavailable):
+		// The node could not be asked before signing (custody.checkedBuild): waited for like too few outputs, up to the hot wait, not voided after
+		// the activity's retries. Executions recorded before saw it as a plain error, and replay what they recorded.
 		typ = errNoOutputs
 	case errors.Is(err, custody.ErrBatchLocked):
 		typ = errBatchLocked

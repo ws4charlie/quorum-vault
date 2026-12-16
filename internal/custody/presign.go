@@ -2,6 +2,7 @@ package custody
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 )
@@ -17,16 +19,24 @@ import (
 // maxDriftBuilds is how many times a build whose inputs the chain does not have is made again from the other outputs before the step fails.
 const maxDriftBuilds = 3
 
+// ErrChainCheckUnavailable: the inputs could not be checked on chain before signing (the node did not answer). Nothing was signed and nothing was
+// quarantined. The workflow waits for it as for too few outputs (errNoOutputs: a withdrawal or a batch waits up to the hot wait), so a short node
+// outage does not void a withdrawal or discard a batch.
+var ErrChainCheckUnavailable = errors.New("custody: the inputs could not be checked on chain before signing")
+
 // checkedBuild runs build, which selects and reserves the owner's inputs inside tx, and, on a chain whose transactions spend selected outputs
 // (chain.InputChecker, Bitcoin), looks at every input on chain before anything is signed. Every hot kind that selects outputs goes through it
 // (withdrawal, to-cold, batch, consolidation, sweep, drain); a CPFP child (it spends our own unconfirmed change) and a cancel (it spends the owner's
 // attempt inputs) do not.
 //
 // The build runs in a savepoint. When the chain does not have an input (missing, or spent by a transaction the books do not know: books vs chain
-// drift), the savepoint is rolled back, which gives the other inputs back and drops the attempt row; the input is quarantined in a transaction of
-// its own (so the record stays when this step fails), with an ALERT and qv_btc_presign_drift_total; and the build is made again from the other
-// outputs, at most maxDriftBuilds times. Without that, the transaction was signed, refused by the node, and the owner parked as a possible key
-// compromise. When the chain cannot be asked, the step fails (it is retried): nothing is signed unchecked and nothing is quarantined.
+// drift), the savepoint is rolled back, which gives the other inputs back and drops the attempt row, and the input is quarantined in tx itself: tx
+// sees the output as the build did (available, also when the caller made it so, as a rebuild does after UndoUnsent), so the next build cannot take it,
+// and no second connection is opened while tx holds one. The quarantine commits with tx; if tx rolls back instead (the step fails), runTx quarantines
+// it again once tx is over (quarantineAfterRollback), so the step's retry does not find the same input again. The ALERT and
+// qv_btc_presign_drift_total are given only for an output that was quarantined. Then the build is made again from the other outputs, at most
+// maxDriftBuilds times. When the chain cannot be asked, the step fails with ErrChainCheckUnavailable: nothing is signed unchecked and nothing is
+// quarantined.
 func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, build func(pgx.Tx) (T, error), txOf func(T) chain.UnsignedTx) (T, error) {
 	var zero T
 	ic, ok := s.Chain.(chain.InputChecker)
@@ -47,7 +57,7 @@ func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, bu
 		miss, err := ic.MissingInputs(ctx, txOf(v))
 		if err != nil {
 			_ = sp.Rollback(ctx)
-			return zero, fmt.Errorf("custody: %s %s: the inputs could not be checked on chain before signing, nothing is signed: %w", o.Kind, o.ID, err)
+			return zero, fmt.Errorf("%w: %s %s, nothing is signed: %v", ErrChainCheckUnavailable, o.Kind, o.ID, err)
 		}
 		if len(miss) == 0 {
 			return v, sp.Commit(ctx)
@@ -56,8 +66,15 @@ func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, bu
 			return zero, err
 		}
 		for _, m := range miss {
-			if err := s.quarantineInput(ctx, ic, m, o); err != nil {
-				return zero, err
+			held, err := ic.QuarantineInput(ctx, tx, m, o.Kind, o.ID)
+			if err != nil {
+				return zero, fmt.Errorf("custody: quarantine %s: %w", m.Outpoint, err)
+			}
+			if held {
+				quarantineAfterRollback(tx, pendingQuarantine{ic: ic, m: m, o: o})
+				slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (%s %s): %s", m.Outpoint, o.Kind, o.ID, m.Why),
+					"outpoint", m.Outpoint, "owner", o.Kind+" "+o.ID, "why", m.Why)
+				countDrift(o.Kind)
 			}
 			gone = append(gone, m.Outpoint+" ("+m.Why+")")
 		}
@@ -71,25 +88,45 @@ func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, bu
 // sameTx is checkedBuild's txOf for a build that returns the transaction itself.
 func sameTx(u chain.UnsignedTx) chain.UnsignedTx { return u }
 
-// quarantineInput takes the input out of selection in a transaction of its own, then gives the ALERT and counts it. A short lock timeout: the
-// caller's transaction is still open, and must not be what the write waits for.
-func (s *Service) quarantineInput(ctx context.Context, ic chain.InputChecker, m chain.MissingInput, o Owner) error {
-	var held bool
-	err := InTx(ctx, s.Pool, func(qtx pgx.Tx) error {
-		if _, err := qtx.Exec(ctx, `SET LOCAL lock_timeout = '5s'`); err != nil {
-			return err
-		}
-		var err error
-		held, err = ic.QuarantineInput(ctx, qtx, m, o.Kind, o.ID)
-		return err
-	})
-	if err != nil {
-		return fmt.Errorf("custody: quarantine %s: %w", m.Outpoint, err)
+// pendingQuarantine is a quarantine made inside a transaction, to be made again if that transaction rolls back.
+type pendingQuarantine struct {
+	ic chain.InputChecker
+	m  chain.MissingInput
+	o  Owner
+}
+
+// pendingQuarantines holds, per open transaction (runTx's), the quarantines made in it.
+var pendingQuarantines sync.Map // pgx.Tx -> []pendingQuarantine
+
+// trackQuarantines marks tx as runTx's, so quarantines made in it are kept until settleQuarantines (a tx runTx did not open is not tracked: its
+// quarantine still commits or rolls back with it, and nothing is kept for it).
+func trackQuarantines(tx pgx.Tx) { pendingQuarantines.Store(tx, []pendingQuarantine(nil)) }
+
+func quarantineAfterRollback(tx pgx.Tx, q pendingQuarantine) {
+	if v, ok := pendingQuarantines.Load(tx); ok {
+		pendingQuarantines.Store(tx, append(v.([]pendingQuarantine), q))
 	}
-	slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (%s %s): %s", m.Outpoint, o.Kind, o.ID, m.Why),
-		"outpoint", m.Outpoint, "owner", o.Kind+" "+o.ID, "why", m.Why, "quarantined", held)
-	countDrift(o.Kind)
-	return nil
+}
+
+// settleQuarantines is called by runTx when tx is over: committed, the quarantines are in; rolled back, they are made again in a transaction of
+// their own (tx's connection is back in the pool by then, so this holds one connection at a time). The chain does not have these outputs, so a
+// row that the step's own rollback gave back to the owner that found it is quarantined too (QuarantineInput). A failure is logged: the step's retry
+// finds the input again.
+func settleQuarantines(ctx context.Context, pool *pgxpool.Pool, tx pgx.Tx, committed bool) {
+	v, ok := pendingQuarantines.LoadAndDelete(tx)
+	if !ok || committed {
+		return
+	}
+	for _, q := range v.([]pendingQuarantine) {
+		err := runPlainTx(ctx, pool, func(qtx pgx.Tx) error {
+			_, err := q.ic.QuarantineInput(ctx, qtx, q.m, q.o.Kind, q.o.ID)
+			return err
+		})
+		if err != nil {
+			slog.Error("the quarantine of an input the chain does not have was lost with its step; the step's retry finds it again",
+				"outpoint", q.m.Outpoint, "owner", q.o.Kind+" "+q.o.ID, "error", err.Error())
+		}
+	}
 }
 
 // presignDrift counts, per owner kind, the inputs found missing or spent on chain before signing, since process start.

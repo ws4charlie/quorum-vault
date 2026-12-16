@@ -50,14 +50,17 @@ func (a *Adapter) MissingInputs(ctx context.Context, u chain.UnsignedTx) ([]chai
 	return out, nil
 }
 
-// QuarantineInput reserves the available output under OwnerKindClaimed with owner id OwnerIDDrift+"<why>:<owner_kind> <owner_id>".
+// QuarantineInput reserves the output under OwnerKindClaimed with owner id OwnerIDDrift+"<why>:<owner_kind> <owner_id>", when it is available or
+// reserved by that same owner (a rebuild's step that rolled back gave it back to the owner's refused, never signed attempt; the chain does not
+// have it, so no attempt that spends it can be valid). An output another owner holds is left alone.
 func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.MissingInput, ownerKind, ownerID string) (bool, error) {
 	txid, vout, ok := splitOutpoint(in.Outpoint)
 	if !ok {
 		return false, fmt.Errorf("btc: bad outpoint %q", in.Outpoint)
 	}
-	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3 AND status='available'`,
-		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID)
+	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3
+		AND (status='available' OR (status='reserved' AND owner_kind=$6 AND owner_id=$7))`,
+		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID)
 	if err != nil {
 		return false, err
 	}

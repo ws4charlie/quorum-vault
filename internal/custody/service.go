@@ -116,6 +116,24 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) er
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	trackQuarantines(tx)
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback(ctx)
+		settleQuarantines(ctx, pool, tx, false) // a quarantine made in tx is made again (presign.go)
+		return err
+	}
+	err = tx.Commit(ctx)
+	settleQuarantines(ctx, pool, tx, err == nil)
+	return err
+}
+
+// runPlainTx is one transaction, without what runTx does after it.
+func runPlainTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
 	if err := fn(tx); err != nil {
 		return err
 	}

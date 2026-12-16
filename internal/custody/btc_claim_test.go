@@ -295,3 +295,16 @@ func TestBTCCancelRenewalIsFollowedOnRepeat(t *testing.T) {
 		}
 	}
 }
+
+// Coins quarantined before signing (owner id drift:…) are named as books vs chain drift in the drain's state text, not as a claim an operator must cancel.
+func TestBTCHeldNoteNamesDriftQuarantine(t *testing.T) {
+	s, fc := btcClaimWorld(t, "compromised")
+	fc.reserved = []btc.ReservedOwner{
+		{Kind: btc.OwnerKindClaimed, ID: btc.OwnerIDDrift + "spent:withdrawal w1", Coins: 2},
+		{Kind: btc.OwnerKindClaimed, ID: "intent-9", Coins: 1},
+	}
+	note := s.btcHeldNote(context.Background(), fc, "p", 1)
+	if !strings.Contains(note, "2 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held by a payment the zone says it claimed") {
+		t.Fatalf("note %q", note)
+	}
+}
