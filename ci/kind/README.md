@@ -30,7 +30,7 @@ Solana is **not** in the kind lane (the validator image is 778 MB and not needed
 
 ## Smoke cases
 
-`make kind-smoke` runs, in this order (`ci/kind/smoke/run.sh [case ...]`):
+`make kind-smoke` runs every case on one lane in the order below; CI runs them as groups ("Smoke groups" below; `ci/kind/smoke/run.sh [case ...]` runs the cases named):
 
 | Case | What it shows |
 |---|---|
@@ -53,7 +53,35 @@ Solana is **not** in the kind lane (the validator image is 778 MB and not needed
 | `console` | the console login (below): `console.sh` sets up the client and users, then by HTTP only (no browser) a real authorization code flow with PKCE for `console-admin-1` (login form, credentials, redirect with `code`, exchange with `code_verifier`); both tokens carry `roles` `["console-admin"]`, `org`, `aud` `allowra-console` and not `qv-core` (the access token also `qv-console`, the ID token not), and the core answers the console's access token 401 on `/v2` like no token but takes it on `/console/v1/health` (200; 401 without a token). Refused: the exchange without `code_verifier`, a request without `code_challenge`, a redirect not listed (another host, a longer path), a password grant, a wrong password. A second run changes nothing; new `REDIRECTS` change only the client; a missing `users.json` resets the passwords; a loosened `org` attribute and a stray `direct_grant` flow override are put back. The core's 401 body names the reason (`wrong audience`). No password is in any run's output, in any argv of the commands `console.sh` ran (PATH shims log them), or in a ConfigMap. About 10 s |
 | `teesim` | **simulated enclave**; run last because it replaces the three parties (new keys). A broker per party in its own namespace (chart `qv-attest-broker`), the parties in attested mode with sealed TLS keys and no HSM, the enrolment Jobs, signed allowlists made by the lane, a DKG through party A, and a restarted party that attests again. Not shown: a signature (the gateway's config would need the new pins), isolation (the evidence is a mock) |
 
-`smoke/run.sh --pending` lists what is not done. Each case's output also goes to `QV_KIND_SMOKE_LOGS` (default `.work/<name>/smoke-logs/<case>.log`), and the full output of every failed case is printed again at the end; CI uploads these logs and `up`'s as the artifact `kind-logs` on failure. `withdraw` and `crash` drive the pods from the host through port-forwards (`tools/kindwd`); the person tokens come from the dev realm's test-only login (`qv-e2e`, as `e2e/idp`), passwords from the gitignored work dir. kind's qv-core runs `QV_ENV=dev` (`core.env: dev` in `deploy/helm/qv-business/values-kind.yaml`) because the smoke logs in with the dev realm's e2e clients, which a production core refuses; TLS stays on everywhere (`QV_ALLOW_PLAINTEXT` is not set).
+### Smoke groups
+
+The cases are split into groups in `ci/kind/smoke/groups`, one line per group: its name, then its cases in order. CI runs each group as its own job, on its own fresh lane, in parallel (`.github/workflows/kind.yml`, one matrix entry per group). So a group holds every case its cases depend on, before them.
+
+| Group | Cases, in order | Why together |
+|---|---|---|
+| `base` | `install console netpol withdraw admission gate gate-change gate-cert zone` | the lane's basics, then `gate` and the cases that need it before them. CI runs the keep-mode `gate` before it, in this job only |
+| `shards` | `certs gate-onboarding shard-record hot-shard` | the cases that add a shard by a DKG (each runs `gate.sh` itself) |
+| `gates` | `crash upgrade gate-client dkg-flow gate-sepolia teesim` | cases that stand alone (`upgrade` after `crash`, as in the single run); `teesim` last: it replaces the three parties, and no DKG works after it |
+
+What each case needs before it, on a fresh lane:
+
+- Stated to stand alone: `crash` (books its own gas), `gate` (any order), `gate-sepolia` (alone or after `gate`). The others have no known dependency; each group keeps the relative order the single run had, and each group passed on its own fresh lane.
+- Needs `gate`: `zone`, `gate-change` and `gate-cert`. The last two run `gate.sh` but do not put the release values back; the first `gate.sh` on a lane changes them, and only `gate` may (`smoke/values-changes`). Alone on a fresh lane they fail the values check (`gate-change` in CI run 49653670367, `gate-cert` locally).
+- Runs `gate.sh` and puts the values back itself: `gate-onboarding`, `shard-record`, `hot-shard`.
+- Kept after `crash`: `upgrade`. On a loaded machine it saw one refused connection during the roll without `crash` before it (2 of 2) and none after it; CI passed it either way.
+- Must be last on its lane: `teesim`.
+
+Run one group on a lane, as one CI job does (best on a fresh `make kind-up`):
+
+```bash
+make kind-smoke GROUP=shards
+```
+
+`make kind-smoke` with no `GROUP` runs the line `@all` of the same file on one lane: the single-lane order `main` ran before the split (`install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim`), not the groups one after another, so the cases' states build on each other as they always did (for example `crash` and `upgrade` before any case adds a hot shard). CI runs only the groups; it ignores `@all`. `ci/kind/smoke/run.sh --list [--group NAME]` prints what would run. Every case (a `smoke/*.sh` that is not `run.sh` or a `*-lib.sh`) must be in exactly one group and exactly once in `@all`; a `*-lib.sh` is a library, only sourced, and the guard fails on an executable one (a case so named would never run): `run.sh` with no case named fails before running anything when one is left out, and `ci/kind/groups_test.sh` (in `ci/prepush.sh` and in every kind job) also checks that the CI matrix runs exactly the file's groups (the `- { group: ... }` items under `include:`; a commented-out item does not count). A new case goes into a group's line and into `@all`; a new group needs a matrix entry with its timeout (about 1.5x its measured job time).
+
+Measured on CI (run 49671682195; each job includes checkout, tools and a `kind-up` of about 13 minutes): `base` 20.4 min, `shards` 24.9 min, `gates` 21.9 min, in parallel. The single job took 44-46 min. Timeouts: 31, 37, 33 min.
+
+`smoke/run.sh --pending` lists what is not done. Each case's output also goes to `QV_KIND_SMOKE_LOGS` (default `.work/<name>/smoke-logs/<case>.log`), and the full output of every failed case is printed again at the end; CI uploads these logs and `up`'s as the artifact `kind-logs-<group>` (one per job) on failure. `withdraw` and `crash` drive the pods from the host through port-forwards (`tools/kindwd`); the person tokens come from the dev realm's test-only login (`qv-e2e`, as `e2e/idp`), passwords from the gitignored work dir. kind's qv-core runs `QV_ENV=dev` (`core.env: dev` in `deploy/helm/qv-business/values-kind.yaml`) because the smoke logs in with the dev realm's e2e clients, which a production core refuses; TLS stays on everywhere (`QV_ALLOW_PLAINTEXT` is not set).
 
 ## AgentGate onboarding
 

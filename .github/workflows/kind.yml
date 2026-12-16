@@ -13,10 +13,19 @@ concurrency:
   cancel-in-progress: true
 jobs:
   kind:
+    # One job per smoke group (ci/kind/smoke/groups), each on its own fresh lane, in parallel. The groups file decides which case runs where; ci/kind/groups_test.sh
+    # fails when this matrix and the file disagree or a case is in no group. One job ran 44-46 minutes with V15; each group's timeout is about 1.5x its measured job time
+    # (ci/kind/README.md "Smoke groups").
+    name: kind (${{ matrix.group }})
     runs-on: ubuntu-latest
-    # The full smoke takes about 44-46 minutes with V15 (run 49518286704 was cancelled at the old 45-minute limit with every case that ran passing).
-    # 60 leaves room; the next step is to split the smoke into several jobs.
-    timeout-minutes: 60
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: base, timeout: 31 }     # measured 20.4 min (run 49671682195)
+          - { group: shards, timeout: 37 }   # measured 24.9 min
+          - { group: gates, timeout: 33 }    # measured 21.9 min
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -34,6 +43,8 @@ jobs:
         run: ci/kind/console_test.sh
       - name: Keycloak's name guards (no cluster)
         run: ci/kind/issuer_test.sh
+      - name: smoke groups guard (no cluster; every case in exactly one group, this matrix runs every group)
+        run: ci/kind/groups_test.sh
       - name: up
         shell: bash
         run: /usr/bin/time -v make kind-up 2>&1 | tee /tmp/up.log | tail -40
@@ -43,12 +54,13 @@ jobs:
           grep -E "Elapsed|Maximum resident" /tmp/up.log || true
           docker stats --no-stream --format '{{.Name}} {{.MemUsage}}' | grep kind || true
       - name: gate case in keep mode (the save path; the restore round trip needs a second kind-up, see the README section Keep mode)
+        if: matrix.group == 'base'
         shell: bash
         run: QV_KIND_KEEP_GATE=1 QV_KIND_KEEP_DIR="$RUNNER_TEMP/qv-kind-keep" ci/kind/smoke/run.sh gate 2>&1 | tee /tmp/keep.log
-      - name: smoke
+      - name: smoke (group ${{ matrix.group }})
         shell: bash
         # the whole output (a tail once hid the cause of a failed case); run.sh also prints every failed case's full output again at the end
-        run: QV_KIND_SMOKE_LOGS=/tmp/smoke-logs /usr/bin/time -v make kind-smoke 2>&1 | tee /tmp/smoke.log
+        run: QV_KIND_SMOKE_LOGS=/tmp/smoke-logs /usr/bin/time -v make kind-smoke GROUP=${{ matrix.group }} 2>&1 | tee /tmp/smoke.log
       - name: memory and time (after smoke)
         if: always()
         run: |
@@ -65,7 +77,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: kind-logs
+          name: kind-logs-${{ matrix.group }}
           path: |
             /tmp/up.log
             /tmp/smoke.log
