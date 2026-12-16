@@ -79,7 +79,7 @@ make kind-smoke GROUP=shards
 
 `make kind-smoke` with no `GROUP` runs every group in the file's order on one lane (`teesim`'s group is last). `ci/kind/smoke/run.sh --list [--group NAME]` prints what would run. Every case (a `smoke/*.sh` that is not `run.sh` or a `*-lib.sh`) must be in exactly one group: `run.sh` with no case named fails before running anything when one is left out, and `ci/kind/groups_test.sh` (in `ci/prepush.sh` and in every kind job) also checks that the CI matrix runs exactly the file's groups. A new case goes into a group's line; a new group needs a matrix entry with its timeout (about 1.5x its measured job time).
 
-Measured on CI: see the report of V16b (the times go here once measured).
+Measured on CI (run 49671682195; each job includes checkout, tools and a `kind-up` of about 13 minutes): `base` 20.4 min, `shards` 24.9 min, `gates` 21.9 min, in parallel. The single job took 44-46 min. Timeouts: 31, 37, 33 min.
 
 `smoke/run.sh --pending` lists what is not done. Each case's output also goes to `QV_KIND_SMOKE_LOGS` (default `.work/<name>/smoke-logs/<case>.log`), and the full output of every failed case is printed again at the end; CI uploads these logs and `up`'s as the artifact `kind-logs` on failure. `withdraw` and `crash` drive the pods from the host through port-forwards (`tools/kindwd`); the person tokens come from the dev realm's test-only login (`qv-e2e`, as `e2e/idp`), passwords from the gitignored work dir. kind's qv-core runs `QV_ENV=dev` (`core.env: dev` in `deploy/helm/qv-business/values-kind.yaml`) because the smoke logs in with the dev realm's e2e clients, which a production core refuses; TLS stays on everywhere (`QV_ALLOW_PLAINTEXT` is not set).
 
