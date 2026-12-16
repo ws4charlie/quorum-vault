@@ -459,8 +459,12 @@ func TestRefillStuckWithdrawalBumpRefusedByTheNodeThenTheNodeIsRestarted(t *test
 // restartedPastTheBumpDeadline starts a withdrawal whose fee bumps the node refuses (the original is prioritised), waits until it refused one, then stops
 // the worker, waits until the bump deadline has passed, restarts the node with an empty mempool (the priority goes with it) and starts the worker again.
 // Bumps are left (the default fee ceiling), so the new worker could bump at once: the workflow must look first, so that the original is sent again.
-func restartedPastTheBumpDeadline(t *testing.T) (*system, wd, wd) {
-	const stuck = 10 * time.Second
+//
+// Once the node has the original again the helper holds for hold, which is longer than a wait slice (2s here) and a signing, so a bump that went out
+// right after the resend (the steps before btc-resend-before-bump) is seen, and shorter than stuck, so a bump at the new deadline is not. With mine,
+// the block is mined in that same check, before the new deadline can pass.
+func restartedPastTheBumpDeadline(t *testing.T, mine bool) (*system, wd, wd) {
+	const stuck, hold = 15 * time.Second, 6 * time.Second
 	s := newSystem(t, opts{withdraw: true, noEstimate: true, fallbackRate: 1, stuckAfter: stuck.String()})
 	s.fundHot(100_000_000)
 	s.deposit("c1", 30_000_000)
@@ -486,19 +490,34 @@ func restartedPastTheBumpDeadline(t *testing.T) (*system, wd, wd) {
 		t.Fatal("the node still knows the original")
 	}
 	s.startWorker()
-	s.waitFor(150*time.Second, "the original is sent again before any bump", func() bool {
+	var back time.Time
+	s.waitFor(150*time.Second, "the original is sent again, and no bump follows at once", func() bool {
 		if n := s.attempts("send"); n != 1 {
-			t.Fatalf("%d send attempts after the restart: a bump went out before the original was sent again", n)
+			t.Fatalf("%d send attempts after the restart: a bump went out before the original was sent again, or right after", n)
 		}
-		return s.nodeKnows(b.Tx)
+		if back.IsZero() {
+			if s.nodeKnows(b.Tx) {
+				back = time.Now()
+			}
+			return false
+		}
+		if time.Since(back) < hold {
+			return false
+		}
+		if !s.nodeKnows(b.Tx) {
+			t.Fatal("the node lost the original again")
+		}
+		if mine {
+			s.node.mine(2, "")
+		}
+		return true
 	})
 	return s, w, b
 }
 
 // After a restart past the bump deadline with bumps left, the original is sent again first, and it confirms with its own fee: no bump was paid for.
 func TestRefillStuckWithdrawalRestartPastTheBumpDeadlineSendsTheOriginalFirst(t *testing.T) {
-	s, w, b := restartedPastTheBumpDeadline(t)
-	s.node.mine(2, "") // within the stuck time the original was given again
+	s, w, b := restartedPastTheBumpDeadline(t, true) // mined within the stuck time the original was given again
 	got := s.waitWd(w.ID, "confirmed", 90*time.Second)
 	if got.Tx != b.Tx || s.attempts("send") != 1 {
 		t.Fatalf("confirmed %s with %d send attempts, the original is %s", got.Tx, s.attempts("send"), b.Tx)
@@ -512,7 +531,7 @@ func TestRefillStuckWithdrawalRestartPastTheBumpDeadlineSendsTheOriginalFirst(t 
 // After the original is sent again it is still stuck (nothing is mined), so it is bumped; the restarted node no longer prioritises the original and takes
 // the bump. The withdrawal settles with the bump that mined, and its fee is what is booked.
 func TestRefillStuckWithdrawalBumpTakenByTheRestartedNodeConfirmsAtTheBumpFee(t *testing.T) {
-	s, w, b := restartedPastTheBumpDeadline(t)
+	s, w, b := restartedPastTheBumpDeadline(t, false)
 	var bump string
 	s.waitFor(120*time.Second, "the restarted node takes a bump", func() bool {
 		var txid string

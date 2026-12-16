@@ -260,7 +260,7 @@ const resendEvery = 20 * time.Second
 //   - Else the attempts are open, and if the node forgot the latest one (a restart with an empty mempool, an eviction) it is sent again, at most
 //     every resendEvery. Outcome is polled by the workflow, so this is where a forgotten transaction comes back.
 func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain.Outcome, error) {
-	rows, err := a.pool.Query(ctx, `SELECT txid, kind, payload, raw, last_sent_at FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND broadcast_at IS NOT NULL ORDER BY created_at, txid`,
+	rows, err := a.pool.Query(ctx, `SELECT txid, kind, payload, raw, last_sent_at, resent_at FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND broadcast_at IS NOT NULL ORDER BY created_at, txid`,
 		a.cfg.Chain, ownerKind, ownerID)
 	if err != nil {
 		return chain.Outcome{}, err
@@ -270,13 +270,14 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 		payload    []byte
 		raw        []byte
 		sent       *time.Time
+		resent     *time.Time
 		conf       int64
 		parent     string // a CPFP child: the transaction it pulls in
 	}
 	var atts []att
 	for rows.Next() {
 		var t att
-		if err := rows.Scan(&t.txid, &t.kind, &t.payload, &t.raw, &t.sent); err != nil {
+		if err := rows.Scan(&t.txid, &t.kind, &t.payload, &t.raw, &t.sent, &t.resent); err != nil {
 			rows.Close()
 			return chain.Outcome{}, err
 		}
@@ -295,6 +296,11 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 		return chain.Outcome{}, err
 	}
 	out := chain.Outcome{State: chain.OutcomeOpen, Attempts: len(atts)}
+	for _, t := range atts { // the newest resend the node took, of the owner's own transactions (a child's resend is not about them)
+		if t.kind != "cpfp" && t.resent != nil && t.resent.After(out.ResentAt) {
+			out.ResentAt = *t.resent
+		}
+	}
 	rf, err := a.refusalsOf(ctx, a.pool, ownerKind, ownerID)
 	if err != nil {
 		return chain.Outcome{}, err
@@ -397,22 +403,30 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 		}
 	}
 	if allForgotten {
+		resent := false
 		for i := len(atts) - 1; i >= 0; i-- {
 			t := atts[i]
 			if len(t.raw) == 0 || (t.sent != nil && time.Since(*t.sent) < resendEvery) {
 				continue
 			}
 			_, serr := a.send(ctx, t.txid, t.raw)
+			if serr == nil { // taken: remembered in the row, so a retry of the caller still sees it (the node knows the attempt by then)
+				var at time.Time
+				if err := a.pool.QueryRow(ctx, `UPDATE btc_attempts SET last_sent_at = now(), resent_at = now() WHERE chain=$1 AND txid=$2 RETURNING resent_at`, a.cfg.Chain, t.txid).Scan(&at); err != nil {
+					return chain.Outcome{}, err
+				}
+				if at.After(out.ResentAt) {
+					out.ResentAt = at
+				}
+				resent = true
+				break
+			}
 			if _, err := a.pool.Exec(ctx, `UPDATE btc_attempts SET last_sent_at = now() WHERE chain=$1 AND txid=$2`, a.cfg.Chain, t.txid); err != nil {
 				return chain.Outcome{}, err
 			}
-			if serr == nil {
-				out.Resent = true
-				break
-			}
 			// A refusal leaves it as it was; the next older attempt is offered.
 		}
-		out.Forgotten = !out.Resent
+		out.Forgotten = !resent
 	}
 	// A CPFP child the node forgot while the transaction it spends is known (or in a block) is sent again, newest first, at most every resendEvery.
 	known := map[string]bool{}

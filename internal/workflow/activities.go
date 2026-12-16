@@ -899,10 +899,12 @@ type NonceResult struct {
 	Refusal     string
 	// Child: a CPFP child of the owner's newest send is in flight (Bitcoin). Absent in older histories: false.
 	Child bool
-	// Resent: during this wait the node had forgotten every attempt and one was sent again (Bitcoin). Forgotten: at the end of the wait the node
-	// knows none of them (chain.Outcome). Handback: the wait ended early because the worker is stopping; what it saw may be stale
-	// by the time another worker runs the next step (the node may have been restarted in between). Absent in older histories: false.
-	Resent, Forgotten, Handback bool
+	// ResentAt: when the node last took an attempt sent again after it had forgotten every one (Bitcoin; from the database, so a retried wait still
+	// reports it). Forgotten: at the end of the wait the node knows none of them (chain.Outcome). Handback: the wait ended early because the worker is
+	// stopping; what it saw may be stale by the time another worker runs the next step (the node may have been restarted in between). Absent in older
+	// histories: zero.
+	ResentAt            time.Time
+	Forgotten, Handback bool
 }
 
 // WaitNonce polls every attempt of the owner for up to wait and returns
@@ -911,7 +913,6 @@ type NonceResult struct {
 func (a *Activities) WaitNonce(ctx context.Context, o OwnerArg, wait time.Duration) (NonceResult, error) {
 	deadline := time.Now().Add(wait)
 	stop := activity.GetWorkerStopChannel(ctx)
-	resent := false
 	for {
 		n, err := a.D.Svc.AttemptState(ctx, o.owner())
 		if err != nil {
@@ -924,8 +925,7 @@ func (a *Activities) WaitNonce(ctx context.Context, o OwnerArg, wait time.Durati
 		case custody.AttemptConsumed:
 			return NonceResult{State: n.State}, nil
 		}
-		resent = resent || n.Resent
-		open := NonceResult{State: n.State, FeeRefusals: n.FeeRefusals, Refusal: n.Refusal, Child: n.Child, Resent: resent, Forgotten: n.Forgotten}
+		open := NonceResult{State: n.State, FeeRefusals: n.FeeRefusals, Refusal: n.Refusal, Child: n.Child, ResentAt: n.ResentAt, Forgotten: n.Forgotten}
 		if time.Now().After(deadline) {
 			return open, nil
 		}

@@ -445,8 +445,10 @@ type AttemptOutcome struct {
 	Refusal     string
 	// Child: a CPFP child of the owner's newest send was broadcast and is not decided; the send is pulled in by it, not replaced.
 	Child bool
-	// Resent and Forgotten: the node had forgotten every attempt and one was sent again now, or it knows none of them still (chain.Outcome).
-	Resent, Forgotten bool
+	// ResentAt and Forgotten: when the node last took an attempt sent again after it had forgotten every one, and that it knows none of them now
+	// (chain.Outcome).
+	ResentAt  time.Time
+	Forgotten bool
 }
 
 // AttemptState looks at all attempts through the chain cell (chain.Adapter.Outcome) and names the result as the
@@ -471,7 +473,7 @@ func (s *Service) AttemptState(ctx context.Context, o Owner) (AttemptOutcome, er
 	if oc.Attempts == 0 {
 		return AttemptOutcome{State: AttemptNone}, nil
 	}
-	return AttemptOutcome{State: AttemptPending, FeeRefusals: oc.FeeRefusals, Refusal: oc.Refusal, Child: oc.Child, Resent: oc.Resent, Forgotten: oc.Forgotten}, nil
+	return AttemptOutcome{State: AttemptPending, FeeRefusals: oc.FeeRefusals, Refusal: oc.Refusal, Child: oc.Child, ResentAt: oc.ResentAt, Forgotten: oc.Forgotten}, nil
 }
 
 // ReservationOpen reports whether the owner still holds something on the chain side that is not final. While it
