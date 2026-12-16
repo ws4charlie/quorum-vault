@@ -86,6 +86,12 @@ d="$KST/tmp"; rm -rf "$d"; mkdir -p "$d"; chmod 700 "$d"
 cleanup() { gf_stop; rm -rf "$d" "$LOCK"; }
 trap cleanup EXIT
 die() { echo "gate-flow.sh: $*" >&2; exit 1; }
+# a slug belongs to one kid on the lane: the flow's idempotency key is kind-gate-flow-<slug>, so another kid's flow under the same slug would come back from the core
+# as 409 (a different request under a used key). Said here, before any work (V16d, #217 review P3). Another kid "has" the slug once its params are written.
+for p in "$ST"/kid-*/params.json; do
+  [ -s "$p" ] && [ "$(dirname "$p")" != "$KST" ] || continue
+  [ "$(jq -r .slug "$p" 2>/dev/null)" != "$SLUG" ] || die "slug $SLUG is taken on this lane by kid $(jq -r .gate_kid "$p") ($(dirname "$p")): give this kid another --slug"
+done
 
 log "build the lane's tools"
 gf_tools "$ST/bin" || die "tools"
@@ -192,7 +198,7 @@ log "drive the flow: the admins sign the DKG, bob, carol and the approver approv
 gf_drive "$FLOW" "$FUND" "$KST/usdc-mints" || {
   s="$(jq -r '.status // empty' "$d/f.json" 2>/dev/null || true)"
   case "$s" in
-    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over with this kid: cancel the flow in the console if it can be, then remove $KST and $OUT (a new flow; the kid's keys and its slug's client are made again), or use another KID and SLUG" ;;
+    failed|cancelled) die "flow $FLOW is $s (a failed step was retried once). To start over: cancel the flow in the console if it can be, then run again with another KID and another SLUG (the core keeps the key kind-gate-flow-$SLUG of this flow, so the same slug is answered 409 even after $KST and $OUT are removed)" ;;
     *) die "the flow did not finish (status ${s:-unknown}): run again to resume it" ;;
   esac
 }
