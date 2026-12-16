@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -65,24 +66,51 @@ func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, bu
 		if err := sp.Rollback(ctx); err != nil {
 			return zero, err
 		}
+		var kept []string
 		for _, m := range miss {
-			held, err := ic.QuarantineInput(ctx, tx, m, o.Kind, o.ID)
+			held, holder, err := ic.QuarantineInput(ctx, tx, m, o.Kind, o.ID)
 			if err != nil {
 				return zero, fmt.Errorf("custody: quarantine %s: %w", m.Outpoint, err)
 			}
+			note := ""
 			if held {
 				quarantineAfterRollback(tx, pendingQuarantine{ic: ic, m: m, o: o})
-				slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (%s %s): %s", m.Outpoint, o.Kind, o.ID, m.Why),
-					"outpoint", m.Outpoint, "owner", o.Kind+" "+o.ID, "why", m.Why)
-				countDrift(o.Kind)
+			} else {
+				note = "; not quarantined: held by " + holder
+				kept = append(kept, m.Outpoint+" ("+m.Why+", held by "+holder+")")
 			}
+			s.alertDrift(o, m, note)
 			gone = append(gone, m.Outpoint+" ("+m.Why+")")
+		}
+		// An input that could not be quarantined is still selectable for this owner (a build that must spend it, or a row another owner holds): a
+		// build made again would take it again. Stop: nothing is signed, and the ALERT names who holds it.
+		if len(kept) > 0 {
+			return zero, fmt.Errorf("custody: %s %s: books vs chain drift: the chain does not have %s; not quarantined, nothing signed",
+				o.Kind, o.ID, strings.Join(kept, ", "))
 		}
 		if n >= maxDriftBuilds {
 			return zero, fmt.Errorf("custody: %s %s: books vs chain drift: the chain does not have %s; quarantined, nothing signed, %d builds made",
 				o.Kind, o.ID, strings.Join(gone, ", "), n)
 		}
 	}
+}
+
+// driftAlerted is the outpoints already alerted, per service: the ALERT and qv_btc_presign_drift_total come once per outpoint, however often a step
+// that finds it is retried, rolled back or rebuilt (a batch that is discarded and built again finds the same held input).
+var driftAlerted sync.Map // driftKey -> true
+
+type driftKey struct {
+	s  *Service
+	op string
+}
+
+func (s *Service) alertDrift(o Owner, m chain.MissingInput, note string) {
+	if _, seen := driftAlerted.LoadOrStore(driftKey{s, m.Outpoint}, true); seen {
+		return
+	}
+	slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (%s %s): %s%s", m.Outpoint, o.Kind, o.ID, m.Why, note),
+		"outpoint", m.Outpoint, "owner", o.Kind+" "+o.ID, "why", m.Why)
+	countDrift(o.Kind)
 }
 
 // sameTx is checkedBuild's txOf for a build that returns the transaction itself.
@@ -114,12 +142,15 @@ func quarantineAfterRollback(tx pgx.Tx, q pendingQuarantine) {
 // finds the input again.
 func settleQuarantines(ctx context.Context, pool *pgxpool.Pool, tx pgx.Tx, committed bool) {
 	v, ok := pendingQuarantines.LoadAndDelete(tx)
-	if !ok || committed {
+	if !ok || committed || len(v.([]pendingQuarantine)) == 0 {
 		return
 	}
+	// The step may have failed because its context was cancelled: the re-apply must not fail for that too.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
 	for _, q := range v.([]pendingQuarantine) {
 		err := runPlainTx(ctx, pool, func(qtx pgx.Tx) error {
-			_, err := q.ic.QuarantineInput(ctx, qtx, q.m, q.o.Kind, q.o.ID)
+			_, _, err := q.ic.QuarantineInput(ctx, qtx, q.m, q.o.Kind, q.o.ID)
 			return err
 		})
 		if err != nil {

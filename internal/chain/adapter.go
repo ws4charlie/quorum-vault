@@ -329,8 +329,9 @@ type InputChecker interface {
 	// MissingInputs looks at every input of u on chain (the mempool included). An error means it could not look: nothing is to be signed.
 	MissingInputs(ctx context.Context, u UnsignedTx) ([]MissingInput, error)
 	// QuarantineInput takes the input out of selection until a person looks, with the reason and the owner whose build found it: an output that is
-	// available, or reserved by that owner. It reports whether it changed the row (false: another owner holds it).
-	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (bool, error)
+	// available, reserved by that owner, or held for a resend (a resend must spend it, and the chain does not have it). It reports whether it
+	// changed the row; when it did not, holder says who has the output ("<owner_kind>/<owner_id>", or its status).
+	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (held bool, holder string, err error)
 }
 
 // ForeignSpend begins the Detail of a consumed Bitcoin owner, "<ForeignSpend>: <txid>:<vout>": the input it names was spent by a transaction this

@@ -50,21 +50,35 @@ func (a *Adapter) MissingInputs(ctx context.Context, u chain.UnsignedTx) ([]chai
 	return out, nil
 }
 
-// QuarantineInput reserves the output under OwnerKindClaimed with owner id OwnerIDDrift+"<why>:<owner_kind> <owner_id>", when it is available or
-// reserved by that same owner (a rebuild's step that rolled back gave it back to the owner's refused, never signed attempt; the chain does not
-// have it, so no attempt that spends it can be valid). An output another owner holds is left alone.
-func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.MissingInput, ownerKind, ownerID string) (bool, error) {
+// QuarantineInput reserves the output under OwnerKindClaimed with owner id OwnerIDDrift+"<why>:<owner_kind> <owner_id>", when it is:
+//   - available;
+//   - reserved by that same owner (a rebuild's step that rolled back gave it back to the owner's refused, never signed attempt; the chain does not
+//     have it, so no attempt that spends it can be valid);
+//   - held for a resend (ownerKindResend: the output of a confirmed cancel of a batch, which the members' new batch must spend; the chain does not
+//     have it, so no resend can be valid; the batch builder then leaves that batch's members out: limit in BuildBatch).
+//
+// An output another owner holds is left alone, and holder names that owner.
+func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.MissingInput, ownerKind, ownerID string) (bool, string, error) {
 	txid, vout, ok := splitOutpoint(in.Outpoint)
 	if !ok {
-		return false, fmt.Errorf("btc: bad outpoint %q", in.Outpoint)
+		return false, "", fmt.Errorf("btc: bad outpoint %q", in.Outpoint)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3
-		AND (status='available' OR (status='reserved' AND owner_kind=$6 AND owner_id=$7))`,
-		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID)
+		AND (status='available' OR (status='reserved' AND ((owner_kind=$6 AND owner_id=$7) OR owner_kind=$8)))`,
+		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID, ownerKindResend)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
-	return tag.RowsAffected() == 1, nil
+	if tag.RowsAffected() == 1 {
+		return true, "", nil
+	}
+	var holder string
+	err = tx.QueryRow(ctx, `SELECT CASE WHEN status='reserved' THEN COALESCE(owner_kind,'') || '/' || COALESCE(owner_id,'') ELSE status END
+		FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, txid, vout).Scan(&holder)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, "no books row", nil
+	}
+	return false, holder, err
 }
 
 var _ chain.InputChecker = (*Adapter)(nil)
