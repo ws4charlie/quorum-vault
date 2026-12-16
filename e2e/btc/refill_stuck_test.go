@@ -407,10 +407,11 @@ func TestRefillStuckReplacementRefusedByTheNodeThenTheNodeIsRestarted(t *testing
 // settles with its own fee.
 //
 // Why the bumps must have run out before the restart: a restarted node no longer prioritises the original, and while its mempool is empty it takes
-// any bump that arrives before the original does. When the bump deadline had passed by the time the new worker took over (a worker that stops hands
-// its WaitNonce back early, so the workflow's next step on the new worker is the bump, before any Outcome call could send the original again), the
-// node took a bump, the original conflicted with it and was never sent again, and this test timed out (CI run 47903579668). Here no bump can be
-// built after the restart, so only the original can come back; a bump the node takes anyway fails at once with the reason.
+// any bump that arrives before the original does. Before the workflow looked before bumping (btc-resend-before-bump), when the bump deadline had passed
+// by the time the new worker took over (a worker that stops hands its WaitNonce back early, so the workflow's next step on the new worker was the bump,
+// before any Outcome call could send the original again), the node took a bump, the original conflicted with it and was never sent again, and this test
+// timed out (CI run 47903579668, attempt 1, job 146924395387; the run's rerun went green). Here no bump can be built after the restart, so only the
+// original can come back; a bump the node takes anyway fails at once with the reason. The two tests below have bumps left.
 func TestRefillStuckWithdrawalBumpRefusedByTheNodeThenTheNodeIsRestarted(t *testing.T) {
 	s := newSystem(t, opts{withdraw: true, noEstimate: true, fallbackRate: 1, maxFeeRate: 3, stuckAfter: "6s"})
 	s.fundHot(100_000_000)
@@ -451,6 +452,108 @@ func TestRefillStuckWithdrawalBumpRefusedByTheNodeThenTheNodeIsRestarted(t *test
 	s.waitWd(w.ID, "confirmed", 90*time.Second)
 	if got := s.withdrawalFee(w.ID); got != s.attemptFee(b.Tx) {
 		t.Fatalf("booked fee %d, the original paid %d", got, s.attemptFee(b.Tx))
+	}
+	s.ledgerOK()
+}
+
+// restartedPastTheBumpDeadline starts a withdrawal whose fee bumps the node refuses (the original is prioritised), waits until it refused one, then stops
+// the worker, waits until the bump deadline has passed, restarts the node with an empty mempool (the priority goes with it) and starts the worker again.
+// Bumps are left (the default fee ceiling), so the new worker could bump at once: the workflow must look first, so that the original is sent again.
+//
+// Once the node has the original again the helper holds for hold, which is longer than a wait slice (2s here) and a signing, so a bump that went out
+// right after the resend (the steps before btc-resend-before-bump) is seen, and shorter than stuck, so a bump at the new deadline is not. With mine,
+// the block is mined in that same check, before the new deadline can pass.
+func restartedPastTheBumpDeadline(t *testing.T, mine bool) (*system, wd, wd) {
+	const stuck, hold = 15 * time.Second, 6 * time.Second
+	s := newSystem(t, opts{withdraw: true, noEstimate: true, fallbackRate: 1, stuckAfter: stuck.String()})
+	s.fundHot(100_000_000)
+	s.deposit("c1", 30_000_000)
+	dest, err := s.acct.Address([]uint32{0, 900}) // not an address of the node's wallet: a wallet that sees a payment to it resubmits it itself
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := s.withdraw("ini", "k1", "c1", dest, 10_000_000)
+	b := s.waitWd(w.ID, "broadcast", 60*time.Second)
+	if err := s.node.root.Call(s.ctx, nil, "prioritisetransaction", b.Tx, 0, 100_000_000); err != nil {
+		t.Fatal(err)
+	}
+	s.waitFor(120*time.Second, "the node refused a bump", func() bool {
+		return s.count(`SELECT count(*) FROM btc_refusals WHERE chain=$1 AND owner_kind='withdrawal' AND owner_id=$2 AND fee_refusals >= 1`, s.chain, w.ID) == 1
+	})
+	s.worker.stop()
+	if n := s.attempts("send"); n != 1 {
+		t.Fatalf("%d send attempts: a refused bump must leave no trace", n)
+	}
+	time.Sleep(stuck + 2*time.Second) // the bump deadline has passed when the new worker takes over
+	s.restartNode()
+	if s.nodeKnows(b.Tx) {
+		t.Fatal("the node still knows the original")
+	}
+	s.startWorker()
+	var back time.Time
+	s.waitFor(150*time.Second, "the original is sent again, and no bump follows at once", func() bool {
+		if n := s.attempts("send"); n != 1 {
+			t.Fatalf("%d send attempts after the restart: a bump went out before the original was sent again, or right after", n)
+		}
+		if back.IsZero() {
+			if s.nodeKnows(b.Tx) {
+				back = time.Now()
+			}
+			return false
+		}
+		if time.Since(back) < hold {
+			return false
+		}
+		if !s.nodeKnows(b.Tx) {
+			t.Fatal("the node lost the original again")
+		}
+		if mine {
+			s.node.mine(2, "")
+		}
+		return true
+	})
+	return s, w, b
+}
+
+// After a restart past the bump deadline with bumps left, the original is sent again first, and it confirms with its own fee: no bump was paid for.
+func TestRefillStuckWithdrawalRestartPastTheBumpDeadlineSendsTheOriginalFirst(t *testing.T) {
+	s, w, b := restartedPastTheBumpDeadline(t, true) // mined within the stuck time the original was given again
+	got := s.waitWd(w.ID, "confirmed", 90*time.Second)
+	if got.Tx != b.Tx || s.attempts("send") != 1 {
+		t.Fatalf("confirmed %s with %d send attempts, the original is %s", got.Tx, s.attempts("send"), b.Tx)
+	}
+	if fee := s.withdrawalFee(w.ID); fee != s.attemptFee(b.Tx) {
+		t.Fatalf("booked fee %d, the original paid %d", fee, s.attemptFee(b.Tx))
+	}
+	s.ledgerOK()
+}
+
+// After the original is sent again it is still stuck (nothing is mined), so it is bumped; the restarted node no longer prioritises the original and takes
+// the bump. The withdrawal settles with the bump that mined, and its fee is what is booked.
+func TestRefillStuckWithdrawalBumpTakenByTheRestartedNodeConfirmsAtTheBumpFee(t *testing.T) {
+	s, w, b := restartedPastTheBumpDeadline(t, false)
+	var bump string
+	s.waitFor(120*time.Second, "the restarted node takes a bump", func() bool {
+		var txid string
+		err := s.pool.QueryRow(s.ctx, `SELECT txid FROM btc_attempts WHERE chain=$1 AND owner_kind='withdrawal' AND owner_id=$2 AND kind='send'
+			AND broadcast_at IS NOT NULL AND txid <> $3 ORDER BY created_at DESC LIMIT 1`, s.chain, w.ID, b.Tx).Scan(&txid)
+		if err == nil && s.nodeKnows(txid) {
+			bump = txid
+			return true
+		}
+		return false
+	})
+	if s.nodeKnows(b.Tx) {
+		t.Fatalf("the node holds both the original %s and its bump %s", b.Tx, bump)
+	}
+	s.node.mine(2, "")
+	got := s.waitWd(w.ID, "confirmed", 90*time.Second)
+	if got.Tx == b.Tx {
+		t.Fatalf("the original %s confirmed, though the node had taken the bump %s", b.Tx, bump)
+	}
+	fee := s.withdrawalFee(w.ID)
+	if fee != s.attemptFee(got.Tx) || fee <= s.attemptFee(b.Tx) {
+		t.Fatalf("booked fee %d: the bump that mined (%s) paid %d, the original %d", fee, got.Tx, s.attemptFee(got.Tx), s.attemptFee(b.Tx))
 	}
 	s.ledgerOK()
 }

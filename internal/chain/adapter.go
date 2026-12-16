@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -105,6 +106,13 @@ type Outcome struct {
 	// Refusal is the node's last refusal of an attempt for a reason a higher fee does not cure (Bitcoin), or "". The fee is not raised for it: an
 	// operator looks.
 	Refusal string
+	// ResentAt: when the node last took one of the owner's attempts sent again after it had forgotten all of them (a restart with an empty mempool, an
+	// eviction), from the database, so every later call reports it too (Bitcoin; zero if never). Forgotten: the node knows none of them now (none was
+	// due to be sent again, or the node refused what was). Either way the node has not had the transaction for a while, so it is not "stuck" in it: the
+	// workflow gives it the stuck time again, once, before a bump, so that a forgotten transaction comes back as it was instead of a bump taking its
+	// place at a higher fee. Absent (zero) in histories recorded before.
+	ResentAt  time.Time
+	Forgotten bool
 }
 
 // Reservation is what an owner's transaction holds on the chain side.

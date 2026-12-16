@@ -356,6 +356,12 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 	wantChild := false
 	var exhaustedAt time.Time
 	cpfpN := 0
+	// Look before bumping: a wait that a stopping worker handed back is not acted on (every chain), and a transaction the node had forgotten (Bitcoin:
+	// sent again, or found lost) is given the stuck time again before any bump (once per drive: lookBeforeBump). Without it, a worker restarted together with the node (empty mempool)
+	// went straight to a bump when the deadline had passed, the node took the bump, and the original was never sent again: the owner paid a higher
+	// fee than needed. Executions that started before this see DefaultVersion and keep the old steps (replay-safe).
+	look := workflow.GetVersion(ctx, "btc-resend-before-bump", workflow.DefaultVersion, 1) >= 1
+	seen := lookState{SeenResend: workflow.Now(ctx)} // look only; a resend from before this drive is not about it
 	cpfpStep := func() error {
 		cpfpN++
 		var cj string
@@ -410,6 +416,21 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 				return txResult{}, err
 			}
 			return txResult{}, temporal.NewNonRetryableApplicationError("nonce consumed by an unknown transaction", "nonce_consumed", nil)
+		}
+		if look {
+			var act, again bool
+			if act, stuckAt, seen, again = lookBeforeBump(n, workflow.Now(ctx), stuckAt, t.StuckAfter, seen); !act {
+				// Seen by a worker that was stopping: look again, on whichever worker runs next, before deciding anything. The short sleep keeps a
+				// worker that takes a while to stop from filling the history with waits.
+				if err := workflow.Sleep(ctx, time.Second); err != nil {
+					return txResult{}, err
+				}
+				continue
+			}
+			if again {
+				workflow.GetLogger(ctx).Error("ALERT: "+o.Kind+" "+o.ID+" original forgotten again after a resend; bumping",
+					"owner", o.Kind+" "+o.ID)
+			}
 		}
 		if watchCancel {
 			var req bool
@@ -497,6 +518,57 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
 		}
 	}
+}
+
+// lookState is what driveTx remembers between looks (version btc-resend-before-bump).
+type lookState struct {
+	Forgotten  bool      // the node knew none of the attempts at the last look
+	SeenResend time.Time // the newest resend (NonceResult.ResentAt) already looked at
+	Forgets    int       // how often the node was found to have lost the transaction, after knowing it, or took it back and lost it again
+	Resent     bool      // the current forgetting has had its resend (and its stuck time from it)
+}
+
+// lookBeforeBump is driveTx's look at a wait's result before it may bump (version btc-resend-before-bump). act is false for a result a stopping
+// worker handed back: it may predate a restart of the node, so nothing is decided on it and the wait runs again.
+//
+// When the node is found to have lost the transaction (Forgotten, or a resend it took that was not seen before) after it knew it, that is a
+// forgetting. On the first forgetting of the drive the transaction gets the full stuck time again, from when it was found lost and from when the
+// node took it back (ResentAt, which comes from the database: a wait that failed after the resend and was retried still reports it), so that the
+// original comes back as it was instead of a bump taking its place at a higher fee. Only the first: a node that keeps forgetting (a crash loop,
+// a balanced RPC endpoint, an eviction) would otherwise put the bump off for ever. A second resend the node takes within the same forgetting (it
+// took the first and lost it again, while every look still says Forgotten) counts as a second forgetting. On the second forgetting again is true
+// (the caller logs an ALERT) and the deadline stays as it is.
+func lookBeforeBump(n NonceResult, now, stuckAt time.Time, stuckAfter time.Duration, s lookState) (act bool, nextStuckAt time.Time, next lookState, again bool) {
+	if n.Handback {
+		return false, stuckAt, s, false
+	}
+	newResend := n.ResentAt.After(s.SeenResend)
+	switch {
+	case (n.Forgotten || newResend) && !s.Forgotten: // a new forgetting
+		s.Forgets++
+		s.Resent = false
+		again = s.Forgets == 2
+	case newResend && s.Resent: // taken back once already in this forgetting, and lost again
+		s.Forgets++
+		again = s.Forgets == 2
+	}
+	if s.Forgets == 1 {
+		var from time.Time
+		if n.Forgotten && !s.Forgotten {
+			from = now
+		}
+		if newResend && n.ResentAt.After(from) {
+			from = n.ResentAt
+		}
+		if d := from.Add(stuckAfter); !from.IsZero() && d.After(stuckAt) {
+			stuckAt = d
+		}
+	}
+	s.Forgotten = n.Forgotten
+	if newResend {
+		s.SeenResend, s.Resent = n.ResentAt, true
+	}
+	return true, stuckAt, s, again
 }
 
 // cancelNonce frees what the owner reserved (EVM: its nonce) with a cancel transaction and returns

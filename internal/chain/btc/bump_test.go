@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 )
@@ -317,7 +319,7 @@ func TestOutcomeRebroadcastsAForgottenTransaction(t *testing.T) {
 		t.Fatalf("resent at once: %d", len(e.node.sent))
 	}
 	// A while later, and the node does not know it: sent again, once.
-	e.a.pool.Exec(ctx, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	mustExec(t, e.a.pool, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
 	e.a.Outcome(ctx, "withdrawal", "w1")
 	e.a.Outcome(ctx, "withdrawal", "w1")
 	if len(e.node.sent) != 2 {
@@ -325,10 +327,50 @@ func TestOutcomeRebroadcastsAForgottenTransaction(t *testing.T) {
 	}
 	// If the node knows it, it is not sent.
 	e.node.txs[txid] = 0
-	e.a.pool.Exec(ctx, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	mustExec(t, e.a.pool, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
 	e.a.Outcome(ctx, "withdrawal", "w1")
 	if len(e.node.sent) != 2 {
 		t.Fatalf("a transaction the node knows was sent again")
+	}
+}
+
+// Outcome says when the node had forgotten every attempt (Forgotten) and when it took one sent again (Resent), so that the workflow gives a forgotten
+// transaction the stuck time again before it bumps it (driveTx, lookBeforeBump). A node that knows an attempt says neither.
+func TestOutcomeReportsResentAndForgotten(t *testing.T) {
+	e := newWEnv(t)
+	e.fund(100_000)
+	txid, raw := e.broadcastOne("w1", 40_000)
+	ctx := context.Background()
+	look := func() (time.Time, bool) {
+		t.Helper()
+		o, err := e.a.Outcome(ctx, "withdrawal", "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o.ResentAt, o.Forgotten
+	}
+	// The node does not know it and it was sent just now: forgotten, not sent again yet.
+	if r, f := look(); !r.IsZero() || !f {
+		t.Fatalf("just sent, unknown to the node: resentAt=%v forgotten=%v", r, f)
+	}
+	// The node refuses it when it is sent again: still forgotten, not resent.
+	e.node.refuse = map[string]bool{fmt.Sprintf("%x", raw): true}
+	mustExec(t, e.a.pool, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	if r, f := look(); !r.IsZero() || !f {
+		t.Fatalf("refused when sent again: resentAt=%v forgotten=%v", r, f)
+	}
+	// The node takes it: resent (when), not forgotten.
+	e.node.refuse = nil
+	mustExec(t, e.a.pool, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute' WHERE txid=$1`, txid)
+	before := time.Now().Add(-time.Minute)
+	resent, f := look()
+	if resent.IsZero() || resent.Before(before) || f {
+		t.Fatalf("taken when sent again: resentAt=%v forgotten=%v", resent, f)
+	}
+	// The node knows it now. A caller that lost the answer above (a failed poll, retried) still learns of the resend: it is in the row.
+	e.node.txs[txid] = 0
+	if r, f := look(); !r.Equal(resent) || f {
+		t.Fatalf("known to the node after the resend: resentAt=%v (want %v) forgotten=%v", r, resent, f)
 	}
 }
 
@@ -500,7 +542,7 @@ func TestOutcomeResendsOlderAttemptsWhenTheNewestIsRefused(t *testing.T) {
 	}
 	e.node.sent = nil
 	e.node.refuse = map[string]bool{fmt.Sprintf("%x", st.Raw): true} // after the restart the node will not take the newest
-	e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute'`)
+	mustExec(t, e.a.pool, `UPDATE btc_attempts SET last_sent_at = now() - interval '1 minute'`)
 	if _, err := e.a.Outcome(context.Background(), "withdrawal", "w1"); err != nil {
 		t.Fatal(err)
 	}
@@ -513,5 +555,15 @@ func TestOutcomeResendsOlderAttemptsWhenTheNewestIsRefused(t *testing.T) {
 	e.a.Outcome(context.Background(), "withdrawal", "w1")
 	if len(e.node.sent) != 0 {
 		t.Fatalf("sent %d more times though the node knows the original", len(e.node.sent))
+	}
+}
+
+// mustExec runs a statement the test needs, and fails the test if it fails.
+func mustExec(t *testing.T, pool interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, sql string, args ...any) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), sql, args...); err != nil {
+		t.Fatal(err)
 	}
 }

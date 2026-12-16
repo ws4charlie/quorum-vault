@@ -899,6 +899,12 @@ type NonceResult struct {
 	Refusal     string
 	// Child: a CPFP child of the owner's newest send is in flight (Bitcoin). Absent in older histories: false.
 	Child bool
+	// ResentAt: when the node last took an attempt sent again after it had forgotten every one (Bitcoin; from the database, so a retried wait still
+	// reports it). Forgotten: at the end of the wait the node knows none of them (chain.Outcome). Handback: the wait ended early because the worker is
+	// stopping; what it saw may be stale by the time another worker runs the next step (the node may have been restarted in between). Absent in older
+	// histories: zero.
+	ResentAt            time.Time
+	Forgotten, Handback bool
 }
 
 // WaitNonce polls every attempt of the owner for up to wait and returns
@@ -919,13 +925,15 @@ func (a *Activities) WaitNonce(ctx context.Context, o OwnerArg, wait time.Durati
 		case custody.AttemptConsumed:
 			return NonceResult{State: n.State}, nil
 		}
+		open := NonceResult{State: n.State, FeeRefusals: n.FeeRefusals, Refusal: n.Refusal, Child: n.Child, ResentAt: n.ResentAt, Forgotten: n.Forgotten}
 		if time.Now().After(deadline) {
-			return NonceResult{State: n.State, FeeRefusals: n.FeeRefusals, Refusal: n.Refusal, Child: n.Child}, nil
+			return open, nil
 		}
 		activity.RecordHeartbeat(ctx)
 		select {
-		case <-stop: // the worker is stopping: hand the state back as at the deadline
-			return NonceResult{State: n.State, FeeRefusals: n.FeeRefusals, Refusal: n.Refusal, Child: n.Child}, nil
+		case <-stop: // the worker is stopping: hand the state back as at the deadline, marked so that the workflow looks again before acting on it
+			open.Handback = true
+			return open, nil
 		case <-ctx.Done():
 			return NonceResult{}, ctx.Err()
 		case <-time.After(500 * time.Millisecond):
