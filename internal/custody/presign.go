@@ -34,9 +34,10 @@ var ErrChainCheckUnavailable = errors.New("custody: the inputs could not be chec
 // drift), the savepoint is rolled back, which gives the other inputs back and drops the attempt row, and the input is quarantined in tx itself: tx
 // sees the output as the build did (available, also when the caller made it so, as a rebuild does after UndoUnsent), so the next build cannot take it,
 // and no second connection is opened while tx holds one. The quarantine commits with tx; if tx rolls back instead (the step fails), runTx quarantines
-// it again once tx is over (quarantineAfterRollback), so the step's retry does not find the same input again. The ALERT and
-// qv_btc_presign_drift_total are given only for an output that was quarantined. Then the build is made again from the other outputs, at most
-// maxDriftBuilds times. When the chain cannot be asked, the step fails with ErrChainCheckUnavailable: nothing is signed unchecked and nothing is
+// it again once tx is over (quarantineAfterRollback), so the step's retry does not find the same input again. An input that could not be quarantined
+// (another owner holds the row) stops the step at once, since a build made again would take it again. The ALERT and qv_btc_presign_drift_total
+// come once per outpoint (driftAlerted), for an input quarantined and for one that could not be (that ALERT says who holds it). When every missing
+// input was quarantined, the build is made again from the other outputs, at most maxDriftBuilds times. When the chain cannot be asked, the step fails with ErrChainCheckUnavailable: nothing is signed unchecked and nothing is
 // quarantined.
 func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, build func(pgx.Tx) (T, error), txOf func(T) chain.UnsignedTx) (T, error) {
 	var zero T
@@ -97,6 +98,10 @@ func checkedBuild[T any](ctx context.Context, s *Service, tx pgx.Tx, o Owner, bu
 
 // driftAlerted is the outpoints already alerted, per service: the ALERT and qv_btc_presign_drift_total come once per outpoint, however often a step
 // that finds it is retried, rolled back or rebuilt (a batch that is discarded and built again finds the same held input).
+//
+// It is never reset while the process runs: if an operator releases a quarantined output and the same outpoint drifts again in the same process, the
+// second drift is not alerted again (it is still quarantined, and the build still stops or goes on without it). A restart forgets the set, so
+// an outpoint still found missing then is alerted once more. One entry per drifted outpoint is kept, which is small.
 var driftAlerted sync.Map // driftKey -> true
 
 type driftKey struct {

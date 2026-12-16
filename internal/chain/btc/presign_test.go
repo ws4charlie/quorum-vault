@@ -3,6 +3,7 @@ package btc
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -100,9 +101,10 @@ func TestQuarantineInputAsTheWorkerRole(t *testing.T) {
 }
 
 // An output held for a resend (the output of a confirmed cancel of a batch) that the chain does not have is quarantined by the batch build that finds
-// it: no resend can spend it. The builder then leaves that batch's members out (they wait) and pays a plain member ahead of them. An output another
-// owner holds is left alone, and the holder is named.
-func TestQuarantineInputTakesAResendHeldOutputAndTheBatchLeavesItsMembersOut(t *testing.T) {
+// it: no resend can spend it. The builder then takes that batch's whole group out (to be parked), naming the quarantined output; it is at the head of
+// the batch, as in the queue (the group keeps its queued_at), and the member behind it is paid by the batch built without it, never from the
+// quarantined output. An output another owner holds is left alone, and the holder is named.
+func TestQuarantineInputTakesAResendHeldOutputAndTheBatchTakesItsGroupOut(t *testing.T) {
 	e := newWEnvWith(t, func(c *Config) { c.MaxTxFeeSats = 100_000 })
 	ctx := context.Background()
 	held := e.fund(100_000)
@@ -140,22 +142,30 @@ func TestQuarantineInputTakesAResendHeldOutputAndTheBatchLeavesItsMembersOut(t *
 		t.Fatal("the resend-held output was not quarantined")
 	}
 	var kind, owner string
-	if err := e.a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, held).Scan(&kind, &owner); err != nil || kind != OwnerKindClaimed || owner != "drift:spent:batch new" {
+	if err := e.a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, held).Scan(&kind, &owner); err != nil || kind != OwnerKindClaimed ||
+		owner != "drift:spent:batch new; held for resend of old" {
 		t.Fatalf("the resend-held output: %s %s %v", kind, owner, err)
 	}
-	// The cancelled batch's member waits (its held output is gone); a plain member ahead of it is paid from another output, never the quarantined one.
+	// The queue order: the cancelled batch's group first, a plain member behind it.
 	e.fund(100_000)
-	ms := []BatchMember{{ID: "p", To: e.dest, Amount: 10_000}, {ID: "a", To: e.dest, Amount: 10_000, ResendOf: "old"}}
-	b, err := e.buildBatch("next", ms, true)
+	ms := []BatchMember{{ID: "a", To: e.dest, Amount: 10_000, ResendOf: "old"}, {ID: "b", To: e.dest, Amount: 10_000, ResendOf: "old"}, {ID: "p", To: e.dest, Amount: 10_000}}
+	var me *chain.BatchMemberError
+	_, err := e.buildBatch("next", ms, true)
+	if !errors.As(err, &me) || !errors.Is(err, chain.ErrResendHoldGone) || strings.Join(me.Members(), ",") != "a,b" ||
+		!strings.Contains(err.Error(), "held output "+held+":0 quarantined as books vs chain drift") {
+		t.Fatalf("the group at the head: %v", err)
+	}
+	if e.count("reserved") != 2 {
+		t.Fatalf("reserved %d: the refused build must reserve nothing (the quarantined and the other owner's outputs only)", e.count("reserved"))
+	}
+	// Built again without the group (custody parks it), the member behind it is paid, never from the quarantined output.
+	b, err := e.buildBatch("next2", ms[2:], true)
 	if err != nil || b.Funded != 1 {
-		t.Fatalf("funded %d, %v: the member whose held output is gone must wait", b.Funded, err)
+		t.Fatalf("funded %d, %v: the member behind the group must be paid", b.Funded, err)
 	}
 	for _, in := range e.payload(b.Tx).Inputs {
 		if in.TxID == held {
 			t.Fatal("the batch spends the quarantined output")
 		}
-	}
-	if _, err := e.buildBatch("only-a", []BatchMember{{ID: "a", To: e.dest, Amount: 10_000, ResendOf: "old"}}, true); !errors.Is(err, chain.ErrNotEnoughOutputs) {
-		t.Fatalf("a batch of only the waiting member: %v", err)
 	}
 }

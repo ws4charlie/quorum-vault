@@ -561,20 +561,27 @@ func (s *Service) BuildBatchJob(ctx context.Context, id string) (string, error) 
 		if perr := s.removeBatchMember(ctx, id, me); perr != nil {
 			return "", perr
 		}
-		return "", fmt.Errorf("%w: %s: %v", ErrMemberRemoved, me.ID, me.Err)
+		return "", fmt.Errorf("%w: %s: %w", ErrMemberRemoved, strings.Join(me.Members(), ", "), me.Err)
 	}
 	return jobID, err
 }
 
-// removeBatchMember parks a withdrawal that cannot be paid and takes it out of its sealed batch; a batch left with nobody is discarded.
+// removeBatchMember parks the withdrawals that cannot be paid (one, or a cancelled batch's whole group whose held output is gone) and takes them out
+// of their sealed batch; a batch left with nobody is discarded.
 func (s *Service) removeBatchMember(ctx context.Context, batchID string, me *chain.BatchMemberError) error {
+	why := " destination check before signing: " + me.Err.Error()
+	if errors.Is(me.Err, chain.ErrResendHoldGone) {
+		why = " " + me.Err.Error() + "; the cancelled batch may have been paid after all: an operator checks the chain before resuming these withdrawals"
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `UPDATE withdrawals SET batch_id=NULL, failure_reason=$2, updated_at=now() WHERE id=$1 AND batch_id=$3`,
-			me.ID, ParkedPrefix+" destination check before signing: "+me.Err.Error(), batchID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `DELETE FROM btc_batch_items WHERE batch_id=$1 AND withdrawal_id=$2`, batchID, me.ID); err != nil {
-			return err
+		for _, id := range me.Members() {
+			if _, err := tx.Exec(ctx, `UPDATE withdrawals SET batch_id=NULL, failure_reason=$2, updated_at=now() WHERE id=$1 AND batch_id=$3`,
+				id, ParkedPrefix+why, batchID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `DELETE FROM btc_batch_items WHERE batch_id=$1 AND withdrawal_id=$2`, batchID, id); err != nil {
+				return err
+			}
 		}
 		var left int
 		if err := tx.QueryRow(ctx, `SELECT count(*) FROM btc_batch_items WHERE batch_id=$1`, batchID).Scan(&left); err != nil {

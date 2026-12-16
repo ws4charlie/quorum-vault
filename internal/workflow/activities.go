@@ -1107,7 +1107,11 @@ func (a *Activities) PrepareBatch(ctx context.Context, id string) (int, error) {
 func (a *Activities) BuildBatchJob(ctx context.Context, id string) (string, error) {
 	job, err := a.D.Svc.BuildBatchJob(ctx, id)
 	if errors.Is(err, custody.ErrMemberRemoved) {
-		a.log().Error("ALERT: a withdrawal failed the destination check before its batch was signed; parked", "batch", id, "error", err.Error())
+		what := "a withdrawal failed the destination check before its batch was signed; parked"
+		if errors.Is(err, chain.ErrResendHoldGone) {
+			what = "the members of a cancelled batch were parked: the output held for their resend is gone (books vs chain drift); an operator checks the chain"
+		}
+		a.log().Error("ALERT: "+what, "batch", id, "error", err.Error())
 	}
 	if err != nil {
 		a.alertReserve("batch", id, err)

@@ -13,8 +13,11 @@ import (
 
 // OwnerIDDrift is the prefix of the owner id of an output quarantined because the chain does not have it (books vs chain drift): the rest says why
 // and whose build found it, "drift:<missing|spent>:<owner_kind> <owner_id>". The output is reserved under OwnerKindClaimed, which keeps it out of
-// every selection until a person looks (VB2 gives it its own status).
+// every selection until a person looks (VB2 gives it its own status). A resend's held output adds resendSuffix and the batch it was held for.
 const OwnerIDDrift = "drift:"
+
+// resendSuffix follows the drift owner id of a quarantined resend-held output, before the batch it was held for.
+const resendSuffix = "; held for resend of "
 
 // rpcNoSuchTx is the node's code for "No such mempool or blockchain transaction".
 const rpcNoSuchTx = -5
@@ -63,9 +66,13 @@ func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.Missi
 	if !ok {
 		return false, "", fmt.Errorf("btc: bad outpoint %q", in.Outpoint)
 	}
-	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3
+	// A resend's held output keeps the batch it was held for in its owner id ("; held for resend of <batch>"), so the batch builder can name it when
+	// it parks that batch's members (driftOfResend).
+	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, updated_at=now(),
+		owner_id = $5 || CASE WHEN status='reserved' AND owner_kind=$8 THEN $9 || owner_id ELSE '' END
+		WHERE chain=$1 AND txid=$2 AND vout=$3
 		AND (status='available' OR (status='reserved' AND ((owner_kind=$6 AND owner_id=$7) OR owner_kind=$8)))`,
-		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID, ownerKindResend)
+		a.cfg.Chain, txid, vout, OwnerKindClaimed, OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID, ownerKindResend, resendSuffix)
 	if err != nil {
 		return false, "", err
 	}
