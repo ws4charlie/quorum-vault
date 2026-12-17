@@ -3,6 +3,7 @@ package custody
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -21,18 +22,25 @@ type resolveChain struct {
 	onChain    bool
 	status     string // of q:0: quarantined, spent, available
 	resolution string
-	quarantine [][]string // what each RecordReconcileDiffs call returns, in turn
+	quarantine [][]string // what each RecordReconcileDiffs call returns as quarantined, in turn
+	capped     []string   // what every call returns as capped
+	recordErr  error
 	runs       int
+	opts       chain.RecordOpts // of the last call
 }
 
-func (b *resolveChain) RecordReconcileDiffs(_ context.Context, _ pgx.Tx, _ []chain.OutputDiff) (int64, []string, error) {
-	b.runs++
-	if len(b.quarantine) == 0 {
-		return int64(b.runs), nil, nil
+func (b *resolveChain) RecordReconcileDiffs(_ context.Context, _ pgx.Tx, _ []chain.OutputDiff, o chain.RecordOpts) (chain.RecordResult, error) {
+	if b.recordErr != nil {
+		return chain.RecordResult{}, b.recordErr
 	}
-	q := b.quarantine[0]
-	b.quarantine = b.quarantine[1:]
-	return int64(b.runs), q, nil
+	b.runs++
+	b.opts = o
+	r := chain.RecordResult{Run: int64(b.runs), Capped: b.capped}
+	if len(b.quarantine) > 0 {
+		r.Quarantined = b.quarantine[0]
+		b.quarantine = b.quarantine[1:]
+	}
+	return r, nil
 }
 
 func (b *resolveChain) OutputOnChain(context.Context, string) (bool, error) { return b.onChain, nil }
@@ -155,7 +163,7 @@ func TestReconcileBooksChainMetricsAndOneAlertPerQuarantine(t *testing.T) {
 		return name + `{chain="` + s.Cfg.Chain + `",kind="` + kind + `"} ` + v + "\n"
 	}
 	for i, want := range []string{"1", "2", "3"} {
-		if err := s.recordBooksChain(context.Background(), gone); err != nil {
+		if err := s.recordBooksChain(context.Background(), chain.ChainView{Height: 100, Diffs: gone}); err != nil {
 			t.Fatal(err)
 		}
 		m := metric()
@@ -164,14 +172,102 @@ func TestReconcileBooksChainMetricsAndOneAlertPerQuarantine(t *testing.T) {
 			t.Fatalf("run %d: %s", i+1, m)
 		}
 	}
+	if b.opts.Height != 100 || b.opts.MinGap != s.Cfg.BooksChainMinGap || b.opts.MaxQuarantine != 5 || b.opts.MinGap != 5*time.Minute {
+		t.Fatalf("record options %+v (min gap %s)", b.opts, s.Cfg.BooksChainMinGap)
+	}
+	if !strings.Contains(metric(), `qv_btc_books_chain_last_read_timestamp_seconds{chain="`+s.Cfg.Chain+`"} `) {
+		t.Fatalf("no last-read timestamp: %s", metric())
+	}
 	if n := strings.Count(log.String(), "ALERT: BTC books vs chain drift: z:1 (reconcile)"); n != 1 {
 		t.Fatalf("%d ALERTs for one quarantine:\n%s", n, log)
 	}
 	// A read with none: 0, and the run count starts again.
-	if err := s.recordBooksChain(context.Background(), nil); err != nil {
+	if err := s.recordBooksChain(context.Background(), chain.ChainView{Height: 100}); err != nil {
 		t.Fatal(err)
 	}
 	if m := metric(); !strings.Contains(m, line("qv_btc_books_chain_diffs", chain.DiffRowGone, "0")) || !strings.Contains(m, line("qv_btc_books_chain_diff_runs", chain.DiffRowGone, "0")) {
 		t.Fatalf("after a clean read: %s", m)
+	}
+}
+
+// A read from a node behind the books (its height below what the deposit scan has read) records nothing and leaves the gauges as they were, with one
+// ALERT per episode; a record that fails leaves them as they were too (they are set only after it commits); a run held back by the cap ALERTs once per
+// episode, naming the outputs.
+func TestReconcileBooksChainNodeBehindCapAndMetricsAfterCommit(t *testing.T) {
+	ctx := context.Background()
+	s, fc := newSvc(t)
+	b := &resolveChain{fakeChain: fc}
+	s.Chain = b
+	log := captureLog(t)
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO chain_cursors (chain, next_height) VALUES ($1, 200) ON CONFLICT (chain) DO UPDATE SET next_height=200`, s.Cfg.Chain); err != nil {
+		t.Fatal(err)
+	}
+	metric := func() string {
+		var w bytes.Buffer
+		WriteBooksChainMetrics(&w)
+		return w.String()
+	}
+	gone := []chain.OutputDiff{{Output: "z:1", Kind: chain.DiffRowGone, Status: "available"}}
+	before := metric()
+	for range 2 {
+		if err := s.recordBooksChain(ctx, chain.ChainView{Height: 150, Diffs: gone}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b.runs != 0 || metric() != before {
+		t.Fatalf("a node behind the books: %d runs recorded, metrics changed:\n%s", b.runs, metric())
+	}
+	if n := strings.Count(log.String(), "ALERT: BTC books vs chain: the node is behind the books (height 150"); n != 1 {
+		t.Fatalf("%d node-behind ALERTs:\n%s", n, log)
+	}
+	// The scan's last block read is the node's: not behind.
+	b.recordErr = errors.New("boom")
+	if err := s.recordBooksChain(ctx, chain.ChainView{Height: 199, Diffs: gone}); err == nil {
+		t.Fatal("a failed record was not reported")
+	}
+	if metric() != before {
+		t.Fatalf("metrics set by a record that failed:\n%s", metric())
+	}
+	b.recordErr, b.capped = nil, []string{"z:1", "z:2", "z:3"}
+	for range 2 {
+		if err := s.recordBooksChain(ctx, chain.ChainView{Height: 199, Diffs: gone}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := strings.Count(log.String(), "ALERT: BTC books vs chain: 3 outputs are gone from the chain in two reads in a row, more than the 5 one run may quarantine"); n != 1 {
+		t.Fatalf("%d cap ALERTs:\n%s", n, log)
+	}
+	if !strings.Contains(metric(), `qv_btc_books_chain_diffs{chain="`+s.Cfg.Chain+`",kind="row_gone_no_attempt"} 1`) {
+		t.Fatalf("metrics after a committed record: %s", metric())
+	}
+	// Behind again later: a new episode, a new ALERT.
+	if err := s.recordBooksChain(ctx, chain.ChainView{Height: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(log.String(), "the node is behind the books"); n != 2 {
+		t.Fatalf("%d node-behind ALERTs after a second episode", n)
+	}
+}
+
+// The core's Reconcile timer runs on one replica at a time: a replica that does not get the lock skips its turn.
+func TestReconcileTimerTakesTheLock(t *testing.T) {
+	ctx := context.Background()
+	s, _ := newSvc(t)
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtext('qv-reconcile-timer:' || $1))`, s.Cfg.Chain); err != nil {
+		t.Fatal(err)
+	}
+	if ran, err := s.reconcileOnce(ctx); err != nil || ran {
+		t.Fatalf("with another replica holding the lock: ran %v, %v", ran, err)
+	}
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock(hashtext('qv-reconcile-timer:' || $1))`, s.Cfg.Chain); err != nil {
+		t.Fatal(err)
+	}
+	if ran, _ := s.reconcileOnce(ctx); !ran {
+		t.Fatal("the lock was free and the run did not happen")
 	}
 }

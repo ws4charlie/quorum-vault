@@ -119,6 +119,10 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 	}
 	var pending, signed, unknown, other int
 	for _, o := range owners {
+		if o.Kind == btc.OwnerKindClaimed && strings.HasPrefix(o.ID, "drift:") {
+			drift += o.Coins // quarantined by a worker of the version before VB2 (a rolling deploy); the next Reconcile run moves it over
+			continue
+		}
 		if o.Kind == btc.OwnerKindClaimed {
 			unknown += o.Coins
 			continue

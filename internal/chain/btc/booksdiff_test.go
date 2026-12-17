@@ -3,9 +3,11 @@ package btc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,21 +44,30 @@ func (e *wEnv) inTx(p *pgxpool.Pool, f func(pgx.Tx) error) error {
 	return tx.Commit(ctx)
 }
 
-// reconcileRun records one Reconcile read, as the core does (qv_core), of the given rows gone from the chain with no transaction of ours.
+// noLimits: a streak quarantines at its second run, and any number per run.
+var noLimits = chain.RecordOpts{Height: 100, MaxQuarantine: 1000}
+
+// reconcileRun records one Reconcile read, as the core does (qv_core), of the given rows gone from the chain with no transaction of ours, with no
+// minimum streak age and no cap.
 func (e *wEnv) reconcileRun(core *pgxpool.Pool, gone map[string]string) []string {
+	e.t.Helper()
+	return e.reconcileRunWith(core, gone, noLimits).Quarantined
+}
+
+func (e *wEnv) reconcileRunWith(core *pgxpool.Pool, gone map[string]string, o chain.RecordOpts) chain.RecordResult {
 	e.t.Helper()
 	var diffs []chain.OutputDiff
 	for op, st := range gone {
 		diffs = append(diffs, chain.OutputDiff{Output: op, Kind: chain.DiffRowGone, Status: st})
 	}
-	var q []string
+	var r chain.RecordResult
 	if err := e.inTx(core, func(tx pgx.Tx) (err error) {
-		_, q, err = e.a.RecordReconcileDiffs(context.Background(), tx, diffs)
+		r, err = e.a.RecordReconcileDiffs(context.Background(), tx, diffs, o)
 		return err
 	}); err != nil {
 		e.t.Fatal(err)
 	}
-	return q
+	return r
 }
 
 func (e *wEnv) status(txid string) string {
@@ -130,10 +141,10 @@ func TestReconcileQuarantinesARowGoneInTwoRunsInARow(t *testing.T) {
 	other := e.fund(100_000)
 	for range 3 {
 		if err := e.inTx(core, func(tx pgx.Tx) error {
-			_, q, err := e.a.RecordReconcileDiffs(ctx, tx, []chain.OutputDiff{{Output: op(other), Kind: chain.DiffRowGoneOwnAttempt, Status: "available"},
-				{Output: op(other), Kind: chain.DiffValue, Status: "available"}})
-			if len(q) != 0 {
-				t.Fatalf("quarantined %v for another kind", q)
+			r, err := e.a.RecordReconcileDiffs(ctx, tx, []chain.OutputDiff{{Output: op(other), Kind: chain.DiffRowGoneOwnAttempt, Status: "available"},
+				{Output: op(other), Kind: chain.DiffValue, Status: "available"}, {Output: op(other), Kind: chain.DiffQuarantinedOnChain, Status: "available"}}, noLimits)
+			if len(r.Quarantined) != 0 {
+				t.Fatalf("quarantined %v for another kind", r.Quarantined)
 			}
 			return err
 		}); err != nil {
@@ -146,7 +157,7 @@ func TestReconcileQuarantinesARowGoneInTwoRunsInARow(t *testing.T) {
 	// The worker cannot count Reconcile runs.
 	worker := e.rolePool("worker", dbtest.RoleWorker)
 	if err := e.inTx(worker, func(tx pgx.Tx) error {
-		_, _, err := e.a.RecordReconcileDiffs(ctx, tx, nil)
+		_, err := e.a.RecordReconcileDiffs(ctx, tx, nil, noLimits)
 		return err
 	}); err == nil {
 		t.Fatal("the worker role wrote btc_reconcile_runs")
@@ -324,4 +335,165 @@ func vb1MigrationSQL(t *testing.T) string {
 		t.Fatal("no data step in migrations/0058")
 	}
 	return s[i:]
+}
+
+// A streak quarantines only once it is old enough (MinGap) or the chain height moved on since it began: two reads back to back at one height do not.
+func TestReconcileStreakNeedsTimeOrANewBlock(t *testing.T) {
+	e := newWEnv(t)
+	core := e.rolePool("core", dbtest.RoleCore)
+	a, b := e.fund(100_000), e.fund(100_000)
+	gone := map[string]string{a + ":0": "available", b + ":0": "available"}
+	o := chain.RecordOpts{Height: 100, MinGap: time.Hour, MaxQuarantine: 10}
+	if r := e.reconcileRunWith(core, gone, o); len(r.Quarantined) != 0 {
+		t.Fatalf("run 1: %+v", r)
+	}
+	if r := e.reconcileRunWith(core, gone, o); len(r.Quarantined) != 0 {
+		t.Fatalf("run 2 at the same height, at once: %+v", r)
+	}
+	// An hour later (the streak's start moved back), at the same height: a.
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_books_chain_diffs SET streak_since = now() - interval '2 hours' WHERE outpoint=$1`, a+":0"); err != nil {
+		t.Fatal(err)
+	}
+	if r := e.reconcileRunWith(core, gone, o); len(r.Quarantined) != 1 || r.Quarantined[0] != a+":0" {
+		t.Fatalf("run 3, a's streak old enough: %+v", r)
+	}
+	// A new block: b too.
+	o.Height = 101
+	if r := e.reconcileRunWith(core, map[string]string{b + ":0": "available"}, o); len(r.Quarantined) != 1 || r.Quarantined[0] != b+":0" {
+		t.Fatalf("run 4, a new block: %+v", r)
+	}
+}
+
+// A run with more outputs to quarantine than the cap quarantines none and names them (a node restored from an old snapshot); once fewer are due, they are.
+func TestReconcileQuarantineCapHoldsAMassDiff(t *testing.T) {
+	e := newWEnv(t)
+	core := e.rolePool("core", dbtest.RoleCore)
+	gone := map[string]string{}
+	for range 3 {
+		gone[e.fund(100_000)+":0"] = "available"
+	}
+	o := chain.RecordOpts{Height: 100, MaxQuarantine: 2}
+	e.reconcileRunWith(core, gone, o)
+	r := e.reconcileRunWith(core, gone, o)
+	if len(r.Quarantined) != 0 || len(r.Capped) != 3 || e.count(StatusQuarantined) != 0 {
+		t.Fatalf("3 due over a cap of 2: %+v, quarantined rows %d", r, e.count(StatusQuarantined))
+	}
+	o.MaxQuarantine = 3
+	if r := e.reconcileRunWith(core, gone, o); len(r.Quarantined) != 3 || len(r.Capped) != 0 {
+		t.Fatalf("3 due under a cap of 3: %+v", r)
+	}
+}
+
+// A restore needs the output in a block: an output only in the mempool is refused like one the chain does not have.
+func TestOutputOnChainNeedsAConfirmation(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	id := e.fund(100_000)
+	if on, err := e.a.OutputOnChain(ctx, id+":0"); err != nil || !on {
+		t.Fatalf("confirmed: %v %v", on, err)
+	}
+	e.node.mu.Lock()
+	e.node.unconfirmed[id+":0"] = true
+	e.node.mu.Unlock()
+	if on, err := e.a.OutputOnChain(ctx, id+":0"); err != nil || on {
+		t.Fatalf("mempool only: %v %v", on, err)
+	}
+	e.node.mu.Lock()
+	e.node.spent[id+":0"] = true
+	e.node.mu.Unlock()
+	if on, err := e.a.OutputOnChain(ctx, id+":0"); err != nil || on {
+		t.Fatalf("spent: %v %v", on, err)
+	}
+}
+
+// The own-attempt kind: a row the chain does not have that a signed attempt of ours spends is ours in flight; an attempt the zone never signed (no
+// signed bytes) does not count.
+func TestAttemptSpendsCountsSignedAttemptsOnly(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	id := e.fund(100_000)
+	other := e.fund(100_000)
+	u, err := e.build("w1", 40_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := e.payload(u).Inputs[0]
+	if own, err := e.a.attemptSpends(ctx, in.TxID, in.Vout); err != nil || own {
+		t.Fatalf("a built, unsigned attempt: %v %v", own, err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET raw='\x00'::bytea, broadcast_at=now() WHERE owner_id='w1'`); err != nil {
+		t.Fatal(err)
+	}
+	if own, err := e.a.attemptSpends(ctx, in.TxID, in.Vout); err != nil || !own {
+		t.Fatalf("a signed attempt: %v %v", own, err)
+	}
+	spare := id
+	if in.TxID == id {
+		spare = other
+	}
+	if own, err := e.a.attemptSpends(ctx, spare, 0); err != nil || own {
+		t.Fatalf("an output no attempt spends: %v %v", own, err)
+	}
+}
+
+// Settle of a transaction of ours that spends a quarantined input (the check took it for drift; it was ours after all) marks it spent and closes the
+// diff record as settled.
+func TestSettleClosesTheRecordOfAQuarantinedInput(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	e.fund(100_000)
+	u, err := e.build("w1", 40_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.payload(u)
+	op := fmt.Sprintf("%s:%d", p.Inputs[0].TxID, p.Inputs[0].Vout)
+	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error {
+		_, _, err := e.a.QuarantineInput(ctx, tx, chain.MissingInput{Outpoint: op, Why: "spent"}, "withdrawal", "w1")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	built, _ := BuildUnsigned(p, e.a.acct)
+	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error { return e.a.Settle(ctx, tx, "withdrawal", "w1", built.TxID) }); err != nil {
+		t.Fatal(err)
+	}
+	var st, res, by string
+	if err := e.a.pool.QueryRow(ctx, `SELECT d.status, d.resolution, d.resolved_by FROM btc_books_chain_diffs d WHERE d.outpoint=$1`, op).Scan(&st, &res, &by); err != nil ||
+		st != "resolved" || res != "settled" || by != "settle" {
+		t.Fatalf("record %s %s %s %v", st, res, by, err)
+	}
+	if got := e.status(p.Inputs[0].TxID); got != "spent" {
+		t.Fatalf("row %s", got)
+	}
+}
+
+// During a rolling deploy a worker of the version before VB2 still quarantines with a claimed drift: owner id after the migration ran: the new pre-sign
+// check takes such a row as quarantined, and the next Reconcile run moves it over with a record.
+func TestReconcileAdoptsALegacyDriftClaim(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	core := e.rolePool("core", dbtest.RoleCore)
+	id := e.fund(100_000)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='claimed', owner_id='drift:spent:withdrawal w1; held for resend of old' WHERE txid=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error {
+		held, who, err := e.a.QuarantineInput(ctx, tx, chain.MissingInput{Outpoint: id + ":0", Why: "spent"}, "withdrawal", "w2")
+		if !held {
+			t.Fatalf("a legacy drift claim is not held (holder %q)", who)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcileRun(core, nil)
+	if got := e.diffOf(id + ":0"); got != "quarantined presign_spent migration found=withdrawal w1 held_for=old" {
+		t.Fatalf("adopted: %s", got)
+	}
+	e.reconcileRun(core, nil) // again: nothing more
+	var n int
+	if err := e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_books_chain_diffs WHERE outpoint=$1`, id+":0").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("records %d %v", n, err)
+	}
 }

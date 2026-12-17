@@ -3,10 +3,14 @@
 #
 #   qv_btc_books_chain_diffs{chain,kind}      differences at the last consistent read, every kind at 0 from the first read
 #   qv_btc_books_chain_diff_runs{chain,kind}  consistent reads in a row with that kind above 0
+#   qv_btc_books_chain_last_read_timestamp_seconds{chain}  the last consistent read (0 from start until the first: the core's Reconcile timer publishes it)
 #
 # The rule is "above 0 in 2 consecutive runs" (one run is not enough: a row is gone from the chain for a moment between a transaction of ours confirming and
 # Settle recording it). It reads the run count, not a `for:` duration, so it follows the Reconcile runs whatever their interval. A row gone from the chain with no
 # transaction of ours (row_gone_no_attempt) pages: an available one is quarantined at that same second run, and someone spent our coins. The other kinds open a ticket.
+# A quarantined output the chain has after all (quarantined_on_chain) opens a ticket at the first read: an operator verifies and restores it.
+# No consistent read for 20 minutes (4 timer intervals; 0 from start counts as none) pages: the books are not being checked, and nothing is
+# quarantined (a node behind the books, reads that keep being skipped, the timer stopped).
 groups:
   - name: qv-btc-books-chain
     rules:
@@ -17,8 +21,21 @@ groups:
           summary: "A Bitcoin output the books hold is gone from the chain and no transaction of ours spends it"
           description: "Two Reconcile reads in a row found it; an available output is quarantined (ALERT 'BTC books vs chain drift' in the core log). Find the spender, then resolve each output with POST /v2/btc/utxos/{outpoint}/resolve (docs/runbooks/btc-books-vs-chain.md)."
       - alert: QVBtcBooksChainDiff
-        expr: max by (chain, kind) (qv_btc_books_chain_diff_runs{kind!="row_gone_no_attempt"}) >= 2
+        expr: max by (chain, kind) (qv_btc_books_chain_diff_runs{kind!~"row_gone_no_attempt|quarantined_on_chain"}) >= 2
         labels: {severity: ticket}
         annotations:
           summary: "The Bitcoin output table and the chain disagree ({{ $labels.kind }}) in two Reconcile reads in a row"
           description: "GET /v2/reconcile lists each difference. Nothing is quarantined for this kind (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcBooksChainQuarantinedOnChain
+        expr: max by (chain) (qv_btc_books_chain_diffs{kind="quarantined_on_chain"}) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "A quarantined Bitcoin output is on the chain after all"
+          description: "{{ $value }} quarantined outputs are unspent in a block. Verify each, then restore it with POST /v2/btc/utxos/{outpoint}/resolve {\"action\": \"restore\"} (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcBooksChainStale
+        expr: max by (chain) (time() - qv_btc_books_chain_last_read_timestamp_seconds) > 1200
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
+          description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."

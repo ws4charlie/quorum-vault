@@ -321,6 +321,10 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 		if amt.Int64() != r.value {
 			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Kind: chain.DiffValue, Status: r.status, Detail: fmt.Sprintf("the table holds %d sats, the chain %s", r.value, amt)})
 		}
+		if r.status == StatusQuarantined {
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Kind: chain.DiffQuarantinedOnChain, Status: r.status,
+				Detail: "quarantined as books vs chain drift, but the chain has the output unspent: verify it and restore it"})
+		}
 		v.Balance[r.address].Add(v.Balance[r.address], amt)
 	}
 	for _, u := range us {

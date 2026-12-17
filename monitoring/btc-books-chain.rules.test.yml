@@ -36,3 +36,48 @@ tests:
               summary: "The Bitcoin output table and the chain disagree (hot_output_not_in_books) in two Reconcile reads in a row"
               description: "GET /v2/reconcile lists each difference. Nothing is quarantined for this kind (docs/runbooks/btc-books-vs-chain.md)."
       - {eval_time: 5m, alertname: QVBtcBooksChainRowGone, exp_alerts: []}
+  # quarantined but on chain: a ticket at the first read with one, none at 0
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_books_chain_diffs{job="qv-core",chain="btc",kind="quarantined_on_chain"}'
+        values: '0 2 2 0'
+      - series: 'qv_btc_books_chain_diff_runs{job="qv-core",chain="btc",kind="quarantined_on_chain"}'
+        values: '0 1 2 0'
+    alert_rule_test:
+      - {eval_time: 0m, alertname: QVBtcBooksChainQuarantinedOnChain, exp_alerts: []}
+      - eval_time: 5m
+        alertname: QVBtcBooksChainQuarantinedOnChain
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "A quarantined Bitcoin output is on the chain after all"
+              description: "2 quarantined outputs are unspent in a block. Verify each, then restore it with POST /v2/btc/utxos/{outpoint}/resolve {\"action\": \"restore\"} (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 10m, alertname: QVBtcBooksChainDiff, exp_alerts: []}
+      - {eval_time: 15m, alertname: QVBtcBooksChainQuarantinedOnChain, exp_alerts: []}
+  # the last read: fresh every 5 minutes, then it stops; 0 from start (never read) also pages after 20 minutes plus 5
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_books_chain_last_read_timestamp_seconds{job="qv-core",chain="btc"}'
+        values: '0 300 600 900 1200 1200 1200 1200 1200 1200 1200 1200 1200'
+      - series: 'qv_btc_books_chain_last_read_timestamp_seconds{job="qv-core",chain="btc-never"}'
+        values: '0x12'
+    alert_rule_test:
+      - {eval_time: 20m, alertname: QVBtcBooksChainStale, exp_alerts: []}
+      - eval_time: 30m
+        alertname: QVBtcBooksChainStale
+        exp_alerts:
+          - exp_labels: {severity: page, chain: btc-never}
+            exp_annotations:
+              summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
+              description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+      - eval_time: 50m
+        alertname: QVBtcBooksChainStale
+        exp_alerts:
+          - exp_labels: {severity: page, chain: btc}
+            exp_annotations:
+              summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
+              description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+          - exp_labels: {severity: page, chain: btc-never}
+            exp_annotations:
+              summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
+              description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."

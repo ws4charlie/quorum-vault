@@ -396,13 +396,19 @@ func (s *Service) screen(ctx context.Context, w Withdrawal) string {
 	return ""
 }
 
-// releaseOrphanHolds gives back the output a cancelled batch held for its members when none of them is waiting for it any more (all were paid,
-// voided or parked).
+// releaseOrphanHolds gives back the output a cancelled batch held for its members when none of them is waiting for it any more:
+//   - a batch that still marks its hold (resend_held): all members paid, voided or parked;
+//   - a batch whose hold was given back to it after resend_held was cleared (an operator restored a quarantined held output: the row is reserved
+//     resend/<batch> again, docs/runbooks/btc-books-vs-chain.md): all members ended, paid or voided. A parked member may still be resumed and paid
+//     from it, so it keeps the hold.
 func (s *Service) releaseOrphanHolds(ctx context.Context, bb chain.BatchBuilder, partitionID string) error {
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT b.id FROM btc_batches b WHERE b.chain=$1 AND b.partition_id=$2 AND b.status='cancelled' AND b.resend_held
-			AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.resend_of=b.id AND w.status NOT IN ('confirmed','failed')
-				AND COALESCE(w.failure_reason,'') NOT LIKE 'parked:%') FOR UPDATE OF b`, s.Cfg.Chain, partitionID)
+		rows, err := tx.Query(ctx, `SELECT b.id FROM btc_batches b WHERE b.chain=$1 AND b.partition_id=$2 AND b.status='cancelled' AND (
+			(b.resend_held AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.resend_of=b.id AND w.status NOT IN ('confirmed','failed')
+				AND COALESCE(w.failure_reason,'') NOT LIKE 'parked:%'))
+			OR (NOT b.resend_held AND EXISTS (SELECT 1 FROM btc_utxos u WHERE u.chain=b.chain AND u.status='reserved' AND u.owner_kind='resend' AND u.owner_id=b.id)
+				AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.resend_of=b.id AND (w.status NOT IN ('confirmed','failed') OR COALESCE(w.failure_reason,'') LIKE 'parked:%'))))
+			FOR UPDATE OF b`, s.Cfg.Chain, partitionID)
 		if err != nil {
 			return err
 		}

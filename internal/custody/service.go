@@ -55,6 +55,8 @@ type Service struct {
 	sweepAlerted sync.Map // address -> true: the ALERT for a refused sweep of a later key generation was given (per process)
 
 	reconSkipSince  atomic.Int64 // Unix time the chain comparisons of Reconcile began to be skipped (0: they are not)
+	nodeBehind      atomic.Bool  // the last Reconcile read came from a node behind the books (ALERTed once per episode: booksdiff.go)
+	capAlerted      atomic.Bool  // the last Reconcile run held back more quarantines than the cap (ALERTed once per episode)
 	scanSeen        scanWatch    // where the scan cursor was last seen and since when (Reconcile: a cursor that does not move while the chain does is a stuck scan)
 	mismatchAlerted atomic.Bool  // the "destination changed on chain" ALERT was given and the mismatch has not cleared since
 

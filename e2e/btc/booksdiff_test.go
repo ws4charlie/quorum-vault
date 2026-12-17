@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"testing"
+	"time"
 )
 
 // coreMetric reads one sample of the core's metrics (-1 when it is not there).
@@ -36,7 +37,7 @@ func (s *system) reconcileRun() {
 func (s *system) coreLogHas(sub string) bool { return fileContains(s.core.log, sub) }
 
 // Books vs chain at Reconcile (VB2): a booked available hot output that is spent outside the system (as a leaked key would) is seen by the first
-// Reconcile and quarantined by the second, with an ALERT and the metric above 0; a withdrawal is still paid, from the other outputs; restore is
+// Reconcile and quarantined by a later one across a new block, with an ALERT and the metric above 0; a withdrawal is still paid, from the other outputs; restore is
 // refused while the chain lacks the output, and resolve spent closes it and brings the metric back to 0. The output is made with a books row for an
 // output of the node's own wallet, which the wallet then spends. Before VB2 the row stayed available after any number of Reconcile runs.
 func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *testing.T) {
@@ -106,7 +107,13 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	if v := s.coreMetric("qv_btc_books_chain_diffs", gone); v != 1 {
 		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v after one run, want 1", gone, v)
 	}
-	// Two runs: quarantined, ALERTed, the metric still above 0.
+	// Two runs, a block apart (two reads back to back do not count: the streak needs time or a new block): quarantined, ALERTed, the metric still
+	// above 0.
+	s.reconcileRun()
+	if st := status(); st != "available" {
+		t.Fatalf("two reads back to back quarantined the output (%s)", st)
+	}
+	s.node.mine(1, "")
 	s.reconcileRun()
 	if st := status(); st != "quarantined" {
 		t.Fatalf("after two Reconcile runs the output is %s, want quarantined", st)
@@ -157,5 +164,42 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	s.reconcileRun()
 	if v := s.coreMetric("qv_btc_books_chain_diffs", gone); v != 0 {
 		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v after resolve spent, want 0", gone, v)
+	}
+}
+
+// A quarantined hot output that the chain has after all (a pre-sign check against a node that was behind) is reported as quarantined_on_chain; restore
+// gives it back (the chain is asked again) and the report clears.
+func TestWithdrawalBooksVsChainQuarantinedOnChainIsRestored(t *testing.T) {
+	s := withdrawalSystem(t, opts{}, 20_000_000, 20_000_000)
+	ptx := s.node.pay(map[string]string{s.hotAddr: btcAmount(7_000_000)})
+	s.node.mine(6, "")
+	var vout int
+	s.waitFor(60*time.Second, "the payment to the hot address is recorded", func() bool {
+		return s.pool.QueryRow(s.ctx, `SELECT vout FROM btc_utxos WHERE chain=$1 AND txid=$2 AND status='available'`, s.chain, ptx).Scan(&vout) == nil
+	})
+	op := fmt.Sprintf("%s:%d", ptx, vout)
+	// Quarantined by mistake, as a pre-sign check against a node that was behind would.
+	if _, err := s.pool.Exec(s.ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, quarantined_at) VALUES ('bcd-e2e', $1, $2, 'presign_missing', 'presign', 'quarantined', now())`,
+		s.chain, op); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.pool.Exec(s.ctx, `UPDATE btc_utxos SET status='quarantined', owner_kind='quarantine', owner_id='bcd-e2e' WHERE chain=$1 AND txid=$2 AND vout=$3`, s.chain, ptx, vout); err != nil {
+		t.Fatal(err)
+	}
+	onChain := fmt.Sprintf(`chain=%q,kind="quarantined_on_chain"`, s.chain)
+	s.reconcileRun()
+	if v := s.coreMetric("qv_btc_books_chain_diffs", onChain); v != 1 {
+		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v, want 1", onChain, v)
+	}
+	if code, out := s.call("POST", "/v2/btc/utxos/"+op+"/resolve", map[string]any{"action": "restore", "reason": "on chain after all (e2e)"}); code != 200 || out["changed"] != true {
+		t.Fatalf("restore: %d %v", code, out)
+	}
+	var st string
+	if err := s.pool.QueryRow(s.ctx, `SELECT status FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, s.chain, ptx, vout).Scan(&st); err != nil || st != "available" {
+		t.Fatalf("after restore: %s %v", st, err)
+	}
+	s.reconcileRun()
+	if v := s.coreMetric("qv_btc_books_chain_diffs", onChain); v != 0 {
+		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v after the restore, want 0", onChain, v)
 	}
 }

@@ -306,7 +306,7 @@ func (s *Service) reconcileBTC(ctx context.Context, rep *Report) error {
 			for _, ck := range checks {
 				rep.add(ck)
 			}
-			if err := s.recordBooksChain(ctx, view.Diffs); err != nil {
+			if err := s.recordBooksChain(ctx, view); err != nil {
 				return err
 			}
 			rep.ChainHeight = view.Height

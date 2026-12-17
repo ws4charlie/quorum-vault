@@ -494,8 +494,18 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 		return err
 	}
 	for _, in := range p.Inputs {
-		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='spent', updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, in.TxID, in.Vout); err != nil {
+		// A quarantined input (a transaction of ours spent it after all: the pre-sign check or Reconcile took it for drift) closes its diff record too.
+		var was string
+		err := tx.QueryRow(ctx, `UPDATE btc_utxos u SET status='spent', updated_at=now() FROM (SELECT status, owner_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3 FOR UPDATE) o
+			WHERE u.chain=$1 AND u.txid=$2 AND u.vout=$3 RETURNING CASE WHEN o.status=$4 THEN o.owner_id ELSE '' END`, a.cfg.Chain, in.TxID, in.Vout, StatusQuarantined).Scan(&was)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if was != "" {
+			if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET status='resolved', resolution='settled', resolved_by='settle', resolved_at=now(),
+				reason='the transaction of ours that spends it confirmed: ' || $2 WHERE id=$1 AND status IN ('observed','quarantined')`, was, txid); err != nil {
+				return err
+			}
 		}
 	}
 	// A CPFP child that confirmed spent the change of this send: the change never becomes a coin, the child's output does (it is the child that is the

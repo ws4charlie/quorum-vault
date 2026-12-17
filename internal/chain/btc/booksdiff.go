@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -26,11 +27,12 @@ const (
 	diffSourceReconcile = "reconcile"
 )
 
-// attemptSpends says whether a transaction of ours (any attempt, sent or not) has the output among its inputs.
+// attemptSpends says whether a signed transaction of ours (an attempt with its signed bytes: it was given to the node) has the output among its inputs.
+// A built attempt the zone never signed cannot have spent it.
 func (a *Adapter) attemptSpends(ctx context.Context, txid string, vout uint32) (bool, error) {
 	probe, _ := json.Marshal([]map[string]any{{"txid": txid, "vout": vout}})
 	var ok bool
-	err := a.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND payload->'inputs' @> $2::jsonb)`, a.cfg.Chain, string(probe)).Scan(&ok)
+	err := a.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND raw IS NOT NULL AND payload->'inputs' @> $2::jsonb)`, a.cfg.Chain, string(probe)).Scan(&ok)
 	return ok, err
 }
 
@@ -99,6 +101,8 @@ func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.Missi
 	switch {
 	case status == StatusQuarantined:
 		return true, "", nil
+	case status == "reserved" && okind == OwnerKindClaimed && strings.HasPrefix(oid, legacyDriftPrefix):
+		return true, "", nil // quarantined by a worker of the version before (a rolling deploy): Reconcile moves it over (adoptLegacyDrift)
 	case status == "available":
 	case status == "reserved" && okind == ownerKind && oid == ownerID:
 	case status == "reserved" && okind == ownerKindResend:
@@ -117,18 +121,29 @@ func (a *Adapter) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.Missi
 }
 
 // RecordReconcileDiffs records the differences of one consistent Reconcile read as the next run of the chain (chain.BooksChainDiffer):
-//   - a DiffRowGone on an available row is observed; seen again by the very next run (and the row still available) it is quarantined. Two runs, not
-//     one: a row is gone from the chain for a moment between a transaction of ours confirming and Settle recording it;
+//   - a DiffRowGone on an available row is observed; seen again by the very next run (and the row still available), it is quarantined once its streak
+//     is old enough: begun at least o.MinGap ago, or at a lower chain height than this read's. Two runs, not one: a row is gone from the chain for a
+//     moment between a transaction of ours confirming and Settle recording it; and not two reads back to back;
+//   - more candidates than o.MaxQuarantine in one run: none is quarantined (they are returned as Capped; their streaks go on). A node restored from
+//     an old snapshot reads every newer output as gone, and that is not a theft to act on output by output;
 //   - a DiffRowGone on a quarantined row updates its record (the books still disagree until an operator resolves it);
 //   - a reserved row is never quarantined here: it belongs to a live workflow (the pre-sign check and the workflow's own outcome handle it);
 //   - an observation the run does not see again is cleared, so a row back on chain, or settled, starts over.
-func (a *Adapter) RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []chain.OutputDiff) (int64, []string, error) {
-	var run int64
+func (a *Adapter) RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []chain.OutputDiff, o chain.RecordOpts) (chain.RecordResult, error) {
+	var res chain.RecordResult
 	if err := tx.QueryRow(ctx, `INSERT INTO btc_reconcile_runs (chain, run) VALUES ($1, 1) ON CONFLICT (chain) DO UPDATE SET run = btc_reconcile_runs.run + 1 RETURNING run`,
-		a.cfg.Chain).Scan(&run); err != nil {
-		return 0, nil, err
+		a.cfg.Chain).Scan(&res.Run); err != nil {
+		return res, err
 	}
-	var quarantined []string
+	if err := a.adoptLegacyDrift(ctx, tx); err != nil {
+		return res, err
+	}
+	run, height := res.Run, int64(o.Height)
+	type candidate struct {
+		id, op, txid string
+		vout         int
+	}
+	var due []candidate
 	for _, d := range diffs {
 		if d.Kind != chain.DiffRowGone || (d.Status != "available" && d.Status != StatusQuarantined) {
 			continue
@@ -143,65 +158,93 @@ func (a *Adapter) RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []c
 			continue
 		}
 		if err != nil {
-			return 0, nil, err
+			return res, err
 		}
 		if status != d.Status { // the row changed since the read (Settle, a build): this run says nothing about it
 			continue
 		}
 		var id string
 		var last *int64
-		err = tx.QueryRow(ctx, `SELECT id, last_seen_run FROM btc_books_chain_diffs WHERE chain=$1 AND outpoint=$2 AND status IN ('observed','quarantined') FOR UPDATE`,
-			a.cfg.Chain, d.Output).Scan(&id, &last)
+		var old bool
+		err = tx.QueryRow(ctx, `SELECT id, last_seen_run, COALESCE(now() - streak_since >= $3::interval OR $4 > streak_height, false)
+			FROM btc_books_chain_diffs WHERE chain=$1 AND outpoint=$2 AND status IN ('observed','quarantined') FOR UPDATE`,
+			a.cfg.Chain, d.Output, o.MinGap, height).Scan(&id, &last, &old)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return 0, nil, err
+			return res, err
 		}
 		if status == StatusQuarantined {
 			if id != "" {
 				if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET last_seen_run=$2, last_seen_at=now(), first_seen_run=COALESCE(first_seen_run, $2) WHERE id=$1`, id, run); err != nil {
-					return 0, nil, err
+					return res, err
 				}
 			}
 			continue
 		}
 		if id == "" {
-			if _, err := tx.Exec(ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, detail, first_seen_run, last_seen_run)
-				VALUES ($1,$2,$3,$4,$5,'observed',$6,$7,$7)`, "bcd-"+uuid.NewString(), a.cfg.Chain, d.Output, d.Kind, diffSourceReconcile, d.Detail, run); err != nil {
-				return 0, nil, err
+			if _, err := tx.Exec(ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, detail, first_seen_run, last_seen_run, streak_since, streak_height)
+				VALUES ($1,$2,$3,$4,$5,'observed',$6,$7,$7,now(),$8)`, "bcd-"+uuid.NewString(), a.cfg.Chain, d.Output, d.Kind, diffSourceReconcile, d.Detail, run, height); err != nil {
+				return res, err
 			}
 			continue
 		}
 		if last == nil || *last != run-1 { // not seen by the run before: the streak starts again
-			if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET first_seen_run=$2, last_seen_run=$2, last_seen_at=now() WHERE id=$1`, id, run); err != nil {
-				return 0, nil, err
+			if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET first_seen_run=$2, last_seen_run=$2, last_seen_at=now(), streak_since=now(), streak_height=$3 WHERE id=$1`,
+				id, run, height); err != nil {
+				return res, err
 			}
 			continue
 		}
-		if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET status='quarantined', quarantined_at=now(), last_seen_run=$2, last_seen_at=now() WHERE id=$1`, id, run); err != nil {
-			return 0, nil, err
+		if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET last_seen_run=$2, last_seen_at=now() WHERE id=$1`, id, run); err != nil {
+			return res, err
 		}
-		if err := a.quarantineRow(ctx, tx, txid, vout, id); err != nil {
-			return 0, nil, err
+		if old {
+			due = append(due, candidate{id, d.Output, txid, vout})
 		}
-		quarantined = append(quarantined, d.Output)
+	}
+	if len(due) > o.MaxQuarantine {
+		for _, c := range due {
+			res.Capped = append(res.Capped, c.op)
+		}
+		due = nil
+	}
+	for _, c := range due {
+		if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET status='quarantined', quarantined_at=now() WHERE id=$1`, c.id); err != nil {
+			return res, err
+		}
+		if err := a.quarantineRow(ctx, tx, c.txid, c.vout, c.id); err != nil {
+			return res, err
+		}
+		res.Quarantined = append(res.Quarantined, c.op)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET status='cleared', last_seen_at=now() WHERE chain=$1 AND status='observed' AND (last_seen_run IS NULL OR last_seen_run < $2)`,
 		a.cfg.Chain, run); err != nil {
-		return 0, nil, err
+		return res, err
 	}
-	return run, quarantined, nil
+	return res, nil
 }
 
-// OutputOnChain says whether the chain has the output unspent, the mempool included (chain.BooksChainDiffer).
+// OutputOnChain says whether the chain has the output unspent in a block (chain.BooksChainDiffer): gettxout with the mempool included, so an
+// output a mempool transaction spends reads as not there, and at least one confirmation, so an output only in the mempool (which may never confirm)
+// reads as not there either.
 func (a *Adapter) OutputOnChain(ctx context.Context, outpoint string) (bool, error) {
 	txid, vout, ok := splitOutpoint(outpoint)
 	if !ok {
 		return false, fmt.Errorf("btc: bad outpoint %q", outpoint)
 	}
-	var o json.RawMessage
-	if err := a.rpc.Call(ctx, &o, "gettxout", txid, vout, true); err != nil {
+	var raw json.RawMessage
+	if err := a.rpc.Call(ctx, &raw, "gettxout", txid, vout, true); err != nil {
 		return false, fmt.Errorf("btc: gettxout %s: %w", outpoint, err)
 	}
-	return string(o) != "null" && len(o) != 0, nil
+	if string(raw) == "null" || len(raw) == 0 {
+		return false, nil
+	}
+	var o struct {
+		Confirmations int64 `json:"confirmations"`
+	}
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return false, fmt.Errorf("btc: gettxout %s: %w", outpoint, err)
+	}
+	return o.Confirmations >= 1, nil
 }
 
 // ResolveQuarantined closes the diff record of a quarantined output (chain.BooksChainDiffer):
@@ -285,3 +328,26 @@ func (a *Adapter) QuarantinedUnder(ctx context.Context, partitionID string, gen 
 }
 
 var _ chain.BooksChainDiffer = (*Adapter)(nil)
+
+// legacyDriftPrefix is the owner id prefix under OwnerKindClaimed of an output quarantined by the version before VB2: "drift:<why>:<owner_kind>
+// <owner_id>[; held for resend of <batch>]".
+const legacyDriftPrefix = "drift:"
+
+// adoptLegacyDrift moves every output the version before VB2 quarantined (reserved, claimed, owner id drift:...) onto the quarantined status with a
+// diff record: the data step of migrations/0058, run again by each Reconcile run, because during a rolling deploy a worker of the old version may still
+// quarantine that way after the migration ran. Until then the new code takes such a row as quarantined (QuarantineInput holds it).
+func (a *Adapter) adoptLegacyDrift(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `WITH moved AS (
+		SELECT chain, txid, vout, owner_id, updated_at, 'bcd-' || md5(chain || ':' || txid || ':' || vout || ':vb1:' || owner_id) AS id
+		FROM btc_utxos WHERE chain=$1 AND status='reserved' AND owner_kind=$2 AND owner_id LIKE $3 || '%' FOR UPDATE),
+	rec AS (
+		INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, detail, found_by, held_for_resend, first_seen_at, last_seen_at, quarantined_at)
+		SELECT id, chain, txid || ':' || vout, 'presign_' || split_part(owner_id, ':', 2), 'migration', 'quarantined', 'moved from the VB1 drift claim: ' || owner_id,
+			split_part(substr(owner_id, length('drift:' || split_part(owner_id, ':', 2) || ':') + 1), '; held for resend of ', 1),
+			NULLIF(split_part(owner_id, '; held for resend of ', 2), ''), updated_at, updated_at, updated_at
+		FROM moved ON CONFLICT DO NOTHING RETURNING id)
+	UPDATE btc_utxos u SET status=$4, owner_kind=$5, owner_id=m.id, updated_at=now() FROM moved m
+	WHERE u.chain=m.chain AND u.txid=m.txid AND u.vout=m.vout AND m.id IN (SELECT id FROM rec)`,
+		a.cfg.Chain, OwnerKindClaimed, legacyDriftPrefix, StatusQuarantined, OwnerKindQuarantine)
+	return err
+}

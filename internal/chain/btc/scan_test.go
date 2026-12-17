@@ -25,6 +25,7 @@ type fakeNode struct {
 	sendErr     *RPCError
 	refuse      map[string]bool // raw transactions (hex) the node refuses as stuck, whatever sendErr says
 	spent       map[string]bool // "txid:vout" -> spent on chain (gettxout answers null)
+	unconfirmed map[string]bool // "txid:vout" -> only in the mempool (gettxout answers 0 confirmations)
 	estimate    float64         // sat/vB the node answers to estimatesmartfee; 0: no estimate
 	mempoolMin  float64         // sat/vB the node answers to getmempoolinfo as its minimum mempool fee
 	beforeTxOut func()          // called (unlocked state allowed) before gettxout answers, to change the chain between two reads
@@ -36,7 +37,7 @@ type out struct {
 }
 
 func newNode(t *testing.T) *fakeNode {
-	n := &fakeNode{txs: map[string]int64{}, spent: map[string]bool{}}
+	n := &fakeNode{txs: map[string]int64{}, spent: map[string]bool{}, unconfirmed: map[string]bool{}}
 	n.srv = httptest.NewServer(http.HandlerFunc(n.serve))
 	t.Cleanup(n.srv.Close)
 	n.mine(nil...) // genesis
@@ -90,6 +91,9 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res = map[string]any{"bestblock": "x", "confirmations": 10, "value": 1}
+		if n.unconfirmed[fmt.Sprintf("%s:%d", id, vout)] {
+			res = map[string]any{"bestblock": "x", "confirmations": 0, "value": 1}
+		}
 	case "sendrawtransaction":
 		var raw string
 		json.Unmarshal(req.Params[0], &raw)

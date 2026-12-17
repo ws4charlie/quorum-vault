@@ -5,6 +5,7 @@
 package custody
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,6 +90,21 @@ type ReconcileFile struct {
 	// ScanStuckAfter is how long the scan cursor may stay where it is while the safe head is ahead of it before "scan_caught_up" raises an ALERT.
 	// Default 5m: a healthy scan reads every few seconds, so a cursor that has not moved for that long is stuck, whatever the lag in blocks.
 	ScanStuckAfter string `json:"scan_stuck_after"`
+	// Interval is how often qv-core runs Reconcile on its own (one replica at a time: an advisory lock), independent of the console. Default 5m, the
+	// interval the books-vs-chain alerts and runbook assume (docs/runbooks/btc-books-vs-chain.md). "off" turns the timer off.
+	Interval string `json:"interval"`
+	// BooksChain configures the Bitcoin books-vs-chain auto-quarantine (docs/runbooks/btc-books-vs-chain.md).
+	BooksChain BooksChainFile `json:"books_chain"`
+}
+
+// BooksChainFile configures the Bitcoin books-vs-chain auto-quarantine of Reconcile.
+type BooksChainFile struct {
+	// MinGap is how long after the first sighting the second may quarantine (unless the chain height advanced between them). Default: the Reconcile
+	// interval (5m), so two reads made back to back (a timer run and a GET /v2/reconcile) are not "two runs".
+	MinGap string `json:"min_gap"`
+	// MaxQuarantinePerRun: a run that would quarantine more outputs than this quarantines none and raises an ALERT instead (a node restored from an
+	// old snapshot reads every newer output as gone). Default 5.
+	MaxQuarantinePerRun int `json:"max_quarantine_per_run"`
 }
 
 // ColdFile configures hot-to-cold moves. Without addresses and limits nothing is moved. The business config's copy of the
@@ -266,6 +282,10 @@ type Config struct {
 	// ReconcileMaxScanLag and ReconcileScanStuckAfter: see ReconcileFile.
 	ReconcileMaxScanLag     uint64
 	ReconcileScanStuckAfter time.Duration
+	// ReconcileInterval: the core's own Reconcile timer (0: off). BooksChainMinGap and BooksChainMaxQuarantine: see BooksChainFile.
+	ReconcileInterval       time.Duration
+	BooksChainMinGap        time.Duration
+	BooksChainMaxQuarantine int
 	MinSweepWei             *big.Int
 	PlanInterval            time.Duration
 
@@ -679,6 +699,17 @@ func (f File) Build() (*Config, error) {
 	}
 	if c.ReconcileScanStuckAfter, err = dur("reconcile scan_stuck_after", f.Reconcile.ScanStuckAfter, 5*time.Minute); err != nil {
 		return nil, err
+	}
+	if f.Reconcile.Interval != "off" {
+		if c.ReconcileInterval, err = dur("reconcile interval", f.Reconcile.Interval, 5*time.Minute); err != nil {
+			return nil, err
+		}
+	}
+	if c.BooksChainMinGap, err = dur("reconcile books_chain min_gap", f.Reconcile.BooksChain.MinGap, cmp.Or(c.ReconcileInterval, 5*time.Minute)); err != nil {
+		return nil, err
+	}
+	if c.BooksChainMaxQuarantine = f.Reconcile.BooksChain.MaxQuarantinePerRun; c.BooksChainMaxQuarantine <= 0 {
+		c.BooksChainMaxQuarantine = 5
 	}
 	if c.ReconcileMaxScanLag = f.Reconcile.MaxScanLagBlocks; c.ReconcileMaxScanLag == 0 {
 		switch c.Family {

@@ -273,10 +273,13 @@ const (
 	DiffHotNotInBooks = "hot_output_not_in_books"
 	// DiffDepositUnexplained: an unspent output on a deposit address that no deposit of ours explains.
 	DiffDepositUnexplained = "deposit_output_unexplained"
+	// DiffQuarantinedOnChain: a quarantined row whose output the chain has unspent (a pre-sign check against a node that was behind, a reorg that
+	// brought it back): an operator verifies and restores it.
+	DiffQuarantinedOnChain = "quarantined_on_chain"
 )
 
 // DiffKinds is every kind, in the order the metric lists them.
-var DiffKinds = []string{DiffRowGone, DiffRowGoneOwnAttempt, DiffValue, DiffHotNotInBooks, DiffDepositUnexplained}
+var DiffKinds = []string{DiffRowGone, DiffRowGoneOwnAttempt, DiffValue, DiffHotNotInBooks, DiffDepositUnexplained, DiffQuarantinedOnChain}
 
 // ChainView is what the chain says, put in the terms of the books at this moment, for a chain cell that keeps its own outputs (Bitcoin). The
 // books and the chain differ by things the cell can name from its own records of the transactions it sent; the view leaves those out of the
@@ -357,14 +360,28 @@ type InputChecker interface {
 // BooksChainDiffer is implemented by a chain cell that keeps its own outputs and can quarantine those the chain does not have (Bitcoin): Reconcile
 // records what it saw and quarantines a row gone in two runs in a row, and an operator resolves a quarantined output.
 type BooksChainDiffer interface {
-	// RecordReconcileDiffs records the differences of one consistent Reconcile read, in tx, as the next run: it returns the run and the outputs it
-	// quarantined (DiffRowGone on an available row, also seen by the run before).
-	RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []OutputDiff) (run int64, quarantined []string, err error)
+	// RecordReconcileDiffs records the differences of one consistent Reconcile read, in tx, as the next run (RecordOpts: the read's chain height,
+	// the minimum age of a streak, the cap on quarantines per run).
+	RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []OutputDiff, o RecordOpts) (RecordResult, error)
 	// OutputOnChain says whether the chain has the output unspent (the mempool included).
 	OutputOnChain(ctx context.Context, outpoint string) (bool, error)
 	// ResolveQuarantined closes the diff record of a quarantined output, in tx: ResolveSpent marks it spent; ResolveRestore gives it back (onChain
 	// must be true: the caller looked first). Repeating a resolve that was made changes nothing (Changed false).
 	ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, action, by, reason string, onChain bool) (Resolution, error)
+}
+
+// RecordOpts are the limits of one RecordReconcileDiffs.
+type RecordOpts struct {
+	Height        uint64        // the chain height of the read
+	MinGap        time.Duration // a streak quarantines only once it is this old, or the chain height advanced since it began
+	MaxQuarantine int           // more candidates than this in one run: none is quarantined (Capped lists them)
+}
+
+// RecordResult is what one RecordReconcileDiffs did.
+type RecordResult struct {
+	Run         int64
+	Quarantined []string // outputs quarantined by this run
+	Capped      []string // outputs that would have been, had there not been more than MaxQuarantine of them
 }
 
 // The actions of ResolveQuarantined.

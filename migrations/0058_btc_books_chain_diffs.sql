@@ -20,10 +20,12 @@ CREATE TABLE btc_books_chain_diffs (
     held_for_resend text,                    -- the cancelled batch whose members the output was held for (owner kind resend), if it was
     first_seen_run  bigint,                  -- Reconcile runs (btc_reconcile_runs) that saw it: the first and the last of the current streak
     last_seen_run   bigint,
+    streak_since    timestamptz,             -- when the current streak of Reconcile sightings began, and the chain height then: the streak quarantines
+    streak_height   bigint,                  -- only once it is old enough (min_gap) or the chain moved on
     first_seen_at   timestamptz NOT NULL DEFAULT now(),
     last_seen_at    timestamptz NOT NULL DEFAULT now(),
     quarantined_at  timestamptz,
-    resolution      text CHECK (resolution IN ('spent', 'restored')),
+    resolution      text CHECK (resolution IN ('spent', 'restored', 'settled')), -- settled: a transaction of ours that spent it was recorded
     resolved_by     text,
     reason          text,
     resolved_at     timestamptz,

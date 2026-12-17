@@ -310,9 +310,10 @@ func TestBTCHeldNoteNamesDriftQuarantine(t *testing.T) {
 	}
 	fc.reserved = []btc.ReservedOwner{
 		{Kind: btc.OwnerKindClaimed, ID: "intent-9", Coins: 1},
+		{Kind: btc.OwnerKindClaimed, ID: "drift:spent:withdrawal w1", Coins: 1}, // a worker of the version before VB2, during a rolling deploy
 	}
 	note := s.btcHeldNote(context.Background(), fc, "p", 1)
-	if !strings.Contains(note, "2 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held by a payment the zone says it claimed") {
+	if !strings.Contains(note, "3 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held by a payment the zone says it claimed") {
 		t.Fatalf("note %q", note)
 	}
 }
