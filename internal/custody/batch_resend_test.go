@@ -32,7 +32,7 @@ func (c *resendGoneChain) BuildBatch(_ context.Context, _ pgx.Tx, _ string, part
 	c.builds = append(c.builds, ids)
 	if len(group) > 0 {
 		return chain.BatchBuild{}, &chain.BatchMemberError{ID: group[0], Group: group,
-			Err: fmt.Errorf("%w: batch old: held output ab:0 quarantined as books vs chain drift (drift:spent:batch b1; held for resend of old)", chain.ErrResendHoldGone)}
+			Err: fmt.Errorf("%w: batch old: held output ab:0 quarantined as books vs chain drift (record bcd-1)", chain.ErrResendHoldGone)}
 	}
 	shares := make([]uint64, len(members))
 	return chain.BatchBuild{Tx: chain.UnsignedTx{Chain: testChain, Digest: []byte{4, 2}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: partitionID, Path: "1/0"}},
@@ -115,5 +115,83 @@ func TestABatchParksAResendGroupWhoseHeldOutputIsGoneAndPaysTheMemberBehindIt(t 
 	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM withdrawals WHERE id = ANY($1) AND queued_at IS NOT NULL AND batch_id IS NULL AND status='approved'
 		AND COALESCE(failure_reason,'') NOT LIKE 'parked:%'`, ids[:2]).Scan(&queued); err != nil || queued != 0 {
 		t.Fatalf("%d group members still queued (%v)", queued, err)
+	}
+}
+
+// restoredHoldChain gives back the outputs held for a cancelled batch's resend as the BTC adapter does, and records which batches it released.
+type restoredHoldChain struct {
+	*resendGoneChain
+	released []string
+}
+
+func (c *restoredHoldChain) ReleaseResend(ctx context.Context, tx pgx.Tx, old string) error {
+	c.released = append(c.released, old)
+	_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL WHERE owner_kind='resend' AND owner_id=$1 AND status='reserved'`, old)
+	return err
+}
+
+// A held output that an operator restored after its batch's hold was given up (resend_held false: the members were parked) is held for the batch again.
+// It is released once every member has ended (paid or voided), and not while one is parked (it may still be resumed and paid from it).
+func TestARestoredResendHoldIsReleasedWhenItsMembersEnd(t *testing.T) {
+	ctx := context.Background()
+	s, fc := newSvc(t)
+	rc := &restoredHoldChain{resendGoneChain: &resendGoneChain{fakeChain: fc}}
+	s.Chain = rc
+	if _, _, err := s.CreateCustomer(ctx, "ops", "c1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		return s.transfer(ctx, tx, "pre", depAcct(testChain, "ETH"), custAcct("c1", testChain, "ETH"), big.NewInt(1000), nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	to := common.HexToAddress("0x52908400098527886E0F7030069857D2E4169EE7").Hex()
+	var ids []string
+	var part string
+	for i := 0; i < 2; i++ {
+		w, _, err := s.RequestWithdrawal(ctx, WithdrawalRequest{Actor: "ini", IdempotencyKey: fmt.Sprint("k", i), Customer: "c1", Asset: "ETH", To: to, Amount: big.NewInt(100)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, w.ID)
+		part = w.PartitionID
+	}
+	for _, q := range []string{
+		`INSERT INTO btc_batches (id, chain, partition_id, status, resend_held) VALUES ('old', $1, $2, 'cancelled', false)`,
+		`INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, status, owner_kind, owner_id) VALUES ($1, 'ab', 0, 5000, $2, '1/0', 'reserved', 'resend', 'old')`,
+	} {
+		if _, err := s.Pool.Exec(ctx, q, testChain, part); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One member parked, one voided.
+	if _, err := s.Pool.Exec(ctx, `UPDATE withdrawals SET status='approved', resend_of='old', failure_reason=$2 WHERE id=$1`, ids[0], ParkedPrefix+" hold gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool.Exec(ctx, `UPDATE withdrawals SET status='failed', resend_of='old', failure_reason='voided' WHERE id=$1`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	held := func() string {
+		var st string
+		if err := s.Pool.QueryRow(ctx, `SELECT status || '/' || COALESCE(owner_kind,'') FROM btc_utxos WHERE chain=$1 AND txid='ab'`, testChain).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	if err := s.releaseOrphanHolds(ctx, rc, part); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); got != "reserved/resend" || len(rc.released) != 0 {
+		t.Fatalf("with a member parked: %s, released %v", got, rc.released)
+	}
+	// The parked member is voided too: the hold goes.
+	if _, err := s.Pool.Exec(ctx, `UPDATE withdrawals SET status='failed', failure_reason='voided' WHERE id=$1`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.releaseOrphanHolds(ctx, rc, part); err != nil {
+		t.Fatal(err)
+	}
+	if got := held(); got != "available/" || len(rc.released) != 1 || rc.released[0] != "old" {
+		t.Fatalf("all members ended: %s, released %v", got, rc.released)
 	}
 }

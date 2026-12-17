@@ -256,7 +256,30 @@ type OutputDiff struct {
 	Address string
 	Output  string // txid:vout
 	Detail  string
+	Kind    string // one of the Diff* kinds
+	Status  string // the row's status in the table, for a row the chain does not have ("" for an output the table does not hold)
 }
+
+// The kinds of OutputDiff (the label of qv_btc_books_chain_diffs).
+const (
+	// DiffRowGone: a row of the table the chain does not have unspent, and no transaction of ours (no attempt) spends it: spent by a transaction this
+	// system did not make, or never there. The only kind Reconcile quarantines, and only on an available row seen in two runs in a row.
+	DiffRowGone = "row_gone_no_attempt"
+	// DiffRowGoneOwnAttempt: a row the chain does not have unspent that an attempt of ours spends, which has not confirmed (or is not known to).
+	DiffRowGoneOwnAttempt = "row_gone_own_attempt"
+	// DiffValue: the row and the chain disagree on the value.
+	DiffValue = "value_mismatch"
+	// DiffHotNotInBooks: an unspent output on a hot address that the table does not hold.
+	DiffHotNotInBooks = "hot_output_not_in_books"
+	// DiffDepositUnexplained: an unspent output on a deposit address that no deposit of ours explains.
+	DiffDepositUnexplained = "deposit_output_unexplained"
+	// DiffQuarantinedOnChain: a quarantined row whose output the chain has unspent (a pre-sign check against a node that was behind, a reorg that
+	// brought it back): an operator verifies and restores it.
+	DiffQuarantinedOnChain = "quarantined_on_chain"
+)
+
+// DiffKinds is every kind, in the order the metric lists them.
+var DiffKinds = []string{DiffRowGone, DiffRowGoneOwnAttempt, DiffValue, DiffHotNotInBooks, DiffDepositUnexplained, DiffQuarantinedOnChain}
 
 // ChainView is what the chain says, put in the terms of the books at this moment, for a chain cell that keeps its own outputs (Bitcoin). The
 // books and the chain differ by things the cell can name from its own records of the transactions it sent; the view leaves those out of the
@@ -333,6 +356,58 @@ type InputChecker interface {
 	// changed the row; when it did not, holder says who has the output ("<owner_kind>/<owner_id>", or its status).
 	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (held bool, holder string, err error)
 }
+
+// BooksChainDiffer is implemented by a chain cell that keeps its own outputs and can quarantine those the chain does not have (Bitcoin): Reconcile
+// records what it saw and quarantines a row gone in two runs in a row, and an operator resolves a quarantined output.
+type BooksChainDiffer interface {
+	// RecordReconcileDiffs records the differences of one consistent Reconcile read, in tx, as the next run (RecordOpts: the read's chain height,
+	// the minimum age of a streak, the cap on quarantines per run).
+	RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []OutputDiff, o RecordOpts) (RecordResult, error)
+	// SettledHeight is the highest block of a settled transaction of ours (0: none): the books hold its outputs, so a node below it is behind the books.
+	SettledHeight(ctx context.Context) (uint64, error)
+	// OutputOnChain says whether the chain has the output unspent (the mempool included).
+	OutputOnChain(ctx context.Context, outpoint string) (bool, error)
+	// ResolveQuarantined closes the diff record of a quarantined output, in tx: ResolveSpent marks it spent; ResolveRestore gives it back (onChain
+	// must be true: the caller looked first). Repeating a resolve that was made changes nothing (Changed false).
+	ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, action, by, reason string, onChain bool) (Resolution, error)
+}
+
+// RecordOpts are the limits of one RecordReconcileDiffs.
+type RecordOpts struct {
+	Height        uint64        // the chain height of the read
+	MinGap        time.Duration // a streak quarantines only once it is this old, or the chain height advanced since it began
+	MaxQuarantine int           // more candidates than this in one run: none is quarantined (Capped lists them)
+}
+
+// RecordResult is what one RecordReconcileDiffs did.
+type RecordResult struct {
+	Run         int64
+	Quarantined []string // outputs quarantined by this run
+	Capped      []string // outputs that would have been, had there not been more than MaxQuarantine of them
+}
+
+// The actions of ResolveQuarantined.
+const (
+	ResolveSpent   = "spent"
+	ResolveRestore = "restored"
+)
+
+// Resolution is what a resolve did.
+type Resolution struct {
+	Record  string // the diff record
+	Before  string // the row before ("<status> <owner_kind>/<owner_id>")
+	After   string // the row after
+	Changed bool   // false: it was resolved so already
+}
+
+// ErrNotQuarantined: the output is not quarantined, and no resolve of it the same way was made.
+var ErrNotQuarantined = errors.New("the output is not quarantined")
+
+// ErrNoSuchOutput: the books hold no such output.
+var ErrNoSuchOutput = errors.New("the books hold no such output")
+
+// ErrNotOnChain: a restore was asked for an output the chain does not have.
+var ErrNotOnChain = errors.New("the chain does not have the output unspent: it cannot be restored")
 
 // ForeignSpend begins the Detail of a consumed Bitcoin owner, "<ForeignSpend>: <txid>:<vout>": the input it names was spent by a transaction this
 // system did not make. The workflow's ALERT and park reason use it as it is, in place of the nonce wording of the account chains.

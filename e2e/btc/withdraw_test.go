@@ -559,12 +559,13 @@ func TestWithdrawalSkipsAHotOutputTheChainSpentAndQuarantinesIt(t *testing.T) {
 	if r := s.received(dest, 1); r != 5_000_000 {
 		t.Fatalf("received %d", r)
 	}
-	var st, kind, owner string
-	if err := s.pool.QueryRow(s.ctx, `SELECT status, owner_kind, owner_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, s.chain, ftx, vout).Scan(&st, &kind, &owner); err != nil {
-		t.Fatal(err)
+	var st, kind, src, found string
+	if err := s.pool.QueryRow(s.ctx, `SELECT u.status, d.kind, d.source, d.found_by FROM btc_utxos u JOIN btc_books_chain_diffs d ON d.id = u.owner_id
+		WHERE u.chain=$1 AND u.txid=$2 AND u.vout=$3 AND u.owner_kind=$4`, s.chain, ftx, vout, btc.OwnerKindQuarantine).Scan(&st, &kind, &src, &found); err != nil {
+		t.Fatalf("the spent output has no quarantine record: %v", err)
 	}
-	if st != "reserved" || kind != btc.OwnerKindClaimed || owner != "drift:spent:withdrawal "+w.ID {
-		t.Fatalf("the spent output is %s %s %q, want quarantined", st, kind, owner)
+	if st != btc.StatusQuarantined || kind != "presign_spent" || src != "presign" || found != "withdrawal "+w.ID {
+		t.Fatalf("the spent output is %s (%s %s %q), want quarantined by the pre-sign check of the withdrawal", st, kind, src, found)
 	}
 	var uses int
 	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM btc_attempts a, jsonb_array_elements(a.payload->'inputs') i WHERE a.chain=$1 AND i->>'txid' = $2`, s.chain, ftx).Scan(&uses); err != nil {

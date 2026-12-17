@@ -12,6 +12,8 @@ Each send leaves enough in its change to raise the fee up to the fee cap, so a s
 
 The core's and the zone's fee caps must be equal, or the zone refuses and raises an alert that says so. Approvers can change the fee caps with signatures, without a restart, within limits fixed in the settings. Two approvers on two machines can sign the same change by agreeing on its time, and their files are then joined ([runbook](runbooks/btc-fee-caps.md)).
 
+An output the books hold and the chain does not is quarantined, never spent. The check runs before signing, and in Reconcile (two reads in a row). An admin resolves the output as spent or restores it ([runbook](runbooks/btc-books-vs-chain.md)).
+
 ## When a send is stuck or fails
 
 | Situation | Result |

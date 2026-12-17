@@ -1,0 +1,252 @@
+package custody
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/chain"
+)
+
+// recordBooksChain is what one consistent Reconcile read of a Bitcoin cell leaves behind (VB2, docs/runbooks/btc-books-vs-chain.md):
+//   - the diff records and the auto-quarantine (chain.BooksChainDiffer.RecordReconcileDiffs): a row gone from the chain with no transaction of ours,
+//     on an available row, seen in two runs in a row at least BooksChainMinGap apart (or across a new block), is quarantined, with one ALERT per
+//     output; a run with more such outputs than BooksChainMaxQuarantine quarantines none and ALERTs once instead;
+//   - then, once that is committed: qv_btc_books_chain_diffs{chain,kind} (the differences of each kind, chain.DiffKinds),
+//     qv_btc_books_chain_diff_runs{chain,kind} (in how many consistent reads in a row that kind was above 0: the alert fires at 2) and
+//     qv_btc_books_chain_last_read_timestamp_seconds{chain} (the stale alert covers a Reconcile that stopped running).
+//
+// A read that is not consistent (skipped) records nothing: "two runs in a row" counts consistent reads. Neither does a read from a node that is behind
+// the books (its height is below what the deposit scan has already read, or below the block of a settled transaction of ours, whose change Settle
+// recorded ahead of the scan: a node restored from an old snapshot, or stuck): every output made after its height would read as gone. That is ALERTed, and the last-read timestamp goes stale.
+func (s *Service) recordBooksChain(ctx context.Context, view chain.ChainView) error {
+	bd, ok := s.Chain.(chain.BooksChainDiffer)
+	if !ok {
+		return nil
+	}
+	cur, err := s.Cursor(ctx)
+	if err != nil {
+		return err
+	}
+	settled, err := bd.SettledHeight(ctx)
+	if err != nil {
+		return err
+	}
+	if view.Height+1 < cur || view.Height < settled {
+		if s.nodeBehind.CompareAndSwap(false, true) {
+			slog.Error(fmt.Sprintf("ALERT: BTC books vs chain: the node is behind the books (height %d, the deposit scan has read up to %d, a settled transaction of ours is in block %d): Reconcile records no books vs chain difference until it catches up", view.Height, cur-1, settled),
+				"chain", s.Cfg.Chain, "node_height", view.Height, "scan_next_height", cur, "settled_height", settled)
+		}
+		return nil
+	}
+	s.nodeBehind.Store(false)
+	var res chain.RecordResult
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		// One record at a time per chain (the core's timer on each replica, GET /v2/reconcile): runs are counted in order.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('qv-btc-books-chain-record:' || $1))`, s.Cfg.Chain); err != nil {
+			return err
+		}
+		res, err = bd.RecordReconcileDiffs(ctx, tx, view.Diffs, chain.RecordOpts{Height: view.Height, MinGap: s.Cfg.BooksChainMinGap, MaxQuarantine: s.Cfg.BooksChainMaxQuarantine})
+		return err
+	}); err != nil {
+		return fmt.Errorf("custody: record the books vs chain differences: %w", err)
+	}
+	counts := map[string]int{}
+	for _, d := range view.Diffs {
+		counts[d.Kind]++
+	}
+	setBooksChainDiffs(s.Cfg.Chain, counts, s.Now())
+	for _, op := range res.Quarantined {
+		if _, seen := driftAlerted.LoadOrStore(driftKey{s, op}, true); seen {
+			continue
+		}
+		slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (reconcile): the output is gone from the chain and no transaction of ours spends it, in two reads in a row: quarantined", op),
+			"chain", s.Cfg.Chain, "outpoint", op)
+	}
+	if len(res.Capped) == 0 {
+		s.capAlerted.Store(false)
+	} else if s.capAlerted.CompareAndSwap(false, true) {
+		slog.Error(fmt.Sprintf("ALERT: BTC books vs chain: %d outputs are gone from the chain in two reads in a row, more than the %d one run may quarantine: none was quarantined; check the node first (a node restored from an old snapshot reads newer outputs as gone), then each output", len(res.Capped), s.Cfg.BooksChainMaxQuarantine),
+			"chain", s.Cfg.Chain, "outputs", strings.Join(res.Capped, ","))
+	}
+	return nil
+}
+
+type booksChainSample struct {
+	n    map[string]int
+	runs map[string]int
+	at   time.Time
+}
+
+var booksChain = struct {
+	sync.Mutex
+	byChain map[string]booksChainSample
+}{byChain: map[string]booksChainSample{}}
+
+// booksChainStarted publishes the chain's books-vs-chain gauges at 0 (the last read at Unix time 0) until its first consistent read.
+func booksChainStarted(chainName string) {
+	booksChain.Lock()
+	defer booksChain.Unlock()
+	if _, ok := booksChain.byChain[chainName]; !ok {
+		booksChain.byChain[chainName] = booksChainSample{}
+	}
+}
+
+func setBooksChainDiffs(chainName string, counts map[string]int, at time.Time) {
+	booksChain.Lock()
+	defer booksChain.Unlock()
+	old := booksChain.byChain[chainName]
+	runs := map[string]int{}
+	for _, k := range chain.DiffKinds {
+		if counts[k] > 0 {
+			runs[k] = old.runs[k] + 1
+		}
+	}
+	booksChain.byChain[chainName] = booksChainSample{n: counts, runs: runs, at: at}
+}
+
+// WriteBooksChainMetrics writes, for every chain this process has run a consistent Reconcile for, in the Prometheus text format:
+//
+//	qv_btc_books_chain_diffs{chain,kind}      differences between the output table and the chain at the last consistent read (every kind, 0 included)
+//	qv_btc_books_chain_diff_runs{chain,kind}  consistent reads in a row with that kind above 0 (0 when the last one had none)
+//	qv_btc_books_chain_last_read_timestamp_seconds{chain}  when that read was made
+func WriteBooksChainMetrics(w io.Writer) {
+	booksChain.Lock()
+	defer booksChain.Unlock()
+	var chains []string
+	for c := range booksChain.byChain {
+		chains = append(chains, c)
+	}
+	sort.Strings(chains)
+	fmt.Fprintln(w, "# HELP qv_btc_books_chain_diffs Differences between the Bitcoin output table and the chain at the last consistent Reconcile read.")
+	fmt.Fprintln(w, "# TYPE qv_btc_books_chain_diffs gauge")
+	for _, c := range chains {
+		for _, k := range chain.DiffKinds {
+			fmt.Fprintf(w, "qv_btc_books_chain_diffs{chain=%q,kind=%q} %d\n", c, k, booksChain.byChain[c].n[k])
+		}
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_books_chain_last_read_timestamp_seconds Unix time of the last consistent Reconcile read of the Bitcoin books against the chain.")
+	fmt.Fprintln(w, "# TYPE qv_btc_books_chain_last_read_timestamp_seconds gauge")
+	for _, c := range chains {
+		at := int64(0)
+		if t := booksChain.byChain[c].at; !t.IsZero() {
+			at = t.Unix()
+		}
+		fmt.Fprintf(w, "qv_btc_books_chain_last_read_timestamp_seconds{chain=%q} %d\n", c, at)
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_books_chain_diff_runs Consistent Reconcile reads in a row with differences of this kind.")
+	fmt.Fprintln(w, "# TYPE qv_btc_books_chain_diff_runs gauge")
+	for _, c := range chains {
+		for _, k := range chain.DiffKinds {
+			fmt.Fprintf(w, "qv_btc_books_chain_diff_runs{chain=%q,kind=%q} %d\n", c, k, booksChain.byChain[c].runs[k])
+		}
+	}
+}
+
+// ResolveBTCOutput is the operator's answer to a quarantined Bitcoin output (POST /v2/btc/utxos/{outpoint}/resolve, admins only, a passkey step-up,
+// docs/runbooks/btc-books-vs-chain.md):
+//   - spent: the chain will not give the output back (spent by a transaction we did not make): the row is marked spent and the diff record closed;
+//   - restore: the output is on chain after all (a reorg, a node that was behind): the chain is asked again (gettxout, the mempool included) and the
+//     restore refused if it does not have it; the row is available again (or held again for the cancelled batch it was held for).
+//
+// Both are audited (btc_output.resolved: by, reason, the row before and after, the diff record) and idempotent: a second call the same way changes
+// nothing and writes no audit row.
+func (s *Service) ResolveBTCOutput(ctx context.Context, outpoint, action, actor, reason string) (chain.Resolution, error) {
+	bd, ok := s.Chain.(chain.BooksChainDiffer)
+	if !ok {
+		return chain.Resolution{}, fmt.Errorf("%w: chain %s keeps no output table", ErrInvalid, s.Cfg.Chain)
+	}
+	switch action {
+	case "spent":
+		action = chain.ResolveSpent
+	case "restore", chain.ResolveRestore:
+		action = chain.ResolveRestore
+	default:
+		return chain.Resolution{}, fmt.Errorf("%w: action must be spent or restore", ErrInvalid)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return chain.Resolution{}, fmt.Errorf("%w: a reason is required", ErrInvalid)
+	}
+	onChain := false
+	if action == chain.ResolveRestore {
+		var err error
+		if onChain, err = bd.OutputOnChain(ctx, outpoint); err != nil {
+			return chain.Resolution{}, err
+		}
+	}
+	var res chain.Resolution
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		res, err = bd.ResolveQuarantined(ctx, tx, outpoint, action, actor, reason, onChain)
+		if err != nil || !res.Changed {
+			return err
+		}
+		return auditEvent(ctx, tx, outpoint, "btc_output.resolved", map[string]any{"chain": s.Cfg.Chain, "by": actor, "reason": reason,
+			"resolution": action, "record": res.Record, "before": res.Before, "after": res.After})
+	})
+	switch {
+	case errors.Is(err, chain.ErrNoSuchOutput):
+		return res, fmt.Errorf("%w: %s: %v", ErrNotFound, outpoint, err)
+	case errors.Is(err, chain.ErrNotQuarantined), errors.Is(err, chain.ErrNotOnChain):
+		return res, fmt.Errorf("%w: %s: %v", ErrNotPending, outpoint, err)
+	}
+	if err == nil && res.Changed {
+		slog.Info("btc output resolved", "chain", s.Cfg.Chain, "outpoint", outpoint, "resolution", action, "by", actor, "record", res.Record)
+	}
+	return res, err
+}
+
+// RunReconcileTimer runs Reconcile every Cfg.ReconcileInterval until ctx ends (qv-core; the books-vs-chain alerts and their runbook assume it). Runs
+// never overlap: a run takes a session advisory lock and a replica that does not get it skips its turn. It returns at once when the interval is 0.
+func (s *Service) RunReconcileTimer(ctx context.Context, log *slog.Logger) {
+	every := s.Cfg.ReconcileInterval
+	if every <= 0 {
+		return
+	}
+	if _, ok := s.Chain.(chain.BooksChainDiffer); ok {
+		booksChainStarted(s.Cfg.Chain) // published at 0 from start: the stale alert covers a timer that never gets a consistent read
+	}
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		ran, err := s.reconcileOnce(ctx)
+		switch {
+		case err != nil && ctx.Err() == nil:
+			log.Error("reconcile timer: the run failed", "chain", s.Cfg.Chain, "error", err.Error())
+		case ran:
+			log.Debug("reconcile timer: ran", "chain", s.Cfg.Chain)
+		}
+	}
+}
+
+// reconcileOnce runs Reconcile if this replica takes the timer's lock; false when another replica holds it.
+func (s *Service) reconcileOnce(ctx context.Context) (bool, error) {
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Release()
+	var got bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('qv-reconcile-timer:' || $1))`, s.Cfg.Chain).Scan(&got); err != nil || !got {
+		return false, err
+	}
+	defer func() {
+		if _, err := conn.Exec(context.WithoutCancel(ctx), `SELECT pg_advisory_unlock(hashtext('qv-reconcile-timer:' || $1))`, s.Cfg.Chain); err != nil {
+			_ = conn.Conn().Close(context.WithoutCancel(ctx)) // a connection that still holds the lock must not go back to the pool
+		}
+	}()
+	_, err = s.Reconcile(ctx)
+	return true, err
+}

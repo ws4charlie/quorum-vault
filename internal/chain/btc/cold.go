@@ -235,7 +235,8 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 		cold    bool
 		address string
 	}
-	rows, err := a.pool.Query(ctx, `SELECT txid, vout, value, status, deposit, cold, COALESCE(address,''), partition_id, path FROM btc_utxos WHERE chain=$1 AND status IN ('available','reserved')`, a.cfg.Chain)
+	// A quarantined row is still in the books (its value is booked) until an operator resolves it: it is compared too, and reported until then.
+	rows, err := a.pool.Query(ctx, `SELECT txid, vout, value, status, deposit, cold, COALESCE(address,''), partition_id, path FROM btc_utxos WHERE chain=$1 AND status IN ('available','reserved','quarantined')`, a.cfg.Chain)
 	if err != nil {
 		return chain.ChainView{}, err
 	}
@@ -303,8 +304,14 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 				v.SpentInFlight[r.address].Add(v.SpentInFlight[r.address], big.NewInt(r.value))
 				continue
 			}
-			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k,
-				Detail: fmt.Sprintf("the table holds %d sats (%s) but the output is not unspent on chain and no confirmed transaction of ours spent it", r.value, r.status)})
+			kind, detail := chain.DiffRowGone, "no transaction of ours spends it"
+			if own, err := a.attemptSpends(ctx, r.txid, r.vout); err != nil {
+				return chain.ChainView{}, err
+			} else if own {
+				kind, detail = chain.DiffRowGoneOwnAttempt, "a transaction of ours spends it and has not confirmed"
+			}
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Kind: kind, Status: r.status,
+				Detail: fmt.Sprintf("the table holds %d sats (%s) but the output is not unspent on chain and no confirmed transaction of ours spent it: %s", r.value, r.status, detail)})
 			continue
 		}
 		amt, err := Sats(u.Amount.String())
@@ -312,7 +319,11 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 			return chain.ChainView{}, err
 		}
 		if amt.Int64() != r.value {
-			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Detail: fmt.Sprintf("the table holds %d sats, the chain %s", r.value, amt)})
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Kind: chain.DiffValue, Status: r.status, Detail: fmt.Sprintf("the table holds %d sats, the chain %s", r.value, amt)})
+		}
+		if r.status == StatusQuarantined {
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: r.address, Output: k, Kind: chain.DiffQuarantinedOnChain, Status: r.status,
+				Detail: "quarantined as books vs chain drift, but the chain has the output unspent: verify it and restore it"})
 		}
 		v.Balance[r.address].Add(v.Balance[r.address], amt)
 	}
@@ -334,7 +345,7 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 			b.Add(b, amt)
 		}
 		if _, hot := a.hotByAddr(ctx, a.pool, ad); hot {
-			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: ad, Output: k, Detail: "an unspent output on a hot address that the table does not hold"})
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: ad, Output: k, Kind: chain.DiffHotNotInBooks, Detail: "an unspent output on a hot address that the table does not hold"})
 			continue
 		}
 		var known bool
@@ -343,7 +354,7 @@ func (a *Adapter) ChainView(ctx context.Context, addrs []string) (chain.ChainVie
 			return chain.ChainView{}, err
 		}
 		if !known { // on a customer's deposit address, old enough, and no deposit of ours explains it (a suspense deposit does): the scan has not seen it
-			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: ad, Output: k, Detail: "an unspent output on a deposit address that no deposit of ours explains"})
+			v.Diffs = append(v.Diffs, chain.OutputDiff{Address: ad, Output: k, Kind: chain.DiffDepositUnexplained, Detail: "an unspent output on a deposit address that no deposit of ours explains"})
 		}
 	}
 	sort.Slice(v.Diffs, func(i, j int) bool { return v.Diffs[i].Output < v.Diffs[j].Output })

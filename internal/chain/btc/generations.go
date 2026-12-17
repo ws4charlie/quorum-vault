@@ -239,14 +239,15 @@ func (a *Adapter) ReservedUnder(ctx context.Context, partitionID string, gen int
 	return n, err
 }
 
-// HeldUnder is what the partition's shard under generation gen holds in outputs the books know (available or reserved), in satoshis.
+// HeldUnder is what the partition's shard under generation gen holds in outputs the books know (available, reserved or quarantined), in satoshis. A
+// quarantined output keeps a generation from retiring until an operator resolves it.
 func (a *Adapter) HeldUnder(ctx context.Context, partitionID string, gen int) (*big.Int, error) {
 	sh, err := a.shardOfGen(partitionID, gen)
 	if err != nil {
 		return nil, err
 	}
 	var s string
-	err = a.pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND path=$3 AND NOT deposit AND NOT cold AND status IN ('available','reserved')`,
+	err = a.pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND path=$3 AND NOT deposit AND NOT cold AND status IN ('available','reserved','quarantined')`,
 		a.cfg.Chain, partitionID, sh.keyPath()).Scan(&s)
 	n, _ := new(big.Int).SetString(s, 10)
 	return n, err

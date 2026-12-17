@@ -249,6 +249,33 @@ func (a *Adapter) TxBlock(ctx context.Context, txid string) (uint64, error) {
 	return h.Height, nil
 }
 
+// blockOf is the height of the block a confirmed transaction is in: the tip less its depth, the tip read after the depth (a block found in between
+// makes it one higher, never lower). A transaction the node has in no block gives the tip: an upper bound.
+func (a *Adapter) blockOf(ctx context.Context, txid string) (uint64, error) {
+	n, err := a.confirmations(ctx, txid)
+	if err != nil {
+		return 0, err
+	}
+	tip, err := a.rpc.BlockCount(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if tip < 0 {
+		return 0, fmt.Errorf("btc: getblockcount %d", tip)
+	}
+	if n >= 1 && n <= tip+1 {
+		return uint64(tip + 1 - n), nil
+	}
+	return uint64(tip), nil
+}
+
+// SettledHeight is the highest block of a settled transaction of ours (0: none).
+func (a *Adapter) SettledHeight(ctx context.Context) (uint64, error) {
+	var h int64
+	err := a.pool.QueryRow(ctx, `SELECT COALESCE(max(settled_height), 0) FROM btc_attempts WHERE chain=$1 AND settled_height IS NOT NULL`, a.cfg.Chain).Scan(&h)
+	return uint64(h), err
+}
+
 // resendEvery is how long a forgotten transaction waits before it is sent again.
 const resendEvery = 20 * time.Second
 
@@ -487,15 +514,29 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, txid); err != nil {
+	h, err := a.blockOf(ctx, txid)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()), settled_height = COALESCE(settled_height, $3) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, txid, int64(h)); err != nil {
 		return err
 	}
 	if err := a.forgetRefusals(ctx, tx, ownerKind, ownerID); err != nil {
 		return err
 	}
 	for _, in := range p.Inputs {
-		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='spent', updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, in.TxID, in.Vout); err != nil {
+		// A quarantined input (a transaction of ours spent it after all: the pre-sign check or Reconcile took it for drift) closes its diff record too.
+		var was string
+		err := tx.QueryRow(ctx, `UPDATE btc_utxos u SET status='spent', updated_at=now() FROM (SELECT status, owner_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3 FOR UPDATE) o
+			WHERE u.chain=$1 AND u.txid=$2 AND u.vout=$3 RETURNING CASE WHEN o.status=$4 THEN o.owner_id ELSE '' END`, a.cfg.Chain, in.TxID, in.Vout, StatusQuarantined).Scan(&was)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
+		}
+		if was != "" {
+			if _, err := tx.Exec(ctx, `UPDATE btc_books_chain_diffs SET status='resolved', resolution='settled', resolved_by='settle', resolved_at=now(),
+				reason='the transaction of ours that spends it confirmed: ' || $2 WHERE id=$1 AND status IN ('observed','quarantined')`, was, txid); err != nil {
+				return err
+			}
 		}
 	}
 	// A CPFP child that confirmed spent the change of this send: the change never becomes a coin, the child's output does (it is the child that is the
@@ -528,7 +569,11 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 		}
 	}
 	if child != nil {
-		if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, child.txid); err != nil {
+		ch, err := a.blockOf(ctx, child.txid)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()), settled_height = COALESCE(settled_height, $3) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, child.txid, int64(ch)); err != nil {
 			return err
 		}
 		for n, o := range child.p.Outputs {

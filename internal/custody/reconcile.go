@@ -306,6 +306,9 @@ func (s *Service) reconcileBTC(ctx context.Context, rep *Report) error {
 			for _, ck := range checks {
 				rep.add(ck)
 			}
+			if err := s.recordBooksChain(ctx, view); err != nil {
+				return err
+			}
 			rep.ChainHeight = view.Height
 			s.reconSkipSince.Store(0)
 			return nil
@@ -458,7 +461,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		out = append(out, Check{Name: "hot", Asset: btc.Native, Subject: h.Address, Ledger: want.String(), Chain: balAll.String(), OK: want.Cmp(balAll) == 0,
 			Detail: note(fmt.Sprintf("read at chain height %d", v.Height), spentAll)})
 		var rows string
-		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND NOT deposit AND status IN ('available','reserved')`,
+		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND NOT deposit AND status IN ('available','reserved','quarantined')`,
 			c.Chain, p).Scan(&rows); err != nil {
 			return nil, err
 		}
@@ -525,7 +528,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		out = append(out, Check{Name: "cold", Asset: btc.Native, Subject: k, Ledger: want.String(), Chain: onChain.String(), OK: want.Cmp(onChain) == 0,
 			Detail: note(fmt.Sprintf("read at chain height %d", v.Height), spentK)})
 		var rows string
-		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND cold AND address=ANY($2) AND status IN ('available','reserved')`,
+		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND cold AND address=ANY($2) AND status IN ('available','reserved','quarantined')`,
 			c.Chain, addrs).Scan(&rows); err != nil {
 			return nil, err
 		}
@@ -553,7 +556,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 	out = append(out, Check{Name: "deposit_addresses", Asset: btc.Native, Ledger: want.String(), Chain: onDeposit.String(), OK: want.Cmp(onDeposit) == 0,
 		Detail: joinNotes(note(fmt.Sprintf("suspense deposits stay on their address, so they are part of what the chain holds; read at chain height %d", v.Height), spentDeposit), pendNote)})
 	var rows string
-	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND deposit AND status IN ('available','reserved')`, c.Chain).Scan(&rows); err != nil {
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND deposit AND status IN ('available','reserved','quarantined')`, c.Chain).Scan(&rows); err != nil {
 		return nil, err
 	}
 	wantRows := new(big.Int).Sub(booked, susp) // suspense stays on its address but is not an output the cell sweeps

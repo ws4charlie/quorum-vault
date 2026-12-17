@@ -128,6 +128,13 @@ func (s *Service) treeFundsLeft(ctx context.Context, gen int) error {
 			c.Chain, dust).Scan(&n, &sum); err != nil {
 			return err
 		}
+		var q int
+		if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM btc_utxos WHERE chain=$1 AND deposit AND status='quarantined' AND `+pathCond, c.Chain).Scan(&q); err != nil {
+			return err
+		}
+		if q > 0 {
+			return fmt.Errorf("%w: %d outputs of generation %d are quarantined as books vs chain drift: resolve them first (docs/runbooks/btc-books-vs-chain.md)", ErrNotDrained, q, gen)
+		}
 		if n > 0 {
 			return fmt.Errorf("%w: %d outputs (%s sats) at deposit addresses of generation %d are not swept yet", ErrNotDrained, n, sum, gen)
 		}
@@ -152,7 +159,7 @@ func (s *Service) treeFundsLeft(ctx context.Context, gen int) error {
 				return err
 			}
 			if held.Cmp(big.NewInt(dust)) > 0 {
-				return fmt.Errorf("%w: the hot shard of %s under generation %d still holds %s sats", ErrNotDrained, p, gen, held)
+				return fmt.Errorf("%w: the hot shard of %s under generation %d still holds %s sats (quarantined outputs count until they are resolved)", ErrNotDrained, p, gen, held)
 			}
 		}
 		return nil

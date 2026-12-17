@@ -49,17 +49,19 @@ func (d *driftChain) MissingInputs(_ context.Context, u chain.UnsignedTx) ([]cha
 	return out, nil
 }
 
+// QuarantineInput sets the row quarantined as the BTC adapter does (status quarantined, owner kind quarantine); the owner id, the adapter's diff record,
+// is "drift:<why>:<owner_kind> <owner_id>" here, so a test can tell who found it. An output already quarantined is held.
 func (d *driftChain) QuarantineInput(ctx context.Context, tx pgx.Tx, in chain.MissingInput, ownerKind, ownerID string) (bool, string, error) {
 	txid, vout, _ := strings.Cut(in.Outpoint, ":")
-	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$3, owner_id=$4, updated_at=now() WHERE chain='dx' AND txid=$1 AND vout=$2::int
+	tag, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='quarantined', owner_kind=$3, owner_id=$4, updated_at=now() WHERE chain='dx' AND txid=$1 AND vout=$2::int
 		AND (status='available' OR (status='reserved' AND ((owner_kind=$5 AND owner_id=$6) OR owner_kind=$7)))`,
-		txid, vout, btc.OwnerKindClaimed, btc.OwnerIDDrift+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID, d.resendKind)
+		txid, vout, btc.OwnerKindQuarantine, "drift:"+in.Why+":"+ownerKind+" "+ownerID, ownerKind, ownerID, d.resendKind)
 	if err != nil || tag.RowsAffected() == 1 {
 		return err == nil, "", err
 	}
 	var who string
-	err = tx.QueryRow(ctx, `SELECT COALESCE(owner_kind,'') || '/' || COALESCE(owner_id,'') FROM btc_utxos WHERE chain='dx' AND txid=$1 AND vout=$2::int`, txid, vout).Scan(&who)
-	return false, who, err
+	err = tx.QueryRow(ctx, `SELECT CASE WHEN status='quarantined' THEN '' ELSE COALESCE(owner_kind,'') || '/' || COALESCE(owner_id,'') END FROM btc_utxos WHERE chain='dx' AND txid=$1 AND vout=$2::int`, txid, vout).Scan(&who)
+	return err == nil && who == "", who, err
 }
 
 // driftEnv: a service on driftChain with outputs a, b, c (oldest first), and a build of withdrawal w1 that reserves one output.
@@ -137,7 +139,7 @@ func TestCheckedBuildQuarantinesAMissingInputAndBuildsAgain(t *testing.T) {
 	if string(u.Payload) != `["b:0"]` || d.checks != 2 {
 		t.Fatalf("built %s after %d checks", u.Payload, d.checks)
 	}
-	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+	if got, want := utxoRows(t, s), "a=quarantined/quarantine/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
 		t.Fatalf("outputs %s, want %s", got, want)
 	}
 	if !strings.Contains(log.String(), "ALERT: BTC books vs chain drift: a:0 (withdrawal w1): spent") {
@@ -182,7 +184,7 @@ func TestCheckedBuildGivesUpAfterTheLimitAndKeepsTheQuarantine(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "books vs chain drift") || !strings.Contains(err.Error(), "nothing signed") {
 		t.Fatalf("err %v", err)
 	}
-	want := "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/claimed/drift:missing:withdrawal w1 c=reserved/claimed/drift:spent:withdrawal w1"
+	want := "a=quarantined/quarantine/drift:spent:withdrawal w1 b=quarantined/quarantine/drift:missing:withdrawal w1 c=quarantined/quarantine/drift:spent:withdrawal w1"
 	if got := utxoRows(t, s); got != want {
 		t.Fatalf("outputs %s, want %s", got, want)
 	}
@@ -279,7 +281,7 @@ func TestCheckedBuildQuarantinesAnInputOnlyTheStepsTransactionSeesAvailable(t *t
 	if string(u.Payload) != `["b:0"]` || d.checks != 2 {
 		t.Fatalf("built %s after %d checks, want b after 2", u.Payload, d.checks)
 	}
-	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+	if got, want := utxoRows(t, s), "a=quarantined/quarantine/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
 		t.Fatalf("outputs %s, want %s", got, want)
 	}
 
@@ -318,7 +320,7 @@ func TestCheckedBuildQuarantinesAnInputOnlyTheStepsTransactionSeesAvailable(t *t
 		if !errors.Is(err, errNone) {
 			t.Fatalf("poll %d: err %v, want too few outputs", i, err)
 		}
-		if got, want := utxoRows(t, s2), "a=reserved/claimed/drift:spent:withdrawal w1"; got != want {
+		if got, want := utxoRows(t, s2), "a=quarantined/quarantine/drift:spent:withdrawal w1"; got != want {
 			t.Fatalf("poll %d: outputs %s, want %s", i, got, want)
 		}
 	}
@@ -350,7 +352,7 @@ func TestCheckedBuildUsesOnlyTheStepsConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Pool = all
-	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+	if got, want := utxoRows(t, s), "a=quarantined/quarantine/drift:spent:withdrawal w1 b=reserved/withdrawal/w1 c=available//"; got != want {
 		t.Fatalf("outputs %s, want %s", got, want)
 	}
 }
@@ -427,7 +429,7 @@ func TestCheckedBuildQuarantinesADriftedResendHeldOutput(t *testing.T) {
 		if !errors.Is(err, errShort) {
 			t.Fatalf("step %d: err %v", i, err)
 		}
-		if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:batch b2 b=available// c=available//"; got != want {
+		if got, want := utxoRows(t, s), "a=quarantined/quarantine/drift:spent:batch b2 b=available// c=available//"; got != want {
 			t.Fatalf("step %d: outputs %s, want %s", i, got, want)
 		}
 	}
@@ -453,7 +455,7 @@ func TestQuarantineReapplyOutlivesTheStepsContextAndAPanic(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("err %v", err)
 	}
-	if got, want := utxoRows(t, s), "a=reserved/claimed/drift:spent:withdrawal w1 b=available// c=available//"; got != want {
+	if got, want := utxoRows(t, s), "a=quarantined/quarantine/drift:spent:withdrawal w1 b=available// c=available//"; got != want {
 		t.Fatalf("outputs %s, want %s", got, want)
 	}
 	if _, ok := pendingQuarantines.Load(stepTx); ok {

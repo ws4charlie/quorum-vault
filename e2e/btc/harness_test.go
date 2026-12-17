@@ -367,23 +367,24 @@ func (p *proc) stop() {
 }
 
 type system struct {
-	t       *testing.T
-	ctx     context.Context
-	dir     string
-	pool    *pgxpool.Pool
-	bizDSN  string
-	mpc     *mpcstack.Stack
-	node    *node
-	xpub    string
-	chain   string
-	queue   string
-	cfgPath string
-	cf      custody.File
-	apiURL  string
-	worker  *proc
-	core    *proc
-	start   int64 // the height the scan starts from
-	tm      *phasetime.Timer
+	t           *testing.T
+	ctx         context.Context
+	dir         string
+	pool        *pgxpool.Pool
+	bizDSN      string
+	mpc         *mpcstack.Stack
+	node        *node
+	xpub        string
+	chain       string
+	queue       string
+	cfgPath     string
+	cf          custody.File
+	apiURL      string
+	coreMetrics string // the core's metrics (plain http, loopback)
+	worker      *proc
+	core        *proc
+	start       int64 // the height the scan starts from
+	tm          *phasetime.Timer
 
 	// withdrawals (opts.withdraw)
 	acct     *btc.Account
@@ -744,7 +745,9 @@ func (s *system) waitExit(p *proc, what string) {
 
 func (s *system) startCore() {
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
-	s.core = s.spawn("qv-core", append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue}, pkitest.CoreArgs()...)...)
+	maddr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
+	s.core = s.spawn("qv-core", append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue, "-metrics-listen", maddr}, pkitest.CoreArgs()...)...)
+	s.coreMetrics = "http://" + maddr + "/metrics"
 	s.apiURL = "https://" + addr
 	s.waitFor(30*time.Second, "qv-core listening", func() bool {
 		resp, err := pkitest.PeopleClient().Get(s.apiURL + "/v2/reconcile")
