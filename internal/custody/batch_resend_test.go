@@ -32,7 +32,7 @@ func (c *resendGoneChain) BuildBatch(_ context.Context, _ pgx.Tx, _ string, part
 	c.builds = append(c.builds, ids)
 	if len(group) > 0 {
 		return chain.BatchBuild{}, &chain.BatchMemberError{ID: group[0], Group: group,
-			Err: fmt.Errorf("%w: batch old: held output ab:0 quarantined as books vs chain drift (drift:spent:batch b1; held for resend of old)", chain.ErrResendHoldGone)}
+			Err: fmt.Errorf("%w: batch old: held output ab:0 quarantined as books vs chain drift (record bcd-1)", chain.ErrResendHoldGone)}
 	}
 	shares := make([]uint64, len(members))
 	return chain.BatchBuild{Tx: chain.UnsignedTx{Chain: testChain, Digest: []byte{4, 2}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: partitionID, Path: "1/0"}},

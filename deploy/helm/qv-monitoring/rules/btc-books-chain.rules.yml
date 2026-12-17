@@ -1,0 +1,24 @@
+# Bitcoin books vs chain (docs/runbooks/btc-books-vs-chain.md). Each consistent Reconcile read of a Bitcoin cell (qv-core, every 5 minutes, and GET /v2/reconcile)
+# compares the output table with the chain and publishes, on the core's metrics port (internal/custody/booksdiff.go):
+#
+#   qv_btc_books_chain_diffs{chain,kind}      differences at the last consistent read, every kind at 0 from the first read
+#   qv_btc_books_chain_diff_runs{chain,kind}  consistent reads in a row with that kind above 0
+#
+# The rule is "above 0 in 2 consecutive runs" (one run is not enough: a row is gone from the chain for a moment between a transaction of ours confirming and
+# Settle recording it). It reads the run count, not a `for:` duration, so it follows the Reconcile runs whatever their interval. A row gone from the chain with no
+# transaction of ours (row_gone_no_attempt) pages: an available one is quarantined at that same second run, and someone spent our coins. The other kinds open a ticket.
+groups:
+  - name: qv-btc-books-chain
+    rules:
+      - alert: QVBtcBooksChainRowGone
+        expr: max by (chain) (qv_btc_books_chain_diff_runs{kind="row_gone_no_attempt"}) >= 2
+        labels: {severity: page}
+        annotations:
+          summary: "A Bitcoin output the books hold is gone from the chain and no transaction of ours spends it"
+          description: "Two Reconcile reads in a row found it; an available output is quarantined (ALERT 'BTC books vs chain drift' in the core log). Find the spender, then resolve each output with POST /v2/btc/utxos/{outpoint}/resolve (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcBooksChainDiff
+        expr: max by (chain, kind) (qv_btc_books_chain_diff_runs{kind!="row_gone_no_attempt"}) >= 2
+        labels: {severity: ticket}
+        annotations:
+          summary: "The Bitcoin output table and the chain disagree ({{ $labels.kind }}) in two Reconcile reads in a row"
+          description: "GET /v2/reconcile lists each difference. Nothing is quarantined for this kind (docs/runbooks/btc-books-vs-chain.md)."

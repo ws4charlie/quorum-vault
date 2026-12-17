@@ -104,15 +104,21 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 		return ""
 	}
 	owners, err := lister.ReservedOwnersUnder(ctx, part, gen)
-	if err != nil || len(owners) == 0 {
+	if err != nil {
 		return ""
 	}
-	var pending, signed, unknown, drift, other int
+	// Quarantined coins (books vs chain drift: the chain does not have them) are not reserved: they are named apart, until an operator resolves them.
+	drift := 0
+	if q, ok := d.(interface {
+		QuarantinedUnder(ctx context.Context, partitionID string, gen int) (int, uint64, error)
+	}); ok {
+		drift, _, _ = q.QuarantinedUnder(ctx, part, gen)
+	}
+	if len(owners) == 0 && drift == 0 {
+		return ""
+	}
+	var pending, signed, unknown, other int
 	for _, o := range owners {
-		if o.Kind == btc.OwnerKindClaimed && strings.HasPrefix(o.ID, btc.OwnerIDDrift) {
-			drift += o.Coins // quarantined before signing: the chain does not have them (presign.go)
-			continue
-		}
 		if o.Kind == btc.OwnerKindClaimed {
 			unknown += o.Coins
 			continue
@@ -139,7 +145,7 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 		parts = append(parts, fmt.Sprintf("%d coins held by a payment the zone says it claimed (drain refused replay_nonce_taken): an operator must cancel it", unknown))
 	}
 	if drift > 0 {
-		parts = append(parts, fmt.Sprintf("%d coins quarantined as books vs chain drift (the chain does not have them; see the ALERT \"BTC books vs chain drift\")", drift))
+		parts = append(parts, fmt.Sprintf("%d coins quarantined as books vs chain drift (the chain does not have them; resolve each with POST /v2/btc/utxos/{outpoint}/resolve, docs/runbooks/btc-books-vs-chain.md)", drift))
 	}
 	if other > 0 {
 		parts = append(parts, fmt.Sprintf("%d coins reserved by payments in flight", other))

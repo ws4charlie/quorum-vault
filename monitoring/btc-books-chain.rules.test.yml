@@ -1,0 +1,38 @@
+rule_files:
+  - btc-books-chain.rules.yml
+evaluation_interval: 1m
+tests:
+  # one read with a row gone, then two: the page fires at the second read in a row, and stops when the reads find none
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_books_chain_diff_runs{job="qv-core",chain="btc",kind="row_gone_no_attempt"}'
+        values: '0 1 0 1 2 3 0 0'
+      - series: 'qv_btc_books_chain_diff_runs{job="qv-core",chain="btc",kind="value_mismatch"}'
+        values: '0x8'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: QVBtcBooksChainRowGone, exp_alerts: []}
+      - {eval_time: 15m, alertname: QVBtcBooksChainRowGone, exp_alerts: []}
+      - eval_time: 20m
+        alertname: QVBtcBooksChainRowGone
+        exp_alerts:
+          - exp_labels: {severity: page, chain: btc}
+            exp_annotations:
+              summary: "A Bitcoin output the books hold is gone from the chain and no transaction of ours spends it"
+              description: "Two Reconcile reads in a row found it; an available output is quarantined (ALERT 'BTC books vs chain drift' in the core log). Find the spender, then resolve each output with POST /v2/btc/utxos/{outpoint}/resolve (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 30m, alertname: QVBtcBooksChainRowGone, exp_alerts: []}
+      - {eval_time: 20m, alertname: QVBtcBooksChainDiff, exp_alerts: []}
+  # another kind in two reads in a row opens a ticket, with its kind
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_books_chain_diff_runs{job="qv-core",chain="btc",kind="hot_output_not_in_books"}'
+        values: '1 2 2'
+    alert_rule_test:
+      - {eval_time: 0m, alertname: QVBtcBooksChainDiff, exp_alerts: []}
+      - eval_time: 5m
+        alertname: QVBtcBooksChainDiff
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc, kind: hot_output_not_in_books}
+            exp_annotations:
+              summary: "The Bitcoin output table and the chain disagree (hot_output_not_in_books) in two Reconcile reads in a row"
+              description: "GET /v2/reconcile lists each difference. Nothing is quarantined for this kind (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 5m, alertname: QVBtcBooksChainRowGone, exp_alerts: []}

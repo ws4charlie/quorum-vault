@@ -166,6 +166,7 @@ func ScanLagMetrics(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		WriteScanLagMetrics(w)
+		WriteBooksChainMetrics(w) // also measured by Reconcile (booksdiff.go)
 		next.ServeHTTP(w, r)
 	})
 }

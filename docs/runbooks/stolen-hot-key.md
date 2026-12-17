@@ -112,6 +112,8 @@ The signing gateway claims every coin a payment spends before the parties sign. 
 | signed, broadcast | real: it confirms, or the cancel replaces it (the chain mines one of the two; the books follow whichever confirms: paid, or voided with the hold released) | the withdrawal's own status |
 | a drain refused `replay_nonce_taken` for a coin the core did not know was claimed (a refused CPFP child, or a payment the core had already released) | the coin is held out of the drain moves (reserved, owner `claimed`) and the other coins move on | `N coins held by a payment the zone says it claimed ... an operator must cancel it` |
 
+A coin that a stolen key already spent is a different case. The books still hold it, but the chain does not. The pre-sign check and Reconcile quarantine it (status `quarantined`), and an admin resolves it: [books vs chain](btc-books-vs-chain.md).
+
 No tool cancels a held `claimed` coin yet (backlog): it needs the strict cancel of the intent named in the state text, signed through the zone, and engineering to release the reservation afterwards. Do not release it before that cancel confirms: a drain would be refused again.
 
 **Rollout.** Gateway and every cosigner together, as for EVM. A cosigner on the old binary refuses the cancel (safe: the old residual returns).

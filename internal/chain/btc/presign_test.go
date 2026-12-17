@@ -3,6 +3,7 @@ package btc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -39,8 +40,9 @@ func TestMissingInputsSaysSpentOrMissing(t *testing.T) {
 	}
 }
 
-// The quarantine write works under the worker's own role (qv_worker), as the worker runs it: the output goes out of selection, reserved under
-// "claimed" with the reason and the owner, and an output that is not available is left alone.
+// The quarantine write works under the worker's own role (qv_worker), as the worker runs it: the output goes out of selection, quarantined under
+// a diff record (source presign) that says why and who found it, and an output another owner holds is left alone. A second finding of the same output
+// is held, with no second record.
 func TestQuarantineInputAsTheWorkerRole(t *testing.T) {
 	e := newWEnv(t)
 	id := e.fund(100_000)
@@ -73,12 +75,15 @@ func TestQuarantineInputAsTheWorkerRole(t *testing.T) {
 	if !q(id + ":0") {
 		t.Fatal("an available output was not quarantined")
 	}
-	var st, kind, owner string
-	if err := e.a.pool.QueryRow(ctx, `SELECT status, owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, id).Scan(&st, &kind, &owner); err != nil {
-		t.Fatal(err)
+	if got := e.diffOf(id + ":0"); got != "quarantined presign_spent presign found=withdrawal w1 held_for=" {
+		t.Fatalf("quarantined row: %s", got)
 	}
-	if st != "reserved" || kind != OwnerKindClaimed || owner != "drift:spent:withdrawal w1" {
-		t.Fatalf("quarantined row: %s %s %s", st, kind, owner)
+	if !q(id + ":0") {
+		t.Fatal("an output already quarantined must be reported as held")
+	}
+	var n int
+	if err := e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_books_chain_diffs WHERE outpoint=$1`, id+":0").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("diff records %d %v, want 1", n, err)
 	}
 	if q(other + ":0") {
 		t.Fatal("an output another owner holds was taken")
@@ -95,8 +100,8 @@ func TestQuarantineInputAsTheWorkerRole(t *testing.T) {
 	if !q(mine + ":0") {
 		t.Fatal("an output the finding owner holds was not quarantined")
 	}
-	if err := e.a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, mine).Scan(&kind, &owner); err != nil || kind != OwnerKindClaimed || owner != "drift:spent:withdrawal w1" {
-		t.Fatalf("the owner's output: %s %s %v", kind, owner, err)
+	if got := e.diffOf(mine + ":0"); got != "quarantined presign_spent presign found=withdrawal w1 held_for=" {
+		t.Fatalf("the owner's output: %s", got)
 	}
 }
 
@@ -141,10 +146,8 @@ func TestQuarantineInputTakesAResendHeldOutputAndTheBatchTakesItsGroupOut(t *tes
 	if h, _ := q(held + ":0"); !h {
 		t.Fatal("the resend-held output was not quarantined")
 	}
-	var kind, owner string
-	if err := e.a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, held).Scan(&kind, &owner); err != nil || kind != OwnerKindClaimed ||
-		owner != "drift:spent:batch new; held for resend of old" {
-		t.Fatalf("the resend-held output: %s %s %v", kind, owner, err)
+	if got := e.diffOf(held + ":0"); got != "quarantined presign_spent presign found=batch new held_for=old" {
+		t.Fatalf("the resend-held output: %s", got)
 	}
 	// The queue order: the cancelled batch's group first, a plain member behind it.
 	e.fund(100_000)
@@ -155,8 +158,8 @@ func TestQuarantineInputTakesAResendHeldOutputAndTheBatchTakesItsGroupOut(t *tes
 		!strings.Contains(err.Error(), "held output "+held+":0 quarantined as books vs chain drift") {
 		t.Fatalf("the group at the head: %v", err)
 	}
-	if e.count("reserved") != 2 {
-		t.Fatalf("reserved %d: the refused build must reserve nothing (the quarantined and the other owner's outputs only)", e.count("reserved"))
+	if e.count("reserved") != 1 || e.count(StatusQuarantined) != 1 {
+		t.Fatalf("reserved %d, quarantined %d: the refused build must reserve nothing (the other owner's output only; the quarantined one apart)", e.count("reserved"), e.count(StatusQuarantined))
 	}
 	// Built again without the group (custody parks it), the member behind it is paid, never from the quarantined output.
 	b, err := e.buildBatch("next2", ms[2:], true)
@@ -168,4 +171,22 @@ func TestQuarantineInputTakesAResendHeldOutputAndTheBatchTakesItsGroupOut(t *tes
 			t.Fatal("the batch spends the quarantined output")
 		}
 	}
+}
+
+// diffOf is the quarantined row of op and its open diff record: "<row status> <kind> <source> found=<found_by> held_for=<batch>", the row's owner being
+// the record (owner kind quarantine).
+func (e *wEnv) diffOf(op string) string {
+	e.t.Helper()
+	var st, okind, oid, kind, src, found, heldFor string
+	err := e.a.pool.QueryRow(context.Background(), `SELECT u.status, COALESCE(u.owner_kind,''), COALESCE(u.owner_id,''), COALESCE(d.kind,''), COALESCE(d.source,''),
+		COALESCE(d.found_by,''), COALESCE(d.held_for_resend,'')
+		FROM btc_utxos u LEFT JOIN btc_books_chain_diffs d ON d.outpoint = u.txid || ':' || u.vout AND d.status IN ('observed','quarantined')
+		WHERE u.txid || ':' || u.vout = $1`, op).Scan(&st, &okind, &oid, &kind, &src, &found, &heldFor)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if st == StatusQuarantined && (okind != OwnerKindQuarantine || kind == "" || oid == "") {
+		e.t.Fatalf("%s quarantined under %s/%s with no diff record", op, okind, oid)
+	}
+	return fmt.Sprintf("%s %s %s found=%s held_for=%s", st, kind, src, found, heldFor)
 }

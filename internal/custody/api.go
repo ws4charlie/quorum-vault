@@ -67,6 +67,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "GET /v2/batches/{id}", a.getBatch)
 	a.handle(mux, "POST /v2/batches/{id}/cancel", a.cancelBatch)
 	a.handle(mux, "GET /v2/reconcile", a.reconcile)
+	a.handle(mux, "POST /v2/btc/utxos/{outpoint}/resolve", a.resolveBTCOutput)
 	a.handle(mux, "GET /v2/refills", a.listRefills)
 	a.handle(mux, "GET /v2/refills/{id}", a.getRefill)
 	a.handle(mux, "POST /v2/refills/{id}/export", a.exportRefill)
@@ -873,6 +874,28 @@ func (a *API) cancelBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	a.log.Info("batch cancel requested", "batch", id, "actor", actor)
 	writeJSON(w, http.StatusAccepted, map[string]any{"batch": id, "requested_by": actor})
+}
+
+// resolveBTCOutput resolves a quarantined Bitcoin output (Service.ResolveBTCOutput): body {"action": "spent"|"restore", "reason": "..."}.
+func (a *API) resolveBTCOutput(w http.ResponseWriter, r *http.Request) {
+	actor, ok := a.actor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Action string `json:"action"`
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &body); err != nil {
+		a.fail(w, err)
+		return
+	}
+	res, err := a.svc.ResolveBTCOutput(r.Context(), r.PathValue("outpoint"), body.Action, actor, body.Reason)
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"outpoint": r.PathValue("outpoint"), "record": res.Record, "before": res.Before, "after": res.After, "changed": res.Changed, "by": actor})
 }
 
 // gateSign is the signing API for AgentGate (gate.go, docs/gate-credential.md "The signing API"). Every answer is JSON: a success, or a refusal with

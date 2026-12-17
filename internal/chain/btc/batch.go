@@ -396,17 +396,17 @@ func (a *Adapter) BatchShares(ctx context.Context, q chain.Querier, batchID, txi
 	return FeeShares(fee, scripts, uint64(EstimateVSize(built.Tx))), nil
 }
 
-// driftOfResend names the output held for the resend of oldBatchID that was quarantined as books vs chain drift (QuarantineInput keeps "; held for
-// resend of <batch>" in its owner id), as ": held output <txid:vout> quarantined as books vs chain drift (<owner id>)"; empty when there is none.
+// driftOfResend names the output held for the resend of oldBatchID that was quarantined as books vs chain drift (its diff record keeps the batch), as
+// ": held output <txid:vout> quarantined as books vs chain drift (record <id>)"; empty when there is none.
 func (a *Adapter) driftOfResend(ctx context.Context, tx pgx.Tx, oldBatchID string) (string, error) {
-	var op, owner string
-	err := tx.QueryRow(ctx, `SELECT txid || ':' || vout, owner_id FROM btc_utxos WHERE chain=$1 AND status='reserved' AND owner_kind=$2 AND owner_id LIKE $3 || '%' AND owner_id LIKE '%' || $4
-		ORDER BY updated_at DESC LIMIT 1`, a.cfg.Chain, OwnerKindClaimed, OwnerIDDrift, resendSuffix+oldBatchID).Scan(&op, &owner)
+	var op, id string
+	err := tx.QueryRow(ctx, `SELECT outpoint, id FROM btc_books_chain_diffs WHERE chain=$1 AND held_for_resend=$2 AND status='quarantined' ORDER BY quarantined_at DESC LIMIT 1`,
+		a.cfg.Chain, oldBatchID).Scan(&op, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(": held output %s quarantined as books vs chain drift (%s)", op, owner), nil
+	return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)", op, id), nil
 }
