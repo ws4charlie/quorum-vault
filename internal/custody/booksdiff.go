@@ -44,7 +44,7 @@ func (s *Service) recordBooksChain(ctx context.Context, diffs []chain.OutputDiff
 			continue
 		}
 		slog.Error(fmt.Sprintf("ALERT: BTC books vs chain drift: %s (reconcile): the output is gone from the chain and no transaction of ours spends it, in two reads in a row: quarantined", op),
-			"chain", s.Cfg.Chain, "outpoint", op, "runbook", "docs/runbooks/btc-books-vs-chain.md")
+			"chain", s.Cfg.Chain, "outpoint", op)
 	}
 	return nil
 }
