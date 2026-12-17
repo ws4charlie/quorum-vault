@@ -33,7 +33,7 @@ groups:
           summary: "A quarantined Bitcoin output is on the chain after all"
           description: "{{ $value }} quarantined outputs are unspent in a block. Verify each, then restore it with POST /v2/btc/utxos/{outpoint}/resolve {\"action\": \"restore\"} (docs/runbooks/btc-books-vs-chain.md)."
       - alert: QVBtcBooksChainStale
-        expr: max by (chain) (time() - qv_btc_books_chain_last_read_timestamp_seconds) > 1200
+        expr: min by (chain) (time() - qv_btc_books_chain_last_read_timestamp_seconds) > 1200
         for: 5m
         labels: {severity: page}
         annotations:

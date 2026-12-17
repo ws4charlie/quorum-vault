@@ -36,6 +36,10 @@ CREATE TABLE btc_books_chain_diffs (
 CREATE UNIQUE INDEX btc_books_chain_diffs_open ON btc_books_chain_diffs (chain, outpoint) WHERE status IN ('observed', 'quarantined');
 CREATE INDEX btc_books_chain_diffs_resend ON btc_books_chain_diffs (chain, held_for_resend) WHERE held_for_resend IS NOT NULL;
 
+-- The block a settled transaction of ours is in (its outputs are in the books from then on): Reconcile records nothing from a node below the highest.
+ALTER TABLE btc_attempts ADD COLUMN settled_height bigint;
+CREATE INDEX btc_attempts_settled_height ON btc_attempts (chain, settled_height) WHERE settled_height IS NOT NULL;
+
 -- The Reconcile run counter per chain: "seen in two consecutive runs" compares run numbers, not times.
 CREATE TABLE btc_reconcile_runs (
     chain text PRIMARY KEY,

@@ -455,8 +455,22 @@ func TestSettleClosesTheRecordOfAQuarantinedInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	built, _ := BuildUnsigned(p, e.a.acct)
+	for range 4 {
+		e.node.mine()
+	}
+	e.node.mu.Lock()
+	e.node.txs[built.TxID] = 3 // in the block two below the tip
+	tip := uint64(len(e.node.blocks) - 1)
+	e.node.mu.Unlock()
+	if h, err := e.a.SettledHeight(ctx); err != nil || h != 0 {
+		t.Fatalf("settled height before: %d %v", h, err)
+	}
 	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error { return e.a.Settle(ctx, tx, "withdrawal", "w1", built.TxID) }); err != nil {
 		t.Fatal(err)
+	}
+	// Settle records the block the transaction is in: Reconcile takes a node below it as behind the books (VB2-fix2).
+	if h, err := e.a.SettledHeight(ctx); err != nil || h != tip-2 {
+		t.Fatalf("settled height %d, want %d (%v)", h, tip-2, err)
 	}
 	var st, res, by string
 	if err := e.a.pool.QueryRow(ctx, `SELECT d.status, d.resolution, d.resolved_by FROM btc_books_chain_diffs d WHERE d.outpoint=$1`, op).Scan(&st, &res, &by); err != nil ||
@@ -495,5 +509,44 @@ func TestReconcileAdoptsALegacyDriftClaim(t *testing.T) {
 	var n int
 	if err := e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_books_chain_diffs WHERE outpoint=$1`, id+":0").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("records %d %v", n, err)
+	}
+
+	// Restored, then quarantined again by a worker of the old version: adopted again, under a record of its own (VB2-fix2).
+	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error {
+		_, err := e.a.ResolveQuarantined(ctx, tx, id+":0", chain.ResolveRestore, "alice", "on chain", true)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacy := func(op, oid string) {
+		t.Helper()
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='claimed', owner_id=$2, updated_at=now() WHERE txid || ':' || vout = $1`, op, oid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legacy(id+":0", "drift:spent:withdrawal w1; held for resend of old") // the same owner id as the first time
+	e.reconcileRun(core, nil)
+	if got := e.diffOf(id + ":0"); got != "quarantined presign_spent migration found=withdrawal w1 held_for=old" {
+		t.Fatalf("adopted again: %s", got)
+	}
+	var st string
+	if err := e.a.pool.QueryRow(ctx, `SELECT count(*), min(u.status) FROM btc_books_chain_diffs d JOIN btc_utxos u ON u.owner_id=d.id WHERE d.outpoint=$1 AND d.status='quarantined'`, id+":0").Scan(&n, &st); err != nil || n != 1 || st != StatusQuarantined {
+		t.Fatalf("the row is not under the new record: %d %s %v", n, st, err)
+	}
+
+	// An output Reconcile has an open (observed) record for, quarantined by an old worker: adopted under that record.
+	other := e.fund(50_000)
+	e.reconcileRun(core, map[string]string{other + ":0": "available"})
+	if got := e.diffOf(other + ":0"); !strings.HasPrefix(got, "available row_gone") {
+		t.Fatalf("observed: %s", got)
+	}
+	legacy(other+":0", "drift:missing:withdrawal w3")
+	e.reconcileRun(core, nil)
+	var rec, owner string
+	if err := e.a.pool.QueryRow(ctx, `SELECT d.id, u.owner_id, u.status FROM btc_books_chain_diffs d, btc_utxos u WHERE d.outpoint=$1 AND u.txid=$2 AND u.vout=0`, other+":0", other).Scan(&rec, &owner, &st); err != nil {
+		t.Fatal(err)
+	}
+	if rec != owner || st != StatusQuarantined || !strings.HasPrefix(e.diffOf(other+":0"), "quarantined row_gone") {
+		t.Fatalf("not adopted under the open record: record %s owner %s status %s (%s)", rec, owner, st, e.diffOf(other+":0"))
 	}
 }

@@ -27,7 +27,10 @@ type resolveChain struct {
 	recordErr  error
 	runs       int
 	opts       chain.RecordOpts // of the last call
+	settled    uint64           // SettledHeight
 }
+
+func (b *resolveChain) SettledHeight(context.Context) (uint64, error) { return b.settled, nil }
 
 func (b *resolveChain) RecordReconcileDiffs(_ context.Context, _ pgx.Tx, _ []chain.OutputDiff, o chain.RecordOpts) (chain.RecordResult, error) {
 	if b.recordErr != nil {
@@ -247,9 +250,28 @@ func TestReconcileBooksChainNodeBehindCapAndMetricsAfterCommit(t *testing.T) {
 	if n := strings.Count(log.String(), "the node is behind the books"); n != 2 {
 		t.Fatalf("%d node-behind ALERTs after a second episode", n)
 	}
+	// Past the scan but below the block of a settled transaction of ours (Settle recorded its change ahead of the scan): behind (VB2-fix2).
+	b.capped = nil
+	if err := s.recordBooksChain(ctx, chain.ChainView{Height: 199, Diffs: gone}); err != nil { // caught up: the episode ends
+		t.Fatal(err)
+	}
+	runs := b.runs
+	b.settled = 205
+	if err := s.recordBooksChain(ctx, chain.ChainView{Height: 204, Diffs: gone}); err != nil {
+		t.Fatal(err)
+	}
+	if b.runs != runs || !strings.Contains(log.String(), "(height 204, the deposit scan has read up to 199, a settled transaction of ours is in block 205)") {
+		t.Fatalf("a node below a settled block: %d runs recorded:\n%s", b.runs-runs, log)
+	}
+	if err := s.recordBooksChain(ctx, chain.ChainView{Height: 205, Diffs: gone}); err != nil {
+		t.Fatal(err)
+	}
+	if b.runs != runs+1 {
+		t.Fatal("a node at the settled block recorded nothing")
+	}
 }
 
-// The core's Reconcile timer runs on one replica at a time: a replica that does not get the lock skips its turn.
+// The core's Reconcile timer runs never overlap: a replica that does not get the lock skips its turn.
 func TestReconcileTimerTakesTheLock(t *testing.T) {
 	ctx := context.Background()
 	s, _ := newSvc(t)

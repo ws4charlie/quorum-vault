@@ -81,3 +81,22 @@ tests:
             exp_annotations:
               summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
               description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+
+  # Two core replicas: one keeps losing the timer's lock (its gauge stays at its start), the other reads every 5 minutes. The freshest read counts,
+  # so nothing pages until the reading replica also stops (its last read at 30m: stale above 20 minutes after 50m, firing after 5 more).
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_books_chain_last_read_timestamp_seconds{job="qv-core",instance="core-0",chain="btc"}'
+        values: '0 300 600 900 1200 1500 1800 1800 1800 1800 1800 1800 1800'
+      - series: 'qv_btc_books_chain_last_read_timestamp_seconds{job="qv-core",instance="core-1",chain="btc"}'
+        values: '0x12'
+    alert_rule_test:
+      - {eval_time: 45m, alertname: QVBtcBooksChainStale, exp_alerts: []}
+      - {eval_time: 50m, alertname: QVBtcBooksChainStale, exp_alerts: []}
+      - eval_time: 60m
+        alertname: QVBtcBooksChainStale
+        exp_alerts:
+          - exp_labels: {severity: page, chain: btc}
+            exp_annotations:
+              summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
+              description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."

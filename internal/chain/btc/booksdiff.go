@@ -336,18 +336,29 @@ const legacyDriftPrefix = "drift:"
 // adoptLegacyDrift moves every output the version before VB2 quarantined (reserved, claimed, owner id drift:...) onto the quarantined status with a
 // diff record: the data step of migrations/0058, run again by each Reconcile run, because during a rolling deploy a worker of the old version may still
 // quarantine that way after the migration ran. Until then the new code takes such a row as quarantined (QuarantineInput holds it).
+//   - An output with an open record (Reconcile observed it first) is adopted under that record, which becomes quarantined.
+//   - Otherwise a new record is made. Its id includes the row's updated_at, so an output quarantined again by an old worker after its first record was
+//     resolved gets a record of its own and is adopted too (an id made of the output and the owner id alone would conflict with the resolved one).
 func (a *Adapter) adoptLegacyDrift(ctx context.Context, tx pgx.Tx) error {
 	_, err := tx.Exec(ctx, `WITH moved AS (
-		SELECT chain, txid, vout, owner_id, updated_at, 'bcd-' || md5(chain || ':' || txid || ':' || vout || ':vb1:' || owner_id) AS id
+		SELECT chain, txid, vout, txid || ':' || vout AS outpoint, owner_id, updated_at,
+			'bcd-' || md5(chain || ':' || txid || ':' || vout || ':vb1:' || owner_id || ':' || (extract(epoch FROM updated_at) * 1000000)::bigint) AS id,
+			NULLIF(split_part(owner_id, '; held for resend of ', 2), '') AS held
 		FROM btc_utxos WHERE chain=$1 AND status='reserved' AND owner_kind=$2 AND owner_id LIKE $3 || '%' FOR UPDATE),
+	open AS (
+		UPDATE btc_books_chain_diffs d SET status='quarantined', quarantined_at=COALESCE(d.quarantined_at, m.updated_at),
+			held_for_resend=COALESCE(d.held_for_resend, m.held), detail=d.detail || '; moved from the VB1 drift claim: ' || m.owner_id
+		FROM moved m WHERE d.chain=m.chain AND d.outpoint=m.outpoint AND d.status IN ('observed','quarantined')
+		RETURNING d.id, d.outpoint),
 	rec AS (
 		INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, detail, found_by, held_for_resend, first_seen_at, last_seen_at, quarantined_at)
-		SELECT id, chain, txid || ':' || vout, 'presign_' || split_part(owner_id, ':', 2), 'migration', 'quarantined', 'moved from the VB1 drift claim: ' || owner_id,
+		SELECT id, chain, outpoint, 'presign_' || split_part(owner_id, ':', 2), 'migration', 'quarantined', 'moved from the VB1 drift claim: ' || owner_id,
 			split_part(substr(owner_id, length('drift:' || split_part(owner_id, ':', 2) || ':') + 1), '; held for resend of ', 1),
-			NULLIF(split_part(owner_id, '; held for resend of ', 2), ''), updated_at, updated_at, updated_at
-		FROM moved ON CONFLICT DO NOTHING RETURNING id)
-	UPDATE btc_utxos u SET status=$4, owner_kind=$5, owner_id=m.id, updated_at=now() FROM moved m
-	WHERE u.chain=m.chain AND u.txid=m.txid AND u.vout=m.vout AND m.id IN (SELECT id FROM rec)`,
+			held, updated_at, updated_at, updated_at
+		FROM moved WHERE outpoint NOT IN (SELECT outpoint FROM open) ON CONFLICT DO NOTHING RETURNING id, outpoint),
+	adopted AS (SELECT id, outpoint FROM open UNION ALL SELECT id, outpoint FROM rec)
+	UPDATE btc_utxos u SET status=$4, owner_kind=$5, owner_id=ad.id, updated_at=now() FROM moved m JOIN adopted ad ON ad.outpoint=m.outpoint
+	WHERE u.chain=m.chain AND u.txid=m.txid AND u.vout=m.vout`,
 		a.cfg.Chain, OwnerKindClaimed, legacyDriftPrefix, StatusQuarantined, OwnerKindQuarantine)
 	return err
 }

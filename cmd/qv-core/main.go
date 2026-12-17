@@ -313,7 +313,7 @@ func run(log *slog.Logger) error {
 		srv.TLSConfig = tsrc.ServerConfigOr(pki.OptionalClient, allow, func(n string) bool { return svc.GateCertPeerAllowed(n) })
 		go tsrc.Run(ctx.Done())
 	}
-	// Reconcile on a timer, whether or not the console runs (reconcile.interval, default 5m; one replica at a time): the books-vs-chain
+	// Reconcile on a timer, whether or not the console runs (reconcile.interval, default 5m; runs never overlap): the books-vs-chain
 	// auto-quarantine and its alerts need it (docs/runbooks/btc-books-vs-chain.md).
 	go svc.RunReconcileTimer(ctx, log)
 	if *metricsListen != "" {

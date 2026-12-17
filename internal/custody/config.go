@@ -90,7 +90,7 @@ type ReconcileFile struct {
 	// ScanStuckAfter is how long the scan cursor may stay where it is while the safe head is ahead of it before "scan_caught_up" raises an ALERT.
 	// Default 5m: a healthy scan reads every few seconds, so a cursor that has not moved for that long is stuck, whatever the lag in blocks.
 	ScanStuckAfter string `json:"scan_stuck_after"`
-	// Interval is how often qv-core runs Reconcile on its own (one replica at a time: an advisory lock), independent of the console. Default 5m, the
+	// Interval is how often qv-core runs Reconcile on its own (runs never overlap: an advisory lock; a replica that finds one in progress skips its turn), independent of the console. Default 5m, the
 	// interval the books-vs-chain alerts and runbook assume (docs/runbooks/btc-books-vs-chain.md). "off" turns the timer off.
 	Interval string `json:"interval"`
 	// BooksChain configures the Bitcoin books-vs-chain auto-quarantine (docs/runbooks/btc-books-vs-chain.md).

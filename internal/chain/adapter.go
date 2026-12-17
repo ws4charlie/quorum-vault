@@ -363,6 +363,8 @@ type BooksChainDiffer interface {
 	// RecordReconcileDiffs records the differences of one consistent Reconcile read, in tx, as the next run (RecordOpts: the read's chain height,
 	// the minimum age of a streak, the cap on quarantines per run).
 	RecordReconcileDiffs(ctx context.Context, tx pgx.Tx, diffs []OutputDiff, o RecordOpts) (RecordResult, error)
+	// SettledHeight is the highest block of a settled transaction of ours (0: none): the books hold its outputs, so a node below it is behind the books.
+	SettledHeight(ctx context.Context) (uint64, error)
 	// OutputOnChain says whether the chain has the output unspent (the mempool included).
 	OutputOnChain(ctx context.Context, outpoint string) (bool, error)
 	// ResolveQuarantined closes the diff record of a quarantined output, in tx: ResolveSpent marks it spent; ResolveRestore gives it back (onChain

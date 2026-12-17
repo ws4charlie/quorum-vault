@@ -25,8 +25,8 @@ import (
 //     qv_btc_books_chain_last_read_timestamp_seconds{chain} (the stale alert covers a Reconcile that stopped running).
 //
 // A read that is not consistent (skipped) records nothing: "two runs in a row" counts consistent reads. Neither does a read from a node that is behind
-// the books (its height is below what the deposit scan has already read: a node restored from an old snapshot, or stuck): every output made after
-// its height would read as gone. That is ALERTed, and the last-read timestamp goes stale.
+// the books (its height is below what the deposit scan has already read, or below the block of a settled transaction of ours, whose change Settle
+// recorded ahead of the scan: a node restored from an old snapshot, or stuck): every output made after its height would read as gone. That is ALERTed, and the last-read timestamp goes stale.
 func (s *Service) recordBooksChain(ctx context.Context, view chain.ChainView) error {
 	bd, ok := s.Chain.(chain.BooksChainDiffer)
 	if !ok {
@@ -36,10 +36,14 @@ func (s *Service) recordBooksChain(ctx context.Context, view chain.ChainView) er
 	if err != nil {
 		return err
 	}
-	if view.Height+1 < cur {
+	settled, err := bd.SettledHeight(ctx)
+	if err != nil {
+		return err
+	}
+	if view.Height+1 < cur || view.Height < settled {
 		if s.nodeBehind.CompareAndSwap(false, true) {
-			slog.Error(fmt.Sprintf("ALERT: BTC books vs chain: the node is behind the books (height %d, the deposit scan has read up to %d): Reconcile records no books vs chain difference until it catches up", view.Height, cur-1),
-				"chain", s.Cfg.Chain, "node_height", view.Height, "scan_next_height", cur)
+			slog.Error(fmt.Sprintf("ALERT: BTC books vs chain: the node is behind the books (height %d, the deposit scan has read up to %d, a settled transaction of ours is in block %d): Reconcile records no books vs chain difference until it catches up", view.Height, cur-1, settled),
+				"chain", s.Cfg.Chain, "node_height", view.Height, "scan_next_height", cur, "settled_height", settled)
 		}
 		return nil
 	}
@@ -199,8 +203,8 @@ func (s *Service) ResolveBTCOutput(ctx context.Context, outpoint, action, actor,
 	return res, err
 }
 
-// RunReconcileTimer runs Reconcile every Cfg.ReconcileInterval until ctx ends (qv-core; the books-vs-chain alerts and their runbook assume it), on one
-// replica at a time: a run takes a session advisory lock and a replica that does not get it skips its turn. It returns at once when the interval is 0.
+// RunReconcileTimer runs Reconcile every Cfg.ReconcileInterval until ctx ends (qv-core; the books-vs-chain alerts and their runbook assume it). Runs
+// never overlap: a run takes a session advisory lock and a replica that does not get it skips its turn. It returns at once when the interval is 0.
 func (s *Service) RunReconcileTimer(ctx context.Context, log *slog.Logger) {
 	every := s.Cfg.ReconcileInterval
 	if every <= 0 {

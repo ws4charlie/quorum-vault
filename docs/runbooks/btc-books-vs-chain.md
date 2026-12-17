@@ -8,7 +8,7 @@ The core keeps its own table of Bitcoin outputs (`btc_utxos`). Builders pick inp
 Two checks find such an output:
 
 - **The pre-sign check** runs in the worker, on every input of every build, before anything is signed. It quarantines at once (source `presign`).
-- **Reconcile** runs in the core on its own timer (`reconcile.interval`, default `5m`; one replica at a time) and on `GET /v2/reconcile`. It compares the whole table with the chain. An **available** row that is gone with no signed transaction of ours spending it is quarantined (source `reconcile`) when:
+- **Reconcile** runs in the core on its own timer (`reconcile.interval`, default `5m`; runs never overlap: a replica that finds a run in progress skips its turn) and on `GET /v2/reconcile`. It compares the whole table with the chain. An **available** row that is gone with no signed transaction of ours spending it is quarantined (source `reconcile`) when:
   - it is seen so in **two consistent reads in a row**; and
   - the streak is at least `reconcile.books_chain.min_gap` old (default: the interval), or a new block came between.
 
@@ -17,7 +17,7 @@ Two checks find such an output:
   A reserved row is never quarantined here: it belongs to a live workflow, and the pre-sign check and that workflow's own outcome handle it.
 
 Two guards stop a node that is wrong from quarantining good outputs:
-- **The node is behind the books.** If the node's height is below what the deposit scan has already read (restored from an old snapshot, or stuck), Reconcile records nothing and the core log says `ALERT: BTC books vs chain: the node is behind the books`. The last-read metric goes stale.
+- **The node is behind the books.** If the node's height is below what the deposit scan has already read, or below the block of a settled transaction of ours (Settle records that block; its change is in the books before the scan reaches it): a node restored from an old snapshot, or stuck, Reconcile records nothing and the core log says `ALERT: BTC books vs chain: the node is behind the books`. The last-read metric goes stale.
 - **The cap.** A run that would quarantine more than `reconcile.books_chain.max_quarantine_per_run` outputs (default 5) quarantines none and ALERTs once with the list. Check the node first, then each output.
 
 A quarantined row has status `quarantined`, owner kind `quarantine`, and as owner id its record in `btc_books_chain_diffs`. No builder selects it. Its value stays booked, so Reconcile keeps reporting it until it is resolved.
@@ -27,12 +27,12 @@ A quarantined row has status `quarantined`, owner kind `quarantine`, and as owne
   - **QVBtcBooksChainRowGone** (page): a row gone, no attempt of ours.
   - **QVBtcBooksChainQuarantinedOnChain** (ticket): a quarantined output is unspent in a block.
   - **QVBtcBooksChainDiff** (ticket): the other kinds.
-  - **QVBtcBooksChainStale** (page): no consistent read for 20 minutes.
+  - **QVBtcBooksChainStale** (page): no consistent read for 20 minutes on any core replica (the freshest read counts: a replica that keeps finding a run in progress does not page).
 - In the core log (Reconcile) or the worker log (pre-sign): `ALERT: BTC books vs chain drift: <txid:vout> (...)`, once per output.
 - Metrics on the core's metrics port:
   - `qv_btc_books_chain_diffs{chain,kind}`: differences at the last consistent read.
   - `qv_btc_books_chain_diff_runs{chain,kind}`: how many consistent reads in a row had that kind.
-  - `qv_btc_books_chain_last_read_timestamp_seconds{chain}`: the last consistent read (0 until the first).
+  - `qv_btc_books_chain_last_read_timestamp_seconds{chain}`: the last consistent read of that replica (0 until its first).
 - A drain's state text says `N coins quarantined as books vs chain drift`. A generation does not retire while it holds a quarantined output.
 
 | Kind | Meaning | Quarantined? |
