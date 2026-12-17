@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -52,10 +53,25 @@ type BatchBuilder interface {
 }
 
 // BatchMemberError says one member of a batch cannot be paid at all (a destination that is not an address of the network, an amount below dust): the
-// batch is to be built again without that withdrawal.
+// batch is to be built again without that withdrawal. Group, when set, is every member to take out with it (ID among them): the members of a
+// cancelled batch whose held output is gone (ErrResendHoldGone), which can only be paid together, and only by spending that output.
 type BatchMemberError struct {
-	ID  string
-	Err error
+	ID    string
+	Group []string
+	Err   error
+}
+
+// ErrResendHoldGone: the output held for the members of a cancelled batch (the output of its cancel) is no longer in the books as held (quarantined
+// as books vs chain drift: the chain does not have it). They cannot be paid without it (a payment that does not conflict with the cancelled batch
+// could pay them twice, if that batch was paid after all), and it will not come back: an operator decides.
+var ErrResendHoldGone = errors.New("the output held for the resend of a cancelled batch is gone")
+
+// Members is every member the error takes out of the batch.
+func (e *BatchMemberError) Members() []string {
+	if len(e.Group) > 0 {
+		return e.Group
+	}
+	return []string{e.ID}
 }
 
 func (e *BatchMemberError) Error() string { return fmt.Sprintf("batch member %s: %v", e.ID, e.Err) }

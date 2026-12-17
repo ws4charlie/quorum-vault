@@ -368,7 +368,7 @@ func TestSettleAndRelease(t *testing.T) {
 		t.Fatal("nothing reserved")
 	}
 	tx, _ := e.a.pool.Begin(context.Background())
-	if err := e.a.ReleaseUnsigned(context.Background(), tx, "withdrawal", "w2"); err != nil {
+	if ok, err := e.a.ReleaseUnsigned(context.Background(), tx, "withdrawal", "w2"); err != nil || !ok {
 		t.Fatal(err)
 	}
 	tx.Commit(context.Background())

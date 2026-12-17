@@ -738,19 +738,19 @@ func (a *Adapter) reservationDetail(ctx context.Context, kind, id string) string
 
 // ReleaseUnsigned gives the nonce account back when the owner's attempt was refused and the caller knows no signature exists (the account was
 // never used, so its value is unchanged). It refuses when an attempt was ever broadcast.
-func (a *Adapter) ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
+func (a *Adapter) ReleaseUnsigned(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error) {
 	r, err := a.ownerAlloc(ctx, tx, ownerKind, ownerID, true, true)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return true, nil // nothing was allocated: nothing to give back
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if r.status != "allocated" {
-		return fmt.Errorf("sol: %s %s was broadcast; its nonce account cannot be released unused", ownerKind, ownerID)
+		return false, fmt.Errorf("sol: %s %s was broadcast; its nonce account cannot be released unused", ownerKind, ownerID)
 	}
 	_, err = tx.Exec(ctx, `UPDATE sol_nonce_allocations SET status='released', updated_at=now() WHERE id=$1`, r.id)
-	return err
+	return err == nil, err
 }
 
 // TxFee is what the transaction cost the hot shard beyond the SOL it sent and received in system transfers: the network fee with its priority part, the rent

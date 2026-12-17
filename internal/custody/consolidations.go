@@ -216,7 +216,9 @@ func (s *Service) BuildConsolidationJob(ctx context.Context, id string) (string,
 		if err != nil {
 			return err
 		}
-		u, err := cons.BuildConsolidation(ctx, tx, chain.ConsolidateIntent{ID: id, PartitionID: m.PartitionID, Amount: m.Amount})
+		u, err := checkedBuild(ctx, s, tx, Owner{Kind: OwnerKindConsolidate, ID: id}, func(tx pgx.Tx) (chain.UnsignedTx, error) {
+			return cons.BuildConsolidation(ctx, tx, chain.ConsolidateIntent{ID: id, PartitionID: m.PartitionID, Amount: m.Amount})
+		}, sameTx)
 		if err != nil {
 			return err
 		}

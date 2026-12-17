@@ -93,14 +93,24 @@ func (a *Adapter) BuildBatch(ctx context.Context, tx pgx.Tx, batchID, partitionI
 			held[m.ResendOf] = us
 		}
 	}
-	// limit is how many leading members can be paid at all: up to the first one whose held output is missing.
-	limit := len(members)
-	for i, m := range members {
+	// A group whose held output is gone (quarantined as books vs chain drift: chain.ErrResendHoldGone) can never be paid: it is taken out of the
+	// batch, to be parked, and the batch is built again without it. Waiting for it would hold the queue, which it heads (it keeps its queued_at).
+	for _, m := range members {
 		if m.ResendOf != "" && len(held[m.ResendOf]) == 0 {
-			limit = i
-			break
+			var group []string
+			for _, g := range members {
+				if g.ResendOf == m.ResendOf {
+					group = append(group, g.ID)
+				}
+			}
+			where, err := a.driftOfResend(ctx, tx, m.ResendOf)
+			if err != nil {
+				return BatchBuild{}, err
+			}
+			return BatchBuild{}, &chain.BatchMemberError{ID: m.ID, Group: group, Err: fmt.Errorf("%w: batch %s%s", chain.ErrResendHoldGone, m.ResendOf, where)}
 		}
 	}
+	limit := len(members)
 	// splits reports whether a prefix of k members ends inside a group of members that share one cancelled batch.
 	splits := func(k int) bool {
 		in := map[string]bool{}
@@ -384,4 +394,19 @@ func (a *Adapter) BatchShares(ctx context.Context, q chain.Querier, batchID, txi
 		return nil, err
 	}
 	return FeeShares(fee, scripts, uint64(EstimateVSize(built.Tx))), nil
+}
+
+// driftOfResend names the output held for the resend of oldBatchID that was quarantined as books vs chain drift (QuarantineInput keeps "; held for
+// resend of <batch>" in its owner id), as ": held output <txid:vout> quarantined as books vs chain drift (<owner id>)"; empty when there is none.
+func (a *Adapter) driftOfResend(ctx context.Context, tx pgx.Tx, oldBatchID string) (string, error) {
+	var op, owner string
+	err := tx.QueryRow(ctx, `SELECT txid || ':' || vout, owner_id FROM btc_utxos WHERE chain=$1 AND status='reserved' AND owner_kind=$2 AND owner_id LIKE $3 || '%' AND owner_id LIKE '%' || $4
+		ORDER BY updated_at DESC LIMIT 1`, a.cfg.Chain, OwnerKindClaimed, OwnerIDDrift, resendSuffix+oldBatchID).Scan(&op, &owner)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(": held output %s quarantined as books vs chain drift (%s)", op, owner), nil
 }

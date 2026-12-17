@@ -96,7 +96,9 @@ func nonRetry(err error) error {
 		typ = errCannotBump
 	case errors.Is(err, chain.ErrSweepFeePolicy):
 		typ = errSweepFee
-	case errors.Is(err, chain.ErrNotEnoughOutputs):
+	case errors.Is(err, chain.ErrNotEnoughOutputs), errors.Is(err, custody.ErrChainCheckUnavailable):
+		// The node could not be asked before signing (custody.checkedBuild): waited for like too few outputs, up to the hot wait, not voided after
+		// the activity's retries. Executions recorded before saw it as a plain error, and replay what they recorded.
 		typ = errNoOutputs
 	case errors.Is(err, custody.ErrBatchLocked):
 		typ = errBatchLocked
@@ -993,8 +995,18 @@ func (a *Activities) NothingToFree(ctx context.Context, o OwnerArg) (FreeResult,
 	return FreeResult{Free: true}, nil
 }
 
-// ConsumedInfo describes what someone else used (EVM: a nonce), for the alert.
+// ConsumedInfo describes what someone else used, for the alert: EVM and Solana the reservation (a nonce); Bitcoin the input that a foreign
+// transaction spent ("<chain.ForeignSpend>: <txid>:<vout>", from the outcome), so the alert names it.
 func (a *Activities) ConsumedInfo(ctx context.Context, o OwnerArg) (string, error) {
+	if _, btcLike := a.D.Svc.Chain.(chain.InputChecker); btcLike {
+		oc, err := a.D.Svc.Chain.Outcome(ctx, o.Kind, o.ID)
+		if err != nil {
+			return "", err
+		}
+		if oc.State == chain.OutcomeConsumed && strings.HasPrefix(oc.Detail, chain.ForeignSpend) {
+			return oc.Detail, nil
+		}
+	}
 	r, err := a.D.Svc.Chain.Reservation(ctx, a.D.Svc.Pool, o.Kind, o.ID)
 	if err != nil {
 		return "", err
@@ -1095,7 +1107,11 @@ func (a *Activities) PrepareBatch(ctx context.Context, id string) (int, error) {
 func (a *Activities) BuildBatchJob(ctx context.Context, id string) (string, error) {
 	job, err := a.D.Svc.BuildBatchJob(ctx, id)
 	if errors.Is(err, custody.ErrMemberRemoved) {
-		a.log().Error("ALERT: a withdrawal failed the destination check before its batch was signed; parked", "batch", id, "error", err.Error())
+		what := "a withdrawal failed the destination check before its batch was signed; parked"
+		if errors.Is(err, chain.ErrResendHoldGone) {
+			what = "the members of a cancelled batch were parked: the output held for their resend is gone (books vs chain drift); an operator checks the chain"
+		}
+		a.log().Error("ALERT: "+what, "batch", id, "error", err.Error())
 	}
 	if err != nil {
 		a.alertReserve("batch", id, err)

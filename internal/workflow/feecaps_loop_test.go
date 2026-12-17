@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -181,5 +182,26 @@ func TestFeeCapsOldExecutionIsNotParked(t *testing.T) {
 	}
 	if count(calls, "Settle") != 1 {
 		t.Fatalf("not settled: %v", calls)
+	}
+}
+
+// A node that cannot be asked before signing (custody.ErrChainCheckUnavailable) is waited for like too few outputs: the activity's error is typed
+// errNoOutputs, so a withdrawal or batch waits up to the hot wait and a rebuild keeps waiting, instead of being voided after the activity's retries.
+func TestChainCheckUnavailableIsWaitedForLikeTooFewOutputs(t *testing.T) {
+	unavailable := nonRetry(fmt.Errorf("%w: withdrawal w1, nothing is signed: connection refused", custody.ErrChainCheckUnavailable))
+	if !isType(unavailable, errNoOutputs) {
+		t.Fatalf("%v is not typed %s", unavailable, errNoOutputs)
+	}
+	calls, err := feeCapsRun(t, func(n int) (bool, error) {
+		if n <= 3 {
+			return false, unavailable
+		}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatalf("%v (calls %v)", err, calls)
+	}
+	if count(calls, "Rebuild") != 4 || count(calls, "Settle") != 1 || count(calls, "Void") != 0 || count(calls, "EnqueueCancel") != 0 {
+		t.Fatalf("activities %v", calls)
 	}
 }

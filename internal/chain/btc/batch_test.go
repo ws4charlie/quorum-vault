@@ -319,11 +319,12 @@ func TestBuildBatchSpendsTheHeldOutputOfACancelledBatch(t *testing.T) {
 	if e2.count("reserved") != 1 {
 		t.Fatalf("reserved %d: only the held output should be reserved, and for the old batch", e2.count("reserved"))
 	}
-	// A member whose held output is missing waits; a plain member ahead of it is not blocked by it.
+	// A group whose held output is missing can never be paid: wherever it is in the batch, the build takes the whole group out (to be parked).
 	e2.fund(100_000)
 	ms = []BatchMember{{ID: "p", To: e2.dest, Amount: 10_000}, {ID: "a", To: e2.dest, Amount: 10_000, ResendOf: "gone"}}
-	if b, err := e2.buildBatch("p-only", ms, true); err != nil || b.Funded != 1 {
-		t.Fatalf("funded %d, %v: the member behind a missing hold must wait, the one before it is paid", b.Funded, err)
+	var me *chain.BatchMemberError
+	if _, err := e2.buildBatch("p-only", ms, true); !errors.As(err, &me) || !errors.Is(err, chain.ErrResendHoldGone) || strings.Join(me.Members(), ",") != "a" {
+		t.Fatalf("a group whose held output is missing: %v", err)
 	}
 	// Released, the output is available again.
 	tx, _ := e2.a.pool.Begin(context.Background())

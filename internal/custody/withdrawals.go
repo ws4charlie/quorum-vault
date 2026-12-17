@@ -525,7 +525,9 @@ func (s *Service) buildWithdrawalTx(ctx context.Context, tx pgx.Tx, w Withdrawal
 	if err := s.checkActiveFunded(ctx, tx, w.PartitionID, w.Asset, w.Amount); err != nil {
 		return err
 	}
-	u, err := s.Chain.BuildWithdrawal(ctx, tx, chain.WithdrawalIntent{ID: id, PartitionID: w.PartitionID, Asset: w.Asset, To: w.To, Amount: w.Amount})
+	u, err := checkedBuild(ctx, s, tx, Owner{Kind: "withdrawal", ID: id}, func(tx pgx.Tx) (chain.UnsignedTx, error) {
+		return s.Chain.BuildWithdrawal(ctx, tx, chain.WithdrawalIntent{ID: id, PartitionID: w.PartitionID, Asset: w.Asset, To: w.To, Amount: w.Amount})
+	}, sameTx)
 	if err != nil {
 		return err
 	}

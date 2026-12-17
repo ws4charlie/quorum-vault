@@ -408,7 +408,10 @@ func TestSweepReleaseKeepsDepositOutputs(t *testing.T) {
 	if c, _ := e.a.SweepCandidates(context.Background()); len(c) != 0 {
 		t.Fatalf("a reserved output is a candidate: %v", c)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.ReleaseUnsigned(context.Background(), tx, "sweep", "s1") }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error {
+		_, err := e.a.ReleaseUnsigned(context.Background(), tx, "sweep", "s1")
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	c, err := e.a.SweepCandidates(context.Background())

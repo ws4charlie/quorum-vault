@@ -54,7 +54,9 @@ func (f *btcClaimChain) HoldClaimed(_ context.Context, _ pgx.Tx, ops []string, _
 	f.held = append(f.held, ops...)
 	return len(ops), nil
 }
-func (f *btcClaimChain) ReleaseUnsigned(context.Context, pgx.Tx, string, string) error { return nil }
+func (f *btcClaimChain) ReleaseUnsigned(context.Context, pgx.Tx, string, string) (bool, error) {
+	return true, nil
+}
 
 func btcClaimWorld(t *testing.T, state string) (*Service, *btcClaimChain) {
 	t.Helper()
@@ -291,5 +293,18 @@ func TestBTCCancelRenewalIsFollowedOnRepeat(t *testing.T) {
 		if again, err := s.EnqueueCancel(ctx, o); err != nil || again != renewed {
 			t.Fatalf("renewal %s: a repeat returned %q (%v), want %q", st, again, err, renewed)
 		}
+	}
+}
+
+// Coins quarantined before signing (owner id drift:…) are named as books vs chain drift in the drain's state text, not as a claim an operator must cancel.
+func TestBTCHeldNoteNamesDriftQuarantine(t *testing.T) {
+	s, fc := btcClaimWorld(t, "compromised")
+	fc.reserved = []btc.ReservedOwner{
+		{Kind: btc.OwnerKindClaimed, ID: btc.OwnerIDDrift + "spent:withdrawal w1", Coins: 2},
+		{Kind: btc.OwnerKindClaimed, ID: "intent-9", Coins: 1},
+	}
+	note := s.btcHeldNote(context.Background(), fc, "p", 1)
+	if !strings.Contains(note, "2 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held by a payment the zone says it claimed") {
+		t.Fatalf("note %q", note)
 	}
 }
