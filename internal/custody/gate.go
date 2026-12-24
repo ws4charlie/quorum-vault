@@ -93,6 +93,15 @@ type GateWallet struct {
 	Asset     string // the asset of the partition
 }
 
+// GateSettingDefaults is what the zone's FIRST gate setting takes from the core's own gate section: the credential audience (not the OIDC one) and the clock skew. ok is false when this core has
+// no gate section. The signing zone starts with a bootstrap setting whose audience is empty; the onboarding flow builds the first real one from these (docs/runbooks/gate-onboarding.md).
+func (s *Service) GateSettingDefaults() (audience string, skew time.Duration, ok bool) {
+	if s == nil || s.Cfg == nil || s.Cfg.Gate == nil {
+		return "", 0, false
+	}
+	return s.Cfg.Gate.Audience, s.Cfg.Gate.Skew, true
+}
+
 var (
 	reGateUUID     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	reGateAudience = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
