@@ -371,3 +371,34 @@ func TestWriteoffVerifierRecordsAVerdictOnce(t *testing.T) {
 		t.Fatalf("writeoff.refused records: %d %v, want 1", n, err)
 	}
 }
+
+// VW1b (c): a re-mark signs the operator identities the record names, not a recount under the config of the moment (a rotation or a retirement between
+// rounds must not make the mark name other people than the audit chain does).
+func TestWriteoffReMarkSignsTheRecordedOperators(t *testing.T) {
+	r := newEnvRig(t)
+	good := r.woGood()
+	id := woID(t, good)
+	hash := sha256.Sum256(good.Canonical)
+	t0 := r.clock().UTC().Truncate(time.Second)
+	recorded := []string{"recorded-a", "recorded-b"}
+	if err := r.guard.RecordWriteoffVerdict(context.Background(), id, hash[:], []string{"op-a", "op-b"}, recorded, "", t0, "zone-1"); err != nil {
+		t.Fatal(err)
+	}
+	src := &fakeWoSource{pending: []PendingChange{{ID: id, Envelope: good}}, marks: map[string]string{}}
+	if _, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, testVerdictSigner(t), t0.Add(10*time.Second), slog.Default()); err != nil {
+		t.Fatal(err)
+	}
+	m := src.signed[id]
+	if src.marks[id] != "ok" || strings.Join(m.Operators, ",") != strings.Join(recorded, ",") || !m.VerifiedAt.Equal(t0) {
+		t.Fatalf("the re-mark: %s operators %v at %v, want the recorded %v at %v", src.marks[id], m.Operators, m.VerifiedAt, recorded, t0)
+	}
+	var n int
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE type = $1 AND payload->>'change_id' = $2`, EventWriteoffVerified, id).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("records: %d %v, want 1 (no new record on a re-mark)", n, err)
+	}
+	// the lookup uses the partial index
+	var idx int
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT count(*) FROM pg_indexes WHERE indexname = 'audit_log_writeoff_verdict'`).Scan(&idx); err != nil || idx != 1 {
+		t.Fatalf("index audit_log_writeoff_verdict: %d %v", idx, err)
+	}
+}

@@ -2,10 +2,12 @@ package db_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
@@ -412,5 +414,105 @@ func TestBTCWriteoffsForgePathsAsCore(t *testing.T) {
 	var n int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM btc_writeoffs`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("rows written: %d %v", n, err)
+	}
+}
+
+// VW1b (a): the insert guard also refuses, as the real qv_core login, a row whose record is no longer resolved spent and a row whose change the zone verified
+// after its approval window, so qv_core cannot skip the core's recheck or the expiry by writing the row itself.
+func TestBTCWriteoffsGuardRecordAndWindowAsCore(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const (
+		woOpen = "00000000-0000-0000-0000-0000000000e1" // record bcd-o, quarantined, never resolved spent
+		woLate = "00000000-0000-0000-0000-0000000000e2" // record bcd-l, verified 2h after the change was created (window 1h)
+		woGood = "00000000-0000-0000-0000-0000000000e3" // record bcd-g, everything in order
+	)
+	for _, q := range []string{
+		`INSERT INTO assets (chain, symbol, decimals, min_deposit) VALUES ('btc-r', 'BTC', 8, 1000)`,
+		`INSERT INTO ledger_accounts (id, kind, chain, asset, allow_negative) VALUES ('hot:r', 'hot', 'btc-r', 'BTC', true), ('loss:btc-r:BTC', 'loss', 'btc-r', 'BTC', true)`,
+		`INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, resolution, resolved_by, reason, resolved_at)
+		 VALUES ('bcd-l', 'btc-r', 'bb:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now()),
+		        ('bcd-g', 'btc-r', 'cc:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now())`,
+		`INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status) VALUES ('bcd-o', 'btc-r', 'aa:0', 'row_gone_no_attempt', 'reconcile', 'quarantined')`,
+		changeInsertSQL(woOpen, "btc_writeoff", woPayload("bcd-o", "aa:0", 5), nil),
+		changeInsertSQL(woLate, "btc_writeoff", woPayload("bcd-l", "bb:0", 5), nil),
+		changeInsertSQL(woGood, "btc_writeoff", woPayload("bcd-g", "cc:0", 5), nil),
+		`UPDATE change_requests SET status = 'approved'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	gw := as(t, pool, gateway)
+	for id, at := range map[string]string{woOpen: "now()", woLate: "now() + interval '2 hours'", woGood: "now()"} {
+		if _, err := gw.Exec(ctx, `SELECT zone_writeoff_mark('`+id+`', true, NULL, `+at+`, ARRAY['alice','bob'], 'zone-1', decode(repeat('ab', 64), 'hex'))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := as(t, pool, core)
+	for _, rec := range []string{"bcd-o", "bcd-l", "bcd-g"} {
+		for _, q := range []string{
+			`INSERT INTO ledger_txns (id, kind) VALUES ('writeoff:` + rec + `', 'transfer')`,
+			`INSERT INTO ledger_entries (txn_id, account_id, amount) VALUES ('writeoff:` + rec + `', 'loss:btc-r:BTC', -5), ('writeoff:` + rec + `', 'hot:r', 5)`,
+		} {
+			if _, err := c.Exec(ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	row := func(change, rec, outpoint string) string {
+		return fmt.Sprintf(`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('%s', '%s', 'writeoff:%s', 'btc-r', '%s', 5, 'hot:r')`,
+			rec, change, rec, outpoint)
+	}
+	if _, err := c.Exec(ctx, row(woOpen, "bcd-o", "aa:0")); err == nil || !strings.Contains(err.Error(), "is not resolved spent") {
+		t.Errorf("a record no longer resolved spent: %v", err)
+	}
+	if _, err := c.Exec(ctx, row(woLate, "bcd-l", "bb:0")); err == nil || !strings.Contains(err.Error(), "within its approval window") {
+		t.Errorf("a verdict after the window: %v", err)
+	}
+	allowed(t, c, core.role, row(woGood, "bcd-g", "cc:0"))
+}
+
+// VW1b (g): the qv.zone_writeoff_mark setting is not what keeps the zone's marks: any role can set it. As the real qv_core login, with the setting naming
+// the change, every zone marker and verdict column is still refused, by the column-limited UPDATE grant (0049). This fails if a later migration grants
+// table-wide UPDATE on change_requests.
+func TestZoneMarksNeedTheColumnGrant(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const id = "00000000-0000-0000-0000-0000000000f1"
+	for _, q := range []string{
+		changeInsertSQL(id, "btc_writeoff", woPayload("bcd-f", "ff:0", 5), nil),
+		`UPDATE change_requests SET status = 'approved'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	c := as(t, pool, core)
+	for _, set := range []string{
+		`zone_verdict_at = now()`,
+		`zone_verdict_operators = ARRAY['alice','bob']`,
+		`zone_verdict_kid = 'zone-1'`,
+		`zone_verdict_sig = decode(repeat('ab', 64), 'hex')`,
+		`zone_applied_at = now()`,
+		`apply_error = 'forged'`,
+	} {
+		tx, err := c.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('qv.zone_writeoff_mark', $1, true)`, id); err != nil {
+			t.Fatalf("qv_core cannot even set the setting (it can today; the grant is the guard): %v", err)
+		}
+		_, err = tx.Exec(ctx, `UPDATE change_requests SET `+set+` WHERE id = '`+id+`'`)
+		var pe *pgconn.PgError
+		if !errors.As(err, &pe) || pe.Code != "42501" {
+			t.Errorf("qv_core with qv.zone_writeoff_mark set: SET %s: err = %v, want permission denied (the column grant)", set, err)
+		}
+		_ = tx.Rollback(ctx)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM change_requests WHERE id = $1 AND zone_applied_at IS NULL AND apply_error IS NULL AND zone_verdict_sig IS NULL`, id).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("the change was marked: %d %v", n, err)
 	}
 }

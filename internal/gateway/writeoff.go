@@ -150,7 +150,8 @@ func LoadVerdictKey(cfg *Config) (*VerdictSigner, error) {
 	if err != nil {
 		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %w", err)
 	}
-	// like the HSM PIN file: no world bit and no group write bit (the chart mounts it 0440, group = fsGroup); the e2e and kind keys are 0600
+	// Like the HSM PIN file: no world bit and no group write bit. Group READ is allowed on purpose (0440, 0640): the chart mounts the Secret 0440 with
+	// the pod's fsGroup as its group, and refusing it would refuse every chart deployment. The e2e and kind keys are 0600. (VW1b d)
 	if m := fi.Mode().Perm(); m&0o027 != 0 {
 		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %s has mode %04o: refused (a group write bit or any world bit); use 0600 or 0440", cfg.WriteoffVerdict.PrivateKeyFile, m)
 	}
@@ -244,7 +245,7 @@ type WriteoffSource interface {
 
 // RecordWriteoffVerdict appends the zone's verdict to the guard database's audit chain: the change, its hash, the operators counted or the reason, the
 // verify time and the verdict key's kid (never the signature).
-func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash []byte, operators []string, reason string, at time.Time, kid string) error {
+func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash []byte, operators, identities []string, reason string, at time.Time, kid string) error {
 	typ := EventWriteoffVerified
 	p := map[string]any{"change_id": changeID, "change_hash": hex.EncodeToString(hash), "kind": ChangeKindBTCWriteoff, "verified_at": at.UTC().Format(time.RFC3339), "kid": kid}
 	if reason != "" {
@@ -252,6 +253,7 @@ func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash
 		p["reason"] = reason
 	} else {
 		p["operators"] = operators
+		p["operator_identities"] = identities // what the signed verdict names (VW1b c): a later re-mark signs these, not a recount
 	}
 	pj, err := json.Marshal(p)
 	if err != nil {
@@ -268,22 +270,35 @@ func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash
 	return tx.Commit(ctx)
 }
 
-// PriorWriteoffVerdict is the last verdict this zone recorded for the change with this hash: whether it verified, and its verify time.
-func (g *Guard) PriorWriteoffVerdict(ctx context.Context, changeID string, hash []byte) (ok bool, at time.Time, found bool, err error) {
+// PriorVerdict is the last verdict this zone recorded for a change with a given hash.
+type PriorVerdict struct {
+	OK         bool
+	At         time.Time
+	Identities []string // the operator identities the verdict named (verified only); nil when the record predates them (VW1b c)
+}
+
+// PriorWriteoffVerdict is the last verdict this zone recorded for the change with this hash, or nil. The lookup runs for every pending change every round:
+// the partial index audit_log_writeoff_verdict (store.sql) keeps it off the whole chain.
+func (g *Guard) PriorWriteoffVerdict(ctx context.Context, changeID string, hash []byte) (*PriorVerdict, error) {
 	var typ, ts string
-	err = g.pool.QueryRow(ctx, `SELECT type, payload->>'verified_at' FROM audit_log WHERE type IN ($1, $2) AND payload->>'change_id' = $3 AND payload->>'change_hash' = $4
-		ORDER BY seq DESC LIMIT 1`, EventWriteoffVerified, EventWriteoffRefused, changeID, hex.EncodeToString(hash)).Scan(&typ, &ts)
+	var ids []string
+	err := g.pool.QueryRow(ctx, `SELECT type, payload->>'verified_at', ARRAY(SELECT jsonb_array_elements_text(COALESCE(payload->'operator_identities', '[]'::jsonb)))
+		FROM audit_log WHERE type IN ($1, $2) AND payload->>'change_id' = $3 AND payload->>'change_hash' = $4
+		ORDER BY seq DESC LIMIT 1`, EventWriteoffVerified, EventWriteoffRefused, changeID, hex.EncodeToString(hash)).Scan(&typ, &ts, &ids)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, time.Time{}, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return false, time.Time{}, false, err
+		return nil, err
 	}
-	at, err = time.Parse(time.RFC3339, ts)
+	at, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
-		return false, time.Time{}, false, fmt.Errorf("gateway: the recorded verdict of %s has verified_at %q: %w", changeID, ts, err)
+		return nil, fmt.Errorf("gateway: the recorded verdict of %s has verified_at %q: %w", changeID, ts, err)
 	}
-	return typ == EventWriteoffVerified, at, true, nil
+	if len(ids) == 0 {
+		ids = nil
+	}
+	return &PriorVerdict{OK: typ == EventWriteoffVerified, At: at, Identities: ids}, nil
 }
 
 // VerifyPendingWriteoffs does one round: each pending write-off is verified, the verdict signed with the verdict key, recorded in the zone's audit chain,
@@ -325,17 +340,22 @@ func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, c
 		// A change this zone already recorded the same verdict for (its mark failed, or another replica's did) is marked with that record's time, and
 		// not recorded again (VW1-fix3 P3-1): one record per verdict, however many rounds the mark takes. The signature is deterministic (Ed25519), so the
 		// mark is the one the record describes. A different verdict (the window ended since) is recorded once more.
+		// The re-mark signs what the record says (its time and its operator identities), not a recount: a config change between rounds (a rotation, a
+		// retirement) must not make the mark name other operators than the audit chain does (VW1b c).
 		at := now
-		prevOK, prevAt, found, err := g.PriorWriteoffVerdict(ctx, p.ID, hash)
+		prev, err := g.PriorWriteoffVerdict(ctx, p.ID, hash)
 		if err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)
 			}
 			continue
 		}
-		if found && prevOK == (verr == nil) {
-			at = prevAt
-		} else if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, reason, now, signer.Kid); err != nil {
+		if prev != nil && prev.OK == (verr == nil) && (!prev.OK || prev.Identities != nil) {
+			at = prev.At
+			if prev.OK {
+				ids = prev.Identities
+			}
+		} else if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, ids, reason, now, signer.Kid); err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)
 			}
