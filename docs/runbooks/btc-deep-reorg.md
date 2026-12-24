@@ -53,11 +53,11 @@ A reorganization deeper than that leaves the books holding credits and outputs t
    - **A credit whose output is in use** (reserved or spent by something the rollback does not re-drive): the money may be gone. Find the transaction that spends it, then decide as for a theft ([stolen hot key](stolen-hot-key.md)) or a payment that needs reversing.
    - **A credit the balance no longer covers** (the customer spent or withdrew it): the credit stands. Book the loss through the incident process.
    - **An output or input of a settle in use elsewhere:** check it on the node, then resolve it ([books vs chain](btc-books-vs-chain.md)).
-   - **A settle found by height alone** (settled before migration 0059 recorded hashes): check on the node that its transaction is in no block of the new chain.
+   - **A settle found by height alone** (settled before migration 0060 recorded hashes): check on the node that its transaction is in no block of the new chain.
 6. **Loss incident.** `ALERT: BTC reorg loss incident` means a rolled-back transaction of ours cannot confirm: an input of it was spent by another transaction in the new chain, or never came back. The attempt is marked `double_spent`, audited (`btc_reorg.double_spent`), and nothing more happens. The withdrawal stays completed to the customer with its flag. Treat it as an incident: find who spent the input, and recover or write off through the incident process.
 
 ## Limits
-- **Outputs recorded before migration 0059** have no block height, so the rollback cannot find a funding from an orphaned block among them. Reconcile still reports them. To list the candidates:
+- **Outputs recorded before migration 0060** have no block height, so the rollback cannot find a funding from an orphaned block among them. Reconcile still reports them. To list the candidates:
   ```sql
   SELECT id, metadata FROM ledger_txns WHERE id LIKE 'hot-fund:%' OR id LIKE 'cold-fund:%' ORDER BY created_at DESC;
   ```
