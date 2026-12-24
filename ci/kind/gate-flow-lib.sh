@@ -271,7 +271,9 @@ gf_shard_approve() {
 }
 gf_setting_approve() {
   local chg
-  chg="$(stepres setting_propose change_id)"; [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
+  # the live change: after a re-proposal (OB2) setting_propose still names the first, cancelled one; setting_await_approval's note (waiting) or result (done) names the latest
+  chg="$(stepres setting_await_approval change_id)"; [ -n "$chg" ] || chg="$(stepres setting_propose change_id)"
+  [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
   gf_approve_change gate_setting "$chg" bob carol
 }
 gf_fund() { # FLOW FUND JOURNAL

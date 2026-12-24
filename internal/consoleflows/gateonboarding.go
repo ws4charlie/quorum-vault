@@ -103,6 +103,19 @@ type OnboardingDeps struct {
 	Log      *slog.Logger // the ALERT of a key mismatch (nil: only the audit event and the failed step)
 	// IDPAssisted makes the idp step assisted (production); set from the environment by both programs (IDPAssistedFor).
 	IDPAssisted bool
+	// BaseWait bounds how long the setting step waits for the zone's setting to be settled (a silent gateway, reports that disagree, a setting applied outside the console and not yet recorded as
+	// applied); past it the flow fails with setting_base_unknown. 0: defaultBaseWait.
+	BaseWait time.Duration
+}
+
+// defaultBaseWait is OnboardingDeps.BaseWait's default: the checkers report every 15 s and a manual change is marked applied within minutes; past this the zone's state needs a person.
+const defaultBaseWait = 15 * time.Minute
+
+func (d *OnboardingDeps) baseWait() time.Duration {
+	if d == nil || d.BaseWait <= 0 {
+		return defaultBaseWait
+	}
+	return d.BaseWait
 }
 
 // IDPAssistedFor is whether the idp step is a person's in this environment: everywhere but dev and test.
@@ -224,6 +237,22 @@ const (
 	onbSettingReproposeMax = 3
 )
 
+// withLiveChange gives a waiting setting step a note naming the change it waits on: after a re-proposal the propose step's result still holds the first change, the live one (-setting-rN) is
+// here. A done step's own result carries change_id as well.
+func withLiveChange(in *flow.In, proposeStep, waitingFor string) func(json.RawMessage, error) (json.RawMessage, error) {
+	return func(res json.RawMessage, err error) (json.RawMessage, error) {
+		if err != flow.ErrNotYet {
+			return res, err
+		}
+		p, perr := proposalOf(in, proposeStep)
+		if perr != nil {
+			return res, err
+		}
+		note, _ := json.Marshal(map[string]any{"waiting_for": waitingFor, "change_id": p.ChangeID, "version": p.Version})
+		return nil, flow.NotYetWith(note)
+	}
+}
+
 // onbSettingSuffixes are the change keys the setting step may have used, for the cancel.
 func onbSettingSuffixes() []string {
 	out := []string{onbSettingSuffix}
@@ -274,10 +303,10 @@ func onbResult[T any](in *flow.In, step string) (T, error) {
 }
 
 // onboardingSettingWiring is how the onboarding's setting steps are named and keyed.
-func onboardingSettingWiring(svc *custody.Service) settingWiring {
+func onboardingSettingWiring(svc *custody.Service, wait func() time.Duration) settingWiring {
 	return settingWiring{propose: "setting_propose", approval: "setting_await_approval", apply: "setting_await_apply", keySuffix: onbSettingSuffix, reproposeMax: onbSettingReproposeMax,
 		next: func(ctx context.Context, in *flow.In) (gateway.GateSettingFile, error) {
-			return onboardingSetting(ctx, svc, in)
+			return onboardingSetting(ctx, svc, in, wait())
 		}}
 }
 
@@ -288,7 +317,7 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 		p, err := onbParams(in)
 		return p.DKG, err
 	}}
-	sw := onboardingSettingWiring(svc)
+	sw := onboardingSettingWiring(svc, d.baseWait)
 	shw := shardWiring{propose: "shard_propose", approval: "shard_await_approval", apply: "shard_await_apply", verify: "verify_key", dkgPropose: "dkg_propose", keySuffix: onbShardSuffix,
 		use: func(*flow.In) string { return shardrec.UseGate }}
 	need := func() error {
@@ -333,14 +362,14 @@ func GateOnboarding(d *OnboardingDeps) flow.Kind {
 			if err != nil {
 				return nil, err
 			}
-			return awaitApprovalW(ctx, svc, in, sw.propose)
+			return withLiveChange(in, sw.propose, "operator approvals")(awaitApprovalW(ctx, svc, in, sw.propose))
 		}},
 		flow.Step{Name: sw.apply, Irreversible: true, Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) {
 			in, err := withLatestProposal(ctx, svc, in, sw)
 			if err != nil {
 				return nil, err
 			}
-			return awaitApplyW(ctx, svc, in, sw.propose)
+			return withLiveChange(in, sw.propose, "the zone to apply it")(awaitApplyW(ctx, svc, in, sw.propose))
 		}},
 		flow.Step{Name: "idp_spec", Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingIDPSpec(d, in) }},
 		flow.Step{Name: "idp", Assisted: d.idpAssisted(), Run: func(ctx context.Context, in *flow.In) (json.RawMessage, error) { return onboardingIDP(ctx, d, in) }},
@@ -393,8 +422,9 @@ func onboardingValidate(ctx context.Context, svc *custody.Service, in *flow.In) 
 		if errors.Is(err, zoneread.ErrZoneSilent) {
 			return nil, &flow.StepError{Code: "setting_base_unknown", Message: "the signing zone reports no Gate setting: the first setting cannot be built until the gateway is up"}
 		}
-		if errors.Is(err, errVersionAhead) {
-			return nil, &flow.StepError{Code: "setting_base_unknown", Message: err.Error()}
+		var bu *baseUnknown
+		if errors.As(err, &bu) {
+			return nil, &flow.StepError{Code: "setting_base_unknown", Message: bu.reason}
 		}
 		return nil, err
 	}
@@ -418,7 +448,7 @@ func firstSettingCheck(ctx context.Context, svc *custody.Service) (zoneBase, err
 	// the base is the core's record of the last applied change, checked against the gateway's report (a row the worker cannot write), not the lowest of the checkers
 	pub, err := zoneread.GateBase(ctx, svc.Pool)
 	if errors.Is(err, zoneread.ErrBaseUnknown) {
-		return zoneBase{}, &flow.StepError{Code: "setting_base_unknown", Message: err.Error()}
+		return zoneBase{}, &baseUnknown{reason: err.Error()}
 	}
 	if err != nil {
 		return zoneBase{}, err
@@ -435,21 +465,55 @@ func firstSettingCheck(ctx context.Context, svc *custody.Service) (zoneBase, err
 	if v, err := svc.NextGateVersion(ctx); err != nil {
 		return zoneBase{}, err
 	} else if v != pub.Version+1 {
-		return zoneBase{}, fmt.Errorf("%w: the next gate setting version is %d, the gateway's setting is version %d", errVersionAhead, v, pub.Version)
+		return zoneBase{}, &baseUnknown{reason: fmt.Sprintf("the zone's reports disagree about the Gate setting version: the next version is %d, the gateway's setting is version %d", v, pub.Version)}
 	}
 	return zoneBase{pub: pub, audience: aud, skew: skew}, nil
 }
 
-// errVersionAhead: a checker reports a setting version beyond the gateway's, so the next version is not the base's plus one. validate refuses it; the setting step waits (the reports lag each other).
-var errVersionAhead = errors.New("the zone's reports disagree about the Gate setting version")
+// baseUnknown: the zone's setting cannot be told yet (the gateway and the core's last applied change disagree, e.g. a setting applied outside the console and not yet marked applied; or a checker
+// reports a version beyond the gateway's). validate refuses it; the setting step waits for it, bounded (waitOrFail).
+type baseUnknown struct{ reason string }
+
+func (e *baseUnknown) Error() string { return e.reason }
+
+// waitOrFail is how the setting step waits for the zone: ErrNotYet with the reason as the step's note, until the step has waited longer than wait; then setting_base_unknown.
+func waitOrFail(in *flow.In, wait time.Duration, reason string) error {
+	if !in.StartedAt.IsZero() && in.Now.Sub(in.StartedAt) > wait {
+		return &flow.StepError{Code: "setting_base_unknown", Message: reason + " (still so after waiting " + wait.String() + ")"}
+	}
+	note, _ := json.Marshal(map[string]any{"waiting_for": "the zone's Gate setting", "reason": reason, "since": in.StartedAt})
+	return flow.NotYetWith(note)
+}
+
+// sameKey compares two public keys as bytes, whatever the base64 form (URL or standard alphabet, padded or not); a text that is not base64 is compared as text.
+func sameKey(a, b string) bool {
+	da, ea := decodeKey(a)
+	db, eb := decodeKey(b)
+	if ea != nil || eb != nil {
+		return a == b
+	}
+	return bytes.Equal(da, db)
+}
+
+func decodeKey(s string) ([]byte, error) {
+	var err error
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		var b []byte
+		if b, err = enc.DecodeString(s); err == nil {
+			return b, nil
+		}
+	}
+	return nil, err
+}
 
 // keyCollision refuses a Gate kid that is in the setting with another public key, and a Gate public key that is in the setting under another kid.
 func keyCollision(cur gateway.GateSettingFile, p OnboardingParams) error {
 	for _, k := range cur.Keys {
+		same := sameKey(k.PublicKey, p.GatePublicKey)
 		switch {
-		case k.KID == p.GateKID && k.PublicKey != p.GatePublicKey:
+		case k.KID == p.GateKID && !same:
 			return &flow.StepError{Code: "kid_in_use", Message: "the kid " + p.GateKID + " is in the setting with another public key"}
-		case k.KID != p.GateKID && strings.EqualFold(k.PublicKey, p.GatePublicKey):
+		case k.KID != p.GateKID && same:
 			return &flow.StepError{Code: "key_in_use", Message: "the Gate's public key is already in the setting under the kid " + k.KID}
 		}
 	}
@@ -492,7 +556,7 @@ func registryRow(ctx context.Context, in *flow.In) (onbRegistered, error) {
 
 // onboardingSetting is the next gate_setting: the one in force with Gate's key and the new wallet added. A kid that is in the setting with another key, or a wallet that is there
 // with other limits or another partition, is refused (the flow adds, it never changes what is there).
-func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In) (gateway.GateSettingFile, error) {
+func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In, wait time.Duration) (gateway.GateSettingFile, error) {
 	var out gateway.GateSettingFile
 	p, err := onbParams(in)
 	if err != nil {
@@ -504,10 +568,11 @@ func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In) (
 	}
 	base, err := firstSettingCheck(ctx, svc)
 	if errors.Is(err, zoneread.ErrZoneSilent) {
-		return out, flow.ErrNotYet // the gateway reports no setting just now: wait for it (validate refused a silent zone at the start)
+		return out, waitOrFail(in, wait, "the gateway reports no Gate setting") // wait for it (validate refused a silent zone at the start)
 	}
-	if errors.Is(err, errVersionAhead) {
-		return out, flow.ErrNotYet
+	var bu *baseUnknown
+	if errors.As(err, &bu) {
+		return out, waitOrFail(in, wait, bu.reason)
 	}
 	if err != nil {
 		return out, err
@@ -526,7 +591,7 @@ func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In) (
 	}
 	has := false
 	for _, k := range out.Keys {
-		has = has || k.KID == p.GateKID
+		has = has || k.KID == p.GateKID // (keyCollision refused the same kid with another key)
 	}
 	if !has {
 		out.Keys = append(out.Keys, gateway.GateKeyFile{KID: p.GateKID, PublicKey: p.GatePublicKey})
