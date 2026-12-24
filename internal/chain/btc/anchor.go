@@ -24,7 +24,9 @@ import (
 
 // anchorFirst moves the deepest input of p to input 0 and sets anchor_rule, when anchor mode is on and that input has at least AnchorMinConfirmations.
 // It reads each input's depth from the node (gettxout, blocks only).
-func (a *Adapter) anchorFirst(ctx context.Context, p *Payload) error { return a.anchorAmong(ctx, p, nil) }
+func (a *Adapter) anchorFirst(ctx context.Context, p *Payload) error {
+	return a.anchorAmong(ctx, p, nil)
+}
 
 // anchorAmong is anchorFirst with the anchor chosen among the outpoints of only, when only is not nil (an empty only: no input may be the anchor, so
 // the transaction is built without the rule). A batch that pays members of a cancelled batch again must be anchored at the cancel's output: the zone
