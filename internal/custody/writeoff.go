@@ -42,6 +42,9 @@ var (
 	ErrWriteoffInFlight = fmt.Errorf("%w: a write-off of this record is already awaiting approval", ErrNotPending)
 	// ErrChangesOff is returned when this core takes no change requests (no org: -console-org is not set).
 	ErrChangesOff = errors.New("custody: this core takes no change requests (the console's org, -console-org, is not set)")
+	// ErrWriteoffNoTimer is returned when this core's Reconcile timer is off (reconcile.interval: off): nothing would retry a write-off left approved by a
+	// core that stopped between the last approval and the apply.
+	ErrWriteoffNoTimer = errors.New("custody: write-offs need the core's Reconcile timer (reconcile.interval is off): it applies a write-off left approved")
 	// ErrSameIdentity is returned when a passkey that approved a change for one person approves it for another: one person counts once.
 	ErrSameIdentity = errors.New("custody: this passkey already approved the change for another person; one person counts once")
 )
@@ -140,6 +143,9 @@ func (s *Service) RequestBTCWriteoff(ctx context.Context, r WriteoffRequest) (Ch
 	if s.ChangeCfg.Org == "" {
 		return Change{}, false, ErrChangesOff
 	}
+	if s.Cfg.ReconcileInterval <= 0 {
+		return Change{}, false, ErrWriteoffNoTimer
+	}
 	r.Reason, r.Incident = strings.TrimSpace(r.Reason), strings.TrimSpace(r.Incident)
 	for _, f := range []struct{ name, v string }{{"record", r.Record}, {"reason", r.Reason}, {"incident", r.Incident}} {
 		if f.v == "" {
@@ -160,7 +166,7 @@ func (s *Service) RequestBTCWriteoff(ctx context.Context, r WriteoffRequest) (Ch
 	if err != nil {
 		return Change{}, false, err
 	}
-	return s.CreateChange(ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: payload, RequestedBy: r.RequestedBy, IdempotencyKey: r.IdempotencyKey,
+	return s.CreateChange(ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: payload, RequestedBy: r.RequestedBy, IdempotencyKey: r.IdempotencyKey, writeoff: true,
 		// The checks again, under the record's lock, in the transaction that stores the change: two requests for one record cannot both pass. A repeat
 		// of a stored request (same requester and key) is the idempotent answer and is not checked against itself.
 		Guard: func(ctx context.Context, tx pgx.Tx) error {
@@ -255,7 +261,7 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 		} else if w.Chain != s.Cfg.Chain {
 			outcome = WriteoffOtherChain
 			return nil
-		} else if why, err = s.writeoffRecheck(ctx, tx, w); err != nil {
+		} else if why, err = s.writeoffRecheck(ctx, tx, w, c.RequestedBy); err != nil {
 			return err
 		}
 		if why != "" {
@@ -303,7 +309,7 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 }
 
 // writeoffRecheck checks the payload against the tables again, under the record's lock: the reason it can no longer be applied, or "".
-func (s *Service) writeoffRecheck(ctx context.Context, tx pgx.Tx, w change.BTCWriteoff) (string, error) {
+func (s *Service) writeoffRecheck(ctx context.Context, tx pgx.Tx, w change.BTCWriteoff, requestedBy string) (string, error) {
 	src, err := s.loadWriteoffSource(ctx, tx, w.Record, true)
 	if errors.Is(err, ErrNotFound) {
 		return "the record " + w.Record + " is gone", nil
@@ -317,6 +323,19 @@ func (s *Service) writeoffRecheck(ctx context.Context, tx pgx.Tx, w change.BTCWr
 	if src.outpoint != w.Outpoint || src.value != w.Value() || src.holding() != w.Holding || src.partition != w.Partition {
 		return fmt.Sprintf("the output changed since the request: %s %d sats %s %s, the change says %s %s sats %s %s", src.outpoint, src.value, src.holding(), src.partition,
 			w.Outpoint, w.ValueSats, w.Holding, w.Partition), nil
+	}
+	// Every other field the approvers saw, against what the core would build now: a payload the core did not build cannot be applied.
+	if w.Asset != s.Cfg.Native {
+		return fmt.Sprintf("the change names asset %q, the chain's native asset is %s", w.Asset, s.Cfg.Native), nil
+	}
+	if want := change.HoldingAccount(src.holding(), s.Cfg.Chain, s.Cfg.Native, src.partition); w.Account != want {
+		return fmt.Sprintf("the change names account %s, the output is held in %s", w.Account, want), nil
+	}
+	if w.Address != src.address {
+		return fmt.Sprintf("the change names address %q, the output is at %q", w.Address, src.address), nil
+	}
+	if w.RequestedBy != requestedBy {
+		return fmt.Sprintf("the change says requested_by %q, it was requested by %q", w.RequestedBy, requestedBy), nil
 	}
 	if by, err := writtenOffBy(ctx, tx, w.Record); err != nil {
 		return "", err

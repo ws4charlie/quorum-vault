@@ -926,6 +926,10 @@ func (a *API) requestBTCWriteoff(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		return
 	}
+	if errors.Is(err, ErrWriteoffNoTimer) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "reconcile_timer_off", "detail": err.Error()})
+		return
+	}
 	if err != nil {
 		a.fail(w, err)
 		return

@@ -490,7 +490,7 @@ func TestWriteoffRecheckFailureEndsCancelled(t *testing.T) {
 	_, out = e.request(rec2, "k2")
 	first := out["change"].(string)
 	c1, _ := e.s.GetChange(e.ctx, first)
-	second, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: c1.Payload, RequestedBy: "ops2", IdempotencyKey: "k3"})
+	second, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: c1.Payload, RequestedBy: "ops", IdempotencyKey: "k3", writeoff: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -551,5 +551,96 @@ func TestWriteoffQuorumIsAtLeastTwo(t *testing.T) {
 	s.Cfg.Tiers = map[string][]Tier{"BTC": {{Approvals: 3}}}
 	if got := s.ChangeApprovalsRequiredFor(change.KindBTCWriteoff); got != 3 {
 		t.Fatalf("a three-approval tier: %d", got)
+	}
+}
+
+// VW1-fix1 P1: CreateChange refuses the kind from anyone but RequestBTCWriteoff (the generic console route calls CreateChange like this).
+func TestWriteoffCreateChangeRefusesTheKindOutsideTheRequest(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 50_000)
+	_, out := e.request(rec, "k1")
+	c, _ := e.s.GetChange(e.ctx, out["change"].(string))
+	_, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: c.Payload, RequestedBy: "ops", IdempotencyKey: "k2"})
+	var ic *InvalidChange
+	if !errors.As(err, &ic) || ic.Field != "kind" {
+		t.Fatalf("CreateChange of a btc_writeoff outside the request: %v", err)
+	}
+	if e.count(`SELECT count(*) FROM change_requests WHERE kind=$1`, change.KindBTCWriteoff) != 1 {
+		t.Fatal("a second change was stored")
+	}
+}
+
+// VW1-fix1 P1: the apply re-check compares every field the approvers saw with what the core would build now. A change whose asset, account, address or
+// requested_by differs (stored here directly: the request never builds one) is cancelled at apply, audited, and books nothing.
+func TestWriteoffRecheckCoversEveryField(t *testing.T) {
+	for name, tc := range map[string]struct {
+		holding string
+		mutate  func(w *change.BTCWriteoff)
+		detail  string
+	}{
+		"asset": {change.HoldingHot, func(w *change.BTCWriteoff) { w.Asset = "JUNK" }, `names asset "JUNK"`},
+		"holding+acct": {change.HoldingCold, func(w *change.BTCWriteoff) {
+			w.Holding = change.HoldingHot
+			w.Account = change.HoldingAccount(w.Holding, w.Chain, w.Asset, w.Partition)
+		}, "the output changed"},
+		"address":      {change.HoldingCold, func(w *change.BTCWriteoff) { w.Address = "bcrt1qelsewhere" }, `names address "bcrt1qelsewhere"`},
+		"requested_by": {change.HoldingHot, func(w *change.BTCWriteoff) { w.RequestedBy = "the-cfo" }, `requested_by "the-cfo"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newWoEnv(t)
+			rec, _ := e.lost(tc.holding, 50_000)
+			_, out := e.request(rec, "k1")
+			good, _ := e.s.GetChange(e.ctx, out["change"].(string))
+			w, err := change.ParseBTCWriteoff(good.Payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// the honest change is cancelled out of the way (the request refuses a second live one; the forged one is stored directly)
+			if _, err := e.s.Pool.Exec(e.ctx, `UPDATE change_requests SET status='cancelled' WHERE id=$1`, good.ID); err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(&w)
+			pj, _ := json.Marshal(w)
+			if _, err := change.ParseBTCWriteoff(pj); err != nil {
+				t.Fatalf("the forged payload must parse, so the re-check is what stops it: %v", err)
+			}
+			forged, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: pj, RequestedBy: "ops", IdempotencyKey: "k-forged", writeoff: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := e.posted(change.HoldingAccount(tc.holding, e.s.Cfg.Chain, btc.Native, e.part))
+			e.approve(forged.ID, "alice", "cred-a")
+			if code, r := e.approve(forged.ID, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
+				t.Fatalf("bob: %d %v", code, r)
+			}
+			if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1
+				AND payload->>'reason'='writeoff_recheck_failed' AND strpos(payload->>'detail', $2) > 0`, forged.ID, tc.detail) != 1 {
+				t.Fatalf("no change.cancelled whose detail has %q", tc.detail)
+			}
+			if e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 || e.count(`SELECT count(*) FROM ledger_txns WHERE id LIKE 'writeoff:%'`) != 0 ||
+				e.posted(change.HoldingAccount(tc.holding, e.s.Cfg.Chain, btc.Native, e.part)) != before {
+				t.Fatal("a cancelled write-off booked something")
+			}
+			if n, err := e.s.ApplyApprovedWriteoffs(e.ctx); err != nil || n != 0 {
+				t.Fatalf("the timer after the cancel: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// VW1-fix1 P3-3: with the Reconcile timer off nothing retries a write-off left approved, so requests are refused (503 reconcile_timer_off), nothing stored.
+func TestWriteoffRefusedWhileTheReconcileTimerIsOff(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 50_000)
+	e.s.Cfg.ReconcileInterval = 0
+	if code, out := e.request(rec, "k1"); code != 503 || out["error"] != "reconcile_timer_off" {
+		t.Fatalf("timer off: %d %v", code, out)
+	}
+	if e.count(`SELECT count(*) FROM change_requests`) != 0 {
+		t.Fatal("a change was stored")
+	}
+	e.s.Cfg.ReconcileInterval = 5 * time.Minute
+	if code, out := e.request(rec, "k1"); code != 201 {
+		t.Fatalf("timer on: %d %v", code, out)
 	}
 }

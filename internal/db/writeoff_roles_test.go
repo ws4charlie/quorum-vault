@@ -74,3 +74,18 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 		denied(t, as(t, pool, s), s.role, `SELECT count(*) FROM btc_writeoffs`)
 	}
 }
+
+// VW1-fix1 nit: the trigger functions 0060 defines run with the pinned search_path of 0055 (pg_catalog, public, pg_temp). The CREATE OR REPLACE of
+// change_requests_immutable would otherwise have reset any setting it had.
+func TestBTCWriteoffTriggerFunctionsPinSearchPath(t *testing.T) {
+	pool := dbtest.New(t)
+	for _, fn := range []string{"btc_writeoffs_append_only", "change_requests_immutable"} {
+		var cfg string
+		if err := pool.QueryRow(context.Background(), `SELECT COALESCE(array_to_string(proconfig, ';'), '') FROM pg_proc WHERE proname = $1`, fn).Scan(&cfg); err != nil {
+			t.Fatal(fn, err)
+		}
+		if cfg != "search_path=pg_catalog, public, pg_temp" {
+			t.Errorf("%s: proconfig %q", fn, cfg)
+		}
+	}
+}

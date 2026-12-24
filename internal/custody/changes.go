@@ -181,6 +181,10 @@ type ChangeRequest struct {
 	// Guard, when set, runs first in the transaction that stores the change; an error rolls everything back. A caller whose proposal depends on something that can
 	// change under it (a flow that may be cancelled) takes its lock there, so the check and the insert are one atomic step.
 	Guard func(ctx context.Context, tx pgx.Tx) error
+	// writeoff is set only by RequestBTCWriteoff (unexported: no other package can set it). CreateChange refuses a btc_writeoff without it, so the kind's
+	// payload is always the one the core built from the record, behind the write-off route's rule (admin, a person, step-up) and its guard; the generic
+	// routes (POST /console/v1/changes) cannot propose one with a payload of their own.
+	writeoff bool
 }
 
 // InvalidChange is a refusal of a proposal that names the field at fault ("kind" or "payload"). It unwraps to ErrInvalid.
@@ -200,6 +204,9 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 	}
 	if _, err := s.ChangeRegistry().Lookup(r.Kind); err != nil {
 		return Change{}, false, &InvalidChange{"kind", err.Error()}
+	}
+	if r.Kind == change.KindBTCWriteoff && !r.writeoff {
+		return Change{}, false, &InvalidChange{"kind", change.KindBTCWriteoff + " is requested only through POST /v2/btc/writeoffs (the core builds its payload)"}
 	}
 	if _, err := s.ChangeRegistry().Validate(r.Kind, r.Payload); err != nil {
 		return Change{}, false, &InvalidChange{"payload", err.Error()}

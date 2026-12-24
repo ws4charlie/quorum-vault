@@ -23,7 +23,7 @@ CREATE TABLE btc_writeoffs (
 );
 CREATE INDEX btc_writeoffs_chain ON btc_writeoffs (chain);
 
-CREATE FUNCTION btc_writeoffs_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION btc_writeoffs_append_only() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     RAISE EXCEPTION 'btc_writeoffs is append-only';
 END $$;
@@ -35,7 +35,7 @@ GRANT SELECT, INSERT ON btc_writeoffs TO qv_core;
 --   approved -> cancelled: the core's apply found the record, the row or the value changed since the request (or the output already written off), so
 --     the change ends there with the reason audited (change.cancelled); it never stays approved;
 --   approved -> applied: only together with its btc_writeoffs row (the same transaction writes both).
-CREATE OR REPLACE FUNCTION change_requests_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION change_requests_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org IS DISTINCT FROM OLD.org OR NEW.kind IS DISTINCT FROM OLD.kind
        OR NEW.payload IS DISTINCT FROM OLD.payload OR NEW.canonical IS DISTINCT FROM OLD.canonical OR NEW.hash IS DISTINCT FROM OLD.hash
