@@ -161,7 +161,6 @@ gf_network "$GNS" || die "the network"
 log "console login (console-admin-1)"
 gf_login || die "console login"
 gf_reconcile "$ST/reconcile" || die "the gate setting's record"
-gf_bootstrap_setting "$KID" "$(tr -d '\n' < "$PUBKEY")" || die "the zone's first gate setting"
 FLOW=""
 [ ! -s "$KST/flow_id" ] || FLOW="$(cat "$KST/flow_id")"
 if [ -z "$FLOW" ]; then
