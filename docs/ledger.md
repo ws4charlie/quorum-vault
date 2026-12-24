@@ -25,3 +25,4 @@ Reconcile reads every address the system owns from the chain and compares it wit
 | Books and chain agree | Clean |
 | They differ | An alert naming the address, the asset and both amounts |
 | It cannot yet read a settled view of the chain | Not clean, with the reason. It never guesses |
+| A Bitcoin output was spent outside the system and an admin resolved it as spent | Not clean, `awaiting_writeoff` naming it, until two other people approve its write-off: a Transfer from the `loss` account to the account that held it ([runbook](runbooks/btc-books-vs-chain.md#write-the-loss-off)) |

@@ -100,3 +100,23 @@ tests:
             exp_annotations:
               summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
               description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+
+  # A resolved spent output awaiting its write-off (a Reconcile read every 5 minutes): a ticket only after 24 hours above 0, none for one written off within
+  # the day; back to 0, it stops.
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_writeoff_pending{job="qv-core",chain="btc"}'
+        values: '0 1x300 0x10'
+      - series: 'qv_btc_writeoff_pending{job="qv-core",chain="btc-quick"}'
+        values: '0 1x200 0x110'
+    alert_rule_test:
+      - {eval_time: 1h, alertname: QVBtcWriteoffPending, exp_alerts: []}
+      - {eval_time: 24h, alertname: QVBtcWriteoffPending, exp_alerts: []}
+      - eval_time: 24h10m
+        alertname: QVBtcWriteoffPending
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "A Bitcoin output resolved spent has awaited its write-off for 24 hours"
+              description: "1 resolved spent outputs are still in the ledger, so Reconcile is not Clean (awaiting_writeoff lists them). Request a write-off of each with POST /v2/btc/writeoffs and have two other people approve it (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 25h30m, alertname: QVBtcWriteoffPending, exp_alerts: []}

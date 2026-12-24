@@ -10,11 +10,13 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/coldsign"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
 	"github.com/ws4charlie/quorum-vault/internal/ledger"
@@ -68,6 +70,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /v2/batches/{id}/cancel", a.cancelBatch)
 	a.handle(mux, "GET /v2/reconcile", a.reconcile)
 	a.handle(mux, "POST /v2/btc/utxos/{outpoint}/resolve", a.resolveBTCOutput)
+	a.handle(mux, "POST /v2/btc/writeoffs", a.requestBTCWriteoff)
 	a.handle(mux, "GET /v2/refills", a.listRefills)
 	a.handle(mux, "GET /v2/refills/{id}", a.getRefill)
 	a.handle(mux, "POST /v2/refills/{id}/export", a.exportRefill)
@@ -896,6 +899,44 @@ func (a *API) resolveBTCOutput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"outpoint": r.PathValue("outpoint"), "record": res.Record, "before": res.Before, "after": res.After, "changed": res.Changed, "by": actor})
+}
+
+// requestBTCWriteoff proposes the write-off of a resolved spent Bitcoin output (Service.RequestBTCWriteoff): body {"record": "bcd-...", "reason": "...",
+// "incident": "..."} and an Idempotency-Key header. The answer is the change to approve (201 created, 200 the stored one for a repeat).
+func (a *API) requestBTCWriteoff(w http.ResponseWriter, r *http.Request) {
+	if !a.changeOrgOK(w, r) {
+		return
+	}
+	actor, ok := a.actor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Record   string `json:"record"`
+		Reason   string `json:"reason"`
+		Incident string `json:"incident"`
+	}
+	if err := decode(r, &body); err != nil {
+		a.fail(w, err)
+		return
+	}
+	c, created, err := a.svc.RequestBTCWriteoff(r.Context(), WriteoffRequest{Record: body.Record, Reason: body.Reason, Incident: body.Incident, RequestedBy: actor,
+		IdempotencyKey: r.Header.Get("Idempotency-Key")})
+	if errors.Is(err, ErrChangesOff) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	code := http.StatusOK
+	if created {
+		code = http.StatusCreated
+	}
+	writeJSON(w, code, map[string]any{"change": c.ID, "kind": c.Kind, "status": c.EffectiveStatus(a.svc.Now()), "hash": hex.EncodeToString(c.Hash[:]),
+		"payload": json.RawMessage(c.Payload), "summary": change.Summarize(c.Kind, c.Payload), "requested_by": c.RequestedBy, "expires_at": c.ExpiresAt.Format(time.RFC3339),
+		"approvals_required": a.svc.ChangeApprovalsRequiredFor(c.Kind), "approval": "/v2/changes/" + c.ID + "/approvals"})
 }
 
 // gateSign is the signing API for AgentGate (gate.go, docs/gate-credential.md "The signing API"). Every answer is JSON: a success, or a refusal with

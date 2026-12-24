@@ -1,0 +1,396 @@
+package custody
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/ledger"
+)
+
+// The controlled write-off of a Bitcoin output after `resolve spent` (VW1, migration 0059, docs/runbooks/btc-books-vs-chain.md "Write the loss off").
+//
+// An output an admin resolved spent (VB2) left the output table, but the ledger still holds its value in the account that held it (hot:<partition>,
+// cold:<partition> or dep:<chain>:<asset>), so Reconcile names it (awaiting_writeoff) and is not Clean. The write-off books the loss:
+//
+//	Transfer  From: loss:<chain>:<asset>  To: the holding account  Amount: the row's value  Request ID: writeoff:<diff record id>
+//
+// The holding accounts carry minus what the chain holds; the Transfer raises the holding account by the lost value, back to what the chain holds, and
+// loss:<chain>:<asset> keeps the running total of operator losses. Customer accounts are never touched.
+//
+// The flow is a change request of kind btc_writeoff:
+//   - request (RequestBTCWriteoff, POST /v2/btc/writeoffs, an admin with a passkey step-up): the core builds the payload from its own records;
+//   - approve (POST /v2/changes/{id}/approvals): max(the configured change quorum, 2) distinct people, never the requester; one person counts once,
+//     whatever passkeys or sessions they use;
+//   - apply (ApplyBTCWriteoff), in one transaction, by the core that serves the chain: right after the approval that reaches the quorum, and again on
+//     every Reconcile timer tick for any approved write-off still waiting (a core that stopped between the two commits, an approval taken by the core of
+//     another chain). The apply checks the record again; a record, row or value that changed since the request, or an output already written off, ends
+//     the change cancelled with the reason audited. It never stays approved.
+
+var (
+	// ErrWriteoffExists is returned for a record whose output is already written off.
+	ErrWriteoffExists = fmt.Errorf("%w: the output is already written off", ErrNotPending)
+	// ErrWriteoffInFlight is returned for a record that already has a write-off awaiting approval or apply.
+	ErrWriteoffInFlight = fmt.Errorf("%w: a write-off of this record is already awaiting approval", ErrNotPending)
+	// ErrChangesOff is returned when this core takes no change requests (no org: -console-org is not set).
+	ErrChangesOff = errors.New("custody: this core takes no change requests (the console's org, -console-org, is not set)")
+	// ErrSameIdentity is returned when a passkey that approved a change for one person approves it for another: one person counts once.
+	ErrSameIdentity = errors.New("custody: this passkey already approved the change for another person; one person counts once")
+)
+
+// Write-off apply outcomes.
+const (
+	WriteoffApplied     = "applied"      // this call posted it
+	WriteoffAlready     = "already"      // applied before: nothing to do
+	WriteoffCancelled   = "cancelled"    // the re-check failed: the change is cancelled, the reason audited
+	WriteoffNotApproved = "not_approved" // still pending, or rejected, expired or cancelled
+	WriteoffOtherChain  = "other_chain"  // the core of another chain applies it
+)
+
+// WriteoffRequest is a request for a write-off: the record, and why. Everything else comes from the core's tables.
+type WriteoffRequest struct {
+	Record, Reason, Incident string
+	RequestedBy              string // the token's sub
+	IdempotencyKey           string
+}
+
+// writeoffSource is what the tables say of a diff record and its output row.
+type writeoffSource struct {
+	chain, outpoint, status, resolution string
+	hasRow                              bool
+	rowStatus, partition, address       string
+	value                               int64
+	deposit, cold                       bool
+}
+
+func (w writeoffSource) holding() string {
+	switch {
+	case w.deposit:
+		return change.HoldingDeposit
+	case w.cold:
+		return change.HoldingCold
+	}
+	return change.HoldingHot
+}
+
+// problem says why the record cannot be written off, or "".
+func (w writeoffSource) problem() string {
+	switch {
+	case w.status != "resolved" || w.resolution != "spent":
+		return strings.TrimSpace("the record is "+w.status+" "+w.resolution) + ", not resolved spent"
+	case !w.hasRow:
+		return "the output row " + w.outpoint + " is not in the output table"
+	case w.rowStatus != "spent":
+		return "the output " + w.outpoint + " is " + w.rowStatus + ", not spent"
+	}
+	return ""
+}
+
+// loadWriteoffSource reads a record of this chain and its output row; lock takes the record's row lock (the request's guard and the apply). ErrNotFound for no such record.
+func (s *Service) loadWriteoffSource(ctx context.Context, q ledger.Querier, record string, lock bool) (writeoffSource, error) {
+	var w writeoffSource
+	var rowStatus, partition *string
+	var value *int64
+	var deposit, cold *bool
+	sql := `SELECT d.chain, d.outpoint, d.status, COALESCE(d.resolution, ''), u.status, u.partition_id, COALESCE(u.address, ''), u.value, u.deposit, u.cold
+		FROM btc_books_chain_diffs d
+		LEFT JOIN btc_utxos u ON u.chain = d.chain AND u.txid = split_part(d.outpoint, ':', 1) AND u.vout::text = split_part(d.outpoint, ':', 2)
+		WHERE d.id = $1 AND d.chain = $2`
+	if lock {
+		sql += ` FOR UPDATE OF d`
+	}
+	err := q.QueryRow(ctx, sql, record, s.Cfg.Chain).Scan(&w.chain, &w.outpoint, &w.status, &w.resolution, &rowStatus, &partition, &w.address, &value, &deposit, &cold)
+	if isNoRows(err) {
+		return w, fmt.Errorf("%w: no books vs chain record %s on chain %s", ErrNotFound, record, s.Cfg.Chain)
+	}
+	if err != nil {
+		return w, err
+	}
+	if rowStatus != nil {
+		w.hasRow, w.rowStatus, w.partition, w.value, w.deposit, w.cold = true, *rowStatus, *partition, *value, *deposit, *cold
+	}
+	return w, nil
+}
+
+// writtenOffBy is the change that wrote the record's output off, or "".
+func writtenOffBy(ctx context.Context, q ledger.Querier, record string) (string, error) {
+	var id string
+	err := q.QueryRow(ctx, `SELECT change_id::text FROM btc_writeoffs WHERE record_id = $1`, record).Scan(&id)
+	if isNoRows(err) {
+		return "", nil
+	}
+	return id, err
+}
+
+// RequestBTCWriteoff proposes the write-off of a resolved spent output as a btc_writeoff change. It is refused (ErrNotPending) unless the record is
+// resolved spent, its row is spent, no write-off exists and none is awaiting approval. The same requester and Idempotency-Key with the same body return
+// the stored change (created false).
+func (s *Service) RequestBTCWriteoff(ctx context.Context, r WriteoffRequest) (Change, bool, error) {
+	if s.Cfg.Family != FamilyBTC {
+		return Change{}, false, fmt.Errorf("%w: chain %s keeps no output table", ErrInvalid, s.Cfg.Chain)
+	}
+	if s.ChangeCfg.Org == "" {
+		return Change{}, false, ErrChangesOff
+	}
+	r.Reason, r.Incident = strings.TrimSpace(r.Reason), strings.TrimSpace(r.Incident)
+	for _, f := range []struct{ name, v string }{{"record", r.Record}, {"reason", r.Reason}, {"incident", r.Incident}} {
+		if f.v == "" {
+			return Change{}, false, &InvalidChange{f.name, "is required"}
+		}
+	}
+	src, err := s.loadWriteoffSource(ctx, s.Pool, r.Record, false)
+	if err != nil {
+		return Change{}, false, err
+	}
+	if p := src.problem(); p != "" {
+		return Change{}, false, fmt.Errorf("%w: %s", ErrNotPending, p)
+	}
+	w := change.BTCWriteoff{Chain: s.Cfg.Chain, Record: r.Record, Outpoint: src.outpoint, ValueSats: fmt.Sprint(src.value), Asset: s.Cfg.Native,
+		Partition: src.partition, Holding: src.holding(), Address: src.address, Reason: r.Reason, Incident: r.Incident, RequestedBy: r.RequestedBy}
+	w.Account = change.HoldingAccount(w.Holding, w.Chain, w.Asset, w.Partition)
+	payload, err := json.Marshal(w)
+	if err != nil {
+		return Change{}, false, err
+	}
+	return s.CreateChange(ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: payload, RequestedBy: r.RequestedBy, IdempotencyKey: r.IdempotencyKey,
+		// The checks again, under the record's lock, in the transaction that stores the change: two requests for one record cannot both pass. A repeat
+		// of a stored request (same requester and key) is the idempotent answer and is not checked against itself.
+		Guard: func(ctx context.Context, tx pgx.Tx) error {
+			now, err := s.loadWriteoffSource(ctx, tx, r.Record, true)
+			if err != nil {
+				return err
+			}
+			var seen bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM change_requests WHERE requested_by = $1 AND idempotency_key = $2)`, r.RequestedBy, r.IdempotencyKey).Scan(&seen); err != nil || seen {
+				return err
+			}
+			if p := now.problem(); p != "" {
+				return fmt.Errorf("%w: %s", ErrNotPending, p)
+			}
+			if now != src {
+				return fmt.Errorf("%w: the record or its output changed while the request was made; request again", ErrNotPending)
+			}
+			if by, err := writtenOffBy(ctx, tx, r.Record); err != nil {
+				return err
+			} else if by != "" {
+				return fmt.Errorf("%w (change %s)", ErrWriteoffExists, by)
+			}
+			var live string
+			err = tx.QueryRow(ctx, `SELECT id::text FROM change_requests WHERE kind = $1 AND payload->>'record' = $2 AND (status = 'approved' OR (status = 'pending' AND expires_at > $3)) LIMIT 1`,
+				change.KindBTCWriteoff, r.Record, s.Now()).Scan(&live)
+			if err == nil {
+				return fmt.Errorf("%w (change %s)", ErrWriteoffInFlight, live)
+			}
+			if !isNoRows(err) {
+				return err
+			}
+			return nil
+		}})
+}
+
+// sameIdentityRule refuses, for a btc_writeoff change, an approval whose passkey already approved it for another person: approvals count distinct people
+// (the token's subject), and one credential is one person, so it cannot be a second approval under another name.
+func sameIdentityRule(c Change, ap ChangeApproval) error {
+	if c.Kind != change.KindBTCWriteoff || ap.WebAuthn == nil {
+		return nil
+	}
+	for _, a := range c.Approvals {
+		if a.Actor != ap.Actor && a.WebAuthn != nil && bytes.Equal(a.WebAuthn.CredentialID, ap.WebAuthn.CredentialID) {
+			return ErrSameIdentity
+		}
+	}
+	return nil
+}
+
+// afterWriteoffApproval applies a btc_writeoff change that an approval just moved to approved, when this core serves its chain, and returns the change as
+// stored after it. An error is logged and the change returned as it was: it stays approved and the Reconcile timer applies it (ApplyApprovedWriteoffs).
+func (s *Service) afterWriteoffApproval(ctx context.Context, c Change) Change {
+	if c.Kind != change.KindBTCWriteoff || c.Status != ChangeApproved || s.Cfg.Family != FamilyBTC {
+		return c
+	}
+	if _, err := s.ApplyBTCWriteoff(ctx, c.ID); err != nil {
+		slog.Error("btc write-off: the apply after the last approval failed; the Reconcile timer applies it", "chain", s.Cfg.Chain, "change", c.ID, "error", err.Error())
+		return c
+	}
+	if got, err := s.GetChange(ctx, c.ID); err == nil {
+		return got
+	}
+	return c
+}
+
+// ApplyBTCWriteoff applies an approved btc_writeoff change of this core's chain in one transaction: the re-check, the ledger Transfer, the btc_writeoffs row,
+// the change to applied, and the audit events (btc_output.written_off, change.applied). A failed re-check cancels the change instead (change.cancelled with
+// the reason). It returns the outcome; a change that is applied already, not approved, or of another chain changes nothing.
+func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, error) {
+	var outcome, why string
+	var w change.BTCWriteoff
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		outcome, why = "", ""
+		c, err := s.lockChange(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if c.Kind != change.KindBTCWriteoff {
+			return fmt.Errorf("%w: change %s is not a %s change", ErrInvalid, id, change.KindBTCWriteoff)
+		}
+		switch c.Status {
+		case ChangeApplied:
+			outcome = WriteoffAlready
+			return nil
+		case ChangeApproved:
+		default:
+			outcome = WriteoffNotApproved
+			return nil
+		}
+		if w, err = change.ParseBTCWriteoff(c.Payload); err != nil {
+			why = "the payload does not read: " + err.Error()
+		} else if w.Chain != s.Cfg.Chain {
+			outcome = WriteoffOtherChain
+			return nil
+		} else if why, err = s.writeoffRecheck(ctx, tx, w); err != nil {
+			return err
+		}
+		if why != "" {
+			if _, err := tx.Exec(ctx, `UPDATE change_requests SET status = 'cancelled', updated_at = now() WHERE id = $1 AND status = 'approved'`, id); err != nil {
+				return err
+			}
+			outcome = WriteoffCancelled
+			return auditEvent(ctx, tx, id, "change.cancelled", map[string]any{"actor": "system", "change": id, "change_id": id, "kind": c.Kind, "requested_by": c.RequestedBy,
+				"reason": "writeoff_recheck_failed", "detail": why, "record": w.Record})
+		}
+		txn := "writeoff:" + w.Record
+		if err := s.Led.Transfer(ctx, tx, ledger.TransferReq{ID: txn, From: lossAcct(w.Chain, w.Asset), To: w.Account, Amount: big.NewInt(w.Value()),
+			Metadata: map[string]any{"record": w.Record, "change": id, "incident": w.Incident, "outpoint": w.Outpoint}}); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account, applied_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			w.Record, id, txn, w.Chain, w.Outpoint, w.Value(), w.Account, s.Now().UTC()); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET status = 'applied', updated_at = now() WHERE id = $1`, id); err != nil {
+			return err
+		}
+		approvers := make([]string, 0, len(c.Approvals))
+		for _, a := range c.Approvals {
+			approvers = append(approvers, a.Actor)
+		}
+		if err := auditEvent(ctx, tx, w.Outpoint, "btc_output.written_off", map[string]any{"chain": w.Chain, "record": w.Record, "change": id, "ledger_txn": txn,
+			"value": w.ValueSats, "account": w.Account, "loss_account": lossAcct(w.Chain, w.Asset), "incident": w.Incident, "reason": w.Reason,
+			"requested_by": c.RequestedBy, "approvers": approvers}); err != nil {
+			return err
+		}
+		outcome = WriteoffApplied
+		return auditEvent(ctx, tx, id, "change.applied", map[string]any{"actor": "system", "change": id, "kind": c.Kind})
+	})
+	if err != nil {
+		return "", err
+	}
+	switch outcome {
+	case WriteoffApplied:
+		slog.Info("btc output written off", "chain", w.Chain, "outpoint", w.Outpoint, "value", w.ValueSats, "account", w.Account, "change", id, "record", w.Record)
+	case WriteoffCancelled:
+		slog.Warn("btc write-off cancelled: the apply re-check failed", "chain", s.Cfg.Chain, "change", id, "record", w.Record, "reason", why)
+	}
+	return outcome, nil
+}
+
+// writeoffRecheck checks the payload against the tables again, under the record's lock: the reason it can no longer be applied, or "".
+func (s *Service) writeoffRecheck(ctx context.Context, tx pgx.Tx, w change.BTCWriteoff) (string, error) {
+	src, err := s.loadWriteoffSource(ctx, tx, w.Record, true)
+	if errors.Is(err, ErrNotFound) {
+		return "the record " + w.Record + " is gone", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if p := src.problem(); p != "" {
+		return p, nil
+	}
+	if src.outpoint != w.Outpoint || src.value != w.Value() || src.holding() != w.Holding || src.partition != w.Partition {
+		return fmt.Sprintf("the output changed since the request: %s %d sats %s %s, the change says %s %s sats %s %s", src.outpoint, src.value, src.holding(), src.partition,
+			w.Outpoint, w.ValueSats, w.Holding, w.Partition), nil
+	}
+	if by, err := writtenOffBy(ctx, tx, w.Record); err != nil {
+		return "", err
+	} else if by != "" {
+		return "the output is already written off by change " + by, nil
+	}
+	return "", nil
+}
+
+// ApplyApprovedWriteoffs applies every approved btc_writeoff change of this core's chain (the Reconcile timer, each tick): a write-off whose apply did
+// not run after its last approval (the core stopped in between, or the approval reached another chain's core) is applied here. It returns how many changed.
+func (s *Service) ApplyApprovedWriteoffs(ctx context.Context) (int, error) {
+	if s.Cfg.Family != FamilyBTC {
+		return 0, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id::text FROM change_requests WHERE kind = $1 AND status = 'approved' AND payload->>'chain' = $2 ORDER BY created_at, id`,
+		change.KindBTCWriteoff, s.Cfg.Chain)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	var errs []error
+	for _, id := range ids {
+		out, err := s.ApplyBTCWriteoff(ctx, id)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("change %s: %w", id, err))
+			continue
+		}
+		if out == WriteoffApplied || out == WriteoffCancelled {
+			n++
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// pendingWriteoff is a resolved spent output with no write-off: Reconcile takes its value out of its own account pair and names it (awaiting_writeoff).
+type pendingWriteoff struct {
+	record, outpoint, partition, address string
+	value                                int64
+	deposit, cold                        bool
+}
+
+// pendingWriteoffs lists this chain's resolved spent records whose output is spent and not written off.
+func (s *Service) pendingWriteoffs(ctx context.Context) ([]pendingWriteoff, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT d.id, d.outpoint, u.partition_id, COALESCE(u.address, ''), u.value, u.deposit, u.cold
+		FROM btc_books_chain_diffs d
+		JOIN btc_utxos u ON u.chain = d.chain AND u.txid = split_part(d.outpoint, ':', 1) AND u.vout::text = split_part(d.outpoint, ':', 2)
+		WHERE d.chain = $1 AND d.status = 'resolved' AND d.resolution = 'spent' AND u.status = 'spent'
+		  AND NOT EXISTS (SELECT 1 FROM btc_writeoffs w WHERE w.record_id = d.id)
+		ORDER BY d.id`, s.Cfg.Chain)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []pendingWriteoff
+	for rows.Next() {
+		var p pendingWriteoff
+		if err := rows.Scan(&p.record, &p.outpoint, &p.partition, &p.address, &p.value, &p.deposit, &p.cold); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}

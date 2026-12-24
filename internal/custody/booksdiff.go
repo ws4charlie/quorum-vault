@@ -98,6 +98,11 @@ func booksChainStarted(chainName string) {
 	if _, ok := booksChain.byChain[chainName]; !ok {
 		booksChain.byChain[chainName] = booksChainSample{}
 	}
+	writeoffGauge.Lock()
+	if _, ok := writeoffGauge.byChain[chainName]; !ok {
+		writeoffGauge.byChain[chainName] = writeoffPending{}
+	}
+	writeoffGauge.Unlock()
 }
 
 func setBooksChainDiffs(chainName string, counts map[string]int, at time.Time) {
@@ -113,12 +118,32 @@ func setBooksChainDiffs(chainName string, counts map[string]int, at time.Time) {
 	booksChain.byChain[chainName] = booksChainSample{n: counts, runs: runs, at: at}
 }
 
+// writeoffPending is what awaits a write-off at a consistent Reconcile read (writeoff.go): resolved spent outputs and their value.
+type writeoffPending struct {
+	n    int
+	sats int64
+}
+
+var writeoffGauge = struct {
+	sync.Mutex
+	byChain map[string]writeoffPending
+}{byChain: map[string]writeoffPending{}}
+
+func setWriteoffPending(chainName string, wp writeoffPending) {
+	writeoffGauge.Lock()
+	defer writeoffGauge.Unlock()
+	writeoffGauge.byChain[chainName] = wp
+}
+
 // WriteBooksChainMetrics writes, for every chain this process has run a consistent Reconcile for, in the Prometheus text format:
 //
 //	qv_btc_books_chain_diffs{chain,kind}      differences between the output table and the chain at the last consistent read (every kind, 0 included)
 //	qv_btc_books_chain_diff_runs{chain,kind}  consistent reads in a row with that kind above 0 (0 when the last one had none)
 //	qv_btc_books_chain_last_read_timestamp_seconds{chain}  when that read was made
+//	qv_btc_writeoff_pending{chain}       resolved spent outputs still in the ledger (no write-off applied) at that read
+//	qv_btc_writeoff_pending_sats{chain}  their value in satoshis
 func WriteBooksChainMetrics(w io.Writer) {
+	writeWriteoffMetrics(w)
 	booksChain.Lock()
 	defer booksChain.Unlock()
 	var chains []string
@@ -148,6 +173,26 @@ func WriteBooksChainMetrics(w io.Writer) {
 		for _, k := range chain.DiffKinds {
 			fmt.Fprintf(w, "qv_btc_books_chain_diff_runs{chain=%q,kind=%q} %d\n", c, k, booksChain.byChain[c].runs[k])
 		}
+	}
+}
+
+func writeWriteoffMetrics(w io.Writer) {
+	writeoffGauge.Lock()
+	defer writeoffGauge.Unlock()
+	var chains []string
+	for c := range writeoffGauge.byChain {
+		chains = append(chains, c)
+	}
+	sort.Strings(chains)
+	fmt.Fprintln(w, "# HELP qv_btc_writeoff_pending Resolved spent Bitcoin outputs still in the ledger, awaiting a write-off, at the last consistent Reconcile read.")
+	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_pending gauge")
+	for _, c := range chains {
+		fmt.Fprintf(w, "qv_btc_writeoff_pending{chain=%q} %d\n", c, writeoffGauge.byChain[c].n)
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_writeoff_pending_sats The value in satoshis of the resolved spent Bitcoin outputs awaiting a write-off.")
+	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_pending_sats gauge")
+	for _, c := range chains {
+		fmt.Fprintf(w, "qv_btc_writeoff_pending_sats{chain=%q} %d\n", c, writeoffGauge.byChain[c].sats)
 	}
 }
 
@@ -203,7 +248,8 @@ func (s *Service) ResolveBTCOutput(ctx context.Context, outpoint, action, actor,
 	return res, err
 }
 
-// RunReconcileTimer runs Reconcile every Cfg.ReconcileInterval until ctx ends (qv-core; the books-vs-chain alerts and their runbook assume it). Runs
+// RunReconcileTimer runs Reconcile every Cfg.ReconcileInterval until ctx ends (qv-core; the books-vs-chain alerts and their runbook assume it), each run
+// after applying the approved write-offs still waiting (ApplyApprovedWriteoffs). Runs
 // never overlap: a run takes a session advisory lock and a replica that does not get it skips its turn. It returns at once when the interval is 0.
 func (s *Service) RunReconcileTimer(ctx context.Context, log *slog.Logger) {
 	every := s.Cfg.ReconcileInterval
@@ -247,6 +293,12 @@ func (s *Service) reconcileOnce(ctx context.Context) (bool, error) {
 			_ = conn.Conn().Close(context.WithoutCancel(ctx)) // a connection that still holds the lock must not go back to the pool
 		}
 	}()
+	// Approved write-offs whose apply did not run after their last approval (writeoff.go) are applied first, so this run already sees them.
+	if n, err := s.ApplyApprovedWriteoffs(ctx); err != nil {
+		slog.Error("reconcile timer: applying approved btc write-offs failed; the next tick tries again", "chain", s.Cfg.Chain, "error", err.Error())
+	} else if n > 0 {
+		slog.Info("reconcile timer: applied approved btc write-offs", "chain", s.Cfg.Chain, "changed", n)
+	}
 	_, err = s.Reconcile(ctx)
 	return true, err
 }

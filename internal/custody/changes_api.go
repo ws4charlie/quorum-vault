@@ -51,6 +51,8 @@ func (a *API) failChange(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrSelfApproval):
 		status, code, msg = http.StatusForbidden, "self_approval", "the requester of a change cannot approve it"
+	case errors.Is(err, ErrSameIdentity):
+		status, code, msg = http.StatusForbidden, "same_identity", err.Error()
 	case errors.Is(err, ErrChangeExpired):
 		status, code, msg = http.StatusConflict, "expired", "the change request has expired"
 	case errors.Is(err, ErrGateChangeSuperseded):
@@ -153,7 +155,7 @@ func (a *API) changeApprove(w http.ResponseWriter, r *http.Request) {
 		a.failChange(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"change": c.ID, "status": c.EffectiveStatus(a.svc.Now()), "approvals": len(c.Approvals), "approvals_required": a.svc.ChangeApprovalsRequired()})
+	writeJSON(w, http.StatusOK, map[string]any{"change": c.ID, "status": c.EffectiveStatus(a.svc.Now()), "approvals": len(c.Approvals), "approvals_required": a.svc.ChangeApprovalsRequiredFor(c.Kind)})
 }
 
 func (a *API) changeReject(w http.ResponseWriter, r *http.Request) {

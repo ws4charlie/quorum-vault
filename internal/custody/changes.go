@@ -154,7 +154,8 @@ func (s *Service) ChangeApprovalsRequired() int {
 	return n
 }
 
-// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, that plus the withdrawal approvers' quorum for a shard_activation, else ChangeApprovalsRequired.
+// ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, that plus the withdrawal approvers' quorum for a shard_activation, at least
+// two for a btc_writeoff, else ChangeApprovalsRequired.
 func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	if kind == "gate_setting" {
 		return max(s.ChangeCfg.GateSettingApprovals, 2)
@@ -164,6 +165,9 @@ func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	}
 	if kind == ceremony.ChangeKind { // party admins' signatures, not people's approvals: admin_threshold of the parties
 		return max(s.ChangeCfg.DKG.Threshold, 1)
+	}
+	if kind == change.KindBTCWriteoff { // a loss booked by the core itself: never fewer than two people besides the requester (writeoff.go)
+		return max(s.ChangeApprovalsRequired(), 2)
 	}
 	return s.ChangeApprovalsRequired()
 }
@@ -313,6 +317,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		if ap.Actor == c.RequestedBy {
 			return ErrSelfApproval
 		}
+		if err := sameIdentityRule(c, ap); err != nil {
+			return err
+		}
 		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
 			out = c
 			return err
@@ -377,6 +384,9 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 	}
 	if err == nil && superseded {
 		return out, ErrGateChangeSuperseded
+	}
+	if err == nil {
+		out = s.afterWriteoffApproval(ctx, out) // a btc_writeoff at its quorum is applied now, by the core of its chain (writeoff.go)
 	}
 	return out, err
 }

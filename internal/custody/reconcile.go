@@ -216,7 +216,7 @@ func (s *Service) reconcileStamp(ctx context.Context) (string, error) {
 		(SELECT max(updated_at)::text FROM btc_utxos WHERE chain=$1), (SELECT max(updated_at)::text FROM sweeps WHERE chain=$1),
 		(SELECT max(updated_at)::text FROM withdrawals WHERE chain=$1), (SELECT max(updated_at)::text FROM cold_moves WHERE chain=$1), (SELECT max(updated_at)::text FROM consolidations WHERE chain=$1), (SELECT max(updated_at)::text FROM refills WHERE chain=$1),
 		(SELECT count(*)::text FROM deposits WHERE chain=$1), (SELECT count(*)::text FROM btc_attempts WHERE chain=$1 AND broadcast_at IS NOT NULL),
-		(SELECT next_height::text FROM chain_cursors WHERE chain=$1))`, s.Cfg.Chain).Scan(&st)
+		(SELECT next_height::text FROM chain_cursors WHERE chain=$1), (SELECT count(*)::text FROM btc_writeoffs WHERE chain=$1))`, s.Cfg.Chain).Scan(&st)
 	return st, err
 }
 
@@ -290,7 +290,7 @@ func (s *Service) reconcileBTC(ctx context.Context, rep *Report) error {
 		if err != nil {
 			return err
 		}
-		checks, err := s.btcChecks(ctx, view, hots, colds, deps, pend)
+		checks, wp, err := s.btcChecks(ctx, view, hots, colds, deps, pend)
 		if err != nil {
 			return err
 		}
@@ -309,6 +309,7 @@ func (s *Service) reconcileBTC(ctx context.Context, rep *Report) error {
 			if err := s.recordBooksChain(ctx, view); err != nil {
 				return err
 			}
+			setWriteoffPending(s.Cfg.Chain, wp)
 			rep.ChainHeight = view.Height
 			s.reconSkipSince.Store(0)
 			return nil
@@ -333,7 +334,7 @@ func (s *Service) skipChainChecks(rep *Report, why string) {
 	}
 }
 
-func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds, deps []string, pend *pendingScan) ([]Check, error) {
+func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds, deps []string, pend *pendingScan) ([]Check, writeoffPending, error) {
 	c := s.Cfg
 	canon := func(a string) string {
 		if n, ok := s.Chain.(chain.AddressNormalizer); ok {
@@ -416,31 +417,61 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 	moves := map[string]*big.Int{}
 	mrows, err := s.Pool.Query(ctx, `SELECT partition_id, SUM(amount)::text FROM cold_moves WHERE chain=$1 AND status='broadcast' GROUP BY partition_id`, c.Chain)
 	if err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
 	}
 	for mrows.Next() {
 		var p, amt string
 		if err := mrows.Scan(&p, &amt); err != nil {
 			mrows.Close()
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		moves[p] = parseBig(amt)
 	}
 	mrows.Close()
 	var sweeping string
 	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0)::text FROM sweeps WHERE chain=$1 AND status='broadcast'`, c.Chain).Scan(&sweeping); err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
+	}
+	// Resolved spent outputs with no write-off (writeoff.go): the chain and the table no longer have them, the ledger still does. Each one's value is
+	// taken out of the ledger side of its own account pair only (hot and hot_outputs of its partition, cold and cold_outputs of its cold address, or
+	// deposit_addresses and deposit_outputs), so those checks compare what is left, and awaiting_writeoff names them and keeps the report not Clean.
+	pendW, err := s.pendingWriteoffs(ctx)
+	if err != nil {
+		return nil, writeoffPending{}, err
+	}
+	wp := writeoffPending{n: len(pendW)}
+	hotW, coldW, depW := map[string]*big.Int{}, map[string]*big.Int{}, new(big.Int)
+	for _, p := range pendW {
+		val := big.NewInt(p.value)
+		wp.sats += p.value
+		switch {
+		case p.deposit:
+			depW.Add(depW, val)
+		case p.cold:
+			addTo(coldW, canon(p.address), val)
+		default:
+			addTo(hotW, p.partition, val)
+		}
+	}
+	wnote := func(base string, x *big.Int) string {
+		if x == nil || x.Sign() == 0 {
+			return base
+		}
+		return fmt.Sprintf("%s; %s sats resolved spent and awaiting a write-off are taken out of the ledger side (awaiting_writeoff)", base, x)
 	}
 
 	for i, h := range c.BTC.HotShards {
 		p := c.PartitionKey(btc.Native, i).String()
 		posted, err := s.posted(ctx, hotAcct(p))
 		if err != nil {
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		booked := new(big.Int).Neg(posted)
 		if m := moves[p]; m != nil {
 			booked.Add(booked, m)
+		}
+		if x := hotW[p]; x != nil {
+			booked.Sub(booked, x)
 		}
 		// The partition's shard under every generation of the account key holds its money together: the ledger has one account for it.
 		addrs := []string{h.Address}
@@ -448,7 +479,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 			HotAddressesOf(context.Context, string) ([]string, error)
 		}); ok {
 			if addrs, err = hl.HotAddressesOf(ctx, p); err != nil {
-				return nil, err
+				return nil, writeoffPending{}, err
 			}
 		}
 		spentAll, balAll := new(big.Int), new(big.Int)
@@ -459,27 +490,27 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		want := new(big.Int).Sub(booked, spentAll)
 		want.Add(want, orZero(pendHot[p]))
 		out = append(out, Check{Name: "hot", Asset: btc.Native, Subject: h.Address, Ledger: want.String(), Chain: balAll.String(), OK: want.Cmp(balAll) == 0,
-			Detail: note(fmt.Sprintf("read at chain height %d", v.Height), spentAll)})
+			Detail: wnote(note(fmt.Sprintf("read at chain height %d", v.Height), spentAll), hotW[p])})
 		var rows string
 		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND NOT deposit AND status IN ('available','reserved','quarantined')`,
 			c.Chain, p).Scan(&rows); err != nil {
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		out = append(out, Check{Name: "hot_outputs", Asset: btc.Native, Subject: p, Ledger: booked.String(), Chain: rows, OK: booked.Cmp(parseBig(rows)) == 0,
-			Detail: "the output table against the ledger"})
+			Detail: wnote("the output table against the ledger", hotW[p])})
 	}
 
 	// What a refill booked at broadcast (refill -> cold) is undone for the comparison, per partition, as a move's is on the hot side.
 	refilling := map[string]*big.Int{}
 	rrows, err := s.Pool.Query(ctx, `SELECT partition_id, SUM(amount)::text FROM refills WHERE chain=$1 AND kind='refill' AND status='broadcast' GROUP BY partition_id`, c.Chain)
 	if err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
 	}
 	for rrows.Next() {
 		var p, amt string
 		if err := rrows.Scan(&p, &amt); err != nil {
 			rrows.Close()
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		refilling[p] = parseBig(amt)
 	}
@@ -500,7 +531,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		}
 		posted, err := s.posted(ctx, coldAcct(p))
 		if err != nil {
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		if sums[ca] == nil {
 			sums[ca] = new(big.Int)
@@ -512,6 +543,15 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		}
 	}
 	sort.Strings(keys)
+	coldTaken := map[string]*big.Int{}
+	for _, k := range keys {
+		x := new(big.Int).Set(orZero(coldW[canon(k)]))
+		if old := retiring[k]; old != "" {
+			x.Add(x, orZero(coldW[canon(old)]))
+		}
+		sums[k].Sub(sums[k], x)
+		coldTaken[k] = x
+	}
 	for _, k := range keys {
 		// A cold key being replaced counts with the new one: the books have one cold account per pool, whatever address holds the money.
 		onChain, spentK, addrs := new(big.Int).Set(bal(k)), new(big.Int).Set(spent(k)), []string{canon(k)}
@@ -526,26 +566,27 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 			want.Add(want, orZero(pendCold[canon(old)]))
 		}
 		out = append(out, Check{Name: "cold", Asset: btc.Native, Subject: k, Ledger: want.String(), Chain: onChain.String(), OK: want.Cmp(onChain) == 0,
-			Detail: note(fmt.Sprintf("read at chain height %d", v.Height), spentK)})
+			Detail: wnote(note(fmt.Sprintf("read at chain height %d", v.Height), spentK), coldTaken[k])})
 		var rows string
 		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND cold AND address=ANY($2) AND status IN ('available','reserved','quarantined')`,
 			c.Chain, addrs).Scan(&rows); err != nil {
-			return nil, err
+			return nil, writeoffPending{}, err
 		}
 		out = append(out, Check{Name: "cold_outputs", Asset: btc.Native, Subject: k, Ledger: sums[k].String(), Chain: rows, OK: sums[k].Cmp(parseBig(rows)) == 0,
-			Detail: "the cold outputs in the table against the ledger"})
+			Detail: wnote("the cold outputs in the table against the ledger", coldTaken[k])})
 	}
 
 	dep, err := s.posted(ctx, depAcct(c.Chain, btc.Native))
 	if err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
 	}
 	susp, err := s.posted(ctx, suspenseAcct(c.Chain, btc.Native))
 	if err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
 	}
 	booked := new(big.Int).Neg(dep)
 	booked.Add(booked, parseBig(sweeping))
+	booked.Sub(booked, depW)
 	onDeposit, spentDeposit := new(big.Int), new(big.Int)
 	for _, a := range deps {
 		onDeposit.Add(onDeposit, bal(a))
@@ -554,14 +595,29 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 	want := new(big.Int).Sub(booked, spentDeposit)
 	want.Add(want, pendDep)
 	out = append(out, Check{Name: "deposit_addresses", Asset: btc.Native, Ledger: want.String(), Chain: onDeposit.String(), OK: want.Cmp(onDeposit) == 0,
-		Detail: joinNotes(note(fmt.Sprintf("suspense deposits stay on their address, so they are part of what the chain holds; read at chain height %d", v.Height), spentDeposit), pendNote)})
+		Detail: wnote(joinNotes(note(fmt.Sprintf("suspense deposits stay on their address, so they are part of what the chain holds; read at chain height %d", v.Height), spentDeposit), pendNote), depW)})
 	var rows string
 	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(value),0)::text FROM btc_utxos WHERE chain=$1 AND deposit AND status IN ('available','reserved','quarantined')`, c.Chain).Scan(&rows); err != nil {
-		return nil, err
+		return nil, writeoffPending{}, err
 	}
 	wantRows := new(big.Int).Sub(booked, susp) // suspense stays on its address but is not an output the cell sweeps
 	out = append(out, Check{Name: "deposit_outputs", Asset: btc.Native, Ledger: wantRows.String(), Chain: rows, OK: wantRows.Cmp(parseBig(rows)) == 0,
-		Detail: "the deposit outputs in the table against the ledger, without suspense"})
+		Detail: wnote("the deposit outputs in the table against the ledger, without suspense", depW)})
+
+	aw := Check{Name: "awaiting_writeoff", Asset: btc.Native, Ledger: fmt.Sprint(wp.sats), Chain: "0", OK: wp.n == 0, Detail: "no resolved spent output awaits a write-off"}
+	if wp.n > 0 {
+		var recs []string
+		for i, p := range pendW {
+			if i == 10 {
+				recs = append(recs, fmt.Sprintf("and %d more", wp.n-10))
+				break
+			}
+			recs = append(recs, p.record+" ("+p.outpoint+", "+fmt.Sprint(p.value)+" sats)")
+		}
+		aw.Detail = fmt.Sprintf("%d resolved spent outputs, %d sats, are still in the ledger: request a write-off of each with POST /v2/btc/writeoffs (docs/runbooks/btc-books-vs-chain.md): %s",
+			wp.n, wp.sats, strings.Join(recs, ", "))
+	}
+	out = append(out, aw)
 
 	if len(diffs) == 0 {
 		out = append(out, Check{Name: "outputs_on_chain", Asset: btc.Native, OK: true, Ledger: "table", Chain: fmt.Sprintf("chain at %d", v.Height),
@@ -570,5 +626,5 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 	for _, d := range diffs {
 		out = append(out, Check{Name: "outputs_on_chain", Asset: btc.Native, Subject: d.Address, Ledger: "table", Chain: fmt.Sprintf("chain at %d", v.Height), Detail: d.Output + ": " + d.Detail})
 	}
-	return out, nil
+	return out, wp, nil
 }

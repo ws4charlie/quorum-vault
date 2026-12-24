@@ -1,0 +1,556 @@
+package custody
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/chaincfg"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
+	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
+	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
+	"github.com/ws4charlie/quorum-vault/internal/ledger"
+	"github.com/ws4charlie/quorum-vault/internal/signjob"
+)
+
+// woEnv is a Bitcoin core with change requests on, its API, one hot partition with a cold address, and a customer with a balance.
+type woEnv struct {
+	t    *testing.T
+	ctx  context.Context
+	s    *Service
+	is   *authtest.Issuer
+	h    http.Handler
+	part string
+	cold string // the partition's cold address
+	n    int
+}
+
+func newWoEnv(t *testing.T) *woEnv {
+	t.Helper()
+	ctx := context.Background()
+	xpub := xpubFor(t, &chaincfg.RegressionNetParams)
+	hot, err := btc.DeriveHotAddress("regtest", xpub, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold, err := btc.DeriveHotAddress("regtest", xpub, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := btcFile("regtest", xpub)
+	f.Chain.BTC.HotShards = []BTCShardFile{{Address: hot, Path: []uint32{1, 0}}}
+	cfg, err := f.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := cfg.PartitionKey(btc.Native, 0)
+	cfg.BTC.ColdAddresses = map[string]string{string(part.Pool) + "/native": cold}
+	s := New(dbtest.New(t), cfg, &btcViewChain{}, &movingReader{constant: true})
+	if err := s.Bootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO chain_cursors (chain, next_height) VALUES ($1, 5000)`, cfg.Chain); err != nil {
+		t.Fatal(err)
+	}
+	s.ChangeCfg = ChangeSettings{Org: "org-1", TTL: time.Hour}
+	is, h := apiWith(t, s, false)
+	e := &woEnv{t: t, ctx: ctx, s: s, is: is, h: h, part: part.String(), cold: cold}
+	// a customer with a balance: the write-offs must leave it as it is
+	if _, _, err := s.CreateCustomer(ctx, "ops", "c1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		if err := s.ensureCustomerAccount(ctx, tx, "c1", btc.Native); err != nil {
+			return err
+		}
+		return s.Led.Transfer(ctx, tx, ledger.TransferReq{ID: "seed-c1", From: opFundAcct(s.Cfg.Chain, btc.Native), To: custAcct("c1", s.Cfg.Chain, btc.Native), Amount: big.NewInt(5_000)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (e *woEnv) posted(acct string) int64 {
+	e.t.Helper()
+	p, err := e.s.posted(e.ctx, acct)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return p.Int64()
+}
+
+// lost books an output of the holding in the ledger (as a deposit, a funding or a move would have) and records it as spent outside the system and
+// resolved spent by an admin (VB2). It returns the record id and the outpoint.
+func (e *woEnv) lost(holding string, value int64) (string, string) {
+	e.t.Helper()
+	e.n++
+	op := fmt.Sprintf("%064x:%d", e.n, e.n%3)
+	txid, vout, _ := strings.Cut(op, ":")
+	rec := fmt.Sprintf("bcd-test-%d", e.n)
+	acct := change.HoldingAccount(holding, e.s.Cfg.Chain, btc.Native, e.part)
+	var addr any
+	switch holding {
+	case change.HoldingCold:
+		addr = e.cold
+	case change.HoldingDeposit:
+		addr = "bcrt1qdeposit" + fmt.Sprint(e.n)
+	}
+	if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+		// the deposit's customer credit is already booked (newWoEnv); the other holdings mirror operator money
+		to := opFundAcct(e.s.Cfg.Chain, btc.Native)
+		if holding == change.HoldingDeposit {
+			to = custAcct("c1", e.s.Cfg.Chain, btc.Native)
+		}
+		if err := e.s.Led.Transfer(e.ctx, tx, ledger.TransferReq{ID: "seed-" + op, From: acct, To: to, Amount: big.NewInt(value)}); err != nil {
+			return err
+		}
+		if holding == change.HoldingDeposit { // the customer's credit is not part of the loss: take it back out of what the test compares
+			if err := e.s.Led.Transfer(e.ctx, tx, ledger.TransferReq{ID: "seed-back-" + op, From: custAcct("c1", e.s.Cfg.Chain, btc.Native), To: opFundAcct(e.s.Cfg.Chain, btc.Native), Amount: big.NewInt(value)}); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(e.ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, resolution, resolved_by, reason, resolved_at, quarantined_at)
+			VALUES ($1, $2, $3, 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'alice', 'spent outside', now(), now())`, rec, e.s.Cfg.Chain, op); err != nil {
+			return err
+		}
+		_, err := tx.Exec(e.ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, status, owner_kind, owner_id, deposit, cold, address)
+			VALUES ($1, $2, $3, $4, $5, '1/0', 'spent', 'quarantine', $6, $7, $8, $9)`,
+			e.s.Cfg.Chain, txid, vout, value, e.part, rec, holding == change.HoldingDeposit, holding == change.HoldingCold, addr)
+		return err
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return rec, op
+}
+
+var woAdmin = authtest.Spec{Sub: "ops", Roles: []string{"admin"}}
+
+func (e *woEnv) request(rec string, key string) (int, map[string]any) {
+	e.t.Helper()
+	hdr := tok(e.is, woAdmin)
+	hdr["Idempotency-Key"] = key
+	w := e.do(hdr, "POST", "/v2/btc/writeoffs", map[string]any{"record": rec, "reason": "spent by " + rec + " outside the system", "incident": "INC-7"})
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+func (e *woEnv) do(hdr map[string]string, method, path string, body any) *bytesRecorder {
+	r := do(e.h, method, path, hdr, body)
+	return &bytesRecorder{Code: r.Code, Body: r.Body}
+}
+
+type bytesRecorder struct {
+	Code int
+	Body *bytes.Buffer
+}
+
+// approve approves through the route, as the person with a WebAuthn assertion of the credential (its shape only: the core cannot verify it).
+func (e *woEnv) approve(id, who, cred string) (int, map[string]any) {
+	e.t.Helper()
+	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+	body := map[string]any{"actor": who, "webauthn": map[string]string{"credential_id": b64(cred), "authenticator_data": b64(strings.Repeat("a", 37)),
+		"client_data_json": b64(`{"type":"webauthn.get"}`), "signature": b64("sig")}}
+	w := e.do(tok(e.is, authtest.Spec{Sub: who, Roles: []string{"approver"}}), "POST", "/v2/changes/"+id+"/approvals", body)
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	return w.Code, out
+}
+
+func (e *woEnv) reconcile() Report {
+	e.t.Helper()
+	rep, err := e.s.Reconcile(e.ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return rep
+}
+
+func (e *woEnv) count(q string, args ...any) int {
+	e.t.Helper()
+	var n int
+	if err := e.s.Pool.QueryRow(e.ctx, q, args...).Scan(&n); err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+
+// POST /v2/btc/writeoffs: an admin, a person, with a fresh passkey login; a resolved spent record with a spent row, no write-off and none awaiting
+// approval; reason, incident and an Idempotency-Key required; the client gives no amount.
+func TestWriteoffRequestRefusals(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	body := map[string]any{"record": rec, "reason": "r", "incident": "INC-1"}
+	withKey := func(h map[string]string) map[string]string {
+		if h != nil {
+			h["Idempotency-Key"] = "k"
+		}
+		return h
+	}
+	for name, hdr := range map[string]map[string]string{
+		"an approver":     tok(e.is, authtest.Spec{Sub: "bob", Roles: []string{"approver", "operator", "requester"}}),
+		"a service admin": tok(e.is, authtest.Spec{Sub: "svc", Client: "qv-svc", Service: true, Roles: []string{"admin"}}),
+		"a stale passkey": tok(e.is, authtest.Spec{Sub: "ops", Roles: []string{"admin"}, AuthAge: 2 * time.Hour}),
+		"no token at all": nil,
+	} {
+		if w := e.do(withKey(hdr), "POST", "/v2/btc/writeoffs", body); w.Code != 401 && w.Code != 403 {
+			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	admin := func() map[string]string { return withKey(tok(e.is, woAdmin)) }
+	for name, c := range map[string]struct {
+		body any
+		want int
+	}{
+		"no incident":        {map[string]any{"record": rec, "reason": "r"}, 400},
+		"no reason":          {map[string]any{"record": rec, "incident": "INC-1"}, 400},
+		"an amount given":    {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "value_sats": "1"}, 400},
+		"an account given":   {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "account": "cust:c1:btc-reg:BTC"}, 400},
+		"no such record":     {map[string]any{"record": "bcd-none", "reason": "r", "incident": "INC-1"}, 404},
+		"a reason too long":  {map[string]any{"record": rec, "reason": strings.Repeat("x", change.MaxWriteoffReason+1), "incident": "INC-1"}, 400},
+	} {
+		if w := e.do(admin(), "POST", "/v2/btc/writeoffs", c.body); w.Code != c.want {
+			t.Errorf("%s: %d %s, want %d", name, w.Code, w.Body, c.want)
+		}
+	}
+	if w := e.do(tok(e.is, woAdmin), "POST", "/v2/btc/writeoffs", body); w.Code != 400 || !strings.Contains(w.Body.String(), "Idempotency-Key") {
+		t.Errorf("no Idempotency-Key: %d %s", w.Code, w.Body)
+	}
+	// a record still quarantined (not resolved), and one resolved restored, are refused
+	for _, q := range []string{
+		`UPDATE btc_books_chain_diffs SET status='quarantined', resolution=NULL, resolved_by=NULL, reason=NULL, resolved_at=NULL WHERE id=$1`,
+		`UPDATE btc_books_chain_diffs SET status='resolved', resolution='restored', resolved_by='a', reason='r', resolved_at=now() WHERE id=$1`,
+	} {
+		if _, err := e.s.Pool.Exec(e.ctx, q, rec); err != nil {
+			t.Fatal(err)
+		}
+		if code, out := e.request(rec, "k-"+q[40:60]); code != 409 || !strings.Contains(fmt.Sprint(out), "not resolved spent") {
+			t.Errorf("%s: %d %v", q, code, out)
+		}
+	}
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_books_chain_diffs SET resolution='spent' WHERE id=$1`, rec); err != nil {
+		t.Fatal(err)
+	}
+	// a row that is not spent
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_utxos SET status='reserved' WHERE owner_id=$1`, rec); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.request(rec, "k-row"); code != 409 || !strings.Contains(fmt.Sprint(out), "not spent") {
+		t.Errorf("a reserved row: %d %v", code, out)
+	}
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_utxos SET status='spent' WHERE owner_id=$1`, rec); err != nil {
+		t.Fatal(err)
+	}
+	// accepted once; a second request while it awaits approval is refused; the same request again is the stored change
+	code, out := e.request(rec, "k1")
+	if code != 201 {
+		t.Fatalf("request: %d %v", code, out)
+	}
+	if code, again := e.request(rec, "k1"); code != 200 || again["change"] != out["change"] {
+		t.Fatalf("repeat: %d %v", code, again)
+	}
+	if code, dup := e.request(rec, "k2"); code != 409 || !strings.Contains(fmt.Sprint(dup), "awaiting approval") {
+		t.Fatalf("a second request: %d %v", code, dup)
+	}
+	if n := e.count(`SELECT count(*) FROM change_requests WHERE kind='btc_writeoff'`); n != 1 {
+		t.Fatalf("%d changes", n)
+	}
+	// written off: refused for good
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-alice")
+	e.approve(id, "bob", "cred-bob")
+	if code, again := e.request(rec, "k3"); code != 409 || !strings.Contains(fmt.Sprint(again), "already written off") {
+		t.Fatalf("after the write-off: %d %v", code, again)
+	}
+	// a core of another family takes none
+	evm, _ := newSvc(t)
+	evm.ChangeCfg = e.s.ChangeCfg
+	if _, _, err := evm.RequestBTCWriteoff(e.ctx, WriteoffRequest{Record: rec, Reason: "r", Incident: "i", RequestedBy: "ops", IdempotencyKey: "k"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("an EVM core: %v", err)
+	}
+	// a core without change requests says so (503)
+	e.s.ChangeCfg.Org = ""
+	if w := e.do(admin(), "POST", "/v2/btc/writeoffs", body); w.Code != 503 {
+		t.Fatalf("no org: %d %s", w.Code, w.Body)
+	}
+}
+
+// The payload is the core's: chain, outpoint, value, partition and account come from its tables, the requester from the token.
+func TestWriteoffPayloadIsBuiltServerSide(t *testing.T) {
+	e := newWoEnv(t)
+	rec, op := e.lost(change.HoldingCold, 123_456)
+	code, out := e.request(rec, "k1")
+	if code != 201 {
+		t.Fatalf("%d %v", code, out)
+	}
+	c, err := e.s.GetChange(e.ctx, out["change"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := change.ParseBTCWriteoff(c.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := change.BTCWriteoff{Chain: "btc-reg", Record: rec, Outpoint: op, ValueSats: "123456", Asset: "BTC", Partition: e.part, Holding: "cold", Account: "cold:" + e.part,
+		Address: e.cold, Reason: "spent by " + rec + " outside the system", Incident: "INC-7", RequestedBy: "ops"}
+	if w != want {
+		t.Fatalf("payload %+v\nwant    %+v", w, want)
+	}
+	if c.Kind != change.KindBTCWriteoff || c.RequestedBy != "ops" || out["approvals_required"] != float64(2) {
+		t.Fatalf("change %+v, answer %v", c, out)
+	}
+	sum := change.Summarize(c.Kind, c.Payload)
+	for k, v := range map[string]string{"outpoint": op, "value": "0.00123456 BTC (123456 sats)", "account": "cold:" + e.part, "incident": "INC-7", "reason": want.Reason} {
+		if sum.Fields[k] != v {
+			t.Errorf("the approval view's %s is %q, want %q", k, sum.Fields[k], v)
+		}
+	}
+	if n := e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.requested' AND payload->>'change'=$1 AND payload->>'kind'='btc_writeoff'`, c.ID); n != 1 {
+		t.Fatalf("change.requested rows %d", n)
+	}
+}
+
+// The quorum: two distinct people, never the requester; one person counts once whatever passkey they use, and one passkey is one person. At the
+// quorum the core applies it: the Transfer, the row, applied, audited; the ledger invariants hold and the customer is untouched. A repeat apply changes nothing.
+func TestWriteoffQuorumApplyAndRepeat(t *testing.T) {
+	e := newWoEnv(t)
+	rec, op := e.lost(change.HoldingHot, 10_000_000)
+	cust := e.posted(custAcct("c1", "btc-reg", "BTC"))
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	if code, r := e.approve(id, "ops", "cred-ops"); code != 403 || r["error"] != "self_approval" {
+		t.Fatalf("the requester: %d %v", code, r)
+	}
+	if code, r := e.approve(id, "alice", "cred-alice-1"); code != 200 || r["status"] != "pending" || r["approvals_required"] != float64(2) {
+		t.Fatalf("alice: %d %v", code, r)
+	}
+	// alice again with her second passkey: still one approval
+	if code, r := e.approve(id, "alice", "cred-alice-2"); code != 200 || r["status"] != "pending" {
+		t.Fatalf("alice's second passkey: %d %v", code, r)
+	}
+	// alice's passkey under another name: refused
+	if code, r := e.approve(id, "mallory", "cred-alice-2"); code != 403 || r["error"] != "same_identity" {
+		t.Fatalf("one passkey for two people: %d %v", code, r)
+	}
+	c, _ := e.s.GetChange(e.ctx, id)
+	if len(c.Approvals) != 1 || c.Status != ChangePending {
+		t.Fatalf("after alice: %+v", c)
+	}
+	if e.posted(HotAccount(e.part)) != -10_000_000 || e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 {
+		t.Fatal("one approval of two booked something")
+	}
+	code, r := e.approve(id, "bob", "cred-bob")
+	if code != 200 || r["status"] != "applied" {
+		t.Fatalf("bob: %d %v", code, r)
+	}
+	if got := e.posted(HotAccount(e.part)); got != 0 {
+		t.Fatalf("hot posted %d after the write-off, want 0", got)
+	}
+	if got := e.posted(LossAccount("btc-reg", "BTC")); got != -10_000_000 {
+		t.Fatalf("loss posted %d, want -10000000", got)
+	}
+	if got := e.posted(custAcct("c1", "btc-reg", "BTC")); got != cust {
+		t.Fatalf("the customer's balance moved: %d -> %d", cust, got)
+	}
+	if err := ledger.CheckInvariants(e.ctx, e.s.Pool); err != nil {
+		t.Fatal(err)
+	}
+	var txn, acct string
+	var value int64
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT ledger_txn, account, value FROM btc_writeoffs WHERE record_id=$1 AND change_id=$2 AND outpoint=$3`, rec, id, op).Scan(&txn, &acct, &value); err != nil {
+		t.Fatal(err)
+	}
+	if txn != "writeoff:"+rec || acct != HotAccount(e.part) || value != 10_000_000 {
+		t.Fatalf("row %s %s %d", txn, acct, value)
+	}
+	if n := e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_output.written_off' AND payload->>'id'=$1 AND payload->>'change'=$2
+		AND payload->>'value'='10000000' AND payload->>'incident'='INC-7' AND payload->'approvers' = '["alice","bob"]'::jsonb`, op, id); n != 1 {
+		t.Fatalf("btc_output.written_off rows %d", n)
+	}
+	// a repeat changes nothing
+	for i := 0; i < 2; i++ {
+		if o, err := e.s.ApplyBTCWriteoff(e.ctx, id); err != nil || o != WriteoffAlready {
+			t.Fatalf("repeat apply: %s %v", o, err)
+		}
+	}
+	if code, r := e.approve(id, "carol", "cred-carol"); code != 409 {
+		t.Fatalf("an approval after apply: %d %v", code, r)
+	}
+	if e.count(`SELECT count(*) FROM ledger_entries WHERE txn_id=$1`, "writeoff:"+rec) != 2 || e.count(`SELECT count(*) FROM btc_writeoffs`) != 1 ||
+		e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_output.written_off'`) != 1 {
+		t.Fatal("a repeat apply wrote again")
+	}
+	// writeoff:<record> is a namespace of its own: no other booking uses the prefix
+	if n := e.count(`SELECT count(*) FROM ledger_txns WHERE id LIKE 'writeoff:%' AND id <> $1`, "writeoff:"+rec); n != 0 {
+		t.Fatalf("%d other writeoff: transactions", n)
+	}
+}
+
+// Reconcile, for an output of each holding: red while the record awaits its write-off (awaiting_writeoff names it, the holding's own pair is green
+// because its value is taken out of the ledger side, the report is not Clean, the metric counts it), Clean after the write-off.
+func TestWriteoffReconcileRedThenClean(t *testing.T) {
+	for _, holding := range []string{change.HoldingHot, change.HoldingCold, change.HoldingDeposit} {
+		t.Run(holding, func(t *testing.T) {
+			e := newWoEnv(t)
+			if rep := e.reconcile(); !rep.Clean {
+				t.Fatalf("not Clean before: %+v", rep.Failures())
+			}
+			rec, _ := e.lost(holding, 777_000)
+			rep := e.reconcile()
+			aw := checkOf(rep, "awaiting_writeoff")
+			if rep.Clean || aw.Name == "" || aw.OK || aw.Ledger != "777000" || !strings.Contains(aw.Detail, rec) {
+				t.Fatalf("while awaiting: clean %v, %+v", rep.Clean, aw)
+			}
+			if f := rep.Failures(); len(f) != 1 || f[0].Name != "awaiting_writeoff" {
+				t.Fatalf("failures %+v, want only awaiting_writeoff", f)
+			}
+			var m bytes.Buffer
+			WriteBooksChainMetrics(&m)
+			if !strings.Contains(m.String(), `qv_btc_writeoff_pending{chain="btc-reg"} 1`) || !strings.Contains(m.String(), `qv_btc_writeoff_pending_sats{chain="btc-reg"} 777000`) {
+				t.Fatalf("metrics:\n%s", m.String())
+			}
+			_, out := e.request(rec, "k1")
+			id := out["change"].(string)
+			e.approve(id, "alice", "cred-a")
+			if code, r := e.approve(id, "bob", "cred-b"); code != 200 || r["status"] != "applied" {
+				t.Fatalf("bob: %d %v", code, r)
+			}
+			rep = e.reconcile()
+			if !rep.Clean {
+				t.Fatalf("not Clean after the write-off: %+v", rep.Failures())
+			}
+			m.Reset()
+			WriteBooksChainMetrics(&m)
+			if !strings.Contains(m.String(), `qv_btc_writeoff_pending{chain="btc-reg"} 0`) {
+				t.Fatalf("metrics after:\n%s", m.String())
+			}
+		})
+	}
+}
+
+// Without the subtraction the pair would be red: an unresolved difference elsewhere stays visible. A resolved spent hot output does not hide a cold one
+// that the ledger holds and the chain lacks.
+func TestWriteoffSubtractionIsPerAccountPair(t *testing.T) {
+	e := newWoEnv(t)
+	e.lost(change.HoldingHot, 5_000)
+	// a cold booking with no output and no record: cold stays red
+	if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+		return e.s.Led.Transfer(e.ctx, tx, ledger.TransferReq{ID: "seed-cold-extra", From: ColdAccount(e.part), To: opFundAcct("btc-reg", "BTC"), Amount: big.NewInt(9_000)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rep := e.reconcile()
+	names := map[string]bool{}
+	for _, f := range rep.Failures() {
+		names[f.Name] = true
+	}
+	if !names["awaiting_writeoff"] || !names["cold"] || !names["cold_outputs"] || names["hot"] || names["hot_outputs"] {
+		t.Fatalf("failures %+v", rep.Failures())
+	}
+}
+
+// A failed re-check at apply ends the change cancelled, the reason audited, nothing booked: the record's row is no longer spent, or another change wrote
+// the output off first.
+func TestWriteoffRecheckFailureEndsCancelled(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 50_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_utxos SET status='reserved' WHERE owner_id=$1`, rec); err != nil {
+		t.Fatal(err)
+	}
+	if code, r := e.approve(id, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
+		t.Fatalf("bob: %d %v", code, r)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_recheck_failed'
+		AND payload->>'detail' LIKE '%reserved, not spent%'`, id) != 1 {
+		t.Fatal("no change.cancelled with the reason")
+	}
+	if e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 || e.count(`SELECT count(*) FROM ledger_txns WHERE id LIKE 'writeoff:%'`) != 0 || e.posted(HotAccount(e.part)) != -50_000 {
+		t.Fatal("a cancelled write-off booked something")
+	}
+	if o, err := e.s.ApplyBTCWriteoff(e.ctx, id); err != nil || o != WriteoffNotApproved {
+		t.Fatalf("apply of a cancelled change: %s %v", o, err)
+	}
+
+	// Two changes for one record (the request refuses the second; here it is stored directly): the first applies, the second is cancelled at apply.
+	rec2, _ := e.lost(change.HoldingHot, 60_000)
+	_, out = e.request(rec2, "k2")
+	first := out["change"].(string)
+	c1, _ := e.s.GetChange(e.ctx, first)
+	second, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindBTCWriteoff, Payload: c1.Payload, RequestedBy: "ops2", IdempotencyKey: "k3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.approve(first, "alice", "cred-a")
+	e.approve(first, "bob", "cred-b")
+	e.approve(second.ID, "alice", "cred-a")
+	if code, r := e.approve(second.ID, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
+		t.Fatalf("the second change: %d %v", code, r)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'detail' LIKE '%already written off by change '||$2::text`, second.ID, first) != 1 {
+		t.Fatal("the second change's reason is not audited")
+	}
+	if e.count(`SELECT count(*) FROM ledger_entries WHERE txn_id=$1`, "writeoff:"+rec2) != 2 {
+		t.Fatal("the record was booked twice or not at all")
+	}
+}
+
+// A core that stops between the approval's commit and the apply leaves the change approved: the Reconcile timer applies it at its next tick (and only once).
+func TestWriteoffApprovedButNotAppliedIsAppliedByTheTimer(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingDeposit, 31_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	// the two approvals committed, the apply never ran (as if the core stopped right after the commit)
+	ap, _ := json.Marshal([]ChangeApproval{{Actor: "alice", At: time.Now().UTC().Truncate(time.Second), Scheme: "webauthn", WebAuthn: &signjob.WebAuthnAssertion{CredentialID: []byte("a")}},
+		{Actor: "bob", At: time.Now().UTC().Truncate(time.Second), Scheme: "webauthn", WebAuthn: &signjob.WebAuthnAssertion{CredentialID: []byte("b")}}})
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE change_requests SET approvals=$2::jsonb, status='approved' WHERE id=$1`, id, string(ap)); err != nil {
+		t.Fatal(err)
+	}
+	if rep := e.reconcile(); rep.Clean { // Reconcile itself only reads
+		t.Fatal("Clean before the apply")
+	}
+	if ran, err := e.s.reconcileOnce(e.ctx); err != nil || !ran {
+		t.Fatalf("timer tick: %v %v", ran, err)
+	}
+	c, _ := e.s.GetChange(e.ctx, id)
+	if c.Status != ChangeApplied || e.count(`SELECT count(*) FROM btc_writeoffs WHERE change_id=$1`, id) != 1 {
+		t.Fatalf("after the tick: %s", c.Status)
+	}
+	if rep := e.reconcile(); !rep.Clean {
+		t.Fatalf("not Clean after the tick: %+v", rep.Failures())
+	}
+	if n, err := e.s.ApplyApprovedWriteoffs(e.ctx); err != nil || n != 0 {
+		t.Fatalf("a second sweep: %d %v", n, err)
+	}
+}
+
+// The quorum of a btc_writeoff is never below two, whatever the tiers say.
+func TestWriteoffQuorumIsAtLeastTwo(t *testing.T) {
+	s := &Service{Cfg: &Config{}}
+	if got := s.ChangeApprovalsRequiredFor(change.KindBTCWriteoff); got != 2 {
+		t.Fatalf("no tiers: %d", got)
+	}
+	s.Cfg.Tiers = map[string][]Tier{"BTC": {{Approvals: 1}}}
+	if got := s.ChangeApprovalsRequiredFor(change.KindBTCWriteoff); got != 2 {
+		t.Fatalf("a one-approval tier: %d", got)
+	}
+	s.Cfg.Tiers = map[string][]Tier{"BTC": {{Approvals: 3}}}
+	if got := s.ChangeApprovalsRequiredFor(change.KindBTCWriteoff); got != 3 {
+		t.Fatalf("a three-approval tier: %d", got)
+	}
+}

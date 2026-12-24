@@ -63,7 +63,38 @@ The pre-sign check writes kinds `presign_spent` and `presign_missing` into the r
    - `spent` marks the row spent and closes the record.
    - `restore` asks the node again (`gettxout`, the mempool included). It refuses with 409 if the chain does not have the output unspent in a block: an output only in the mempool is refused too. Otherwise the row is available again, or held again for the cancelled batch it was held for. A batch hold given back this way is released again once every member of that batch has ended (paid or voided; not parked).
    - Both are idempotent: the same call again answers 200 with `"changed": false` and writes nothing.
-4. **The ledger is not changed by a resolve.** After `spent`, the hot wallet's ledger balance is higher than the chain's by the output's value, and Reconcile's hot check reports it. **Known gap:** there is no write-off flow yet (backlog). Book the loss through the incident process.
+4. **The ledger is not changed by a resolve.** After `spent`, the ledger still holds the output's value in the account that held it, so Reconcile lists the record under `awaiting_writeoff` and is not Clean. Write the loss off (next section).
+
+## Write the loss off
+A write-off books the loss of a resolved spent output against the account that held it. It never touches customer accounts: the operator makes customers whole, not the books.
+```
+Transfer  From: loss:<chain>:<asset>   To: hot:<partition> | cold:<partition> | dep:<chain>:<asset>
+          Amount: the output's value   Request ID: writeoff:<record id>
+```
+`hot:`, `cold:` and `dep:` carry minus what the chain holds. The Transfer raises the holding account by the lost value, back to what the chain holds. `loss:<chain>:<asset>` (kind `loss`) is the running total of operator losses. Putting operator money back is a separate `opfund` booking.
+
+Worked example: hot partition p0 holds 1.00000000 BTC on chain, including a 0.10000000 output spent outside the system.
+
+| Account | Before | Transfer loss → hot 0.1 | After |
+|---|---|---|---|
+| `hot:p0` | −1.00000000 (mirrors 1.0 on chain) | +0.10000000 | −0.90000000 (mirrors 0.9 on chain) |
+| `loss:btc:BTC` | 0 | −0.10000000 | −0.10000000 (operator loss to date) |
+| Sum of the transfer | | 0 | |
+
+After it, `hot` compares 0.9 with the 0.9 on chain, and `hot_outputs` compares 0.9 with the table, which no longer has the 0.1 row: both are green.
+
+Until the write-off is applied, Reconcile takes the value of each resolved spent output out of the ledger side of its own pair only (`hot`/`hot_outputs` of its partition, `cold`/`cold_outputs` of its cold address, or `deposit_addresses`/`deposit_outputs`). Those checks then show any other difference, and `awaiting_writeoff` names the records. The metric `qv_btc_writeoff_pending{chain}` (and `qv_btc_writeoff_pending_sats{chain}`) counts them; **QVBtcWriteoffPending** opens a ticket when it stays above 0 for 24 hours.
+
+Steps:
+1. **Request.** An admin, with a fresh passkey login, gives the record id (`btc_books_chain_diffs.id`, `bcd-...`), a reason and the incident:
+   ```
+   POST /v2/btc/writeoffs   Idempotency-Key: <unique>
+   {"record": "bcd-...", "reason": "spent by <txid> outside the system", "incident": "INC-123"}
+   ```
+   The core builds the change from its own tables (chain, outpoint, value, partition, account) and answers with the change id (kind `btc_writeoff`). It refuses with 409 a record that is not resolved spent, whose row is not spent, that is already written off, or that has a write-off awaiting approval.
+2. **Approve.** Two other people (more if the strictest withdrawal tier needs more) approve the change, in the console's approvals or with `qv-approve approve-change <change id>`. Both show the outpoint, value, account, incident and reason. The requester's approval is refused, and one person counts once: a second approval by the same person replaces their first, and a passkey that approved for one person is refused for another.
+3. **Apply.** The core applies it at once, after the approval that completes the quorum. If that core stopped in between, or the approval reached the core of another chain, the Bitcoin core's Reconcile timer applies it at its next tick. The apply checks again that the record is resolved spent, the row is spent with the same value, and no write-off exists. Then, in one transaction, it posts the Transfer, records it in `btc_writeoffs`, marks the change applied, and audits `btc_output.written_off`. If the check fails, the change is cancelled with the reason (audit `change.cancelled`, reason `writeoff_recheck_failed`) and nothing is booked; find out why, then request again if the loss still stands.
+4. **Check.** The next Reconcile no longer lists the record under `awaiting_writeoff`; with nothing else open it is Clean.
 
 A quarantined output that a transaction of ours spends after all (it confirms and is settled) is marked spent, and its record closes by itself (resolution `settled`, by `settle`).
 
@@ -79,4 +110,5 @@ A worker of the old version quarantines with owner `claimed` and an owner id `dr
 
 ## Verify
 - `qv_btc_books_chain_diffs{kind="row_gone_no_attempt"}` is 0 after the next Reconcile, and the alert has cleared.
+- `qv_btc_writeoff_pending` is 0: every output resolved spent is written off (`SELECT * FROM btc_writeoffs ORDER BY applied_at DESC`).
 - `SELECT count(*) FROM btc_utxos WHERE status = 'quarantined'` is 0, or lists only outputs still under investigation.
