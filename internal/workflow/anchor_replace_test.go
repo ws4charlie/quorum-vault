@@ -23,7 +23,7 @@ func anchorRun(t *testing.T, old bool, gone custody.GoneInputs) (calls []string,
 	if gone.Wait {
 		consumed = 2
 	}
-	calls, _, err = anchorRunWith(t, old, gone, 3, consumed)
+	calls, _, err = anchorRunWith(t, runOpts{old: old, gone: gone, maxRepl: 3, consumed: consumed})
 	return
 }
 
@@ -42,9 +42,21 @@ func (l *errLog) Error(msg string, kv ...any) {
 	l.mu.Unlock()
 }
 
-// anchorRunWith is anchorRun with the replacement budget maxRepl and the number of first looks that find the owner consumed; it also returns the ALERTs.
-func anchorRunWith(t *testing.T, old bool, gone custody.GoneInputs, maxRepl, consumed int) (calls, alerts []string, err error) {
+// runOpts: old (started before btc-anchor-replace), gone (what ReplaceGoneInputs answers; as the custody service does, a replacement asked for with the
+// budget used up comes back Exhausted), the replacement budget maxRepl, the number of first looks that find the owner consumed, and refuse (the reason a
+// replacement job is refused with; "" signs it).
+type runOpts struct {
+	old      bool
+	gone     custody.GoneInputs
+	maxRepl  int
+	consumed int
+	refuse   string
+}
+
+// anchorRunWith runs the withdrawal as anchorRun does, with o; it also returns the ALERTs.
+func anchorRunWith(t *testing.T, o runOpts) (calls, alerts []string, err error) {
 	t.Helper()
+	old, gone, maxRepl, consumed := o.old, o.gone, o.maxRepl, o.consumed
 	var ts testsuite.WorkflowTestSuite
 	lg := &errLog{}
 	ts.SetLogger(lg)
@@ -56,7 +68,10 @@ func anchorRunWith(t *testing.T, old bool, gone custody.GoneInputs, maxRepl, con
 	reg("LoadWithdrawal", func(context.Context, string) (WdState, error) {
 		return WdState{Status: custody.WdSigning, Part: "p"}, nil
 	})
-	reg("WaitJob", func(context.Context, string, time.Duration) (JobResult, error) {
+	reg("WaitJob", func(_ context.Context, job string, _ time.Duration) (JobResult, error) {
+		if o.refuse != "" && strings.Contains(job, ":r") {
+			return JobResult{Status: custody.JobRejected, Reason: o.refuse}, nil
+		}
 		return JobResult{Status: custody.JobDone}, nil
 	})
 	reg("BroadcastJob", func(_ context.Context, _ OwnerArg, job string) (string, error) {
@@ -76,16 +91,20 @@ func anchorRunWith(t *testing.T, old bool, gone custody.GoneInputs, maxRepl, con
 		return NonceResult{State: custody.AttemptMined, Hash: "h-r"}, nil
 	})
 	nr := 0
-	reg("ReplaceGoneInputs", func(_ context.Context, _ OwnerArg, k int) (custody.GoneInputs, error) {
+	reg("ReplaceGoneInputs", func(_ context.Context, _ OwnerArg, k int, exhausted bool) (custody.GoneInputs, error) {
 		rec("Replace")
 		mu.Lock()
 		nr++
 		first := nr == 1
 		mu.Unlock()
+		g := gone
 		if gone.Wait && !first {
-			return custody.GoneInputs{Job: "wd:w1:r1"}, nil // the first read was only a pending parent; the next finds the input gone
+			g = custody.GoneInputs{Job: "wd:w1:r1"} // the first read was only a pending parent; the next finds the input gone
 		}
-		return gone, nil
+		if exhausted && g.Job != "" {
+			return custody.GoneInputs{Exhausted: true}, nil
+		}
+		return g, nil
 	})
 	reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: x:0", nil })
 	reg("EnqueueReplacement", func(context.Context, OwnerArg, string, int) (string, error) { rec("Bump"); return "r", nil })
@@ -161,14 +180,14 @@ func TestConsumedButNothingGoneLooksAgain(t *testing.T) {
 // cancel output): parked, and the ALERT says books vs chain drift, not a possible compromise. The anchor spent still says compromise.
 func TestConsumedDriftParksWithoutCompromise(t *testing.T) {
 	why := "books vs chain drift: b:0 (spent) gone, the anchor unspent; not replaced: a sweep's amount is the sum of its inputs"
-	calls, alerts, err := anchorRunWith(t, false, custody.GoneInputs{Park: why, Drift: true}, 3, 1)
+	calls, alerts, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Park: why, Drift: true}, maxRepl: 3, consumed: 1})
 	if err == nil || !has(calls, "Park:books vs chain drift: b:0") {
 		t.Fatalf("err %v, calls %v", err, calls)
 	}
 	if !hasAlert(alerts, "books vs chain drift: b:0") || hasAlert(alerts, "compromise") {
 		t.Fatalf("alerts %v", alerts)
 	}
-	_, alerts, _ = anchorRunWith(t, false, custody.GoneInputs{Park: "foreign_spend: a:0: the anchor of the transaction was spent"}, 3, 1)
+	_, alerts, _ = anchorRunWith(t, runOpts{gone: custody.GoneInputs{Park: "foreign_spend: a:0: the anchor of the transaction was spent"}, maxRepl: 3, consumed: 1})
 	if !hasAlert(alerts, "possible key compromise") {
 		t.Fatalf("anchor spent: alerts %v", alerts)
 	}
@@ -177,11 +196,11 @@ func TestConsumedDriftParksWithoutCompromise(t *testing.T) {
 // VB3-fix1 (P3-1). The consumed branch keeps to max_replacements: the first anchor replacement uses up the budget of one; consumed again, nothing more is
 // built: an ALERT, and the workflow looks again (here the next look finds it mined).
 func TestConsumedKeepsToMaxReplacements(t *testing.T) {
-	calls, alerts, err := anchorRunWith(t, false, custody.GoneInputs{Job: "wd:w1:r1"}, 1, 2)
+	calls, alerts, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 1, consumed: 2})
 	if err != nil {
 		t.Fatalf("%v (calls %v)", err, calls)
 	}
-	if count(calls, "Replace") != 1 || has(calls, "Park") || !has(calls, "Settle") || !hasAlert(alerts, "replacements are exhausted") {
+	if count(calls, "Replace") != 2 || count(calls, "Broadcast:wd:w1:r1") != 1 || has(calls, "Park") || !has(calls, "Settle") || !hasAlert(alerts, "replacements are exhausted") {
 		t.Fatalf("calls %v, alerts %v", calls, alerts)
 	}
 }
@@ -193,4 +212,30 @@ func hasAlert(alerts []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// VB3-fix2 (P1). The budget used up by fee bumps does not hide what the consumed outcome is: the anchor spent outside still parks with the compromise
+// ALERT, and drift still parks.
+func TestConsumedWithTheBudgetUsedUpStillParks(t *testing.T) {
+	calls, alerts, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Park: "foreign_spend: a:0: the anchor of the transaction was spent"}, maxRepl: 0, consumed: 1})
+	if err == nil || !has(calls, "Park:foreign_spend: a:0") || !hasAlert(alerts, "possible key compromise") {
+		t.Fatalf("anchor spent: err %v, calls %v, alerts %v", err, calls, alerts)
+	}
+	calls, alerts, err = anchorRunWith(t, runOpts{gone: custody.GoneInputs{Park: "books vs chain drift: b:0 (spent) gone", Drift: true}, maxRepl: 0, consumed: 1})
+	if err == nil || !has(calls, "Park:books vs chain drift: b:0") || hasAlert(alerts, "compromise") {
+		t.Fatalf("drift: err %v, calls %v, alerts %v", err, calls, alerts)
+	}
+}
+
+// VB3-fix2 (P3-3). The zone refuses the replacement's new inputs because the generation is draining (keyset_state): parked at once, with the hint to
+// cancel, instead of building it again and again.
+func TestConsumedReplacementRefusedByKeysetParks(t *testing.T) {
+	calls, alerts, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 3, consumed: 5,
+		refuse: "keyset_state: c:0 is free and the inputs are under a draining generation"})
+	if err == nil || count(calls, "Replace") != 1 || !has(calls, "Park:keyset_state") || !has(calls, "Park:cancel the send") || has(calls, "Settle") {
+		t.Fatalf("err %v, calls %v", err, calls)
+	}
+	if !hasAlert(alerts, "the generation is draining") {
+		t.Fatalf("alerts %v", alerts)
+	}
 }

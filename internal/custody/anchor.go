@@ -24,7 +24,12 @@ type GoneInputs struct {
 	// Drift: Park is set, and the anchor is unspent: inputs are gone (books vs chain drift), but the owner is not rebuilt around them
 	// (chain.GoneNotReplacedError). The ALERT says drift, not a possible compromise.
 	Drift bool
+	// Exhausted: a replacement would have been built, but the replacement budget is used up; nothing was quarantined or enqueued.
+	Exhausted bool
 }
+
+// errExhausted rolls back a replacement that was built only to classify the outcome (the budget is used up).
+var errExhausted = errors.New("custody: the replacement budget is used up")
 
 // ReplaceGoneInputs is the worker side of the anchor rule (VB3, docs/runbooks/btc-anchor-rule.md), for an owner whose outcome is consumed. It enqueues
 // the n-th replacement of the owner's track (Track.Replacement(n)): the chain cell drops and quarantines the inputs a transaction we did not make spent,
@@ -34,7 +39,10 @@ type GoneInputs struct {
 // It returns an empty GoneInputs when the owner cannot be replaced that way (a chain without the rule, an attempt not built under it, a kind whose inputs
 // are bound to its amount): the caller parks as before. Park is set when the anchor itself is gone. An error (no free output, a fee cap) leaves nothing
 // quarantined and nothing enqueued: the caller tries again later.
-func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int) (GoneInputs, error) {
+//
+// exhausted: the caller's replacement budget is used up. The outcome is classified all the same (the anchor spent parks as a possible compromise, drift
+// parks as drift, nothing gone waits), and only a replacement that would be built is not: Exhausted, with everything rolled back.
+func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhausted bool) (GoneInputs, error) {
 	ir, ok := s.Chain.(chain.InputReplacer)
 	if !ok {
 		return GoneInputs{}, nil
@@ -73,12 +81,10 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int) (GoneIn
 			res.Wait = true
 			return nil
 		case errors.As(err, &kept):
-			var ops []string
 			for _, m := range kept.Gone {
 				s.alertDrift(o, m, "; not replaced: "+kept.Why)
-				ops = append(ops, m.Outpoint+" ("+m.Why+")")
 			}
-			res.Park = fmt.Sprintf("books vs chain drift: %s gone, the anchor unspent; not replaced: %s", strings.Join(ops, ", "), kept.Why)
+			res.Park = "books vs chain drift: " + kept.Summary()
 			res.Drift = true
 			return nil
 		case errors.As(err, &spent):
@@ -86,6 +92,9 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int) (GoneIn
 			return nil
 		case err != nil:
 			return err
+		}
+		if exhausted {
+			return errExhausted
 		}
 		var ops []string
 		for _, m := range b.gone {
@@ -100,5 +109,8 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int) (GoneIn
 		res.Job = id
 		return nil
 	})
+	if errors.Is(err, errExhausted) {
+		return GoneInputs{Exhausted: true}, nil
+	}
 	return res, err
 }

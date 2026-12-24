@@ -412,18 +412,20 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			// DefaultVersion and park as before (replay-safe).
 			parkWhy, drift := "", false
 			if track == custody.OwnerTrack(custody.Owner{Kind: o.Kind, ID: o.ID}) && workflow.GetVersion(ctx, "btc-anchor-replace", workflow.DefaultVersion, 1) >= 1 {
-				// An anchor replacement uses up a replacement like a fee bump (the budget below, a refusal as too cheap not counted). Over it:
-				// alert and look again later; nothing is built.
-				if used := replacements - (n.FeeRefusals - refused0); used >= t.MaxReplacements {
-					alert("an input was spent by a transaction we did not make, and the replacements are exhausted: nothing more is built")
+				// An anchor replacement uses up a replacement like a fee bump (the budget below, a refusal as too cheap not counted). The budget
+				// stops only a replacement: the outcome is classified first, so an anchor spent outside still parks with the compromise ALERT, and
+				// drift parks, whatever the budget.
+				exhausted := replacements-(n.FeeRefusals-refused0) >= t.MaxReplacements
+				var g custody.GoneInputs
+				if err := call(ctx, buildOpts(ctx), &g, a.ReplaceGoneInputs, o, replacements+1, exhausted); err != nil {
+					alert("an input was spent by a transaction we did not make, and its replacement could not be built: " + err.Error())
 					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
 						return txResult{}, err
 					}
 					continue
 				}
-				var g custody.GoneInputs
-				if err := call(ctx, buildOpts(ctx), &g, a.ReplaceGoneInputs, o, replacements+1); err != nil {
-					alert("an input was spent by a transaction we did not make, and its replacement could not be built: " + err.Error())
+				if g.Exhausted {
+					alert("an input was spent by a transaction we did not make, and the replacements are exhausted: nothing more is built")
 					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
 						return txResult{}, err
 					}
@@ -445,6 +447,16 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 						if err := broadcast(g.Job); err != nil {
 							return txResult{}, err
 						}
+					} else if strings.HasPrefix(rr.Reason, zoneKeysetRefusal) {
+						// The zone refuses new inputs for a payment of a draining generation (gateway: keyset_state): rebuilding cannot help.
+						// Park, for an operator to cancel the send.
+						why := "the replacement of an input spent by a transaction we did not make was refused by the zone: " + rr.Reason +
+							"; the generation is draining: cancel the send"
+						workflow.GetLogger(ctx).Error("ALERT: "+why, "owner", o.Kind+" "+o.ID)
+						if err := call(ctx, opts(ctx), nil, a.Park, o, why); err != nil {
+							return txResult{}, err
+						}
+						return txResult{}, temporal.NewNonRetryableApplicationError("replacement refused by the zone", "anchor_replace_refused", nil)
 					} else {
 						alert("the replacement of an input spent by a transaction we did not make was not signed: " + rr.Reason)
 						if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
@@ -1350,3 +1362,6 @@ func BatchWorkflow(ctx workflow.Context, in Input) error {
 	}
 	return fmt.Errorf("unexpected outcome %q", r.Kind)
 }
+
+// zoneKeysetRefusal is the signing zone's keyset refusal code (gateway.ReasonKeyset), as a refused job's reason starts.
+const zoneKeysetRefusal = "keyset_state:"

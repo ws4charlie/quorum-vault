@@ -76,7 +76,7 @@ func TestReplaceGoneInputsEnqueuesUnderTheSameIntent(t *testing.T) {
 	log := captureLog(t)
 	r.gone["b:0"] = "spent"
 	o := Owner{Kind: "withdrawal", ID: "w1", PartitionID: "p"}
-	g, err := s.ReplaceGoneInputs(context.Background(), o, 1)
+	g, err := s.ReplaceGoneInputs(context.Background(), o, 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestReplaceGoneInputsEnqueuesUnderTheSameIntent(t *testing.T) {
 	if n := strings.Count(log.String(), "ALERT: BTC books vs chain drift: b:0 (withdrawal w1)"); n != 1 {
 		t.Fatalf("%d ALERTs in %q", n, log.String())
 	}
-	if g, err := s.ReplaceGoneInputs(context.Background(), o, 1); err != nil || g.Job != "wd:w1:r1" {
+	if g, err := s.ReplaceGoneInputs(context.Background(), o, 1, false); err != nil || g.Job != "wd:w1:r1" {
 		t.Fatalf("retry: %+v %v", g, err)
 	}
 }
@@ -120,11 +120,13 @@ func TestReplaceGoneInputsOutcomes(t *testing.T) {
 		{err: &chain.AnchorSpentError{Outpoint: "a:0"}, park: "a:0: the anchor"},
 		{err: &chain.GoneNotReplacedError{Gone: []chain.MissingInput{{Outpoint: "b:0", Why: "spent"}}, Why: "a sweep's amount is the sum of its inputs"},
 			park: "books vs chain drift: b:0 (spent) gone, the anchor unspent; not replaced: a sweep's amount", drift: true},
+		{err: &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: "o:0", Why: "missing"}}, Why: "a reorganization took the cancel out"},
+			park: "books vs chain drift: o:0 (missing) gone, the anchor: a reorganization", drift: true},
 		{err: chain.ErrNotEnoughOutputs, wantErr: true},
 	} {
 		s, r := replaceEnv(t)
 		r.err = c.err
-		g, err := s.ReplaceGoneInputs(context.Background(), o, 1)
+		g, err := s.ReplaceGoneInputs(context.Background(), o, 1, false)
 		if (err != nil) != c.wantErr || g.Job != "" || g.Wait != c.wait || g.Drift != c.drift || (c.park == "") != (g.Park == "") || !strings.Contains(g.Park, c.park) {
 			t.Fatalf("%v: result %+v err %v", c.err, g, err)
 		}
@@ -173,7 +175,7 @@ func TestSubmitJobSendsTheAnchorReplacementWhenConsumed(t *testing.T) {
 	s, r := replaceEnv(t)
 	r.gone["b:0"] = "spent"
 	o := Owner{Kind: "withdrawal", ID: "w1", PartitionID: "p"}
-	if _, err := s.ReplaceGoneInputs(context.Background(), o, 1); err != nil {
+	if _, err := s.ReplaceGoneInputs(context.Background(), o, 1, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Pool.Exec(context.Background(), `UPDATE sign_jobs SET status='done', signature='\x01' WHERE id LIKE 'wd:w1:%'`); err != nil {
@@ -187,5 +189,40 @@ func TestSubmitJobSendsTheAnchorReplacementWhenConsumed(t *testing.T) {
 	s.Chain = c
 	if h, err := s.SubmitJob(context.Background(), "wd:w1:r1", o); err != nil || h != "" || len(c.sent) != 1 {
 		t.Fatalf("no anchor rule: hash %q err %v, sent %d", h, err, len(c.sent))
+	}
+}
+
+// VB3-fix2 (P1). With the replacement budget used up, the outcome is still classified: a replacement that would be built is not (Exhausted, nothing
+// quarantined, reserved or enqueued), but the anchor spent still parks, and drift still parks as drift.
+func TestReplaceGoneInputsBudgetStopsOnlyAReplacement(t *testing.T) {
+	o := Owner{Kind: "withdrawal", ID: "w1", PartitionID: "p"}
+	s, r := replaceEnv(t)
+	r.gone["b:0"] = "spent"
+	g, err := s.ReplaceGoneInputs(context.Background(), o, 1, true)
+	if err != nil || !g.Exhausted || g.Job != "" || g.Park != "" {
+		t.Fatalf("result %+v err %v", g, err)
+	}
+	if got, want := utxoRows(t, s), "a=reserved/withdrawal/w1 b=reserved/withdrawal/w1 c=available//"; got != want {
+		t.Fatalf("outputs %s", got)
+	}
+	var n int
+	s.Pool.QueryRow(context.Background(), `SELECT count(*) FROM sign_jobs WHERE id LIKE 'wd:w1:r%'`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d replacement jobs", n)
+	}
+	for _, c := range []struct {
+		err   error
+		park  string
+		drift bool
+	}{
+		{&chain.AnchorSpentError{Outpoint: "a:0"}, "a:0: the anchor", false},
+		{&chain.GoneNotReplacedError{Gone: []chain.MissingInput{{Outpoint: "b:0", Why: "spent"}}, Why: "x"}, "books vs chain drift: b:0", true},
+	} {
+		s, r := replaceEnv(t)
+		r.err = c.err
+		g, err := s.ReplaceGoneInputs(context.Background(), o, 1, true)
+		if err != nil || g.Exhausted || g.Drift != c.drift || !strings.Contains(g.Park, c.park) {
+			t.Fatalf("%v: result %+v err %v", c.err, g, err)
+		}
 	}
 }

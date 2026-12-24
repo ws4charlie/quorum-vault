@@ -16,7 +16,7 @@ A cancel of an anchored payment must spend the anchor, and its inputs must be a 
 |:---|:---|:---|
 | Withdrawal, hot-to-cold move, batch | yes | may swap inputs (anchor kept, fee higher) |
 | Batch that pays members of a cancelled batch again | yes: the cancel's output, or no rule | the cancel's output stays input 0 |
-| Drain | yes | the zone allows a swap of equal total (its amount is the sum of its inputs); the worker does not build one |
+| Drain | yes | the zone allows a swap for a free output of the draining generation (its amount stays the sum of its inputs); the worker does not build one and parks as drift |
 | Sweep, consolidation | yes | same inputs; a gone input means a cancel that leaves it out, then a new sweep or consolidation |
 | Cancel, child (CPFP) | no | unchanged |
 
@@ -24,16 +24,17 @@ The anchor is the input with the most confirmations, at least `anchor_min_confir
 
 A batch that pays members of a cancelled batch again must spend that cancel's output: only then can the old batch and the new one not both confirm. The zone checks it at the batch's first version. Since later versions keep only the anchor, the zone signs such a batch under the rule only if its anchor **is** the cancel's output (`replay_anchor` otherwise), and the worker builds it that way. A batch that pays the members of two cancelled batches, or whose cancel output is not deep enough, is built without the rule.
 
-While a generation is draining, a later version of a payment signed under it may still be signed, but takes no free output (`keyset`): those are the drain's to move.
+While a generation is draining, a later version of a payment signed under it may still be signed, but takes no free output (`keyset_state`): those are the drain's to move. The worker then parks the payment at once (`... refused by the zone: keyset_state: ...; the generation is draining: cancel the send`); an operator cancels it. A drain itself may take a free output.
 
 ## What the worker does
 When the outcome of a withdrawal, move or batch is *consumed* (an input of its newest version was spent by a transaction we did not make):
 - **The anchor is unspent:** the gone inputs are quarantined with a diff record ([books vs chain](btc-books-vs-chain.md)), free outputs of the same shard take their place, and a new version is signed and broadcast under the same intent with a higher fee. The core log says `ALERT: BTC books vs chain drift: <outpoint> (...): ...; replaced under the anchor rule`. That is drift, not a compromise. Every good input is kept.
 - **The anchor is spent:** the payment is parked with `ALERT: ... foreign_spend: <outpoint>: the anchor of the transaction was spent ...; possible key compromise`. Follow [stolen hot key](stolen-hot-key.md).
 - **No free output, or the fee cap:** the workflow ALERTs and tries again a minute later; nothing is quarantined until a version can be built.
-- **A sweep, consolidation or drain** (its amount is the sum of its inputs), **or a gone input that is the output of a cancel we signed:** not rebuilt. Parked with `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent; not replaced: ...`, without "possible key compromise". Resolve the drift by hand ([books vs chain](btc-books-vs-chain.md)). Cancelling a sweep or consolidation without the gone input, then planning it again, is not built yet.
+- **A resend batch whose anchor, the cancel's output, is gone because the node no longer has that cancel** (a reorganization): parked as drift, `books vs chain drift: <outpoint> (missing) gone, the anchor: ... a reorganization took it out ...`. The old batch may confirm again; reconcile by hand. If the cancel is in a block and its output was spent by something else, that is a foreign spend (above).
+- **A sweep, consolidation or drain** (its amount is the sum of its inputs), **or a gone input that is the cancel output a resend batch spends:** not rebuilt. Parked with `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent; not replaced: ...`, without "possible key compromise". Resolve the drift by hand ([books vs chain](btc-books-vs-chain.md)). Cancelling a sweep or consolidation without the gone input, then planning it again, is not built yet.
 
-Each new version counts against `max_replacements`. Once that is used up, the workflow ALERTs `the replacements are exhausted` and builds nothing more; it keeps looking, and an operator decides.
+Each new version counts against `max_replacements`. Once that is used up, the workflow builds no new version: it ALERTs `the replacements are exhausted` and keeps looking, and an operator decides. The budget stops only a new version: a spent anchor still parks with the compromise ALERT, and drift still parks, however many versions were used.
 
 ## Rollout
 The payload of an anchored payment carries `anchor_rule`. A zone party of the version before decodes payloads strictly and refuses that field, so a zone of mixed versions refuses anchored payments (they stay unsigned, then are cancelled and retried as usual) and never signs them under the old rule.

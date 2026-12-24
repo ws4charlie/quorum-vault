@@ -1021,9 +1021,10 @@ func (a *Activities) EnqueueReplacement(ctx context.Context, o OwnerArg, track s
 }
 
 // ReplaceGoneInputs enqueues the n-th replacement of an owner whose outcome is consumed, under the anchor rule (Bitcoin, VB3): see
-// custody.Service.ReplaceGoneInputs. Job empty and Park empty: the owner cannot be replaced that way (park as before).
-func (a *Activities) ReplaceGoneInputs(ctx context.Context, o OwnerArg, n int) (custody.GoneInputs, error) {
-	r, err := a.D.Svc.ReplaceGoneInputs(ctx, o.owner(), n)
+// custody.Service.ReplaceGoneInputs. Job empty and Park empty: the owner cannot be replaced that way (park as before). exhausted: the replacement
+// budget is used up, so nothing is built; the outcome (park, drift, wait) is still classified.
+func (a *Activities) ReplaceGoneInputs(ctx context.Context, o OwnerArg, n int, exhausted bool) (custody.GoneInputs, error) {
+	r, err := a.D.Svc.ReplaceGoneInputs(ctx, o.owner(), n, exhausted)
 	return r, nonRetry(err)
 }
 

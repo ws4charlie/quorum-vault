@@ -789,8 +789,10 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 			switch cl := claims[c]; {
 			case cl != nil && cl.IntentID == i.ID:
 			case cl == nil && prior == nil && rec.Anchor != "" && anchorReplaces[rec.Kind]:
-				if rel.Draining {
-					return nil, reject(ReasonKeyset, "%s is free and the inputs are under a draining generation: a replacement of its known intent %s takes no new output (the drain moves them)", c, i.ID)
+				// A draining generation's payment (signed while it was active) takes no free output: those are the drain's to move. The drain itself
+				// may: it moves them to the successor either way, and its amount stays the sum of its inputs (verify.go).
+				if rel.Draining && rec.Kind != signjob.KindDrain {
+					return nil, reject(ReasonKeyset, "%s is free and the inputs are under a draining generation: a replacement of its known intent %s takes no new output (the drain moves them; cancel it)", c, i.ID)
 				}
 				rel.NewClaims = append(rel.NewClaims, c) // a free input joins the anchored intent
 			case cl != nil && cl.Kind != "cancel" && rec.Anchor != "" && anchorReplaces[rec.Kind]:

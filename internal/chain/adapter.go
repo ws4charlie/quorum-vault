@@ -363,9 +363,11 @@ type InputChecker interface {
 // the same intent: the anchor stays input 0, every gone non-anchor input is quarantined (books vs chain drift), free outputs take their place, and the
 // fee is higher than every earlier attempt's. Every good input is kept.
 //
-// It returns ErrNotAnchored when the owner's attempt was not built under the anchor rule, or its kind cannot swap inputs (a sweep, a consolidation, a
-// drain: their amount is the sum of their inputs; or the owner is on its cancel track): the caller parks as before. It returns an *AnchorSpentError
-// when the anchor itself is gone: a real foreign spend, which no replacement can survive. Gone lists what was quarantined.
+// It returns ErrNotAnchored when the owner's attempt was not built under the anchor rule, its kind takes no anchor, or the owner is on its cancel
+// track: the caller parks as before. It returns a *GoneNotReplacedError (drift) when inputs are gone and the anchor is unspent but the owner is not
+// rebuilt (a sweep, a consolidation, a drain: their amount is the sum of their inputs; or a resend batch's cancel output, which is never swapped), or
+// when a resend batch's anchor is gone because a reorganization took its cancel out. It returns an *AnchorSpentError when the anchor itself was spent:
+// a real foreign spend, which no replacement can survive. Gone lists what was quarantined.
 type InputReplacer interface {
 	ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (u UnsignedTx, gone []MissingInput, err error)
 }
@@ -379,18 +381,28 @@ var ErrNothingGone = errors.New("chain: no input of the attempt is gone")
 // GoneNotReplacedError: inputs of an anchored owner other than the anchor are gone and the anchor is unspent (books vs chain drift), but the owner is
 // not rebuilt around them: its kind's amount is the sum of its inputs (a sweep, a consolidation, a drain), or a gone input is the output of a cancel this
 // system signed (in a batch it keeps the batch from paying its members a second time). Nothing was quarantined or built: the caller parks, as drift.
+//
+// Anchor: the gone input is the anchor itself, and it is not a foreign spend either (a resend batch's anchor is its cancel's output, and a
+// reorganization took the cancel out): still drift, for an operator.
 type GoneNotReplacedError struct {
-	Gone []MissingInput
-	Why  string
+	Gone   []MissingInput
+	Why    string
+	Anchor bool
 }
 
-func (e *GoneNotReplacedError) Error() string {
+// Summary is what is gone and why it is not replaced, for an ALERT or a park reason.
+func (e *GoneNotReplacedError) Summary() string {
 	var ops []string
 	for _, m := range e.Gone {
 		ops = append(ops, m.Outpoint+" ("+m.Why+")")
 	}
-	return "chain: " + strings.Join(ops, ", ") + " gone, the anchor unspent: not replaced: " + e.Why
+	if e.Anchor {
+		return strings.Join(ops, ", ") + " gone, the anchor: " + e.Why
+	}
+	return strings.Join(ops, ", ") + " gone, the anchor unspent; not replaced: " + e.Why
 }
+
+func (e *GoneNotReplacedError) Error() string { return "chain: " + e.Summary() }
 
 // AnchorSpentError: the anchor of an anchored owner was spent by a transaction this system did not make.
 type AnchorSpentError struct{ Outpoint string }

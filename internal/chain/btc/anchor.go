@@ -77,7 +77,8 @@ func (a *Adapter) outputDepth(ctx context.Context, txid string, vout uint32) (in
 
 var _ chain.InputReplacer = (*Adapter)(nil)
 
-// ReplaceGoneInputs implements chain.InputReplacer for a withdrawal, a hot-to-cold move and a batch built under the anchor rule. It looks at every input
+// ReplaceGoneInputs implements chain.InputReplacer for a withdrawal, a hot-to-cold move and a batch built under the anchor rule (a sweep, a
+// consolidation and a drain are only classified: chain.GoneNotReplacedError or *AnchorSpentError). It looks at every input
 // of the owner's newest send in blocks (gettxout without the mempool, as Outcome does): the anchor gone is an *AnchorSpentError; each other input gone is
 // quarantined (QuarantineInput, books vs chain drift) and dropped; available outputs of the same shard, oldest first, are reserved for the owner until
 // the inputs again hold the payments, the fee and the fee-bump reserve (reserve.go); the fee is the next fee over every earlier attempt and every fee the
@@ -96,7 +97,8 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 	if err != nil {
 		return chain.UnsignedTx{}, nil, err
 	}
-	if !p.AnchorRule || len(p.Outputs) < 2 {
+	// A payment keeps its change last; a sweep, a consolidation and a drain have one output (they are only parked, never rebuilt, below).
+	if !p.AnchorRule || len(p.Inputs) == 0 || (swaps && len(p.Outputs) < 2) {
 		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
 	}
 	// Only now the caps: a send without the rule parks at once, even when the fee caps cannot be read.
@@ -107,7 +109,16 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 	if why, err := a.goneFor(ctx, anchor); err != nil {
 		return chain.UnsignedTx{}, nil, err
 	} else if why != "" {
-		return chain.UnsignedTx{}, nil, &chain.AnchorSpentError{Outpoint: fmt.Sprintf("%s:%d", anchor.TxID, anchor.Vout)}
+		op := fmt.Sprintf("%s:%d", anchor.TxID, anchor.Vout)
+		// The anchor of a resend batch is its cancel's output. When the node does not know the cancel any more (a reorganization took it out),
+		// that is not a foreign spend: the batch can never confirm, and the old batch may again. Drift, for an operator; no "possible compromise".
+		if old, err := a.resendOf(ctx, tx, ownerKind, ownerID, anchor); err != nil {
+			return chain.UnsignedTx{}, nil, err
+		} else if old != "" && why == "missing" {
+			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: op, Why: why}},
+				Why: "the anchor is the output of the cancel of batch " + old + ", and the node no longer has that cancel (a reorganization took it out): this batch cannot confirm and batch " + old + " may again"}
+		}
+		return chain.UnsignedTx{}, nil, &chain.AnchorSpentError{Outpoint: op}
 	}
 	kept := []PayloadInput{anchor}
 	var gone []chain.MissingInput
@@ -121,14 +132,14 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 			continue
 		}
 		m := chain.MissingInput{Outpoint: fmt.Sprintf("%s:%d", in.TxID, in.Vout), Why: why}
-		// The output of a cancel we signed is never swapped out: in a batch it is what keeps the batch from paying its members a second time
-		// beside their cancelled batch (the zone checks it at the first digest only). A batch built under this version has it as the anchor; one
-		// signed before that keeps it, and parks.
-		if c, err := a.isCancelOutput(ctx, tx, in); err != nil {
+		// The output of a cancelled batch's cancel that this batch spends to pay its members again is never swapped out: it is what keeps the
+		// batch from paying them a second time beside the cancelled one (the zone checks it at the first digest only). A batch built under this
+		// version has it as the anchor; one signed before that keeps it, and parks.
+		if old, err := a.resendOf(ctx, tx, ownerKind, ownerID, in); err != nil {
 			return chain.UnsignedTx{}, nil, err
-		} else if c {
+		} else if old != "" {
 			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: []chain.MissingInput{m},
-				Why: "it is the output of a cancel this system signed, which is never swapped out (it keeps a batch from paying its members twice)"}
+				Why: "it is the output of the cancel of batch " + old + ", which a batch paying its members again never swaps out (they could be paid twice)"}
 		}
 		gone = append(gone, m)
 	}
@@ -233,9 +244,18 @@ func (a *Adapter) goneFor(ctx context.Context, in PayloadInput) (string, error) 
 	return "spent", nil
 }
 
-// isCancelOutput reports whether in is an output of a cancel this cell signed (a 'cancel' attempt).
-func (a *Adapter) isCancelOutput(ctx context.Context, tx pgx.Tx, in PayloadInput) (bool, error) {
-	var ok bool
-	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND txid=$2 AND kind='cancel')`, a.cfg.Chain, in.TxID).Scan(&ok)
-	return ok, err
+// resendOf is the cancelled batch whose cancel's output in is, when the owner is another batch spending it (a batch paying that batch's members
+// again: HoldForResend holds output 0 of the cancel for them, and BuildBatch spends it); "" otherwise. Any other coin that was once a cancel's output
+// is an ordinary coin.
+func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, in PayloadInput) (string, error) {
+	if ownerKind != OwnerKindBatch || in.Vout != 0 {
+		return "", nil
+	}
+	var old string
+	err := tx.QueryRow(ctx, `SELECT owner_id FROM btc_attempts WHERE chain=$1 AND txid=$2 AND kind='cancel' AND owner_kind=$3 AND owner_id<>$4 LIMIT 1`,
+		a.cfg.Chain, in.TxID, OwnerKindBatch, ownerID).Scan(&old)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return old, err
 }

@@ -518,3 +518,19 @@ func TestBTCZoneDrainingGenerationTakesNoFreeInput(t *testing.T) {
 	}
 	r.signs(r.jobs("w3", in, pay(11_000, a, x), "auto"), 1) // the same inputs, a higher fee: still signed
 }
+
+// A drain of the draining generation is in anchorReplaces: an anchored drain may swap a gone input for a free one of the same generation (its amount is
+// the sum of its inputs), unlike a payment of that generation.
+func TestBTCZoneAnchoredDrainTakesAFreeInput(t *testing.T) {
+	r := newBTCGenRig(t)
+	r.candidate()
+	r.drain1()
+	r.activate2()
+	a, x, free := btcIn(40, 0, 100_000, 1, 0), btcIn(41, 0, 100_000, 1, 0), btcIn(42, 0, 100_000, 1, 0)
+	drain := func(fee uint64, ins ...btc.PayloadInput) btc.Payload {
+		return btc.Payload{Version: 2, AnchorRule: true, Inputs: ins, Outputs: []btc.PayloadOutput{{Address: r.hot2, Value: 200_000 - fee}}}
+	}
+	in := signjob.Intent{Kind: signjob.KindDrain, ID: "dr-anchored", From: r.hot0, To: r.hot2, Amount: "200000"}
+	r.signs(r.jobs("d1", in, drain(1_000, a, x)), 1)
+	r.signs(r.jobs("d2", in, drain(1_500, a, free)), 1)
+}

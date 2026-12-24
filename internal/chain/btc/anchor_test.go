@@ -2,7 +2,9 @@ package btc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -200,11 +202,18 @@ func TestAnchoredResendBatchIsAnchoredAtTheHeldOutput(t *testing.T) {
 	if p := e.payload(b.Tx); !p.AnchorRule || len(p.Inputs) != 2 || p.Inputs[0].TxID != held {
 		t.Fatalf("anchor_rule %v, input 0 %s: want the held output %s", p.AnchorRule, p.Inputs[0].TxID, held)
 	}
-	// The held output gone (a reorganization took the cancel out): the batch is not rebuilt around it, it parks.
+	// The held output gone because a reorganization took the cancel out (the node no longer has it): drift naming the old batch, not a compromise;
+	// the batch is not rebuilt around it. Spent by a transaction in a block: a foreign spend of the anchor.
+	e.cancelAttempt(held, "old")
 	e.node.spent[held+":0"] = true
+	var nr *chain.GoneNotReplacedError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "reorganization") {
+		t.Fatalf("the cancel reorganized out: %v", err)
+	}
+	e.node.txs[held] = 3
 	var as *chain.AnchorSpentError
 	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as) || as.Outpoint != held+":0" {
-		t.Fatalf("the held output gone: %v", err)
+		t.Fatalf("the held output spent in a block: %v", err)
 	}
 
 	f := env(t)
@@ -232,55 +241,143 @@ func TestAnchoredResendBatchIsAnchoredAtTheHeldOutput(t *testing.T) {
 	}
 }
 
-// An output of a cancel this cell signed is never swapped out by ReplaceGoneInputs, even when it is not the anchor (a batch signed before VB3-fix1):
-// the send parks as drift, naming it, and nothing is quarantined.
-func TestReplaceGoneInputsNeverDropsACancelOutput(t *testing.T) {
-	e := anchorEnv(t)
-	a, b := e.fund(100_000), e.fund(100_000)
+// VB3-fix2 (P3-2). The output of a cancelled batch's cancel that a resend batch spends is never swapped out, even when it is not the anchor (a batch
+// signed before VB3-fix1): drift, naming it, nothing quarantined. Any other coin that was once a cancel's output is an ordinary coin and is swapped.
+func TestReplaceGoneInputsNeverDropsAResendOutput(t *testing.T) {
+	e := newWEnvWith(t, func(c *Config) { c.AnchorMode, c.MaxTxFeeSats = true, 100_000 })
+	other, held := e.fund(100_000), e.fund(40_000)
 	e.fund(100_000) // free
-	e.node.depth[a+":0"] = 30
-	if _, err := e.build("w1", 150_000, true); err != nil {
+	e.holdFor(held, "old")
+	e.cancelAttempt(held, "old")
+	b, err := e.buildBatch("new", []BatchMember{{ID: "a", To: e.dest, Amount: 30_000, ResendOf: "old"}, {ID: "c", To: e.dest, Amount: 30_000}}, true)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,$2,'batch','old','cancel','{}'::jsonb,1000)`,
-		e.cfg.Chain, b); err != nil {
+	// As a batch signed before the fix: anchored at the other input, the held output second.
+	p := e.payload(b.Tx)
+	p.Inputs[0], p.Inputs[1] = p.Inputs[1], p.Inputs[0]
+	raw, _ := json.Marshal(p)
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET payload=$1::jsonb WHERE owner_id='new'`, raw); err != nil {
 		t.Fatal(err)
 	}
-	e.node.spent[b+":0"] = true
+	if p.Inputs[0].TxID != other {
+		t.Fatalf("inputs %+v", p.Inputs)
+	}
+	e.node.spent[held+":0"] = true
 	var nr *chain.GoneNotReplacedError
-	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &nr) || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != b+":0" || !strings.Contains(nr.Why, "cancel") {
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "batch old") {
 		t.Fatalf("err %v", err)
 	}
-	if e.status(b) != "reserved" || e.attemptRows() != 2 {
-		t.Fatalf("something changed: %s, %d attempts", e.status(b), e.attemptRows())
+	if e.attemptRows() != 2 {
+		t.Fatalf("%d attempts", e.attemptRows())
+	}
+
+	// A withdrawal spending a coin that was once a cancel's output: an ordinary coin, swapped like any other.
+	f := anchorEnv(t)
+	a, x := f.fund(100_000), f.fund(100_000)
+	f.fund(100_000) // free
+	f.node.depth[a+":0"] = 30
+	f.cancelAttempt(x, "w0")
+	if _, err := f.build("w1", 150_000, true); err != nil {
+		t.Fatal(err)
+	}
+	f.node.spent[x+":0"] = true
+	if _, gone, err := f.replaceGone("withdrawal", "w1"); err != nil || len(gone) != 1 || gone[0].Outpoint != x+":0" {
+		t.Fatalf("an old cancel output in a withdrawal: gone %v err %v", gone, err)
+	}
+	// A batch spending a withdrawal's old cancel output: an ordinary coin too (only a batch's cancel output is held for a resend).
+	g := newWEnvWith(t, func(c *Config) { c.AnchorMode, c.MaxTxFeeSats = true, 100_000 })
+	ga, gx := g.fund(50_000), g.fund(50_000)
+	g.fund(100_000) // free
+	g.node.depth[ga+":0"] = 30
+	g.cancelAttemptOf("withdrawal", gx, "w0")
+	if _, err := g.buildBatch("b1", []BatchMember{{ID: "m", To: g.dest, Amount: 60_000}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if p := g.payload(mustBatchTx(t, g, "b1")); len(p.Inputs) != 2 || p.Inputs[0].TxID != ga {
+		t.Fatalf("batch inputs %+v", p.Inputs)
+	}
+	g.node.spent[gx+":0"] = true
+	if _, gone, err := g.replaceGone(OwnerKindBatch, "b1"); err != nil || len(gone) != 1 || gone[0].Outpoint != gx+":0" {
+		t.Fatalf("a withdrawal's old cancel output in a batch: gone %v err %v", gone, err)
 	}
 }
 
-// VB3-fix1 (P2). An anchored consolidation (or sweep, or drain) with a gone input and its anchor unspent is not rebuilt (its amount is the sum of its
-// inputs): a GoneNotReplacedError (drift) naming the input, nothing quarantined. Its anchor gone: an AnchorSpentError.
-func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
-	e := anchorEnv(t)
-	a, b := e.fund(100_000), e.fund(100_000)
-	e.fund(100_000) // free
-	e.node.depth[a+":0"] = 30
-	if _, err := e.build("w1", 150_000, true); err != nil {
+// mustBatchTx is the newest send of batch id as the unsigned transaction payload() reads.
+func mustBatchTx(t *testing.T, e *wEnv, id string) chain.UnsignedTx {
+	t.Helper()
+	var raw []byte
+	if err := e.a.pool.QueryRow(context.Background(), `SELECT payload FROM btc_attempts WHERE owner_id=$1 AND kind='send' ORDER BY created_at DESC LIMIT 1`, id).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
-	// The attempt as a consolidation's (the replace path reads only the owner's newest send).
-	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET owner_kind=$1 WHERE owner_id='w1'`, OwnerKindConsolidate); err != nil {
-		t.Fatal(err)
-	}
-	e.node.spent[b+":0"] = true
-	var nr *chain.GoneNotReplacedError
-	if _, _, err := e.replaceGone(OwnerKindConsolidate, "w1"); !errors.As(err, &nr) || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != b+":0" {
-		t.Fatalf("err %v", err)
-	}
-	if e.status(b) != "reserved" || e.attemptRows() != 1 {
-		t.Fatalf("something changed: %s, %d attempts", e.status(b), e.attemptRows())
-	}
-	e.node.spent[a+":0"] = true
-	var as *chain.AnchorSpentError
-	if _, _, err := e.replaceGone(OwnerKindConsolidate, "w1"); !errors.As(err, &as) || as.Outpoint != a+":0" {
-		t.Fatalf("anchor gone: %v", err)
+	return chain.UnsignedTx{Payload: raw}
+}
+
+// cancelAttempt records txid as the cancel of owner (a batch), as buildCancel does.
+func (e *wEnv) cancelAttempt(txid, owner string) { e.cancelAttemptOf(OwnerKindBatch, txid, owner) }
+
+func (e *wEnv) cancelAttemptOf(kind, txid, owner string) {
+	e.t.Helper()
+	if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,$2,$3,$4,'cancel','{}'::jsonb,1000)`,
+		e.cfg.Chain, txid, kind, owner); err != nil {
+		e.t.Fatal(err)
 	}
 }
+
+// VB3-fix1/fix2 (P2). A real anchored consolidation and a real anchored sweep (one output each) with a gone input and the anchor unspent are not
+// rebuilt (their amount is the sum of their inputs): a GoneNotReplacedError (drift) naming the input, nothing quarantined. The anchor gone: an
+// AnchorSpentError. A drain is the same single-output shape (its attempt here is a real consolidation's, relabelled).
+func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
+	check := func(t *testing.T, e *wEnv, kind, id string, u chain.UnsignedTx) {
+		t.Helper()
+		p := e.payload(u)
+		if !p.AnchorRule || len(p.Outputs) != 1 || len(p.Inputs) < 2 {
+			t.Fatalf("%s: anchor_rule %v, %d outputs, %d inputs", kind, p.AnchorRule, len(p.Outputs), len(p.Inputs))
+		}
+		anchor, bad := p.Inputs[0], p.Inputs[1]
+		rows := e.attemptRows()
+		e.node.spent[op(bad)] = true
+		var nr *chain.GoneNotReplacedError
+		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &nr) || nr.Anchor || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != op(bad) || !strings.Contains(nr.Why, "sum of its inputs") {
+			t.Fatalf("%s: err %v", kind, err)
+		}
+		if e.status(bad.TxID) != "reserved" || e.attemptRows() != rows {
+			t.Fatalf("%s: something changed: %s, %d attempts", kind, e.status(bad.TxID), e.attemptRows())
+		}
+		e.node.spent[op(anchor)] = true
+		var as *chain.AnchorSpentError
+		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &as) || as.Outpoint != op(anchor) {
+			t.Fatalf("%s: anchor gone: %v", kind, err)
+		}
+	}
+	for _, kind := range []string{OwnerKindConsolidate, OwnerKindDrain} {
+		e := newWEnvWith(t, func(c *Config) {
+			c.ConsolidateAbove, c.ConsolidateMaxFeeRate, c.SweepMaxFeeRate, c.AnchorMode = 6, 20, 30, true
+		})
+		for i := 0; i < 8; i++ {
+			e.fund(10_000)
+		}
+		c := e.plan()
+		u, err := e.consolidate("c1", c.Amount.Int64())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if kind == OwnerKindDrain {
+			if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET owner_kind=$1 WHERE owner_id='c1'`, OwnerKindDrain); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(t, e, kind, "c1", u)
+	}
+	e := newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
+	addr := e.depositAddr(4)
+	e.recordDeposit(addr, 500_000)
+	e.recordDeposit(addr, 500_000)
+	u, err := e.buildSweep("s1", addr, 1_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, e, "sweep", "s1", u)
+}
+
+func op(in PayloadInput) string { return fmt.Sprintf("%s:%d", in.TxID, in.Vout) }
