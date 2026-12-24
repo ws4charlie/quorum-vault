@@ -21,11 +21,14 @@ configs)
     pf_stop
   fi
   [ -s "$S/auto-approver.seed" ] || ( umask 077; openssl rand -hex 32 > "$S/auto-approver.seed" )
+  # the zone's write-off verdict key (VW1-fix2a): a random seed in the lane's secrets dir (never in git), mounted into the gateway (values-kind writeoffVerdictKey)
+  [ -s "$S/writeoff-verdict.key" ] || ( umask 077; openssl rand -hex 32 > "$S/writeoff-verdict.key" )
+  kn "$NS_SIGN" create secret generic qv-gateway-writeoff-verdict --from-file=key="$S/writeoff-verdict.key" --dry-run=client -o yaml | k apply -f - >/dev/null
   ( umask 077; kn "$NS_BIZ" get secret chain-credentials -o jsonpath='{.data.BTC_RPC_USER}' | base64 -d > "$S/btc-rpc-user"; kn "$NS_BIZ" get secret chain-credentials -o jsonpath='{.data.BTC_RPC_PASSWORD}' | base64 -d > "$S/btc-rpc-pass" )
   jq -n --arg a "$(pin $NS_SIGN qv-signing-mpc-party-a-tls)" --arg b "$(pin $NS_B qv-signing-mpc-party-b-tls)" --arg c "$(pin $NS_C qv-signing-mpc-party-c-tls)" --arg ns "$NS_SIGN" \
     '{gateway_cert:"/etc/qv/party-tls", a:{address:"qv-party-a-caller.qv-signing.svc:7001",pin:$a}, b:{address:"qv-party-b-caller.qv-party-b.svc:7001",pin:$b}, c:{address:"qv-party-c-caller.qv-party-c.svc:7001",pin:$c}}' > "$WORK/pins.json"
   go run ./ci/kind/tools/kindcfg gen -keys "$KEYS" -pins "$WORK/pins.json" -factory "$(jq -r .factory "$CHAIN")" -height "$(jq -r .height "$CHAIN")" -btc-height 0 \
-    -auto-seed "$S/auto-approver.seed" -out "$C" -btc-user-file "$S/btc-rpc-user" -btc-pass-file "$S/btc-rpc-pass"
+    -auto-seed "$S/auto-approver.seed" -out "$C" -btc-user-file "$S/btc-rpc-user" -btc-pass-file "$S/btc-rpc-pass" -verdict-seed "$S/writeoff-verdict.key"
   log "cosigners of B and C: the real signing config"
   jq '{cosigner:{config:.}}' "$C/cosigner.json" > "$WORK/cosigner-config.yaml"
   pids=()

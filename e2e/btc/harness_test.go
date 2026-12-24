@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -400,11 +402,15 @@ type system struct {
 	gwGuard  string
 	cosGuard string // party B's cosigner's guard database (withdraw)
 	ops      map[string]ed25519.PrivateKey
-	tc       client.Client
-	tag      string
+	woKeys   map[string]ed25519.PrivateKey // opts.console: the zone operators alice and bob (VW2)
+	// opts.console: the zone's write-off verdict key (VW1-fix2a), generated per test into its temp dir (never in the repo); the gateway signs with it
+	verdictKeyPath, verdictPub string
+	tc                         client.Client
+	tag                        string
 
 	workerFailpoint string
 	lease           string
+	coreEnv         []string // extra environment of qv-core (opts.console)
 }
 
 type opts struct {
@@ -418,6 +424,11 @@ type opts struct {
 	conf       uint64 // default 6
 	// withdraw starts the whole withdrawal path: the signing gateway and party B's cosigner, one hot shard, approvers and the automated key.
 	withdraw bool
+	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one). With withdraw it
+	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2). The core's Reconcile timer
+	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:
+	// a timer run and the test's own GET /v2/reconcile would collide in bitcoind (one scantxoutset at a time). min_gap stays 5m.
+	console bool
 	// failpoint arms the first worker ("withdrawal.after_build", ...): it exits there, and the test restarts it without.
 	failpoint string
 	// maxFeeRate is the builder's fee rate ceiling in sat/vB (default 50, withdrawals only): the fee cap of a transaction is that times its size (a valid
@@ -636,6 +647,10 @@ func newSystem(t *testing.T, o opts) *system {
 	if o.retryAfter != "" {
 		s.cf.Sweep.RetryAfter = o.retryAfter
 	}
+	if o.console {
+		s.cf.Reconcile.Interval, s.cf.Reconcile.BooksChain.MinGap = "1h", "5m"
+		s.cf.WriteoffVerdictKeys = []custody.VerdictKeyFile{{Kid: "e2e-zone-1", PublicKey: s.verdictKey(t)}}
+	}
 	s.cf.Chain.BTC.SweepMaxFeeRate, s.cf.Chain.BTC.SweepUrgentValue = o.sweepMaxRate, o.sweepUrgent
 	if o.maxInputs > 0 {
 		s.cf.Chain.BTC.MaxInputs = o.maxInputs
@@ -702,6 +717,10 @@ func newSystem(t *testing.T, o opts) *system {
 		s.startGateway()
 	}
 	s.workerFailpoint = o.failpoint
+	if o.console {
+		s.coreEnv = []string{"QV_CONSOLE=1", "QV_CONSOLE_ORG=e2e-org", "QV_CONSOLE_ORIGINS=http://127.0.0.1:9", "QV_APPROVAL_PAGE_ORIGIN=http://127.0.0.1:8",
+			"QV_CONSOLE_RECONCILE_INTERVAL=0"}
+	}
 	s.startWorker()
 	s.startCore()
 	tm.Phase("spawn")
@@ -746,7 +765,7 @@ func (s *system) waitExit(p *proc, what string) {
 func (s *system) startCore() {
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
 	maddr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
-	s.core = s.spawn("qv-core", append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue, "-metrics-listen", maddr}, pkitest.CoreArgs()...)...)
+	s.core = s.spawnEnv("qv-core", s.coreEnv, append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue, "-metrics-listen", maddr}, pkitest.CoreArgs()...)...)
 	s.coreMetrics = "http://" + maddr + "/metrics"
 	s.apiURL = "https://" + addr
 	s.waitFor(30*time.Second, "qv-core listening", func() bool {
@@ -838,3 +857,21 @@ func (s *system) cursor() int64 {
 }
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+// verdictKey makes the zone's write-off verdict key once per test (a mock key: a fresh seed in the test's temp dir, mode 0600) and returns its public key in hex.
+func (s *system) verdictKey(t *testing.T) string {
+	t.Helper()
+	if s.verdictPub != "" {
+		return s.verdictPub
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.verdictKeyPath = filepath.Join(s.dir, "writeoff-verdict.key")
+	if err := os.WriteFile(s.verdictKeyPath, []byte(hex.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.verdictPub = hex.EncodeToString(pub)
+	return s.verdictPub
+}

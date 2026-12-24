@@ -36,6 +36,8 @@ const (
 	KindClearing = "clearing"
 	KindSuspense = "suspense"
 	KindFee      = "fee"
+	// KindLoss is the running total of operator losses (migration 0062): a Bitcoin output written off after `resolve spent` (internal/custody/writeoff.go).
+	KindLoss = "loss"
 )
 
 // Account is a ledger account. EnsureAccount creates it if missing and is a

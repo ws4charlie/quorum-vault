@@ -195,6 +195,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	custody.PublishVerdictKeys(cfg, log) // the zone verdict keys' fingerprints, logged and exported (VW1-fix2a)
 	if *queue == "" {
 		*queue = workflow.QueueFor(cfg.Chain)
 	}

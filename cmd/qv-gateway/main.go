@@ -206,6 +206,22 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	// The zone's verification of btc_writeoff changes (internal/gateway/writeoff.go, VW2): approved write-offs pulled from the business database, their approvals
+	// verified against this zone's operators, the verdict recorded in this guard database and marked on the change. The core books a write-off only after a
+	// mark that verified. Every verdict is signed with the zone's verdict key (VW1-fix2a), which the core checks before it books. Nothing is forwarded, so it
+	// runs without Kafka. Without a verdict key the zone gives no verdict: an approved write-off waits and is cancelled at its expiry.
+	verdictKey, err := gateway.LoadVerdictKey(cfg)
+	if err != nil {
+		return err
+	}
+	switch {
+	case cfg.Operators != nil && cfg.ChangeOrg != "" && verdictKey != nil:
+		log.Info("write-off verifier: on", "verdict_kid", verdictKey.Kid,
+			"verdict_key_fingerprint", verdictKey.Fingerprint())
+		go gateway.RunWriteoffVerifier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, verdictKey, 5*time.Second, log)
+	case cfg.Operators != nil && cfg.ChangeOrg != "":
+		log.Warn("write-off verifier: off (no writeoff_verdict_key): approved btc_writeoff changes are not verified and expire unbooked")
+	}
 	if *brokers == "" {
 		log.Error("ALERT no -brokers: this zone's audit chain heads are not published, so a truncated or rewritten chain cannot be detected from outside the database")
 	}

@@ -25,3 +25,4 @@
 | 账和链一致 | 干净 |
 | 对不上 | 报警，写明地址、币种和两边的金额 |
 | 还读不到链上已确定的状态 | 不算干净，并说明原因，绝不猜测 |
+| 一个比特币输出在系统外被花掉，管理员已将其判定为 spent | 不算干净，`awaiting_writeoff` 列出它，直到另外两人批准核销：从 `loss` 账户转到原持有账户（[runbook](../runbooks/btc-books-vs-chain.md#write-the-loss-off)） |

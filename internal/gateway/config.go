@@ -29,6 +29,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/webauthn"
 	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
@@ -59,6 +60,15 @@ type File struct {
 	// ChangeOrg is the org of the Vault whose console change requests this zone accepts (change envelopes, gate_envelope.go): an envelope of another org is
 	// refused. Absent: the zone accepts no change envelope.
 	ChangeOrg string `json:"change_org,omitempty"`
+	// WriteoffVerdictKey is the zone's Ed25519 key that signs its verdict on a btc_writeoff (writeoff.go, VW1-fix2a): a key of its own, used for nothing
+	// else. Only the gateway reads the file (qv-gateway loads it at start); the core holds the public key by its kid. Absent: write-offs are not verified.
+	WriteoffVerdictKey *VerdictKeyFile `json:"writeoff_verdict_key,omitempty"`
+}
+
+// VerdictKeyFile names the verdict key: its kid and the file with its 32-byte seed in hex.
+type VerdictKeyFile struct {
+	Kid            string `json:"kid"`
+	PrivateKeyFile string `json:"private_key_file"`
 }
 
 // SignerFile locates a partition's key: in an HSM token (backend "hsm", the default) or in the cb-mpc service
@@ -367,6 +377,8 @@ type Config struct {
 	GateBootstrap []GateKey
 	// ChangeOrg: see ConfigFile.ChangeOrg.
 	ChangeOrg string
+	// WriteoffVerdict: see File.WriteoffVerdictKey (nil: none). The key itself is loaded by LoadVerdictKey.
+	WriteoffVerdict *VerdictKeyFile
 	// ShardUse maps a partition a shard record added to the record's use ("withdrawals" | "gate"). Nil in the config file's own Config; WithShards fills it on the effective one.
 	ShardUse map[string]string
 }
@@ -548,6 +560,15 @@ func (f File) build() (*Config, error) {
 			return nil, fmt.Errorf("gateway: config: change_org: %w", err)
 		}
 		c.ChangeOrg = f.ChangeOrg
+	}
+	if v := f.WriteoffVerdictKey; v != nil {
+		if err := change.ValidKid(v.Kid); err != nil {
+			return nil, fmt.Errorf("gateway: config: writeoff_verdict_key: %w", err)
+		}
+		if v.PrivateKeyFile == "" {
+			return nil, errors.New("gateway: config: writeoff_verdict_key: private_key_file is required")
+		}
+		c.WriteoffVerdict = v
 	}
 	if f.Operators != nil {
 		var err error

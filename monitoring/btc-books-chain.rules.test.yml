@@ -100,3 +100,53 @@ tests:
             exp_annotations:
               summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
               description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+
+  # A resolved spent output awaiting its write-off (a Reconcile read every 5 minutes): a ticket only after 24 hours above 0, none for one written off within
+  # the day; back to 0, it stops.
+  - interval: 5m
+    input_series:
+      - series: 'qv_btc_writeoff_pending{job="qv-core",chain="btc"}'
+        values: '0 1x300 0x10'
+      - series: 'qv_btc_writeoff_pending{job="qv-core",chain="btc-quick"}'
+        values: '0 1x200 0x110'
+    alert_rule_test:
+      - {eval_time: 1h, alertname: QVBtcWriteoffPending, exp_alerts: []}
+      - {eval_time: 24h, alertname: QVBtcWriteoffPending, exp_alerts: []}
+      - eval_time: 24h10m
+        alertname: QVBtcWriteoffPending
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "A Bitcoin output resolved spent has awaited its write-off for 24 hours"
+              description: "1 resolved spent outputs are still in the ledger, so Reconcile is not Clean (awaiting_writeoff lists them). Request a write-off of each with POST /v2/btc/writeoffs and have two other people approve it (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 25h30m, alertname: QVBtcWriteoffPending, exp_alerts: []}
+  - interval: 5m
+    input_series:
+      # the zone has not verified a write-off: the age grows 300 s per sample for 2 h, then a verdict
+      - series: 'qv_btc_writeoff_unverified_seconds{job="qv-core",chain="btc"}'
+        values: '0+300x24 0x12'
+    alert_rule_test:
+      - {eval_time: 1h, alertname: QVBtcWriteoffUnverified, exp_alerts: []}
+      - eval_time: 1h15m
+        alertname: QVBtcWriteoffUnverified
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "An approved Bitcoin write-off has waited more than an hour for the zone to verify it"
+              description: "The oldest approved write-off has waited 1h 15m 0s for the signing zone's verdict, so nothing is booked. Check that qv-gateway runs with an operators section and a change_org, and its log for the write-off verifier (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 2h30m, alertname: QVBtcWriteoffUnverified, exp_alerts: []}
+  - interval: 1m
+    input_series:
+      # a verdict fails its check for 10 minutes, then the change is cancelled
+      - series: 'qv_btc_writeoff_verdict_invalid{job="qv-core",chain="btc"}'
+        values: '0 0 1x10 0x5'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: QVBtcWriteoffVerdictInvalid, exp_alerts: []}
+      - eval_time: 2m
+        alertname: QVBtcWriteoffVerdictInvalid
+        exp_alerts:
+          - exp_labels: {severity: page, chain: btc}
+            exp_annotations:
+              summary: "A Bitcoin write-off's zone verdict does not verify"
+              description: "1 write-offs carry a zone verdict that does not verify under the core's writeoff_verdict_keys: a verdict written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured. Nothing more is booked for them; Reconcile names them under writeoff_verdicts (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 14m, alertname: QVBtcWriteoffVerdictInvalid, exp_alerts: []}

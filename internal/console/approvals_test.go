@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
@@ -139,6 +140,36 @@ func TestCreateNoopRefusedInProduction(t *testing.T) {
 	if err := c.svc.Pool.QueryRow(context.Background(), `SELECT count(*) FROM change_requests`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("rows %d %v", n, err)
 	}
+}
+
+// VW1-fix1 P1: a btc_writeoff is proposed only by POST /v2/btc/writeoffs, which builds its payload from the record. The generic route refuses the kind
+// even with a payload that parses (each field valid), as a console admin, and stores nothing.
+func TestCreateBTCWriteoffRefusedOnTheGenericRoute(t *testing.T) {
+	c := changeRig(t, true)
+	payload := map[string]any{"chain": "btc", "record": "bcd-x", "outpoint": strings.Repeat("ab", 32) + ":0", "value_sats": "1000", "asset": "BTC",
+		"partition": "p1", "holding": "hot", "account": "hot:p1", "reason": "r", "incident": "i", "requested_by": "someone-else"}
+	if _, err := change.ParseBTCWriteoff(mustJSON(t, payload)); err != nil {
+		t.Fatalf("the payload must parse, so the refusal is the route's: %v", err)
+	}
+	for _, role := range [][]string{operator, {"console-admin"}} {
+		w := c.post("/console/v1/changes", c.consoleToken("alice", role, nil), "k-"+role[0], map[string]any{"kind": change.KindBTCWriteoff, "payload": payload})
+		if b := wantError(t, w, 400, CodeInvalidRequest); b.Field != "kind" {
+			t.Errorf("%v: field %q", role, b.Field)
+		}
+	}
+	var n int
+	if err := c.svc.Pool.QueryRow(context.Background(), `SELECT count(*) FROM change_requests`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("rows %d %v", n, err)
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 // Guard: the return URL's origin must equal a console origin. Every trick is a 400 on `return`, on create and on both approvals GETs (before anything is stored or read).

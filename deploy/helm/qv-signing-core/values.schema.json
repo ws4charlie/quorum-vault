@@ -4,6 +4,7 @@
   "required": ["images", "hsm", "gateway", "network", "config", "guard", "jobs", "kafka", "tls"],
   "properties": {
     "env": { "type": "string", "enum": ["", "dev"] },
+    "writeoffVerdictKey": { "type": "object", "additionalProperties": false, "properties": { "secretName": { "type": "string" } } },
     "runAsUser": { "type": "integer", "const": 65532 },
     "images": {
       "type": "object",

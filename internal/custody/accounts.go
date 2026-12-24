@@ -37,6 +37,10 @@ func rebalAcct(chain, asset string) string { return "rebal:" + chain + ":" + ass
 func refillAcct(chain, asset string) string { return "refill:" + chain + ":" + asset }
 func opFundAcct(chain, asset string) string { return "opfund:" + chain + ":" + asset }
 
+// lossAcct is the running total of the operator's losses (kind loss, allow_negative): a Bitcoin output written off after `resolve spent` moves its value
+// from here to the account that held it (writeoff.go). Replenishing it with operator money is a separate opfund booking.
+func lossAcct(chain, asset string) string { return "loss:" + chain + ":" + asset }
+
 // SweepAccount, FeeAccount, HotAccount and the others below expose the ledger accounts to tests and tools.
 func SweepAccount(chain, asset string) string     { return sweepAcct(chain, asset) }
 func FeeAccount(chain, native string) string      { return feeAcct(chain, native) }
@@ -45,6 +49,7 @@ func ColdAccount(partitionID string) string       { return coldAcct(partitionID)
 func ToColdAccount(chain, asset string) string    { return toColdAcct(chain, asset) }
 func RebalanceAccount(chain, asset string) string { return rebalAcct(chain, asset) }
 func RefillAccount(chain, asset string) string    { return refillAcct(chain, asset) }
+func LossAccount(chain, asset string) string      { return lossAcct(chain, asset) }
 
 // ensureCustomerAccount creates a customer's account for asset.
 func (s *Service) ensureCustomerAccount(ctx context.Context, tx pgx.Tx, customer, asset string) error {
@@ -94,6 +99,11 @@ func (s *Service) Bootstrap(ctx context.Context) error {
 			}
 			if sym == c.Native {
 				if err := s.Led.EnsureAccount(ctx, tx, ledger.Account{ID: feeAcct(c.Chain, sym), Kind: ledger.KindFee, Chain: c.Chain, Asset: sym, AllowNegative: true}); err != nil {
+					return err
+				}
+			}
+			if sym == c.Native && c.Family == FamilyBTC { // the write-off of a Bitcoin output (writeoff.go); EVM and SOL have none
+				if err := s.Led.EnsureAccount(ctx, tx, ledger.Account{ID: lossAcct(c.Chain, sym), Kind: ledger.KindLoss, Chain: c.Chain, Asset: sym, AllowNegative: true}); err != nil {
 					return err
 				}
 			}

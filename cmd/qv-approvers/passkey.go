@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 	"github.com/ws4charlie/quorum-vault/internal/webauthn"
@@ -170,6 +171,7 @@ func operatorRetire(ctx context.Context, cfg *gateway.Config, stores []store) er
 	if err != nil {
 		return err
 	}
+	r.Writeoff = time.Now().Unix() // write-offs have no log: the bound is a time, the write-offs created up to now
 	j, _ := json.MarshalIndent(map[string]any{"retired_after": r}, "", "  ")
 	fmt.Println(string(j))
 	fmt.Fprintln(os.Stderr, "add this \"retired_after\" to the operator's entry in operators.keys of the gateway's and every cosigner's config (keep the entry, its key and identity), set min_operators explicitly, and restart. A retired operator's signature counts only for records up to these numbers.")
