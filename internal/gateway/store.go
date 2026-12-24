@@ -147,6 +147,9 @@ type IntentRecord struct {
 	Claims []string
 	// BatchID is the batch this withdrawal was signed in; empty for a single withdrawal and for the batch's own row.
 	BatchID string
+	// Anchor is the intent's anchor (Bitcoin, VB3): the claim of input 0 of its first digest, when that digest asked for the anchor rule. Empty: the
+	// intent keeps the same-set rule.
+	Anchor string
 }
 
 // SigRecord is a signed_digests row.
@@ -207,8 +210,8 @@ func parseBig(s string) *big.Int {
 // Intent returns the record of an intent ID, or nil.
 func (t *GuardTx) Intent(ctx context.Context, id string) (*IntentRecord, error) {
 	var r IntentRecord
-	err := t.tx.QueryRow(ctx, `SELECT intent_id, intent_hash, kind, sender, COALESCE(partition_id, ''), COALESCE(claims, '{}'), COALESCE(batch_id, '') FROM signed_intents WHERE intent_id=$1`, id).
-		Scan(&r.ID, &r.Hash, &r.Kind, &r.Sender, &r.PartitionID, &r.Claims, &r.BatchID)
+	err := t.tx.QueryRow(ctx, `SELECT intent_id, intent_hash, kind, sender, COALESCE(partition_id, ''), COALESCE(claims, '{}'), COALESCE(batch_id, ''), COALESCE(anchor, '') FROM signed_intents WHERE intent_id=$1`, id).
+		Scan(&r.ID, &r.Hash, &r.Kind, &r.Sender, &r.PartitionID, &r.Claims, &r.BatchID, &r.Anchor)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -404,6 +407,7 @@ type Release struct {
 	// payment before it reserved); it then takes them (decider.go, replay). Not stored.
 	CosignerFreeCancel bool
 	GenRef             string // Bitcoin: the generation of the account key the inputs are under ("1", "2", ...)
+	Anchor             string // Bitcoin: the intent's anchor, recorded with a new intent (see IntentRecord.Anchor)
 	IntentID           string
 	IntentHash         []byte
 	Kind               string
@@ -464,9 +468,9 @@ func (t *GuardTx) IdentityConflict(ctx context.Context, identity string, payload
 // claim make a double release fail even if the lock were bypassed.
 func (t *GuardTx) Record(ctx context.Context, r Release) error {
 	if r.NewIntent {
-		if _, err := t.tx.Exec(ctx, `INSERT INTO signed_intents (intent_id, intent_hash, kind, chain, asset, amount, sender, claims, partition_id, created_at, gen_state, gen_ref)
-			VALUES ($1,$2,$3,$4,$5,$6::numeric,$7,$8,$9,$10, NULLIF($11,''), NULLIF($12,''))`,
-			r.IntentID, r.IntentHash, r.Kind, t.chain, r.Asset, r.Amount.String(), r.Sender, r.Claims, r.PartitionID, r.At, r.GenState, r.GenRef); err != nil {
+		if _, err := t.tx.Exec(ctx, `INSERT INTO signed_intents (intent_id, intent_hash, kind, chain, asset, amount, sender, claims, partition_id, created_at, gen_state, gen_ref, anchor)
+			VALUES ($1,$2,$3,$4,$5,$6::numeric,$7,$8,$9,$10, NULLIF($11,''), NULLIF($12,''), NULLIF($13,''))`,
+			r.IntentID, r.IntentHash, r.Kind, t.chain, r.Asset, r.Amount.String(), r.Sender, r.Claims, r.PartitionID, r.At, r.GenState, r.GenRef, r.Anchor); err != nil {
 			return fmt.Errorf("record intent: %w", err)
 		}
 		for _, m := range r.Members {

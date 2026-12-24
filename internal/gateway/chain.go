@@ -24,6 +24,8 @@ type TxInfo struct {
 	// Destination is who the transaction pays, read from the transaction itself (the recipient of an ERC-20 transfer, not the
 	// token contract). Empty when the chain codec cannot say. Compare it after Canonical.
 	Destination string
+	// AnchorRule: the transaction asks for the anchor rule (Bitcoin, VB3): Claims[0] is the intent's anchor. See Decider.replay.
+	AnchorRule bool
 	// Claims names what the transaction consumes, so that no two intents can both confirm
 	// (EVM: one claim, the sender's nonce; Bitcoin, later: one claim per spent output). A claim is
 	// an opaque string, compared for equality.

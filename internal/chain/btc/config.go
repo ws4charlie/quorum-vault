@@ -75,6 +75,10 @@ type Config struct {
 	ConsolidateMaxFeeRate uint64
 	// MaxBatchOutputs is the most payments any hot shard's batch may carry (0: no batching). The fee caps must let a batch of that size reach MaxFeeRate.
 	MaxBatchOutputs int
+	// AnchorMode builds the kinds that take the zone's anchor rule with it (anchor.go, VB3). AnchorMinConfirmations is the least depth of the anchor
+	// (default SpendConfirmations, and never below it); when no input is that deep the transaction is built without the rule.
+	AnchorMode             bool
+	AnchorMinConfirmations uint64
 }
 
 // HotShardConfig is one hot shard: the partition it serves, its address and the path of its key below the account.
@@ -127,6 +131,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.SpendConfirmations == 0 {
 		c.SpendConfirmations = 2
+	}
+	if c.AnchorMinConfirmations == 0 {
+		c.AnchorMinConfirmations = c.SpendConfirmations
 	}
 	if c.MaxInputs == 0 {
 		c.MaxInputs = 20
@@ -249,6 +256,9 @@ func (c Config) validated() (*validatedConfig, error) {
 	}
 	if c.MaxInputs < 1 || c.SpendConfirmations < 1 {
 		return nil, errors.New("btc: config: max_inputs and spend_confirmations must be positive")
+	}
+	if c.AnchorMinConfirmations < c.SpendConfirmations {
+		return nil, fmt.Errorf("btc: config: anchor_min_confirmations %d is below spend_confirmations %d", c.AnchorMinConfirmations, c.SpendConfirmations)
 	}
 	if c.SweepMaxFeeRate > c.MaxFeeRate {
 		return nil, errors.New("btc: config: sweep_max_fee_rate is above max_fee_rate")

@@ -393,10 +393,16 @@ type BTCFile struct {
 	// SpendConfirmations is the depth at which a withdrawal settles (default 2). MaxInputs, FallbackFeeRate, MaxFeeRate (sat/vB) and
 	// MaxTxFeeSats bound what the builder makes, and must EQUAL the signing zone's (the zone checks the fee-bump reserve against its own caps).
 	SpendConfirmations uint64 `json:"spend_confirmations"`
-	MaxInputs          int    `json:"max_inputs"`
-	FallbackFeeRate    uint64 `json:"fallback_fee_rate"`
-	MaxFeeRate         uint64 `json:"max_fee_rate"`
-	MaxTxFeeSats       uint64 `json:"max_tx_fee_sats"`
+	// AnchorMode builds withdrawals, hot-to-cold moves, batches, drains, sweeps and consolidations under the zone's anchor rule (VB3,
+	// docs/runbooks/btc-anchor-rule.md): input 0 is the deepest reserved input with at least AnchorMinConfirmations (default and minimum
+	// spend_confirmations), and an input that a transaction we did not make spent is replaced instead of parking the withdrawal. Off by default: turn
+	// it on only once every zone party runs a version that knows the rule (a party of the version before refuses such a transaction).
+	AnchorMode             bool   `json:"anchor_mode"`
+	AnchorMinConfirmations uint64 `json:"anchor_min_confirmations"`
+	MaxInputs              int    `json:"max_inputs"`
+	FallbackFeeRate        uint64 `json:"fallback_fee_rate"`
+	MaxFeeRate             uint64 `json:"max_fee_rate"`
+	MaxTxFeeSats           uint64 `json:"max_tx_fee_sats"`
 	// SweepMaxFeeRate (sat/vB) is the most a routine sweep pays (default max_fee_rate); SweepUrgentValue (sats) is the amount from which a sweep
 	// goes regardless, up to max_fee_rate. Both are checked at start.
 	SweepMaxFeeRate  uint64 `json:"sweep_max_fee_rate"`
@@ -589,7 +595,7 @@ func (c *Config) buildBTC(cf ChainFile) error {
 		Confirmations: b.Confirmations, AccountXpub: b.AccountXpub, HotAddresses: b.HotAddresses, BatchBlocks: b.BatchBlocks,
 		SpendConfirmations: b.SpendConfirmations, MaxInputs: b.MaxInputs, FallbackFeeRate: b.FallbackFeeRate, MaxFeeRate: b.MaxFeeRate,
 		MaxTxFeeSats: b.MaxTxFeeSats, SweepMaxFeeRate: b.SweepMaxFeeRate, SweepUrgentValue: b.SweepUrgentValue,
-		ConsolidateAbove: b.ConsolidateAbove, ConsolidateMaxFeeRate: b.ConsolidateMaxFeeRate}
+		ConsolidateAbove: b.ConsolidateAbove, ConsolidateMaxFeeRate: b.ConsolidateMaxFeeRate, AnchorMode: b.AnchorMode, AnchorMinConfirmations: b.AnchorMinConfirmations}
 	if fc := b.FeeCapsChange; fc != nil {
 		if len(fc.Approvers) > 0 || fc.MinApprovers != 0 || fc.MaxChangeAge != "" {
 			return errors.New("custody: config: fee_caps_change.approvers, min_approvers and max_change_age are retired: the core keeps no approver list (the zone's registry is the rule); write \"fee_caps_change\": {} (docs/runbooks/btc-fee-caps.md)")

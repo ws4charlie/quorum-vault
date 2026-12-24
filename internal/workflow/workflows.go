@@ -406,6 +406,47 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 		case custody.AttemptCancelled:
 			return txResult{Kind: txCancelled, Hash: n.Hash}, nil
 		case custody.AttemptConsumed:
+			// Bitcoin, anchor rule (VB3): an input other than the anchor was spent by a transaction we did not make. That is books vs chain drift, not a
+			// compromise: the input is quarantined and a replacement under the same intent takes a free output in its place, keeping the anchor and every
+			// good input. The anchor itself gone is a real foreign spend: parked below, with the outpoint. Executions that started before this see
+			// DefaultVersion and park as before (replay-safe).
+			parkWhy := ""
+			if track == custody.OwnerTrack(custody.Owner{Kind: o.Kind, ID: o.ID}) && workflow.GetVersion(ctx, "btc-anchor-replace", workflow.DefaultVersion, 1) >= 1 {
+				var g custody.GoneInputs
+				if err := call(ctx, buildOpts(ctx), &g, a.ReplaceGoneInputs, o, replacements+1); err != nil {
+					alert("an input was spent by a transaction we did not make, and its replacement could not be built: " + err.Error())
+					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
+				if g.Wait {
+					if err := workflow.Sleep(ctx, max(t.HotPoll, time.Second)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
+				if g.Job != "" {
+					replacements++
+					rr, err := waitJob(ctx, g.Job)
+					if err != nil {
+						return txResult{}, err
+					}
+					if rr.Status == custody.JobDone {
+						if err := broadcast(g.Job); err != nil {
+							return txResult{}, err
+						}
+					} else {
+						alert("the replacement of an input spent by a transaction we did not make was not signed: " + rr.Reason)
+						if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+							return txResult{}, err
+						}
+					}
+					stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
+					continue
+				}
+				parkWhy = g.Park
+			}
 			// The chain's nonce is past ours and none of our attempts mined: a
 			// transaction we did not make used it, so the hot key signed something
 			// outside this system. Our transaction can never mine. Keep the hold,
@@ -415,9 +456,15 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			// so. The same steps either way (only text changes), so no version is needed: replay compares the commands, not the log or the
 			// activity's arguments.
 			var where string
-			_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
+			if parkWhy != "" {
+				where = parkWhy
+			} else {
+				_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
+			}
 			what, reason := "the hot wallet nonce was used by a transaction this system did not make; possible key compromise", "nonce consumed by an unknown transaction ("+where+")"
-			if strings.HasPrefix(where, chain.ForeignSpend) {
+			if parkWhy != "" {
+				what, reason = where+"; possible key compromise", where
+			} else if strings.HasPrefix(where, chain.ForeignSpend) {
 				what, reason = where+"; possible key compromise or books vs chain drift", where
 			}
 			workflow.GetLogger(ctx).Error("ALERT: "+what, "owner", o.Kind+" "+o.ID, "where", where)

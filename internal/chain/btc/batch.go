@@ -220,6 +220,9 @@ func (a *Adapter) BuildBatch(ctx context.Context, tx pgx.Tx, batchID, partitionI
 	}
 	change := sum - pay - fee // the selection keeps at least the fee cap's room and a dust change above the payments
 	p.Outputs = append(p.Outputs, PayloadOutput{Address: sh.address, Value: change})
+	if err := a.anchorFirst(ctx, &p); err != nil {
+		return BatchBuild{}, err
+	}
 	built, err := BuildUnsigned(p, a.acct)
 	if err != nil {
 		return BatchBuild{}, err

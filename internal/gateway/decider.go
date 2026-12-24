@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -346,6 +347,9 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 			rel.Parent = info.Parent // kinds that keep a change: a child may pull them in later
 		}
 		rel.CosignerFreeCancel = intent.Kind == "cancel" && cc.Family == FamilyBTC && genState == "compromised" && d.mode == ModeCosigner
+		if err := anchorOf(intent.Kind, info, &rel); err != nil {
+			return err
+		}
 		return d.admit(ctx, gt, codec, job, intent, rec, &rel, info, key, v, arec, now)
 	})
 	if err != nil {
@@ -763,12 +767,31 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 		if prior != nil && prior.IntentID != i.ID {
 			return nil, reject(ReasonIntentChanged, "digest was signed for intent %s", prior.IntentID)
 		}
-		if prior == nil && (!sameSet(rec.Claims, rel.Claims) || rec.Sender != rel.Sender) {
+		switch {
+		case prior != nil:
+		case rec.Anchor != "" && anchorReplaces[rec.Kind]:
+			// The anchor rule (VB3): every digest of the intent spends its anchor as input 0, under the same sender, so at most one of them can ever
+			// confirm, and a transaction for the intent that does not spend it (a disjoint one) is refused. Inputs nobody holds may join (they are
+			// taken below); an input another intent or a cancel holds may not.
+			if rec.Sender != rel.Sender || len(rel.Claims) == 0 || rel.Claims[0] != rec.Anchor {
+				first := ""
+				if len(rel.Claims) > 0 {
+					first = rel.Claims[0]
+				}
+				return nil, reject(ReasonAnchor, "intent %s is anchored at %s of %s: every digest spends it as input 0, this one spends %s of %s first", i.ID, rec.Anchor, rec.Sender, first, rel.Sender)
+			}
+		case !sameSet(rec.Claims, rel.Claims) || rec.Sender != rel.Sender:
 			// A new digest for a known intent is only a replacement that consumes the same things.
 			return nil, reject(ReasonNonceChanged, "intent %s was signed against %v of %s, not %v", i.ID, rec.Claims, rec.Sender, rel.Claims)
 		}
 		for _, c := range rel.Claims {
-			if cl := claims[c]; cl == nil || cl.IntentID != i.ID {
+			switch cl := claims[c]; {
+			case cl != nil && cl.IntentID == i.ID:
+			case cl == nil && prior == nil && rec.Anchor != "" && anchorReplaces[rec.Kind]:
+				rel.NewClaims = append(rel.NewClaims, c) // a free input joins the anchored intent
+			case cl != nil && cl.Kind != "cancel" && rec.Anchor != "" && anchorReplaces[rec.Kind]:
+				return nil, reject(ReasonNonceTaken, "%s of %s already signed for intent %s", c, rel.Sender, cl.IntentID)
+			default:
 				// What the intent consumed is gone: a cancel (or another intent) owns it.
 				return nil, reject(ReasonNonceCancel, "%s of %s no longer belongs to intent %s", c, rel.Sender, i.ID)
 			}
@@ -876,9 +899,43 @@ func (d *Decider) strictCancel(ctx context.Context, gt *GuardTx, i signjob.Inten
 	if orec.PartitionID != i.PartitionID {
 		return reject(ReasonCancelClaims, "the claims belong to intent %s of partition %q, the cancel is for partition %q", owner, orec.PartitionID, i.PartitionID)
 	}
+	if orec.Anchor != "" {
+		// An anchored intent (VB3): the cancel spends its anchor, so it replaces every version of the intent, and any of the other inputs the intent
+		// holds (all of them are this intent's: checked above). It may leave out an input that is gone from the chain.
+		if !slices.Contains(rel.Claims, orec.Anchor) {
+			return reject(ReasonCancelClaims, "intent %s is anchored at %s: a cancel of it spends the anchor, this one spends %v", owner, orec.Anchor, rel.Claims)
+		}
+		return nil
+	}
 	if !sameSet(orec.Claims, rel.Claims) {
 		return reject(ReasonCancelClaims, "the cancel spends %d inputs, intent %s claimed %d: a cancel spends exactly the inputs of the attempt it frees", len(rel.Claims), owner, len(orec.Claims))
 	}
+	return nil
+}
+
+// anchorKinds are the intents that may ask for the anchor rule (VB3, design §1). Each records an anchor, so a cancel of it must spend the anchor and may
+// leave out an input that is gone from the chain. anchorReplaces are those whose replacements follow the anchor rule too (a later digest may swap a gone
+// input for a free one): their inputs are not bound to their amount. A sweep and a consolidation, whose amount is the sum of their inputs, keep the
+// same-set rule for replacements; a bad input there means a cancel that leaves it out, then a new intent. A drain's amount is the sum too, so for it a
+// replacement can only swap inputs of equal total. A cancel and a CPFP child take no anchor.
+var (
+	anchorKinds    = map[string]bool{"withdrawal": true, "to-cold": true, signjob.KindBatch: true, signjob.KindDrain: true, "sweep": true, "consolidate": true}
+	anchorReplaces = map[string]bool{"withdrawal": true, "to-cold": true, signjob.KindBatch: true, signjob.KindDrain: true}
+)
+
+// anchorOf sets rel.Anchor when the transaction asks for the anchor rule (TxInfo.AnchorRule): input 0's claim. The guard records it only with a new
+// intent; for a known one the recorded anchor (or its absence) decides.
+func anchorOf(kind string, info TxInfo, rel *Release) error {
+	if !info.AnchorRule {
+		return nil
+	}
+	if !anchorKinds[kind] {
+		return reject(ReasonAnchor, "a %s does not take the anchor rule", kind)
+	}
+	if len(info.Claims) == 0 {
+		return reject(ReasonAnchor, "the anchor rule needs an input 0")
+	}
+	rel.Anchor = info.Claims[0]
 	return nil
 }
 

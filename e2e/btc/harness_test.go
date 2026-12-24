@@ -418,6 +418,8 @@ type opts struct {
 	conf       uint64 // default 6
 	// withdraw starts the whole withdrawal path: the signing gateway and party B's cosigner, one hot shard, approvers and the automated key.
 	withdraw bool
+	// anchorMode builds withdrawals under the zone's anchor rule (chain.btc.anchor_mode).
+	anchorMode bool
 	// failpoint arms the first worker ("withdrawal.after_build", ...): it exits there, and the test restarts it without.
 	failpoint string
 	// maxFeeRate is the builder's fee rate ceiling in sat/vB (default 50, withdrawals only): the fee cap of a transaction is that times its size (a valid

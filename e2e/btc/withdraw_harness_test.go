@@ -43,6 +43,7 @@ func (s *system) setupWithdrawals(o opts) {
 	s.part = "qv-us/" + s.chain + "/BTC/hot/omnibus/0"
 	s.cf.Chain.BTC.HotShards = []custody.BTCShardFile{{Address: s.hotAddr, Path: []uint32{1, 0}}}
 	s.cf.Chain.BTC.SpendConfirmations = 2
+	s.cf.Chain.BTC.AnchorMode = o.anchorMode
 	s.cf.Chain.BTC.MaxFeeRate = 50
 	s.cf.Chain.BTC.MaxTxFeeSats = 100_000 // at least max_fee_rate x the largest transaction (20 inputs: 50 x 1445 = 72,250): the start-up check
 	if o.maxFeeRate > 0 {

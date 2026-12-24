@@ -1020,6 +1020,13 @@ func (a *Activities) EnqueueReplacement(ctx context.Context, o OwnerArg, track s
 	return id, nonRetry(err)
 }
 
+// ReplaceGoneInputs enqueues the n-th replacement of an owner whose outcome is consumed, under the anchor rule (Bitcoin, VB3): see
+// custody.Service.ReplaceGoneInputs. Job empty and Park empty: the owner cannot be replaced that way (park as before).
+func (a *Activities) ReplaceGoneInputs(ctx context.Context, o OwnerArg, n int) (custody.GoneInputs, error) {
+	r, err := a.D.Svc.ReplaceGoneInputs(ctx, o.owner(), n)
+	return r, nonRetry(err)
+}
+
 // EnqueueCPFP builds and enqueues the n-th CPFP child (or bump of it) that pulls the owner's stuck send in (Bitcoin).
 func (a *Activities) EnqueueCPFP(ctx context.Context, o OwnerArg, n int) (string, error) {
 	id, err := a.D.Svc.EnqueueCPFP(ctx, o.owner(), n)

@@ -15,7 +15,7 @@ The core writes a job with three parts: what the approvers agreed to in plain wo
 1. Enough different people approved it, and the requester is not one of them. The requester's name is part of what the approvers sign, so the zone checks this itself.
 2. Read back, the transaction does exactly what the approvers agreed to, and nothing else.
 3. The destination is allowed by the zone's own rules.
-4. The same job has never been signed with different content.
+4. The same job has never been signed with different content. A later version of a Bitcoin payment must spend the same inputs, or, under the anchor rule, the same first input with a higher fee ([runbook](runbooks/btc-anchor-rule.md)).
 
 Jobs that nobody requests, such as sweeps and moves to cold, have no requester and follow the zone's own rules. Approvals in the older format no longer count ([runbook](runbooks/intent-v2-upgrade.md)).
 

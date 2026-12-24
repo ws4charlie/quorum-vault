@@ -357,6 +357,31 @@ type InputChecker interface {
 	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (held bool, holder string, err error)
 }
 
+// InputReplacer is implemented by a chain cell whose intents can be anchored (Bitcoin, VB3: the zone's anchor rule). When the outcome of an owner is
+// consumed (an input of its newest attempt was spent by a transaction this system did not make), ReplaceGoneInputs builds, in tx, a replacement under
+// the same intent: the anchor stays input 0, every gone non-anchor input is quarantined (books vs chain drift), free outputs take their place, and the
+// fee is higher than every earlier attempt's. Every good input is kept.
+//
+// It returns ErrNotAnchored when the owner's attempt was not built under the anchor rule, or its kind cannot swap inputs (a sweep, a consolidation, a
+// drain: their amount is the sum of their inputs; or the owner is on its cancel track): the caller parks as before. It returns an *AnchorSpentError
+// when the anchor itself is gone: a real foreign spend, which no replacement can survive. Gone lists what was quarantined.
+type InputReplacer interface {
+	ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (u UnsignedTx, gone []MissingInput, err error)
+}
+
+// ErrNotAnchored: the owner cannot be replaced under the anchor rule (see InputReplacer).
+var ErrNotAnchored = errors.New("chain: not an anchored attempt")
+
+// ErrNothingGone: every input of the owner's newest attempt is still on chain: there is nothing to replace (the caller looks again).
+var ErrNothingGone = errors.New("chain: no input of the attempt is gone")
+
+// AnchorSpentError: the anchor of an anchored owner was spent by a transaction this system did not make.
+type AnchorSpentError struct{ Outpoint string }
+
+func (e *AnchorSpentError) Error() string {
+	return "chain: the anchor " + e.Outpoint + " was spent by a transaction this system did not make"
+}
+
 // BooksChainDiffer is implemented by a chain cell that keeps its own outputs and can quarantine those the chain does not have (Bitcoin): Reconcile
 // records what it saw and quarantines a row gone in two runs in a row, and an operator resolves a quarantined output.
 type BooksChainDiffer interface {
