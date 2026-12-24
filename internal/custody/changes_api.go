@@ -153,7 +153,7 @@ func (a *API) changeApprove(w http.ResponseWriter, r *http.Request) {
 		a.failChange(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"change": c.ID, "status": c.EffectiveStatus(a.svc.Now()), "approvals": len(c.Approvals), "approvals_required": a.svc.ChangeApprovalsRequired()})
+	writeJSON(w, http.StatusOK, map[string]any{"change": c.ID, "status": c.EffectiveStatus(a.svc.Now()), "approvals": len(c.Approvals), "approvals_required": a.svc.ChangeApprovalsRequiredFor(c.Kind)})
 }
 
 func (a *API) changeReject(w http.ResponseWriter, r *http.Request) {

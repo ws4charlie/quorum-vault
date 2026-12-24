@@ -5,6 +5,7 @@ images:
   gateway: { digest: "", tag: local, repository: qv-image/qv-gateway-dev }     # the -dev image has SoftHSM2
   tools:   { digest: "", tag: local, repository: qv-image/qv-tools-signing }
 env: dev
+writeoffVerdictKey: { secretName: qv-gateway-writeoff-verdict }   # made by the kind setup (signing.sh: a random seed, kept in the lane's secrets dir, never in git)
 hsm:
   mode: softhsm
   pin: { secretName: qv-gateway-hsm-pin }       # made by the kind setup (random, gitignored), keys `pin` and `so-pin`

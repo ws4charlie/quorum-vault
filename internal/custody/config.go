@@ -21,6 +21,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
 )
 
@@ -58,6 +59,16 @@ type File struct {
 	// WalletAlerts are the optional thresholds of the console's wallet list: a wallet whose balance of the asset is below the amount shows status
 	// low_balance. Informational only (Gate keeps its own threshold for its wallet); nothing in the core decides from it.
 	WalletAlerts []WalletAlertFile `json:"wallet_alerts,omitempty"`
+	// WriteoffVerdictKeys are the signing zone's verdict public keys (VW1-fix2a, internal/change/verdict.go): the core books a btc_writeoff only on a
+	// verdict signed under one of them, and Reconcile checks every applied write-off's verdict against them on every run. More than one: a rotation (add
+	// the new key, switch the zone, keep the old one while any kept verdict was signed under it). Absent: the core takes no write-off request.
+	WriteoffVerdictKeys []VerdictKeyFile `json:"writeoff_verdict_keys,omitempty"`
+}
+
+// VerdictKeyFile is one zone verdict public key: its kid and the 32-byte Ed25519 key in hex.
+type VerdictKeyFile struct {
+	Kid       string `json:"kid"`
+	PublicKey string `json:"public_key"`
 }
 
 // WalletAlertFile is one threshold: for a hot shard (Shard, e.g. qv-us/evm-kind/omnibus/1) or a configured cold address (Address), the asset (its
@@ -309,11 +320,13 @@ type Config struct {
 	ActivityTimeout time.Duration // 0 = the workflows' production activity timeouts
 	ColdLimits      map[string]HotLimits
 	// ColdRetiring is ColdFile.Retiring in the form of the family's addresses (an evm address in hex, a canonical bitcoin address, a base58 Solana address).
-	ColdRetiring     map[string]string
-	WalletAlerts     []WalletAlert // the console's low-balance thresholds (File.WalletAlerts)
-	ColdPlanInterval time.Duration
-	DrainWindow      time.Duration // the not_after of a drain intent, from now
-	DrainRetryAfter  time.Duration // how long a generation is left alone after the zone refused a drain move
+	ColdRetiring map[string]string
+	WalletAlerts []WalletAlert // the console's low-balance thresholds (File.WalletAlerts)
+	// WriteoffVerdictKeys: see File.WriteoffVerdictKeys.
+	WriteoffVerdictKeys []change.VerdictKey
+	ColdPlanInterval    time.Duration
+	DrainWindow         time.Duration // the not_after of a drain intent, from now
+	DrainRetryAfter     time.Duration // how long a generation is left alone after the zone refused a drain move
 	// RebalanceTargets: the target per hot partition ID; empty when rebalance is not configured.
 	RebalanceTargets map[string]*big.Int
 	RefillTokenGas   uint64
@@ -818,6 +831,21 @@ func (f File) Build() (*Config, error) {
 	}
 	if err := c.buildWalletAlerts(f.WalletAlerts); err != nil {
 		return nil, err
+	}
+	for i, k := range f.WriteoffVerdictKeys {
+		if err := change.ValidKid(k.Kid); err != nil {
+			return nil, fmt.Errorf("custody: config: writeoff_verdict_keys[%d]: %w", i, err)
+		}
+		pub, err := change.ParseVerdictPublicKey(k.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("custody: config: writeoff_verdict_keys[%d]: %w", i, err)
+		}
+		for _, o := range c.WriteoffVerdictKeys {
+			if o.Kid == k.Kid || o.Key.Equal(pub) {
+				return nil, fmt.Errorf("custody: config: writeoff_verdict_keys[%d]: kid %q or its key is listed twice", i, k.Kid)
+			}
+		}
+		c.WriteoffVerdictKeys = append(c.WriteoffVerdictKeys, change.VerdictKey{Kid: k.Kid, Key: pub})
 	}
 	return c, nil
 }

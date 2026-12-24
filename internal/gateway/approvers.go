@@ -108,6 +108,9 @@ type RetiredAfter struct {
 	Keysets   int64 `json:"keysets"`   // the keyset records' sequence number
 	Gate      int64 `json:"gate"`      // the Gate setting's version
 	Shards    int64 `json:"shards"`    // the shard records' version (V14a)
+	// Writeoff bounds the btc_writeoff approvals (VW2) by TIME, as write-offs have no sequence: a retired operator's approval counts only for a write-off
+	// whose change was created at or before this unix time (seconds). 0: none.
+	Writeoff int64 `json:"writeoff,omitempty"`
 }
 
 // The logs an operator signature is judged for (VerifyOptions.Stream).
@@ -115,7 +118,8 @@ const (
 	StreamApprovers = "approvers"
 	StreamKeysets   = "keysets"
 	StreamGate      = "gate"
-	StreamShards    = "shards" // the shard_activation records (V14a)
+	StreamShards    = "shards"   // the shard_activation records (V14a)
+	StreamWriteoff  = "writeoff" // the btc_writeoff approvals (VW2); Seq is the change's created_at in unix seconds
 )
 
 func (r RetiredAfter) bound(stream string) int64 {
@@ -128,6 +132,8 @@ func (r RetiredAfter) bound(stream string) int64 {
 		return r.Gate
 	case StreamShards:
 		return r.Shards
+	case StreamWriteoff:
+		return r.Writeoff
 	}
 	return 0
 }
@@ -342,7 +348,7 @@ func (o *OperatorsFile) build(approverKeys map[string]string) (*OperatorConfig, 
 			fold[strings.ToLower(who)] = foldEntry{name: name, identity: who, active: k.RetiredAfter == nil}
 		}
 		if r := k.RetiredAfter; r != nil {
-			if r.Approvers < 0 || r.Keysets < 0 || r.Gate < 0 {
+			if r.Approvers < 0 || r.Keysets < 0 || r.Gate < 0 || r.Shards < 0 || r.Writeoff < 0 {
 				return nil, fmt.Errorf("gateway: config: operator %q: retired_after numbers are not negative", name)
 			}
 			oc.Retired[name] = *r

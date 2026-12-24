@@ -20,3 +20,7 @@ coverage.out
 /kindwd
 /kindzone
 /mkbucket
+
+# private keys are generated at setup, never committed (ci/tracked-files.sh fails on them too)
+*.key
+*.seed

@@ -47,6 +47,8 @@ const usage = `usage: qv-approve <command> [flags]
 
   show <withdrawal>      fetch the intent, recompute its hash, print every field
   approve <withdrawal>   the same, then ask the security key to approve it
+  show-change <change>   fetch a change request's statement, recompute its hash, print its fields (a btc_writeoff: outpoint, value, account, incident, reason)
+  approve-change <change>  the same, then ask the security key to approve it
   enrol                  make a credential on the security key and print the approver entry for the operators
 
 flags (each also has an environment variable):
@@ -93,7 +95,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return 2
 	}
 	cmd, args := args[0], args[1:]
-	if cmd != "show" && cmd != "approve" && cmd != "enrol" {
+	if cmd != "show" && cmd != "approve" && cmd != "show-change" && cmd != "approve-change" && cmd != "enrol" {
 		fmt.Fprintf(env.Stderr, "qv-approve: unknown command %q\n\n%s", cmd, usage)
 		return 2
 	}
@@ -135,6 +137,12 @@ func Run(ctx context.Context, args []string, env Env) int {
 			return 2
 		}
 		err = c.showOrApprove(ctx, pos[0])
+	case "show-change", "approve-change":
+		if len(pos) != 1 {
+			fmt.Fprintf(env.Stderr, "qv-approve %s: give exactly one change id\n", cmd)
+			return 2
+		}
+		err = c.showOrApproveChange(ctx, pos[0])
 	case "enrol":
 		if len(pos) != 0 {
 			fmt.Fprintln(env.Stderr, "qv-approve enrol: takes no argument")
@@ -397,33 +405,11 @@ func (c *cli) showOrApprove(ctx context.Context, id string) error {
 			return errors.New("not approved: the confirmation did not match")
 		}
 	}
-	// What a browser would write into clientDataJSON; the origin is the one this CLI is configured with.
-	cd, _ := json.Marshal(struct {
-		Type        string `json:"type"`
-		Challenge   string `json:"challenge"`
-		Origin      string `json:"origin"`
-		CrossOrigin bool   `json:"crossOrigin"`
-	}{"webauthn.get", base64.RawURLEncoding.EncodeToString(ch.Hash[:]), origin, false})
-	req := ctap.AssertRequest{RPID: rpID, CredentialID: credID, ClientDataHash: sha256.Sum256(cd)}
-	as, err := c.key().GetAssertion(ctx, req)
-	if err != nil {
-		return fmt.Errorf("the key gave no assertion: %w", err)
-	}
-	flags, err := ctap.ParseAssertion(req, as)
+	wa, err := c.assert(ctx, ch.Hash, rpID, origin, credID)
 	if err != nil {
 		return err
 	}
-	if flags&ctap.FlagUV == 0 {
-		return errors.New("not sent: the key did not report user verification (no PIN or biometric), and the signing zone would refuse this approval. Set a PIN on the key and try again")
-	}
-	if flags&ctap.FlagUP == 0 {
-		return errors.New("not sent: the key did not report that you were present (touch)")
-	}
-	b64 := base64.RawURLEncoding.EncodeToString
-	code, hdr, b, err := c.core(ctx, http.MethodPost, "/v2/withdrawals/"+url.PathEscape(id)+"/approvals", map[string]any{
-		"actor":    actor,
-		"webauthn": map[string]string{"credential_id": b64(credID), "authenticator_data": b64(as.AuthData), "client_data_json": b64(cd), "signature": b64(as.Signature)},
-	})
+	code, hdr, b, err := c.core(ctx, http.MethodPost, "/v2/withdrawals/"+url.PathEscape(id)+"/approvals", map[string]any{"actor": actor, "webauthn": wa})
 	if err != nil {
 		return err
 	}
@@ -439,6 +425,34 @@ func (c *cli) showOrApprove(ctx context.Context, id string) error {
 	_ = json.Unmarshal(b, &ok)
 	c.out("\nApproval accepted by the core (approvals so far: %d).\nThe core only stores it. The signing zone checks it when it signs: if the origin, credential or user verification is wrong, the withdrawal fails with 'gateway refused'. Check its status.\n", ok.Approvals)
 	return nil
+}
+
+// assert asks the security key for an assertion over hash (the WebAuthn challenge) and returns it as the core's approval body takes it.
+func (c *cli) assert(ctx context.Context, hash [32]byte, rpID, origin string, credID []byte) (map[string]string, error) {
+	// What a browser would write into clientDataJSON; the origin is the one this CLI is configured with.
+	cd, _ := json.Marshal(struct {
+		Type        string `json:"type"`
+		Challenge   string `json:"challenge"`
+		Origin      string `json:"origin"`
+		CrossOrigin bool   `json:"crossOrigin"`
+	}{"webauthn.get", base64.RawURLEncoding.EncodeToString(hash[:]), origin, false})
+	req := ctap.AssertRequest{RPID: rpID, CredentialID: credID, ClientDataHash: sha256.Sum256(cd)}
+	as, err := c.key().GetAssertion(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("the key gave no assertion: %w", err)
+	}
+	flags, err := ctap.ParseAssertion(req, as)
+	if err != nil {
+		return nil, err
+	}
+	if flags&ctap.FlagUV == 0 {
+		return nil, errors.New("not sent: the key did not report user verification (no PIN or biometric), and the signing zone would refuse this approval. Set a PIN on the key and try again")
+	}
+	if flags&ctap.FlagUP == 0 {
+		return nil, errors.New("not sent: the key did not report that you were present (touch)")
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	return map[string]string{"credential_id": b64(credID), "authenticator_data": b64(as.AuthData), "client_data_json": b64(cd), "signature": b64(as.Signature)}, nil
 }
 
 func (c *cli) enrol(ctx context.Context) error {

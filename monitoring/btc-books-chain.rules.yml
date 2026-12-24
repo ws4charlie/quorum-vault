@@ -4,6 +4,8 @@
 #   qv_btc_books_chain_diffs{chain,kind}      differences at the last consistent read, every kind at 0 from the first read
 #   qv_btc_books_chain_diff_runs{chain,kind}  consistent reads in a row with that kind above 0
 #   qv_btc_books_chain_last_read_timestamp_seconds{chain}  the last consistent read (0 from start until the first: the core's Reconcile timer publishes it)
+#   qv_btc_writeoff_pending{chain}        resolved spent outputs still in the ledger (no write-off applied) at the last consistent read
+#   qv_btc_writeoff_pending_sats{chain}   their value in satoshis
 #
 # The rule is "above 0 in 2 consecutive runs" (one run is not enough: a row is gone from the chain for a moment between a transaction of ours confirming and
 # Settle recording it). It reads the run count, not a `for:` duration, so it follows the Reconcile runs whatever their interval. A row gone from the chain with no
@@ -11,6 +13,8 @@
 # A quarantined output the chain has after all (quarantined_on_chain) opens a ticket at the first read: an operator verifies and restores it.
 # No consistent read for 20 minutes (4 timer intervals; 0 from start counts as none) pages: the books are not being checked, and nothing is
 # quarantined (a node behind the books, reads that keep being skipped, the timer stopped).
+# An output resolved spent and not written off for 24 hours opens a ticket: the loss is still in the ledger and Reconcile is not Clean until two people approve
+# the write-off (POST /v2/btc/writeoffs, then the change's approvals).
 groups:
   - name: qv-btc-books-chain
     rules:
@@ -39,3 +43,23 @@ groups:
         annotations:
           summary: "No consistent Reconcile read of the Bitcoin books against the chain for 20 minutes"
           description: "Nothing is checked or quarantined. The core log says why: 'the node is behind the books', skipped chain comparisons, or 'reconcile timer: the run failed' (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcWriteoffPending
+        expr: max by (chain) (qv_btc_writeoff_pending) > 0
+        for: 24h
+        labels: {severity: ticket}
+        annotations:
+          summary: "A Bitcoin output resolved spent has awaited its write-off for 24 hours"
+          description: "{{ $value }} resolved spent outputs are still in the ledger, so Reconcile is not Clean (awaiting_writeoff lists them). Request a write-off of each with POST /v2/btc/writeoffs and have two other people approve it (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcWriteoffVerdictInvalid
+        expr: max by (chain) (qv_btc_writeoff_verdict_invalid) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "A Bitcoin write-off's zone verdict does not verify"
+          description: "{{ $value }} write-offs carry a zone verdict that does not verify under the core's writeoff_verdict_keys: a verdict written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured. Nothing more is booked for them; Reconcile names them under writeoff_verdicts (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcWriteoffUnverified
+        expr: max by (chain) (qv_btc_writeoff_unverified_seconds) > 3600
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "An approved Bitcoin write-off has waited more than an hour for the zone to verify it"
+          description: "The oldest approved write-off has waited {{ $value | humanizeDuration }} for the signing zone's verdict, so nothing is booked. Check that qv-gateway runs with an operators section and a change_org, and its log for the write-off verifier (docs/runbooks/btc-books-vs-chain.md)."

@@ -3,7 +3,7 @@
 //
 //	kindcfg chain  -rpc URL -hot ADDR                         deploys the deposit factory on the local chain (destination = the hot address), funds the hot address with gas money,
 //	                                                          prints {"factory","height"} (JSON)
-//	kindcfg gen    -keys keys.json -factory ADDR -height N -btc-height N -auto-seed FILE -out DIR -pins pins.json -btc-rpc URL -btc-user U -btc-pass-file F
+//	kindcfg gen    -keys keys.json -factory ADDR -height N -btc-height N -auto-seed FILE -out DIR -pins pins.json -btc-rpc URL -btc-user U -btc-pass-file F [-verdict-seed FILE]
 //	                                                          writes signing.json (gateway), cosigner.json (the same rules without signers), custody-evm.json and custody-btc.json
 //	kindcfg fundshard -cfg custody-evm.json -rpc URL -dsn DSN -shard N -eth M     puts M ETH on a shard of the core's REGISTRY (V14b: its index continues the config's) on the local chain (anvil_setBalance) and in
 //	                                                          the books (FundHot), after reading the registry: the operator's funding step of a shard the zone and the core added at run time
@@ -39,6 +39,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
@@ -46,7 +47,9 @@ import (
 const (
 	evmChain = "evm-kind"
 	btcChain = "btc-kind"
-	entity   = "qv-us"
+	// verdictKid names the lane's zone verdict key (VW1-fix2a)
+	verdictKid = "kind-zone-1"
+	entity     = "qv-us"
 )
 
 // chainID is the EVM chain id of the lane's anvil, from QV_KIND_CHAIN_ID (laneChainID).
@@ -216,6 +219,7 @@ func gen(args []string) error {
 	btcRPC := fs.String("btc-rpc", "http://bitcoind:18443", "bitcoind's address as the business pods see it")
 	btcUser := fs.String("btc-user-file", "", "file with bitcoind's RPC user")
 	btcPass := fs.String("btc-pass-file", "", "file with bitcoind's RPC password")
+	verdictSeed := fs.String("verdict-seed", "", "the zone's write-off verdict key seed file (hex); the gateway reads it from the Secret, the BTC core gets its public key")
 	fs.Parse(args)
 	var k keysFile
 	var pins pinsFile
@@ -278,6 +282,19 @@ func gen(args []string) error {
 		Withdrawal: wf, Scan: custody.ScanFile{Interval: "2s", StartHeight: *btcHeight}}
 	cfBTC.Withdrawal.Tiers = tiers("BTC")
 	cfBTC.Cold = custody.ColdFile{Addresses: map[string]string{"omnibus/native": btcCold}, PlanInterval: "30s"}
+	var verdictKey *gateway.VerdictKeyFile
+	if *verdictSeed != "" { // VW1-fix2a: the zone signs write-off verdicts with it; the core books only what verifies under its public key
+		b, err := os.ReadFile(*verdictSeed)
+		if err != nil {
+			return err
+		}
+		vk, err := change.ParseVerdictPrivateKey(b)
+		if err != nil {
+			return fmt.Errorf("%s: %w", *verdictSeed, err)
+		}
+		cfBTC.WriteoffVerdictKeys = []custody.VerdictKeyFile{{Kid: verdictKid, PublicKey: hex.EncodeToString(vk.Public().(ed25519.PublicKey))}}
+		verdictKey = &gateway.VerdictKeyFile{Kid: verdictKid, PrivateKeyFile: "/etc/qv/writeoff-verdict/key"} // the chart's mount (writeoffVerdictKey)
+	}
 
 	if err := os.MkdirAll(*out, 0o700); err != nil {
 		return err
@@ -320,8 +337,9 @@ func gen(args []string) error {
 				SweepsPerHour: 600, WithdrawalsPerHour: 600, CancelsPerHour: 60, ToColdPerHour: 60, ConsolidationsPerHour: 6},
 		},
 	}
+	gf.WriteoffVerdictKey = verdictKey
 	cos := gf
-	cos.Signers, cos.MPCRoute = nil, nil // the cosigner has the zone's rules and trust roots, no signer entries
+	cos.Signers, cos.MPCRoute, cos.WriteoffVerdictKey = nil, nil, nil // the cosigner has the zone's rules and trust roots, no signer entries, no verdict key
 	for name, v := range map[string]gateway.File{"signing.json": gf, "cosigner.json": cos} {
 		p := filepath.Join(*out, name)
 		if err := writeJSON(p, v); err != nil {

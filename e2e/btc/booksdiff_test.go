@@ -1,13 +1,23 @@
 package btce2e
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/ledger"
 )
 
 // coreMetric reads one sample of the core's metrics (-1 when it is not there).
@@ -34,14 +44,27 @@ func (s *system) reconcileRun() {
 	}
 }
 
+// reconcileTimer restarts the core with its Reconcile timer at every (the config's reconcile.interval). The test calls no Reconcile of its own while the
+// timer runs fast: the two would collide in bitcoind, which runs one scantxoutset at a time.
+func (s *system) reconcileTimer(every string) {
+	s.t.Helper()
+	s.core.stop()
+	s.cf.Reconcile.Interval = every
+	s.writeConfig(s.cf)
+	s.startCore()
+}
+
 func (s *system) coreLogHas(sub string) bool { return fileContains(s.core.log, sub) }
 
 // Books vs chain at Reconcile (VB2): a booked available hot output that is spent outside the system (as a leaked key would) is seen by the first
 // Reconcile and quarantined by a later one across a new block, with an ALERT and the metric above 0; a withdrawal is still paid, from the other outputs; restore is
 // refused while the chain lacks the output, and resolve spent closes it and brings the metric back to 0. The output is made with a books row for an
 // output of the node's own wallet, which the wallet then spends. Before VB2 the row stayed available after any number of Reconcile runs.
+// VW1: the output is booked to the hot partition too, so after resolve spent the ledger still holds it: Reconcile names it (awaiting_writeoff, not Clean)
+// until an admin requests the write-off and two other people approve it. VW2: the signing zone verifies the approvals (a forged one is refused, the change
+// cancelled, nothing booked); after its verdict the core's Reconcile timer applies the write-off and Reconcile is Clean.
 func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *testing.T) {
-	s := withdrawalSystem(t, opts{}, 20_000_000, 20_000_000)
+	s := withdrawalSystem(t, opts{console: true}, 20_000_000, 20_000_000)
 	own := s.node.fresh()
 	ftx := s.node.pay(map[string]string{own: btcAmount(30_000_000)})
 	s.node.mine(1, "")
@@ -72,6 +95,12 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	}
 	if _, err := s.pool.Exec(s.ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, created_at) VALUES ($1,$2,$3,30000000,$4,$5, now() - interval '1 day')`,
 		s.chain, ftx, vout, part, path); err != nil {
+		t.Fatal(err)
+	}
+	// and in the ledger, as the operator's own money put into the hot partition (the books hold it like any hot output)
+	if err := custody.InTx(s.ctx, s.pool, func(tx pgx.Tx) error {
+		return ledger.New().Transfer(s.ctx, tx, ledger.TransferReq{ID: "e2e-own-" + op, From: custody.HotAccount(part), To: "opfund:" + s.chain + ":BTC", Amount: big.NewInt(30_000_000)})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var unsigned, sent string
@@ -164,6 +193,113 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	s.reconcileRun()
 	if v := s.coreMetric("qv_btc_books_chain_diffs", gone); v != 0 {
 		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v after resolve spent, want 0", gone, v)
+	}
+
+	// VW1: the ledger still holds the output. Reconcile names it and is not Clean; hot and hot_outputs compare what is left.
+	var rec string
+	if err := s.pool.QueryRow(s.ctx, `SELECT id FROM btc_books_chain_diffs WHERE chain=$1 AND outpoint=$2 AND status='resolved' AND resolution='spent'`, s.chain, op).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	r := s.reconcile()
+	if r.Clean || len(r.failed()) != 1 || r.failed()[0].Name != "awaiting_writeoff" || !strings.Contains(r.failed()[0].Detail, rec) {
+		t.Fatalf("after resolve spent: clean %v, failed %+v", r.Clean, r.failed())
+	}
+	pend := fmt.Sprintf(`chain=%q`, s.chain)
+	if v := s.coreMetric("qv_btc_writeoff_pending", pend); v != 1 {
+		t.Fatalf("qv_btc_writeoff_pending{%s} = %v, want 1", pend, v)
+	}
+	hotBefore := s.posted(custody.HotAccount(part)).Int64()
+	// request: an admin asks, the core builds the payload
+	request := func(key string) (string, []byte) {
+		t.Helper()
+		code, out := s.callWith("POST", "/v2/btc/writeoffs", map[string]string{"X-Actor": "ops", "Idempotency-Key": key},
+			map[string]any{"record": rec, "reason": "spent outside the system (e2e)", "incident": "INC-E2E"})
+		if code != 201 {
+			t.Fatalf("request the write-off: %d %v", code, out)
+		}
+		if p, _ := out["payload"].(map[string]any); p["value_sats"] != "30000000" || p["account"] != custody.HotAccount(part) || p["outpoint"] != op {
+			t.Fatalf("payload %v", out["payload"])
+		}
+		h, err := hex.DecodeString(fmt.Sprint(out["hash"]))
+		if err != nil || len(h) != 32 {
+			t.Fatalf("hash %v", out["hash"])
+		}
+		id, _ := out["change"].(string)
+		return id, h
+	}
+	// approve: an Ed25519 signature of the change's hash with the key given (the zone operator's, or a forger's)
+	approve := func(id, who string, key ed25519.PrivateKey, hash []byte) (int, map[string]any) {
+		return s.callWith("POST", "/v2/changes/"+id+"/approvals", map[string]string{"X-Actor": who}, map[string]any{"actor": who, "signature": hex.EncodeToString(ed25519.Sign(key, hash))})
+	}
+	chStatus := func(id string) string {
+		var st string
+		if err := s.pool.QueryRow(s.ctx, `SELECT status FROM change_requests WHERE id=$1`, id).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	// VW2: a forged approval (bob's name, another key). The core counts two people and approves; the zone refuses it, the timer cancels it, nothing is booked.
+	forged, fh := request("wo-forged-" + rec)
+	_, forger, _ := ed25519.GenerateKey(rand.Reader)
+	if code, out := approve(forged, "ops", s.woKeys["alice"], fh); code != 403 {
+		t.Fatalf("the requester's approval: %d %v", code, out)
+	}
+	if code, out := approve(forged, "alice", s.woKeys["alice"], fh); code != 200 || out["status"] != "pending" {
+		t.Fatalf("alice: %d %v", code, out)
+	}
+	if code, out := approve(forged, "bob", forger, fh); code != 200 || out["status"] != "approved" {
+		t.Fatalf("the forged bob: %d %v", code, out)
+	}
+	s.reconcileTimer("2s") // the timer's ticks apply or cancel write-offs; no GET /v2/reconcile until it is slow again
+	s.waitFor(60*time.Second, "the zone refuses the forged approval and the timer cancels the change", func() bool { return chStatus(forged) == "cancelled" })
+	var zoneErr string
+	if err := s.pool.QueryRow(s.ctx, `SELECT COALESCE(apply_error, '') FROM change_requests WHERE id=$1 AND zone_applied_at IS NULL`, forged).Scan(&zoneErr); err != nil || !strings.Contains(zoneErr, "1 valid signatures") {
+		t.Fatalf("the zone's refusal: %q %v", zoneErr, err)
+	}
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_zone_refused'`, forged).Scan(&audited); err != nil || audited != 1 {
+		t.Fatalf("writeoff_zone_refused audit rows %d %v", audited, err)
+	}
+	if got := s.posted(custody.HotAccount(part)).Int64(); got != hotBefore {
+		t.Fatalf("hot posted %d after the refused write-off, want %d", got, hotBefore)
+	}
+
+	// The real one: alice and bob sign with their zone keys; the zone verifies, the timer applies.
+	id, h := request("wo-" + rec)
+	if code, out := approve(id, "alice", s.woKeys["alice"], h); code != 200 || out["status"] != "pending" {
+		t.Fatalf("alice: %d %v", code, out)
+	}
+	if code, out := approve(id, "bob", s.woKeys["bob"], h); code != 200 || out["status"] != "approved" {
+		t.Fatalf("bob: %d %v", code, out)
+	}
+	s.waitFor(60*time.Second, "the zone verifies the approvals and the timer applies the write-off", func() bool { return chStatus(id) == "applied" })
+	s.reconcileTimer("1h")
+	if got := s.posted(custody.HotAccount(part)).Int64(); got != hotBefore+30_000_000 {
+		t.Fatalf("hot posted %d after the write-off, want %d", got, hotBefore+30_000_000)
+	}
+	if got := s.posted("loss:" + s.chain + ":BTC").Int64(); got != -30_000_000 {
+		t.Fatalf("loss posted %d, want -30000000", got)
+	}
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_output.written_off' AND payload->>'id'=$1`, op).Scan(&audited); err != nil || audited != 1 {
+		t.Fatalf("written_off audit rows %d %v, want 1", audited, err)
+	}
+	if r := s.reconcileClean(); !r.has("writeoff_verdicts") {
+		t.Fatal("Reconcile has no writeoff_verdicts check")
+	}
+	if v := s.coreMetric("qv_btc_writeoff_pending", pend); v != 0 {
+		t.Fatalf("qv_btc_writeoff_pending{%s} = %v after the write-off, want 0", pend, v)
+	}
+	// VW1-fix2a: the zone signed both verdicts with its verdict key; the core logged the key's fingerprint and verified them (writeoff_verdicts above)
+	var nSigned int
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM change_requests WHERE id IN ($1, $2) AND zone_verdict_kid = 'e2e-zone-1' AND octet_length(zone_verdict_sig) = 64`, forged, id).
+		Scan(&nSigned); err != nil || nSigned != 2 {
+		t.Fatalf("signed verdicts %d %v, want 2", nSigned, err)
+	}
+	if !s.coreLogHas(`"zone verdict key"`) {
+		t.Fatal("the core did not log the verdict key's fingerprint")
+	}
+	if v := s.coreMetric("qv_btc_writeoff_verdict_invalid", pend); v != 0 {
+		t.Fatalf("qv_btc_writeoff_verdict_invalid{%s} = %v, want 0", pend, v)
 	}
 }
 
