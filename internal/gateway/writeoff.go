@@ -282,9 +282,10 @@ type PriorVerdict struct {
 func (g *Guard) PriorWriteoffVerdict(ctx context.Context, changeID string, hash []byte) (*PriorVerdict, error) {
 	var typ, ts string
 	var ids []string
+	// the types are literals, not parameters, so a generic plan still matches the partial index's predicate (EventWriteoffVerified, EventWriteoffRefused)
 	err := g.pool.QueryRow(ctx, `SELECT type, payload->>'verified_at', ARRAY(SELECT jsonb_array_elements_text(COALESCE(payload->'operator_identities', '[]'::jsonb)))
-		FROM audit_log WHERE type IN ($1, $2) AND payload->>'change_id' = $3 AND payload->>'change_hash' = $4
-		ORDER BY seq DESC LIMIT 1`, EventWriteoffVerified, EventWriteoffRefused, changeID, hex.EncodeToString(hash)).Scan(&typ, &ts, &ids)
+		FROM audit_log WHERE type IN ('writeoff.verified', 'writeoff.refused') AND payload->>'change_id' = $1 AND payload->>'change_hash' = $2
+		ORDER BY seq DESC LIMIT 1`, changeID, hex.EncodeToString(hash)).Scan(&typ, &ts, &ids)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
