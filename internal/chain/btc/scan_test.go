@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
@@ -29,6 +31,8 @@ type fakeNode struct {
 	estimate    float64         // sat/vB the node answers to estimatesmartfee; 0: no estimate
 	mempoolMin  float64         // sat/vB the node answers to getmempoolinfo as its minimum mempool fee
 	beforeTxOut func()          // called (unlocked state allowed) before gettxout answers, to change the chain between two reads
+	ibd         bool            // getblockchaininfo: initialblockdownload
+	moreHeaders int             // getblockchaininfo: headers beyond the blocks
 }
 
 type out struct {
@@ -55,7 +59,7 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	var res any
 	switch req.Method {
 	case "getblockchaininfo":
-		res = map[string]any{"chain": "regtest"}
+		res = map[string]any{"chain": "regtest", "blocks": len(n.blocks) - 1, "headers": len(n.blocks) - 1 + n.moreHeaders, "initialblockdownload": n.ibd}
 	case "estimatesmartfee":
 		if n.estimate > 0 {
 			res = map[string]any{"feerate": n.estimate / 1e5}
@@ -75,9 +79,25 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 		m := map[string]any{"txid": id}
 		if c > 0 {
 			m["confirmations"] = c
-			m["blockhash"] = "bh"
+			m["blockhash"] = n.blockAt(len(n.blocks) - int(c))
 		}
 		res = m
+	case "getblockheader":
+		var hash string
+		json.Unmarshal(req.Params[0], &hash)
+		h, ok := -1, false
+		for i, b := range n.blocks {
+			if b.Hash == hash {
+				h, ok = i, true
+			}
+		}
+		if !ok {
+			if _, err := fmt.Sscanf(hash, "bh@%d", &h); err != nil {
+				json.NewEncoder(w).Encode(map[string]any{"result": nil, "error": map[string]any{"code": -5, "message": "Block not found"}})
+				return
+			}
+		}
+		res = map[string]any{"hash": hash, "height": max(h, 0), "confirmations": len(n.blocks) - h} // a made-up block deeper than the chain: height 0
 	case "gettxout":
 		var id string
 		var vout int
@@ -130,6 +150,23 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 var nonce int
+
+// blockAt is the hash of the block at height h, or a made-up one (bh@h) for a transaction a test gave more confirmations than the chain has blocks.
+func (n *fakeNode) blockAt(h int) string {
+	if h >= 0 && h < len(n.blocks) {
+		return n.blocks[h].Hash
+	}
+	return fmt.Sprintf("bh@%d", h)
+}
+
+// settle is what the custody service does around Settle: the node is read first (PrepareSettle), then Settle runs in the settlement's transaction.
+func settle(ctx context.Context, a *Adapter, tx pgx.Tx, ownerKind, ownerID, txid string) error {
+	f, err := a.PrepareSettle(ctx, ownerKind, ownerID, txid)
+	if err != nil {
+		return err
+	}
+	return a.Settle(ctx, tx, ownerKind, ownerID, txid, f)
+}
 
 // mine appends a block whose transactions are given (each a list of outputs; the first transaction is a coinbase when coinbase is set).
 func (n *fakeNode) mine(txs ...[]out) { n.mineCB(false, txs...) }

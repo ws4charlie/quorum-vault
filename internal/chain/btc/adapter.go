@@ -109,13 +109,25 @@ func New(ctx context.Context, cfg Config, pool *pgxpool.Pool) (*Adapter, error) 
 		a.view = NewFeeCapsView(static, nil, nil, nil)
 	}
 	var info struct {
-		Chain string `json:"chain"`
+		Chain  string `json:"chain"`
+		Pruned bool   `json:"pruned"`
 	}
 	if err := a.rpc.Call(ctx, &info, "getblockchaininfo"); err != nil {
 		return nil, fmt.Errorf("btc: node: %w", err)
 	}
 	if want := nodeChain(v.Network); info.Chain != want {
 		return nil, fmt.Errorf("btc: node is on %q, config says network %s (%q)", info.Chain, v.Network, want)
+	}
+	// docs/runbooks/btc-node-requirements.md: the cell reads its own confirmed transactions with getrawtransaction (-txindex, which Bitcoin Core does not allow on a
+	// pruned node), and a deep-reorg rollback compares old blocks with the node's.
+	if info.Pruned {
+		return nil, errors.New("btc: the node is pruned; the cell needs a full node with -txindex=1 (docs/runbooks/btc-node-requirements.md)")
+	}
+	if v.Network != "regtest" { // the test nodes keep a wallet: the tests pay and mine with it
+		var wallets []string
+		if err := a.rpc.Call(ctx, &wallets, "listwallets"); err == nil {
+			slog.Warn("btc: the node has its wallet enabled; the cell never uses it: run the node with -disablewallet=1 (docs/runbooks/btc-node-requirements.md)", "chain", v.Chain, "wallets", len(wallets))
+		}
 	}
 	return a, nil
 }

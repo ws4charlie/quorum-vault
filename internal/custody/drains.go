@@ -419,6 +419,10 @@ func (s *Service) SettleDrain(ctx context.Context, id, txHash string, status cha
 	if err != nil {
 		return err
 	}
+	facts, err := s.prepareSettle(ctx, OwnerKindDrain, id, txHash)
+	if err != nil {
+		return err
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanDrain(tx.QueryRow(ctx, `SELECT `+drainCols+` FROM drain_moves WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -435,7 +439,7 @@ func (s *Service) SettleDrain(ctx context.Context, id, txHash string, status cha
 			final, evt, reason = "failed", "drain.failed", "transaction reverted"
 		}
 		if st, ok := s.Chain.(chain.Settler); ok { // the cell's own books (Bitcoin: spent inputs, the output at the successor, or a mined cancel's change)
-			if err := st.Settle(ctx, tx, OwnerKindDrain, id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, OwnerKindDrain, id, txHash, facts); err != nil {
 				return err
 			}
 		}

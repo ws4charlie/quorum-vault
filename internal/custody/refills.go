@@ -472,6 +472,26 @@ func (s *Service) SettleRefill(ctx context.Context, id string, reverted bool) er
 			return err
 		}
 	}
+	// The attempt that confirmed (it may be a replacement), its fee and its block, read before the transaction opens: no node call is made while the
+	// settlement's row locks are held (chain.Settler).
+	var facts chain.SettleFacts
+	var btcHash string
+	if s.Cfg.Family == FamilyBTC && !reverted {
+		oc, err := s.Chain.Outcome(ctx, "refill", id)
+		if err != nil {
+			return err
+		}
+		if oc.State != chain.OutcomeConfirmed {
+			return fmt.Errorf("custody: refill %s has no confirmed attempt yet", id)
+		}
+		btcHash = oc.Hash
+		if fee, err = s.Chain.TxFee(ctx, oc.Hash); err != nil {
+			return err
+		}
+		if facts, err = s.prepareSettle(ctx, "refill", id, oc.Hash); err != nil {
+			return err
+		}
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		r, err := scanRefill(tx.QueryRow(ctx, `SELECT `+refillCols+` FROM refills WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -485,27 +505,14 @@ func (s *Service) SettleRefill(ctx context.Context, id string, reverted bool) er
 				return err
 			}
 		}
-		if s.Cfg.Family == FamilyBTC && !reverted {
-			// The attempt that confirmed may be a replacement: its transaction, its fee, its change.
-			oc, err := s.Chain.Outcome(ctx, "refill", id)
-			if err != nil {
+		if btcHash != "" && !strings.EqualFold(btcHash, r.TxHash) { // the attempt that confirmed is a replacement: its transaction, its fee, its change
+			if _, err := tx.Exec(ctx, `UPDATE refills SET tx_hash=$2 WHERE id=$1`, id, btcHash); err != nil {
 				return err
 			}
-			if oc.State != chain.OutcomeConfirmed {
-				return fmt.Errorf("custody: refill %s has no confirmed attempt yet", id)
-			}
-			if !strings.EqualFold(oc.Hash, r.TxHash) {
-				if _, err := tx.Exec(ctx, `UPDATE refills SET tx_hash=$2 WHERE id=$1`, id, oc.Hash); err != nil {
-					return err
-				}
-				r.TxHash = oc.Hash
-			}
-			if fee, err = s.Chain.TxFee(ctx, oc.Hash); err != nil {
-				return err
-			}
+			r.TxHash = btcHash
 		}
 		if st, ok := s.Chain.(chain.Settler); ok && !reverted { // the cell's own books: the cold inputs spent, the hot output and the cold change recorded
-			if err := st.Settle(ctx, tx, "refill", id, r.TxHash); err != nil {
+			if err := st.Settle(ctx, tx, "refill", id, r.TxHash, facts); err != nil {
 				return err
 			}
 		}

@@ -509,6 +509,12 @@ func (s *Service) SettleSweep(ctx context.Context, id, txHash string, status cha
 	if err != nil {
 		return err
 	}
+	var facts chain.SettleFacts
+	if status == chain.TxConfirmed {
+		if facts, err = s.prepareSettle(ctx, "sweep", id, txHash); err != nil {
+			return err
+		}
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		sw, err := scanSweep(tx.QueryRow(ctx, `SELECT `+sweepCols+` FROM sweeps WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -521,7 +527,7 @@ func (s *Service) SettleSweep(ctx context.Context, id, txHash string, status cha
 			return err
 		}
 		if st, ok := s.Chain.(chain.Settler); ok && status == chain.TxConfirmed { // the cell's own books: spent deposit outputs, a new hot output
-			if err := st.Settle(ctx, tx, "sweep", id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, "sweep", id, txHash, facts); err != nil {
 				return err
 			}
 		}

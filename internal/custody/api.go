@@ -68,6 +68,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /v2/batches/{id}/cancel", a.cancelBatch)
 	a.handle(mux, "GET /v2/reconcile", a.reconcile)
 	a.handle(mux, "POST /v2/btc/utxos/{outpoint}/resolve", a.resolveBTCOutput)
+	a.handle(mux, "POST /v2/btc/reorg/rollback", a.rollbackReorg)
 	a.handle(mux, "GET /v2/refills", a.listRefills)
 	a.handle(mux, "GET /v2/refills/{id}", a.getRefill)
 	a.handle(mux, "POST /v2/refills/{id}/export", a.exportRefill)
@@ -124,7 +125,7 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrGateRegistry):
 		a.log.Error("request failed", "error", err.Error())
 		code, msg = http.StatusServiceUnavailable, "the Gate registry cannot be read; call again"
-	case errors.Is(err, ErrNotPending), errors.Is(err, ErrBatchLocked):
+	case errors.Is(err, ErrNotPending), errors.Is(err, ErrBatchLocked), errors.Is(err, ErrReorgRefused):
 		code, msg = http.StatusConflict, err.Error()
 	default:
 		a.log.Error("request failed", "error", err.Error())
@@ -896,6 +897,30 @@ func (a *API) resolveBTCOutput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"outpoint": r.PathValue("outpoint"), "record": res.Record, "before": res.Before, "after": res.After, "changed": res.Changed, "by": actor})
+}
+
+// rollbackReorg is the deep-reorg rollback (Service.RollbackReorg): body {"apply": false} returns the plan (a dry run, nothing changes);
+// {"apply": true, "fork_height": <the dry run's>, "reason": "..."} carries it out.
+func (a *API) rollbackReorg(w http.ResponseWriter, r *http.Request) {
+	actor, ok := a.actor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Apply      bool    `json:"apply"`
+		ForkHeight *uint64 `json:"fork_height"`
+		Reason     string  `json:"reason"`
+	}
+	if err := decode(r, &body); err != nil {
+		a.fail(w, err)
+		return
+	}
+	plan, err := a.svc.RollbackReorg(r.Context(), body.Apply, body.ForkHeight, actor, body.Reason)
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, plan)
 }
 
 // gateSign is the signing API for AgentGate (gate.go, docs/gate-credential.md "The signing API"). Every answer is JSON: a success, or a refusal with

@@ -341,7 +341,7 @@ func TestSettleAndRelease(t *testing.T) {
 	built, _ := BuildUnsigned(p, e.a.acct)
 	settle := func() {
 		tx, _ := e.a.pool.Begin(context.Background())
-		if err := e.a.Settle(context.Background(), tx, "withdrawal", "w1", built.TxID); err != nil {
+		if err := settle(context.Background(), e.a, tx, "withdrawal", "w1", built.TxID); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(context.Background()); err != nil {

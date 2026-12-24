@@ -105,6 +105,9 @@ type BooksChainFile struct {
 	// MaxQuarantinePerRun: a run that would quarantine more outputs than this quarantines none and raises an ALERT instead (a node restored from an
 	// old snapshot reads every newer output as gone). Default 5.
 	MaxQuarantinePerRun int `json:"max_quarantine_per_run"`
+	// ReorgMaxDepth caps the deep-reorg rollback (docs/runbooks/btc-deep-reorg.md): it refuses a fork point more than this many blocks below the highest
+	// block the scanner read. Default 100.
+	ReorgMaxDepth int `json:"reorg_max_depth"`
 }
 
 // ColdFile configures hot-to-cold moves. Without addresses and limits nothing is moved. The business config's copy of the
@@ -286,6 +289,7 @@ type Config struct {
 	ReconcileInterval       time.Duration
 	BooksChainMinGap        time.Duration
 	BooksChainMaxQuarantine int
+	ReorgMaxDepth           int // see BooksChainFile
 	MinSweepWei             *big.Int
 	PlanInterval            time.Duration
 
@@ -710,6 +714,9 @@ func (f File) Build() (*Config, error) {
 	}
 	if c.BooksChainMaxQuarantine = f.Reconcile.BooksChain.MaxQuarantinePerRun; c.BooksChainMaxQuarantine <= 0 {
 		c.BooksChainMaxQuarantine = 5
+	}
+	if c.ReorgMaxDepth = f.Reconcile.BooksChain.ReorgMaxDepth; c.ReorgMaxDepth <= 0 {
+		c.ReorgMaxDepth = 100
 	}
 	if c.ReconcileMaxScanLag = f.Reconcile.MaxScanLagBlocks; c.ReconcileMaxScanLag == 0 {
 		switch c.Family {
