@@ -503,7 +503,8 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 	var raw, payload []byte
 	var sent *time.Time
 	var fee int64
-	if err := a.pool.QueryRow(ctx, `SELECT raw, payload, last_sent_at, fee FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, r.TxID).Scan(&raw, &payload, &sent, &fee); err != nil {
+	var kind string
+	if err := a.pool.QueryRow(ctx, `SELECT raw, payload, last_sent_at, fee, kind FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, r.TxID).Scan(&raw, &payload, &sent, &fee, &kind); err != nil {
 		return chain.Reconfirmation{}, err
 	}
 	if len(raw) == 0 {
@@ -586,19 +587,26 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 		if len(o) != 0 && string(o) != "null" {
 			continue
 		}
-		var parent string
-		err := a.pool.QueryRow(ctx, `SELECT COALESCE(reorg_state, '') FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, in.TxID).Scan(&parent)
+		var parent, pkind, pid string
+		err := a.pool.QueryRow(ctx, `SELECT COALESCE(reorg_state, ''), owner_kind, owner_id FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, in.TxID).Scan(&parent, &pkind, &pid)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return chain.Reconfirmation{}, err
 		}
-		switch parent {
-		case "reconfirming":
+		op := fmt.Sprintf("%s:%d", in.TxID, in.Vout)
+		switch {
+		case parent == "reconfirming":
 			continue // its parent is ours and is re-confirming too: it comes back first
-		case "replaced", "double_spent", "obsolete":
-			obsolete = append(obsolete, fmt.Sprintf("%s:%d (%s)", in.TxID, in.Vout, parent))
+		case parent == "replaced" && kind == "cpfp" && pkind == r.OwnerKind && pid == r.OwnerID:
+			// The owner's own CPFP child of a send the new chain replaced (by a bump or a cancel of the same owner): the replacement is what the owner
+			// paid with, and the child's only purpose went with its parent. Anything else that spends from a dead transaction of ours (another owner's
+			// payment built on its change) is a payment that will not happen: a loss incident, below.
+			obsolete = append(obsolete, op+" (replaced)")
+			continue
+		case parent == "replaced" || parent == "double_spent" || parent == "obsolete":
+			gone = append(gone, fmt.Sprintf("%s (spends from our %s %s of %s/%s)", op, parent, in.TxID, pkind, pid))
 			continue
 		}
-		gone = append(gone, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
+		gone = append(gone, op)
 	}
 	if len(gone) == 0 && len(obsolete) > 0 {
 		return chain.Reconfirmation{State: chain.ReconfirmObsolete, Detail: "it spends from a transaction of ours that will never confirm: " + strings.Join(obsolete, ", ")}, nil
@@ -610,9 +618,12 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 }
 
 // MarkDoubleSpent: see chain.ReorgRoller.
-func (a *Adapter) MarkDoubleSpent(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) error {
-	_, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='double_spent' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
-	return err
+func (a *Adapter) MarkDoubleSpent(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) ([]string, error) {
+	tag, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='double_spent' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return nil, err
+	}
+	return a.holdOutputs(ctx, tx, r.TxID, "reorg_dead_output", fmt.Sprintf("an output of %s, which can no longer confirm (double spent in the new chain): the chain will never have it", r.TxID))
 }
 
 // MarkReplaced: see chain.ReorgRoller. The inputs of the replaced attempt that its replacement does not spend go back to the shard when this owner
@@ -649,6 +660,25 @@ func (a *Adapter) MarkReplaced(ctx context.Context, tx pgx.Tx, r chain.ReorgAtte
 			return nil, err
 		}
 	}
+	held, err := a.holdOutputs(ctx, tx, r.TxID, "reorg_replaced_output", fmt.Sprintf("an output of %s, which %s replaced in the new chain: the chain will never have it", r.TxID, replacement))
+	if err != nil {
+		return nil, err
+	}
+	if replacementKind == "cancel" {
+		more, err := a.holdOutputs(ctx, tx, replacement, "reorg_cancel_mined", fmt.Sprintf("the output of our cancel %s, which the new chain mined in place of %s/%s's payment %s: a person decides",
+			replacement, r.OwnerKind, r.OwnerID, r.TxID))
+		if err != nil {
+			return nil, err
+		}
+		held = append(held, more...)
+	}
+	return held, nil
+}
+
+// holdOutputs quarantines, under a diff record of source reorg, the outputs of txid still in the books as available or reserved: a transaction of ours
+// that will never confirm (replaced, double spent, obsolete) has outputs the chain will never have, and one kept for a spender of ours must not stay
+// reserved for it. It returns the outpoints.
+func (a *Adapter) holdOutputs(ctx context.Context, tx pgx.Tx, txid, kind, detail string) ([]string, error) {
 	var held []string
 	hold := func(txid, kind, detail string) error {
 		rows, err := tx.Query(ctx, `SELECT vout, status, COALESCE(owner_kind,'') || '/' || COALESCE(owner_id,'') FROM btc_utxos
@@ -686,22 +716,19 @@ func (a *Adapter) MarkReplaced(ctx context.Context, tx pgx.Tx, r chain.ReorgAtte
 		}
 		return nil
 	}
-	if err := hold(r.TxID, "reorg_replaced_output", fmt.Sprintf("an output of %s, which %s replaced in the new chain: the chain will never have it", r.TxID, replacement)); err != nil {
+	if err := hold(txid, kind, detail); err != nil {
 		return nil, err
-	}
-	if replacementKind == "cancel" {
-		if err := hold(replacement, "reorg_cancel_mined", fmt.Sprintf("the output of our cancel %s, which the new chain mined in place of %s/%s's payment %s: a person decides",
-			replacement, r.OwnerKind, r.OwnerID, r.TxID)); err != nil {
-			return nil, err
-		}
 	}
 	return held, nil
 }
 
 // MarkObsolete: see chain.ReorgRoller.
-func (a *Adapter) MarkObsolete(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) error {
-	_, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='obsolete' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
-	return err
+func (a *Adapter) MarkObsolete(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) ([]string, error) {
+	tag, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='obsolete' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return nil, err
+	}
+	return a.holdOutputs(ctx, tx, r.TxID, "reorg_dead_output", fmt.Sprintf("an output of %s, a CPFP child of a replaced send: the chain will never have it", r.TxID))
 }
 
 // MarkReconfirmAlerted: see chain.ReorgRoller.

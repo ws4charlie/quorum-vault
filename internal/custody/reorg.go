@@ -526,8 +526,8 @@ func (s *Service) ReconfirmReorged(ctx context.Context) (int, error) {
 	}
 	// The age ALERT first, for every attempt (no node call): a pass that stops at its cap or fails on one attempt never hides an old one.
 	for _, a := range atts {
-		if err := s.reconfirmAgeAlert(ctx, rr, a); err != nil {
-			return 0, err
+		if err := s.reconfirmAgeAlert(ctx, rr, a); err != nil { // logged: the pass goes on (the ALERT is tried again next pass)
+			slog.Warn("btc reorg: the age ALERT of one attempt could not be recorded", "chain", s.Cfg.Chain, "tx", a.TxID, "err", err)
 		}
 	}
 	budget := reconfirmBudget
@@ -545,6 +545,10 @@ func (s *Service) ReconfirmReorged(ctx context.Context) (int, error) {
 			break
 		}
 		settled, err := s.reconfirmOne(pctx, rr, st, a)
+		if err != nil && pctx.Err() != nil && ctx.Err() == nil { // cut off by the pass's budget, not a failure: it goes first next pass
+			slog.Info("btc reorg: re-confirm pass reached its budget during an attempt; the rest wait for the next pass", "chain", s.Cfg.Chain, "tx", a.TxID, "done", i, "left", len(atts)-i)
+			break
+		}
 		if err != nil {
 			failed++
 			slog.Warn("btc reorg: re-confirm of one attempt failed; the next pass tries again", "chain", s.Cfg.Chain, "owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "err", err)
@@ -638,27 +642,37 @@ func (s *Service) reconfirmOne(ctx context.Context, rr chain.ReorgRoller, st cha
 		}
 		return true, nil
 	case chain.ReconfirmDoubleSpent:
+		var held []string
 		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-			if err := rr.MarkDoubleSpent(ctx, tx, a); err != nil {
+			var err error
+			if held, err = rr.MarkDoubleSpent(ctx, tx, a); err != nil {
 				return err
 			}
-			return auditEvent(ctx, tx, a.TxID, "btc_reorg.double_spent", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID, "detail": rc.Detail})
+			return auditEvent(ctx, tx, a.TxID, "btc_reorg.double_spent", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID, "detail": rc.Detail,
+				"quarantined": held})
 		}); err != nil {
 			return false, err
 		}
-		slog.Error(fmt.Sprintf("ALERT: BTC reorg loss incident: %s/%s transaction %s can no longer confirm: %s. Nothing is done automatically (docs/runbooks/btc-deep-reorg.md)",
-			a.OwnerKind, a.OwnerID, a.TxID, rc.Detail), "chain", s.Cfg.Chain, "tx", a.TxID)
+		q := ""
+		if len(held) > 0 {
+			q = "; its outputs still in the books are quarantined: " + strings.Join(held, ", ")
+		}
+		slog.Error(fmt.Sprintf("ALERT: BTC reorg loss incident: %s/%s transaction %s can no longer confirm: %s%s. Nothing else is done automatically (docs/runbooks/btc-deep-reorg.md)",
+			a.OwnerKind, a.OwnerID, a.TxID, rc.Detail, q), "chain", s.Cfg.Chain, "tx", a.TxID)
 	case chain.ReconfirmObsolete:
+		var held []string
 		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
-			if err := rr.MarkObsolete(ctx, tx, a); err != nil {
+			var err error
+			if held, err = rr.MarkObsolete(ctx, tx, a); err != nil {
 				return err
 			}
-			return auditEvent(ctx, tx, a.TxID, "btc_reorg.obsolete", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID, "detail": rc.Detail})
+			return auditEvent(ctx, tx, a.TxID, "btc_reorg.obsolete", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID, "detail": rc.Detail,
+				"quarantined": held})
 		}); err != nil {
 			return false, err
 		}
-		slog.Warn("btc reorg: a rolled-back attempt can never confirm: it spends from a transaction of ours that was replaced or double spent (the parent's ALERT covers it)",
-			"chain", s.Cfg.Chain, "owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "detail", rc.Detail)
+		slog.Warn("btc reorg: the owner's CPFP child of a replaced send can never confirm; the replacement is what the owner paid with",
+			"chain", s.Cfg.Chain, "owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "detail", rc.Detail, "quarantined", held)
 	}
 	return false, nil
 }
@@ -678,8 +692,8 @@ func (s *Service) reconfirmAgeAlert(ctx context.Context, rr chain.ReorgRoller, a
 }
 
 // pointAtReplacement makes the owner's rows name the transaction the new chain mined in place of the rolled-back one: a withdrawal's tx_hash, a
-// batch's and its members' (a send); a batch's cancel_tx (a cancel: the members' tx_hash stays the payment that was not made, for the person who
-// decides).
+// batch's and its members', and the tx_hash of a sweep, consolidation, move to cold, drain or refill (a send); a batch's cancel_tx (a cancel: the
+// tx_hash stays the transfer that was not made, for the person who decides; only a batch has a column for its cancel).
 func (s *Service) pointAtReplacement(ctx context.Context, tx pgx.Tx, a chain.ReorgAttempt, replacement, kind string) error {
 	var qs []string
 	switch {
@@ -690,6 +704,10 @@ func (s *Service) pointAtReplacement(ctx context.Context, tx pgx.Tx, a chain.Reo
 			`UPDATE withdrawals SET tx_hash=$2, updated_at=now() WHERE id IN (SELECT withdrawal_id FROM btc_batch_items WHERE batch_id=$1) AND tx_hash IS DISTINCT FROM $2`}
 	case a.OwnerKind == OwnerKindBatch && kind == "cancel":
 		qs = []string{`UPDATE btc_batches SET cancel_tx=$2, updated_at=now() WHERE id=$1`}
+	case kind == "send":
+		if table, ok := replacementTables[a.OwnerKind]; ok {
+			qs = []string{`UPDATE ` + table + ` SET tx_hash=$2, updated_at=now() WHERE id=$1 AND tx_hash IS DISTINCT FROM $2`}
+		}
 	}
 	for _, q := range qs {
 		if _, err := tx.Exec(ctx, q, a.OwnerID, replacement); err != nil {
@@ -697,6 +715,16 @@ func (s *Service) pointAtReplacement(ctx context.Context, tx pgx.Tx, a chain.Reo
 		}
 	}
 	return nil
+}
+
+// replacementTables: the table of each other owner kind whose settle a rollback can re-drive, keyed by the owner kind its attempts carry; each row
+// names its transaction in tx_hash.
+var replacementTables = map[string]string{
+	"sweep":              "sweeps",
+	OwnerKindConsolidate: "consolidations",
+	OwnerKindToCold:      "cold_moves",
+	OwnerKindDrain:       "drain_moves",
+	"refill":             "refills",
 }
 
 // clearReorged ends the "reorged, re-confirming" flag of the withdrawals the owner paid, each only when no attempt that pays it (its own, or its

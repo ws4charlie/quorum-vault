@@ -342,8 +342,12 @@ func TestReconfirmDoubleSpent(t *testing.T) {
 	if err != nil || rc.State != chain.ReconfirmDoubleSpent || rc.Detail == "" {
 		t.Fatalf("%+v %v", rc, err)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.MarkDoubleSpent(ctx, tx, r) }); err != nil {
+	var held []string
+	if err := e.commit(func(tx pgx.Tx) (err error) { held, err = e.a.MarkDoubleSpent(ctx, tx, r); return err }); err != nil {
 		t.Fatal(err)
+	}
+	if fmt.Sprint(held) != "["+t1+":1]" || !strings.HasPrefix(e.row(t1, 1), "quarantined quarantine/bcd-") { // its change: the chain will never have it
+		t.Fatalf("held %v, change %s", held, e.row(t1, 1))
 	}
 	if s, _, _, _ := e.attempt(t1); s != "double_spent" {
 		t.Fatalf("state %s", s)
@@ -440,15 +444,15 @@ func TestRollbackSettlesSkipsARowThatChangedSinceThePlan(t *testing.T) {
 }
 
 // replacedRig: w1's send t1 was rolled back (re-confirming; its input fund and an extra input reserved for w1 again; its change kept for w2's
-// re-confirming child, which spends it), and the new chain mined w1's other attempt repl of kind kind (on fund only, 300 sats more fee) 2 deep.
+// re-confirming payment child, which spends it; w1's own re-confirming CPFP child cpfp spends it too), and the new chain mined w1's other attempt repl of kind kind (on fund only, 300 sats more fee) 2 deep.
 // The node refuses t1 (its input is spent). An attempt of w1 whose payload does not decode is there too.
-func replacedRig(t *testing.T, kind string) (e *wEnv, fund, extra, t1, repl, child string) {
+func replacedRig(t *testing.T, kind string) (e *wEnv, fund, extra, t1, repl, child, cpfp string) {
 	e = newWEnv(t)
 	ctx := context.Background()
 	fund = e.fund(100_000)
 	t1, _ = e.settledTo("w1", 40_000)
 	extra = e.fund(7_000)
-	repl, child = "b0"+t1[2:], "c0"+t1[2:]
+	repl, child, cpfp = "b0"+t1[2:], "c0"+t1[2:], "f0"+t1[2:]
 	for _, q := range []struct {
 		sql  string
 		args []any
@@ -460,6 +464,9 @@ func replacedRig(t *testing.T, kind string) (e *wEnv, fund, extra, t1, repl, chi
 		{`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee, raw, reorg_state, reorged_at)
 			SELECT chain, $2, 'withdrawal', 'w2', 'send', jsonb_set(payload, '{inputs}', jsonb_build_array(jsonb_build_object('txid', $1::text, 'vout', 1, 'value', 1000))), 100, raw, 'reconfirming', now()
 			FROM btc_attempts WHERE txid=$1`, []any{t1, child}},
+		{`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee, raw, reorg_state, reorged_at)
+			SELECT chain, $2, 'withdrawal', 'w1', 'cpfp', jsonb_set(payload, '{inputs}', jsonb_build_array(jsonb_build_object('txid', $1::text, 'vout', 1, 'value', 1000))), 100, raw, 'reconfirming', now()
+			FROM btc_attempts WHERE txid=$1`, []any{t1, cpfp}},
 		{`UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE txid=ANY($1)`, []any{[]string{fund, extra}}},
 		{`UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w2' WHERE txid=$1 AND vout=1`, []any{t1}},
 	} {
@@ -482,7 +489,7 @@ func replacedRig(t *testing.T, kind string) (e *wEnv, fund, extra, t1, repl, chi
 // does not spend goes back to the shard; its change, kept for a re-driven child, is quarantined (the chain will never have it), and the child is
 // obsolete, not a second loss.
 func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
-	e, fund, extra, t1, bump, child := replacedRig(t, "send")
+	e, fund, extra, t1, bump, child, cpfp := replacedRig(t, "send")
 	ctx := context.Background()
 	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
 	rc, err := e.a.Reconfirm(ctx, r)
@@ -516,16 +523,21 @@ func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
 		kind != "reorg_replaced_output" || source != "reorg" {
 		t.Fatalf("record %s %s %v", kind, source, err)
 	}
-	// The child that spent t1's change: obsolete (its parent was replaced), not double spent.
-	cr := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w2", TxID: child}
-	if rc, err := e.a.Reconfirm(ctx, cr); err != nil || rc.State != chain.ReconfirmObsolete {
-		t.Fatalf("child: %+v %v", rc, err)
+	// w1's own CPFP child of the replaced send: obsolete (the bump is what w1 paid with), no loss.
+	fr := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: cpfp}
+	if rc, err := e.a.Reconfirm(ctx, fr); err != nil || rc.State != chain.ReconfirmObsolete {
+		t.Fatalf("w1's CPFP child: %+v %v", rc, err)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.MarkObsolete(ctx, tx, cr) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) (err error) { _, err = e.a.MarkObsolete(ctx, tx, fr); return err }); err != nil {
 		t.Fatal(err)
 	}
-	if st, _, _, _ := e.attempt(child); st != "obsolete" {
-		t.Fatalf("child %s", st)
+	if st, _, _, _ := e.attempt(cpfp); st != "obsolete" {
+		t.Fatalf("cpfp %s", st)
+	}
+	// w2's payment built on t1's change: it will never confirm and w2's customer is not paid: double spent (a loss ALERT), naming the dead parent.
+	cr := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w2", TxID: child}
+	if rc, err := e.a.Reconfirm(ctx, cr); err != nil || rc.State != chain.ReconfirmDoubleSpent || !strings.Contains(rc.Detail, "spends from our replaced "+t1) {
+		t.Fatalf("another owner's child: %+v %v", rc, err)
 	}
 	// A bump still in the mempool: wait, never double spent.
 	e.atHeight(bump, e.node.height()+1)
@@ -540,7 +552,7 @@ func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
 // A cancel of ours that the new chain mined in place of the payment: settled, and its output (back to the hot shard) quarantined for a person, not
 // left available to spend.
 func TestReplacementByACancelQuarantinesItsOutput(t *testing.T) {
-	e, _, _, t1, cancel, _ := replacedRig(t, "cancel")
+	e, _, _, t1, cancel, _, _ := replacedRig(t, "cancel")
 	ctx := context.Background()
 	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
 	rc, err := e.a.Reconfirm(ctx, r)

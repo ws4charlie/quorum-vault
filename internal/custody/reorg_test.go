@@ -41,6 +41,8 @@ type rollbackChain struct {
 	double    []string
 	replaced  []string // "txid>replacement"
 	obsolete  []string
+	slow      map[string]bool  // txid -> Reconfirm waits until its context ends
+	alertErr  map[string]error // txid -> what MarkReconfirmAlerted fails with
 }
 
 func (r *rollbackChain) ForkPoint(context.Context, int) (chain.ForkPoint, error) {
@@ -91,7 +93,11 @@ func (r *rollbackChain) Reconfirming(context.Context) ([]chain.ReorgAttempt, err
 	}
 	return out, nil
 }
-func (r *rollbackChain) Reconfirm(_ context.Context, a chain.ReorgAttempt) (chain.Reconfirmation, error) {
+func (r *rollbackChain) Reconfirm(ctx context.Context, a chain.ReorgAttempt) (chain.Reconfirmation, error) {
+	if r.slow[a.TxID] {
+		<-ctx.Done()
+		return chain.Reconfirmation{}, ctx.Err()
+	}
 	if err := r.failing[a.TxID]; err != nil {
 		return chain.Reconfirmation{}, err
 	}
@@ -107,12 +113,15 @@ func (r *rollbackChain) MarkReplaced(_ context.Context, _ pgx.Tx, a chain.ReorgA
 	}
 	return nil, nil
 }
-func (r *rollbackChain) MarkObsolete(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) error {
+func (r *rollbackChain) MarkObsolete(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) ([]string, error) {
 	r.obsolete = append(r.obsolete, a.TxID)
 	delete(r.reconfirm, a.TxID)
-	return nil
+	return nil, nil
 }
 func (r *rollbackChain) MarkReconfirmAlerted(_ context.Context, a chain.ReorgAttempt) (bool, error) {
+	if err := r.alertErr[a.TxID]; err != nil {
+		return false, err
+	}
 	if r.alerted == nil {
 		r.alerted = map[string]bool{}
 	}
@@ -120,10 +129,10 @@ func (r *rollbackChain) MarkReconfirmAlerted(_ context.Context, a chain.ReorgAtt
 	r.alerted[a.TxID] = true
 	return first, nil
 }
-func (r *rollbackChain) MarkDoubleSpent(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) error {
+func (r *rollbackChain) MarkDoubleSpent(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) ([]string, error) {
 	r.double = append(r.double, a.TxID)
 	delete(r.reconfirm, a.TxID)
-	return nil
+	return nil, nil
 }
 
 var (
@@ -664,5 +673,65 @@ func TestPointAtReplacementForABatch(t *testing.T) {
 	point("tcancel", "cancel")
 	if b, c, w := get(); b != "tbump" || c != "tcancel" || w != "tbump" {
 		t.Fatalf("cancel: %s %s %s", b, c, w)
+	}
+}
+
+// A pass cut off by its budget during an attempt is not a failure; one age ALERT that cannot be recorded does not stop the pass.
+func TestReconfirmReorgedBudgetCutoffAndAlertErrorsDoNotFailThePass(t *testing.T) {
+	g := newReorgRig(t)
+	s := g.s
+	s.Pool = workerPool(t, s)
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"ta": {State: chain.ReconfirmPending}, "tb": {State: chain.ReconfirmPending}}
+	g.rc.ages = map[string]time.Time{"ta": time.Now().Add(-2 * time.Hour), "tb": time.Now().Add(-2 * time.Hour)}
+	g.rc.alertErr = map[string]error{"ta": errors.New("db gone")}
+	if _, err := s.ReconfirmReorged(context.Background()); err != nil || !g.rc.alerted["tb"] {
+		t.Fatalf("an age-ALERT error stopped the pass: %v, alerted %v", err, g.rc.alerted)
+	}
+	g.rc.alertErr = nil
+	g.rc.slow = map[string]bool{"ta": true}
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond) // a budget of 300ms
+	defer cancel()
+	start := time.Now()
+	if _, err := s.ReconfirmReorged(ctx); err != nil {
+		t.Fatalf("a budget cutoff counted as a failure: %v", err)
+	}
+	if d := time.Since(start); d > 800*time.Millisecond {
+		t.Fatalf("the pass overran its budget: %s", d)
+	}
+}
+
+// A send replacement becomes the tx_hash of a sweep, consolidation, move to cold, drain or refill too.
+func TestPointAtReplacementForOtherOwners(t *testing.T) {
+	ctx := context.Background()
+	g := newReorgRig(t)
+	s := g.s
+	var part string
+	if err := s.Pool.QueryRow(ctx, `SELECT partition_id FROM withdrawals WHERE id='w1'`).Scan(&part); err != nil {
+		t.Fatal(err)
+	}
+	ins := map[string]string{
+		"sweeps":         `INSERT INTO sweeps (id, chain, asset, from_address, to_partition_id, amount, status, tx_hash) VALUES ('x1', $1, 'BTC', 'a', $2, 1, 'confirmed', 'told')`,
+		"consolidations": `INSERT INTO consolidations (id, chain, asset, partition_id, amount, status, tx_hash) VALUES ('x1', $1, 'BTC', $2, 1, 'confirmed', 'told')`,
+		"cold_moves":     `INSERT INTO cold_moves (id, chain, asset, partition_id, to_address, amount, status, tx_hash) VALUES ('x1', $1, 'BTC', $2, 'a', 1, 'confirmed', 'told')`,
+		"drain_moves": `INSERT INTO drain_moves (id, chain, shard_id, from_generation, to_generation, from_address, to_address, asset, partition_id, amount, status, tx_hash)
+			SELECT 'x1', $1, shard_id, generation, generation + 100, 'a', 'b', 'BTC', $2, 1, 'confirmed', 'told' FROM keysets WHERE generation = 1 LIMIT 1`,
+		"refills": `INSERT INTO refills (id, chain, asset, partition_id, cold_address, to_address, amount, status, tx_hash) VALUES ('x1', $1, 'BTC', $2, 'a', 'b', 1, 'confirmed', 'told')`,
+	}
+	if _, err := s.Pool.Exec(ctx, `INSERT INTO keysets (shard_id, generation, address, state) SELECT shard_id, 101, 'xdrain', 'candidate' FROM keysets WHERE generation = 1 LIMIT 1`); err != nil {
+		t.Fatal(err)
+	}
+	for kind, table := range replacementTables {
+		if _, err := s.Pool.Exec(ctx, ins[table], testChain, part); err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+			return s.pointAtReplacement(ctx, tx, chain.ReorgAttempt{OwnerKind: kind, OwnerID: "x1", TxID: "told"}, "tnew", "send")
+		}); err != nil {
+			t.Fatalf("%s: %v", table, err)
+		}
+		var h string
+		if err := s.Pool.QueryRow(ctx, `SELECT tx_hash FROM `+table+` WHERE id='x1'`).Scan(&h); err != nil || h != "tnew" {
+			t.Fatalf("%s tx_hash %q %v", table, h, err)
+		}
 	}
 }
