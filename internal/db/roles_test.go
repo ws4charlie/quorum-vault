@@ -1336,3 +1336,42 @@ func TestShardRecordApplierGrants(t *testing.T) {
 		t.Errorf("next version %d %v", next, err)
 	}
 }
+
+// outbox_prune is SECURITY DEFINER. Two lines of defence against a caller shadowing `outbox` with a temp table: the service roles cannot create temp tables at all (0030), and the function's
+// search_path ends with pg_temp (0059; 0025 as it was lacked it, and Postgres then searches pg_temp FIRST). The second is tested with a session that CAN make temp tables (the owner's).
+func TestOutboxPruneIgnoresATempTableNamedOutbox(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t)
+	denied(t, as(t, pool, relay), "relay", `CREATE TEMP TABLE outbox (seq bigint)`)
+
+	var seq int64
+	if err := pool.QueryRow(ctx, `INSERT INTO outbox (id, topic, key, payload, created_at, published_at)
+		VALUES (gen_random_uuid(), 'qv.deposits', 'k', '{}', now() - interval '400 days', now() - interval '60 days') RETURNING seq`).Scan(&seq); err != nil {
+		t.Fatal(err)
+	}
+	c, err := pool.Acquire(ctx) // one session: the temp table lives in it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Release()
+	// the shadow: same columns, one row the real table does not have, old enough to be pruned
+	for _, q := range []string{
+		`CREATE TEMP TABLE outbox (seq bigint, topic text, published_at timestamptz, chained_at timestamptz)`,
+		`INSERT INTO pg_temp.outbox VALUES (-1, 'qv.deposits', now() - interval '60 days', NULL)`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var n int64
+	if err := c.QueryRow(ctx, `SELECT outbox_prune(interval '30 days', 10)`).Scan(&n); err != nil {
+		t.Fatalf("outbox_prune with a temp table named outbox: %v", err)
+	}
+	var real, shadow int
+	if err := c.QueryRow(ctx, `SELECT (SELECT count(*) FROM public.outbox WHERE seq = $1), (SELECT count(*) FROM pg_temp.outbox)`, seq).Scan(&real, &shadow); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || real != 0 || shadow != 1 {
+		t.Errorf("deleted %d (want 1), real row left %d (want 0), shadow rows %d (want 1): the function acted on the caller's table", n, real, shadow)
+	}
+}
