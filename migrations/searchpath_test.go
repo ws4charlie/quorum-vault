@@ -11,17 +11,11 @@ import (
 // cannot put another object in front of the ones the function names.
 const pinned = "search_path=pg_catalog, public, pg_temp"
 
-// definerGaps are older SECURITY DEFINER functions whose path is pinned but without pg_temp last (Postgres then searches pg_temp FIRST). Reported to the lead in
-// V16d, not changed here. A new definer may not join this list: the test fails for any definer not pinned exactly, other than these.
-var definerGaps = map[string]string{
-	"outbox_prune": "search_path=pg_catalog, public", // 0025
-}
-
 func TestDefinerFunctionsPinSearchPath(t *testing.T) {
 	pool := dbtest.New(t)
 	rows, err := pool.Query(context.Background(), `SELECT p.proname, p.prosecdef, coalesce(array_to_string(p.proconfig, ';'), '')
 		FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-		WHERE n.nspname = 'public' AND (p.prosecdef OR p.proname IN ('gate_change_superseded', 'gate_change_withdrawals_guard', 'gate_change_payload_version', 'withdraw_superseded_gate_change', 'gate_change_in_force'))`)
+		WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') AND (p.prosecdef OR p.proname IN ('gate_change_superseded', 'gate_change_withdrawals_guard', 'gate_change_payload_version', 'withdraw_superseded_gate_change', 'gate_change_in_force'))`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,12 +28,6 @@ func TestDefinerFunctionsPinSearchPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		seen[name] = true
-		if want, ok := definerGaps[name]; ok && definer {
-			if cfg != want {
-				t.Errorf("%s runs with %q; the known gap was %q: pin it to %q and drop it from definerGaps", name, cfg, want, pinned)
-			}
-			continue
-		}
 		if cfg != pinned {
 			t.Errorf("%s (definer %v) runs with %q, want %q", name, definer, cfg, pinned)
 		}
