@@ -120,15 +120,38 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 // DropRefusedReplacement undoes an anchor replacement the signing zone refused (chain.InputReplacer.DropUnsentReplacement): its attempt goes, the
 // free outputs it reserved are available again, and the owner's newest send is the one the zone signed, so that the operator's cancel spends what the
 // zone holds for the intent. A chain without the anchor rule has nothing to undo.
-func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner) (bool, error) {
+//
+// attempt is the replacement's sign job group. Its free outputs are released only when the gateway itself refused it, which it does before it
+// claims anything (gatewayRefusedOnly); after a cosigner's refusal, a signer failure or a partial group the zone may hold them claimed, so they stay
+// reserved for the owner until it settles.
+func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt string) (bool, error) {
 	ir, ok := s.Chain.(chain.InputReplacer)
 	if !ok {
 		return false, nil
 	}
+	jobs, err := jobGroup(ctx, s.Pool, attempt)
+	if err != nil {
+		return false, err
+	}
+	release := gatewayRefusedOnly(jobs)
 	var dropped bool
-	err := InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
-		dropped, err = ir.DropUnsentReplacement(ctx, tx, o.Kind, o.ID)
+	err = InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		dropped, err = ir.DropUnsentReplacement(ctx, tx, o.Kind, o.ID, release)
 		return err
 	})
 	return dropped, err
 }
+
+// gatewayRefusedOnly reports whether every job of the group was refused by the gateway's own decision (a refusal that is not signer_refused), so no
+// job reached the point where the gateway commits its claims. A job signed, failed or still pending, or a cosigner's refusal, may have claims behind it.
+func gatewayRefusedOnly(jobs []signjob.Job) bool {
+	for _, j := range jobs {
+		if j.Status != signjob.StatusRejected || strings.HasPrefix(j.RejectReason, signerRefused+":") {
+			return false
+		}
+	}
+	return len(jobs) > 0
+}
+
+// signerRefused is the gateway's code for a refusal by the signer's other party (gateway.ReasonSignerRefused), after the gateway admitted the job.
+const signerRefused = "signer_refused"

@@ -1035,8 +1035,8 @@ func (a *Activities) ReplaceGoneInputs(ctx context.Context, o OwnerArg, n int, e
 }
 
 // DropRefusedReplacement undoes an anchor replacement the signing zone refused (custody.Service.DropRefusedReplacement).
-func (a *Activities) DropRefusedReplacement(ctx context.Context, o OwnerArg) (bool, error) {
-	ok, err := a.D.Svc.DropRefusedReplacement(ctx, o.owner())
+func (a *Activities) DropRefusedReplacement(ctx context.Context, o OwnerArg, attempt string) (bool, error) {
+	ok, err := a.D.Svc.DropRefusedReplacement(ctx, o.owner(), attempt)
 	return ok, nonRetry(err)
 }
 

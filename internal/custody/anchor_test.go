@@ -20,7 +20,7 @@ type replaceChain struct {
 	err    error
 }
 
-func (r *replaceChain) DropUnsentReplacement(context.Context, pgx.Tx, string, string) (bool, error) {
+func (r *replaceChain) DropUnsentReplacement(context.Context, pgx.Tx, string, string, bool) (bool, error) {
 	return false, nil
 }
 
@@ -227,6 +227,28 @@ func TestReplaceGoneInputsBudgetStopsOnlyAReplacement(t *testing.T) {
 		g, err := s.ReplaceGoneInputs(context.Background(), o, 1, true)
 		if err != nil || g.Exhausted || g.Drift != c.drift || !strings.Contains(g.Park, c.park) {
 			t.Fatalf("%v: result %+v err %v", c.err, g, err)
+		}
+	}
+}
+
+// VB3-fix5. A dropped replacement's outputs are released only when every job of its group was refused by the gateway itself (no claim committed).
+func TestGatewayRefusedOnly(t *testing.T) {
+	rej := func(r string) signjob.Job { return signjob.Job{Status: signjob.StatusRejected, RejectReason: r} }
+	keyset := rej("keyset_state: x is free and the inputs are under a draining generation")
+	for _, c := range []struct {
+		name string
+		jobs []signjob.Job
+		want bool
+	}{
+		{"the gateway refused every job", []signjob.Job{keyset, keyset}, true},
+		{"a cosigner refused", []signjob.Job{rej("signer_refused: cosigner c2: keyset_state: ...")}, false},
+		{"a partial group", []signjob.Job{{Status: signjob.StatusDone}, keyset}, false},
+		{"a signer failure", []signjob.Job{{Status: signjob.StatusFailed}, keyset}, false},
+		{"a job still pending", []signjob.Job{keyset, {Status: "pending"}}, false},
+		{"no job", nil, false},
+	} {
+		if got := gatewayRefusedOnly(c.jobs); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
 }

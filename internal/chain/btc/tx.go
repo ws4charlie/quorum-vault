@@ -561,7 +561,8 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 			}
 		}
 	}
-	return nil
+	// An output a dropped replacement left reserved for the owner (DropUnsentReplacement) that no attempt spends is free now that the owner settled.
+	return a.releaseUnspent(ctx, tx, ownerKind, ownerID)
 }
 
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no

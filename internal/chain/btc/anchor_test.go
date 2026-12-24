@@ -461,17 +461,7 @@ func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
 	if e.status(free) != "reserved" || e.attemptRows() != 2 {
 		t.Fatalf("the replacement: %s, %d attempts", e.status(free), e.attemptRows())
 	}
-	drop := func() bool {
-		t.Helper()
-		var dropped bool
-		if err := e.commit(func(tx pgx.Tx) (err error) {
-			dropped, err = e.a.DropUnsentReplacement(context.Background(), tx, "withdrawal", "w1")
-			return
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return dropped
-	}
+	drop := func() bool { return e.drop("w1", false) }
 	if !drop() {
 		t.Fatal("nothing dropped")
 	}
@@ -505,6 +495,75 @@ func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
 	}
 	if p := e.payload(c); len(p.Inputs) != 1 || p.Inputs[0].TxID != a {
 		t.Fatalf("cancel inputs %+v: want the anchor alone", p.Inputs)
+	}
+	// VB3-fix5: the cancel settles; the free output the dropped replacement kept, which no attempt spends, is available again.
+	if n := e.reservedUnder(); e.status(free) != "reserved" || n != 2 {
+		t.Fatalf("free before the settle: %s, %d reserved", e.status(free), n)
+	}
+	e.settleAttempt("withdrawal", "w1", mustTxID(t, e, c))
+	if n := e.reservedUnder(); e.status(free) != "available" || e.status(a) != "spent" || n != 0 {
+		t.Fatalf("after the settle: free %s, anchor %s, %d reserved", e.status(free), e.status(a), n)
+	}
+}
+
+// VB3-fix5 (a). A replacement the gateway itself refused (it claims nothing then) is dropped with its free output available at once.
+func TestDropUnsentReplacementTheGatewayRefusedReleases(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	free := e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	if _, _, err := e.replaceGone("withdrawal", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.drop("w1", true) {
+		t.Fatal("nothing dropped")
+	}
+	if e.status(free) != "available" || e.ownerOf(free) != "" || e.status(a) != "reserved" || e.attemptRows() != 1 {
+		t.Fatalf("free %s (%s), anchor %s, %d attempts", e.status(free), e.ownerOf(free), e.status(a), e.attemptRows())
+	}
+}
+
+// reservedUnder is what the drain planner reads (ReservedUnder, generation 1 of the test partition).
+func (e *wEnv) reservedUnder() int {
+	e.t.Helper()
+	n, err := e.a.ReservedUnder(context.Background(), wPart, 1)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func (e *wEnv) drop(owner string, release bool) bool {
+	e.t.Helper()
+	var dropped bool
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		dropped, err = e.a.DropUnsentReplacement(context.Background(), tx, "withdrawal", owner, release)
+		return
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return dropped
+}
+
+// settleAttempt confirms the owner's attempt txid two blocks deep and settles it.
+func (e *wEnv) settleAttempt(kind, owner, txid string) {
+	e.t.Helper()
+	ctx := context.Background()
+	e.atHeight(txid, e.node.height()-2)
+	f, err := e.a.PrepareSettle(ctx, kind, owner, txid)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(ctx, tx, kind, owner, txid, f) }); err != nil {
+		e.t.Fatal(err)
 	}
 }
 

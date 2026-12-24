@@ -274,15 +274,35 @@ func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID st
 }
 
 // DropUnsentReplacement implements chain.InputReplacer: the owner's newest send, if it was never broadcast and an earlier send of the owner was, is
-// deleted (as a replacement the node refused is, tx.go). The outputs it reserved stay reserved for the owner: the zone may hold them claimed for the
-// intent (the gateway commits its claims before phase 2, so a cosigner's refusal, a signer failure or a partial group leaves them claimed), and an
-// output set available would be refused to every other owner (replay_nonce_taken). The owner's next replacement takes them first.
-func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error) {
+// deleted (as a replacement the node refused is, tx.go).
+//   - release (the gateway refused it before claiming anything): every output reserved for the owner that no remaining attempt spends is available
+//     again.
+//   - otherwise they stay reserved for the owner: the zone may hold them claimed for the intent (the gateway commits its claims before phase 2, so a
+//     cosigner's refusal, a signer failure or a partial group leaves them claimed), and set available they would be refused to every other owner
+//     (replay_nonce_taken). The owner's next replacement takes them first; Settle releases what is left.
+func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, release bool) (bool, error) {
 	tag, err := tx.Exec(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
 		AND a.txid = (SELECT n.txid FROM btc_attempts n WHERE n.chain=$1 AND n.owner_kind=$2 AND n.owner_id=$3 AND n.kind='send' ORDER BY n.created_at DESC, n.txid LIMIT 1)
 		AND EXISTS (SELECT 1 FROM btc_attempts b WHERE b.chain=$1 AND b.owner_kind=$2 AND b.owner_id=$3 AND b.kind='send' AND b.txid <> a.txid
 			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at)`, a.cfg.Chain, ownerKind, ownerID)
-	return err == nil && tag.RowsAffected() > 0, err
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	if release {
+		return true, a.releaseUnspent(ctx, tx, ownerKind, ownerID)
+	}
+	return true, nil
+}
+
+// releaseUnspent makes every output reserved for the owner that no attempt of the owner spends available again: left by a replacement that was
+// dropped. If the zone still holds one claimed, the next owner that picks it is refused replay_nonce_taken, and the drain reserves it as claimed
+// (OwnerKindClaimed) with an ALERT for an operator: visible, not a silent wait.
+func (a *Adapter) releaseUnspent(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
+	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
+		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND NOT EXISTS (
+			SELECT 1 FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
+			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID)
+	return err
 }
 
 // whyCancelMissing says why the node no longer has cancelTxID, the cancel of batch old: the old batch confirmed in its place (a reorganization), or

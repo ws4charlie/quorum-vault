@@ -106,7 +106,7 @@ func anchorRunWith(t *testing.T, o runOpts) (calls, alerts []string, err error) 
 		}
 		return g, nil
 	})
-	reg("DropRefusedReplacement", func(context.Context, OwnerArg) (bool, error) { rec("Drop"); return true, nil })
+	reg("DropRefusedReplacement", func(_ context.Context, _ OwnerArg, job string) (bool, error) { rec("Drop"); return true, nil })
 	reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: x:0", nil })
 	reg("EnqueueReplacement", func(context.Context, OwnerArg, string, int) (string, error) { rec("Bump"); return "r", nil })
 	reg("SettleWithdrawal", func(context.Context, string, string) error { rec("Settle"); return nil })
