@@ -36,7 +36,7 @@ const (
 	KindClearing = "clearing"
 	KindSuspense = "suspense"
 	KindFee      = "fee"
-	// KindLoss is the running total of operator losses (migration 0059): a Bitcoin output written off after `resolve spent` (internal/custody/writeoff.go).
+	// KindLoss is the running total of operator losses (migration 0060): a Bitcoin output written off after `resolve spent` (internal/custody/writeoff.go).
 	KindLoss = "loss"
 )
 
