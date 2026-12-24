@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,10 +99,47 @@ type proposed struct {
 type settingWiring struct {
 	propose, approval, apply string
 	keySuffix                string
-	next                     func(ctx context.Context, in *flow.In) (gateway.GateSettingFile, error)
+	// reproposeMax is how many times the flow re-proposes after its change was cancelled as superseded (a manual change applied first), under the key suffix -rN; 0: never (the kind gate_setting
+	// fails with setting_superseded and the operator starts again from the current draft).
+	reproposeMax int
+	next         func(ctx context.Context, in *flow.In) (gateway.GateSettingFile, error)
 }
 
 func (w settingWiring) key(in *flow.In) string { return changeKey(in) + w.keySuffix }
+
+// keyN is the key of the n-th proposal: n = 0 is the first (key), n >= 1 a re-proposal (key-rN).
+func (w settingWiring) keyN(in *flow.In, n int) string {
+	if n == 0 {
+		return w.key(in)
+	}
+	return w.key(in) + "-r" + strconv.Itoa(n)
+}
+
+// latest is the newest proposal of the flow (its highest n) and whether there is one: a re-run after a crash finds the same change.
+func (w settingWiring) latest(ctx context.Context, svc *custody.Service, in *flow.In) (c custody.Change, n int, found bool, err error) {
+	for i := 0; i <= w.reproposeMax; i++ {
+		ci, e := svc.ChangeByKey(ctx, in.RequestedBy, w.keyN(in, i))
+		if errors.Is(e, custody.ErrNotFound) {
+			break
+		}
+		if e != nil {
+			return c, 0, false, e
+		}
+		c, n, found = ci, i, true
+	}
+	return c, n, found, nil
+}
+
+// supersededNow says whether the change was cancelled because the zone passed its version, withdrawing it first when it is still pending and the zone has passed it.
+func supersededNow(ctx context.Context, svc *custody.Service, c custody.Change) (bool, error) {
+	switch c.EffectiveStatus(time.Now()) {
+	case custody.ChangePending:
+		return svc.WithdrawGateChangeIfSuperseded(ctx, c.ID)
+	case custody.ChangeCancelled:
+		return svc.GateChangeSuperseded(ctx, c.ID)
+	}
+	return false, nil
+}
 
 func defaultSettingWiring() settingWiring {
 	return settingWiring{propose: "propose", approval: "await_approval", apply: "await_apply", next: func(_ context.Context, in *flow.In) (gateway.GateSettingFile, error) {
@@ -117,12 +155,37 @@ func propose(ctx context.Context, svc *custody.Service, in *flow.In) (json.RawMe
 
 func proposeW(ctx context.Context, svc *custody.Service, in *flow.In, w settingWiring) (json.RawMessage, error) {
 	ctx = custody.WithActor(ctx, in.RequestedBy)
-	if c, err := svc.ChangeByKey(ctx, in.RequestedBy, w.key(in)); err == nil { // a second run (after a crash): the change is already there
-		var p gateway.GatePayload
-		_ = json.Unmarshal(c.Payload, &p)
-		return json.Marshal(proposed{ChangeID: c.ID, Version: p.Version, Hash: hex.EncodeToString(c.Hash[:])})
-	} else if !errors.Is(err, custody.ErrNotFound) {
-		return nil, err
+	n := 0
+	if w.reproposeMax == 0 {
+		if c, err := svc.ChangeByKey(ctx, in.RequestedBy, w.key(in)); err == nil { // a second run (after a crash): the change is already there
+			var p gateway.GatePayload
+			_ = json.Unmarshal(c.Payload, &p)
+			return json.Marshal(proposed{ChangeID: c.ID, Version: p.Version, Hash: hex.EncodeToString(c.Hash[:])})
+		} else if !errors.Is(err, custody.ErrNotFound) {
+			return nil, err
+		}
+	} else {
+		c, last, found, err := w.latest(ctx, svc, in)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			sup, err := supersededNow(ctx, svc, c)
+			if err != nil {
+				return nil, err
+			}
+			if !sup { // live (or ended another way, which the await steps report): this is the change
+				var p gateway.GatePayload
+				_ = json.Unmarshal(c.Payload, &p)
+				return json.Marshal(proposed{ChangeID: c.ID, Version: p.Version, Hash: hex.EncodeToString(c.Hash[:])})
+			}
+			if last >= w.reproposeMax {
+				var p gateway.GatePayload
+				_ = json.Unmarshal(c.Payload, &p)
+				return nil, supersededError(p.Version)
+			}
+			n = last + 1 // re-propose on the new base
+		}
 	}
 	setting, err := w.next(ctx, in)
 	if err != nil {
@@ -133,7 +196,7 @@ func proposeW(ctx context.Context, svc *custody.Service, in *flow.In, w settingW
 		return nil, err
 	}
 	payload, _ := json.Marshal(gateway.GatePayload{Version: v, Setting: setting})
-	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: w.key(in),
+	c, _, err := svc.CreateChange(ctx, custody.ChangeRequest{Kind: gateway.ChangeKindGateSetting, Payload: payload, RequestedBy: in.RequestedBy, IdempotencyKey: w.keyN(in, n),
 		Guard: func(ctx context.Context, tx pgx.Tx) error { return flowStillActive(ctx, tx, in.FlowID) }})
 	var ic *custody.InvalidChange
 	if errors.As(err, &ic) {
@@ -143,6 +206,22 @@ func proposeW(ctx context.Context, svc *custody.Service, in *flow.In, w settingW
 		return nil, err
 	}
 	return json.Marshal(proposed{ChangeID: c.ID, Version: v, Hash: hex.EncodeToString(c.Hash[:])})
+}
+
+// withLatestProposal is what the await steps of a flow that re-proposes run first: it runs the propose step again (it returns the live change as it is, or re-proposes when the zone passed
+// it) and hands the await step an In whose propose result is that change.
+func withLatestProposal(ctx context.Context, svc *custody.Service, in *flow.In, w settingWiring) (*flow.In, error) {
+	raw, err := proposeW(ctx, svc, in, w)
+	if err != nil {
+		return nil, err
+	}
+	c := *in
+	c.Results = make(map[string]json.RawMessage, len(in.Results))
+	for k, v := range in.Results {
+		c.Results[k] = v
+	}
+	c.Results[w.propose] = raw
+	return &c, nil
 }
 
 // proposeHook is a test hook: it runs inside propose's transaction after the flow row is locked and before the change is inserted.

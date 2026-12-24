@@ -983,7 +983,7 @@ components:
         attempt: { type: integer, description: How many times the step has been started (a retry or a crashed worker adds one). }
         started_at: { type: string, format: date-time, nullable: true }
         finished_at: { type: string, format: date-time, nullable: true }
-        result: { nullable: true, description: What the step stored when it was done (JSON; never a secret). }
+        result: { nullable: true, description: "What the step stored when it was done (JSON; never a secret). While a step waits it may hold a note saying what it waits for: gate_onboarding's setting steps carry `waiting_for` and, once the change exists, `change_id` (the live one: after a re-proposal `setting_propose.change_id` still names the first, cancelled change) and `version`; a wait on the zone carries `reason` and `since`." }
         error_code: { type: string, nullable: true }
         error_msg: { type: string, nullable: true }
     Flow:

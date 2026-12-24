@@ -274,6 +274,11 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 	began := time.Now()
 	in := &In{FlowID: c.id, Org: c.org, Kind: c.kind, RequestedBy: c.requestedBy, Params: c.params, Step: s.name, Attempt: attempt,
 		StartedAt: startedAt, Now: now, Results: results, Q: e.Pool}
+	for _, st := range steps {
+		if st.name == s.name && st.status == StepWaiting {
+			in.Note = st.result
+		}
+	}
 	res, runErr := e.run(ctx, fn, in)
 	if err := e.hook(HookEffectDone, c.id, s.name); err != nil {
 		return err
@@ -287,6 +292,10 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 		o = outcome{done: res, last: cur == len(steps)-1, events: in.Events}
 	case errors.Is(runErr, ErrNotYet):
 		o = outcome{notYet: true}
+		var nn *notYetNote
+		if errors.As(runErr, &nn) {
+			o.note = nn.note
+		}
 	default:
 		var se *StepError
 		if errors.As(runErr, &se) {
@@ -367,6 +376,7 @@ type outcome struct {
 	done     json.RawMessage // the step finished with this result
 	last     bool            // and it was the last step
 	notYet   bool            // the step waits
+	note     json.RawMessage // and says why (NotYetWith): kept as the step's result while it waits
 	failed   *StepError      // the step failed
 	flowDone bool            // no step was left: the flow succeeds
 	events   []Event         // audit events the step asked for (written with a done step)
@@ -431,7 +441,7 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 			return err
 		}
 	case o.notYet:
-		if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'waiting' WHERE flow_id = $1 AND name = $2 AND status IN ('running', 'waiting')`, c.id, stepName); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'waiting', result = CASE WHEN $3::jsonb IS NULL THEN result ELSE $3::jsonb END WHERE flow_id = $1 AND name = $2 AND status IN ('running', 'waiting')`, c.id, stepName, nullIfEmpty(o.note)); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE flows SET status = 'waiting', next_run_at = now() + make_interval(secs => $2), `+release+` WHERE id = $1`, c.id, e.nextLook(o.waited).Seconds()); err != nil {
@@ -444,7 +454,7 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 		}
 	case o.failed != nil:
 		if stepName != "" {
-			if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'failed', finished_at = now(), error_code = $3, error_msg = $4
+			if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'failed', finished_at = now(), result = NULL, error_code = $3, error_msg = $4
 				WHERE flow_id = $1 AND name = $2 AND status IN ('pending', 'running', 'waiting')`, c.id, stepName, o.failed.Code, o.failed.Message); err != nil {
 				return err
 			}
@@ -471,4 +481,11 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 		}
 	}
 	return nil
+}
+
+func nullIfEmpty(b json.RawMessage) any {
+	if len(b) == 0 {
+		return nil
+	}
+	return []byte(b)
 }
