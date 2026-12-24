@@ -16,7 +16,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/ledger"
 )
 
-// The controlled write-off of a Bitcoin output after `resolve spent` (VW1, migration 0061, docs/runbooks/btc-books-vs-chain.md "Write the loss off").
+// The controlled write-off of a Bitcoin output after `resolve spent` (VW1, migration 0062, docs/runbooks/btc-books-vs-chain.md "Write the loss off").
 //
 // An output an admin resolved spent (VB2) left the output table, but the ledger still holds its value in the account that held it (hot:<partition>,
 // cold:<partition> or dep:<chain>:<asset>), so Reconcile names it (awaiting_writeoff) and is not Clean. The write-off books the loss:

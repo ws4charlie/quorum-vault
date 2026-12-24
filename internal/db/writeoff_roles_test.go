@@ -8,7 +8,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
 
-// btc_writeoffs (migration 0061): only the core writes it, once (no update, no delete, not even by the owner); nobody else reads it. The change state machine
+// btc_writeoffs (migration 0062): only the core writes it, once (no update, no delete, not even by the owner); nobody else reads it. The change state machine
 // lets an approved btc_writeoff end cancelled (a failed apply re-check), and moves it to applied only together with its write-off row; other kinds keep
 // approved -> applied | expired.
 func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
@@ -77,7 +77,7 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 	}
 }
 
-// VW1-fix1 nit: the trigger functions 0061 defines run with the pinned search_path of 0055 (pg_catalog, public, pg_temp). The CREATE OR REPLACE of
+// VW1-fix1 nit: the trigger functions 0062 defines run with the pinned search_path of 0055 (pg_catalog, public, pg_temp). The CREATE OR REPLACE of
 // change_requests_immutable would otherwise have reset any setting it had.
 func TestBTCWriteoffTriggerFunctionsPinSearchPath(t *testing.T) {
 	pool := dbtest.New(t)
