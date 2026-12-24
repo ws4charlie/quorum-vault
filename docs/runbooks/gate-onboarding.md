@@ -20,7 +20,7 @@ The params are checked when the flow is created: the slug, the kid, the key, the
 
 | Step | What it does | Waits for |
 |---|---|---|
-| `validate` | the slug is free; no older onboarding is unfinished | |
+| `validate` | the slug is free; no older onboarding is unfinished; the zone's Gate setting can be built (refused before any key or index is spent with `gate_not_configured`: the core has no gate section; `setting_base_unknown`: the zone is silent or disagrees with the last applied change; `audience_mismatch`: the zone's setting has another audience than the core's) | |
 | `dkg_propose`, `dkg_await_approval`, `dkg_ceremony` | the `dkg_authorization` change (docs/runbooks/key-ceremony.md, "DKG authorized from the console"): the party admins sign offline, the ceremony runner runs it | M admin signatures; the runner. `dkg_ceremony` is **irreversible** |
 | `verify_key` | re-derives the address from the public key itself and compares the public key with party A's own report of the keyset. A mismatch fails the flow with `key_mismatch` and an ALERT line; nothing later uses an address this step did not pass | |
 | `shard_propose`, `shard_await_approval`, `shard_await_apply` (**irreversible**) | the `shard_activation` record for the next hot shard (use `gate`), made from the verified key and **bound to this flow's DKG change** (`dkg_change_id`); the operators (bob, carol) and the approvers approve it as for any shard record (docs/runbooks/shard-records.md); the zone applies it at the gateway and both cosigners with **no restart and no config patch**; the step waits until the core's own rule says the record is in force | the approvals; the zone |
@@ -30,6 +30,8 @@ The params are checked when the flow is created: the slug, the kid, the key, the
 | `cert` | OpenBao signs the CSR for `business/agentgate-<slug>` | |
 | `await_funding` | waits until the cached on-chain balance of the new address reaches `min` | the human's funding; the balance poll (45 s) |
 | `finish` | `{wallet_id, address, client_id, partition, gate_setting_version, keyset, certificate, funding}` | |
+
+**The zone's first Gate setting.** A fresh zone reports version 0 with a bootstrap setting that has no audience. Then `setting_propose` builds version 1 itself: the core's gate audience and skew, `max_ttl` 600, the bootstrap keys plus Gate's key, and only the new wallet. "First" means version 0, never an empty audience. The operators approve it as any setting; the diff shows the audience going from empty to the core's. Retiring the bootstrap keys is a separate change.
 
 ## Cancel
 

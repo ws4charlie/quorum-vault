@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math/big"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -362,7 +363,45 @@ func onboardingValidate(ctx context.Context, svc *custody.Service, in *flow.In) 
 	if held > 0 {
 		return nil, &flow.StepError{Code: "slug_taken", Message: "the Gate client " + name + " is already registered: pick another slug (a certificate renewal is the gate_cert flow)"}
 	}
+	// the setting this flow will propose must be buildable NOW, before the DKG spends a key and the shard record an index (OB1)
+	if _, err := firstSettingCheck(ctx, svc); err != nil {
+		if errors.Is(err, zoneread.ErrZoneSilent) {
+			return nil, &flow.StepError{Code: "setting_base_unknown", Message: "the signing zone reports no Gate setting: the first setting cannot be built until the gateway is up"}
+		}
+		return nil, err
+	}
 	return json.Marshal(map[string]any{"client": name, "wallet_id": onboardingWalletID(in)})
+}
+
+// firstSettingMaxTTL is the max_ttl of the first gate setting the onboarding builds (seconds).
+const firstSettingMaxTTL = 600
+
+// firstSettingCheck is what validate and the setting step both ask: the core has a gate section, the zone's setting in force can be told, and, above version 0, it has the core's audience. It
+// returns the base and the core's audience; a silent gateway is zoneread.ErrZoneSilent as it is (validate refuses it, the setting step waits for it). The zone starts at version 0 with a bootstrap setting whose audience is empty, which no gate_setting change can build on.
+func firstSettingCheck(ctx context.Context, svc *custody.Service) (zoneBase, error) {
+	aud, skew, ok := svc.GateSettingDefaults()
+	if !ok {
+		return zoneBase{}, &flow.StepError{Code: "gate_not_configured", Message: "this core has no gate section: it cannot verify a Gate's credentials, so the zone's Gate setting cannot be built"}
+	}
+	// the base is the core's record of the last applied change, checked against the gateway's report (a row the worker cannot write), not the lowest of the checkers
+	pub, err := zoneread.GateBase(ctx, svc.Pool)
+	if errors.Is(err, zoneread.ErrBaseUnknown) {
+		return zoneBase{}, &flow.StepError{Code: "setting_base_unknown", Message: err.Error()}
+	}
+	if err != nil {
+		return zoneBase{}, err
+	}
+	if pub.Version > 0 && pub.Audience != aud {
+		return zoneBase{}, &flow.StepError{Code: "audience_mismatch", Message: "the zone's Gate setting (version " + strconv.FormatInt(pub.Version, 10) + ") has the audience " + strconv.Quote(pub.Audience) +
+			", this core verifies credentials for " + strconv.Quote(aud) + ": a Gate's credentials would not verify"}
+	}
+	return zoneBase{pub: pub, audience: aud, skew: skew}, nil
+}
+
+type zoneBase struct {
+	pub      gateway.PublicGateSetting
+	audience string
+	skew     time.Duration
 }
 
 // onboardingRegister is the worker's register step: the registration is done by the core when it registers the shard (OnboardingShardHook), so this only waits until the registry holds this flow's wallet and reads it.
@@ -405,18 +444,22 @@ func onboardingSetting(ctx context.Context, svc *custody.Service, in *flow.In) (
 	if err != nil {
 		return out, err
 	}
-	// the base is the core's record of the last applied change, checked against the gateway's report (a row the worker cannot write), not the lowest of the checkers
-	pub, err := zoneread.GateBase(ctx, svc.Pool)
+	base, err := firstSettingCheck(ctx, svc)
 	if errors.Is(err, zoneread.ErrZoneSilent) {
-		return out, flow.ErrNotYet // the gateway reports no setting yet: wait for it
-	}
-	if errors.Is(err, zoneread.ErrBaseUnknown) {
-		return out, &flow.StepError{Code: "setting_base_unknown", Message: err.Error()}
+		return out, flow.ErrNotYet // the gateway reports no setting just now: wait for it (validate refused a silent zone at the start)
 	}
 	if err != nil {
 		return out, err
 	}
-	out = gateway.SettingFileOf(pub)
+	out = gateway.SettingFileOf(base.pub)
+	if base.pub.Version == 0 {
+		// The zone's FIRST setting. "First" is the version alone, never an empty audience. The bootstrap keys stay (retiring them is a separate change); the audience, skew and max_ttl are the
+		// core's; the only wallet is the new one. The approvers' diff shows the audience going from "" to the core's, plus the key and the wallet.
+		out.Audience = base.audience
+		out.SkewSeconds = int64(base.skew / time.Second)
+		out.MaxTTLSeconds = firstSettingMaxTTL
+		out.Wallets = []gateway.GateWalletFile{}
+	}
 	for _, k := range out.Keys {
 		if k.KID == p.GateKID && k.PublicKey != p.GatePublicKey {
 			return out, &flow.StepError{Code: "kid_in_use", Message: "the kid " + p.GateKID + " is in the setting with another public key"}
