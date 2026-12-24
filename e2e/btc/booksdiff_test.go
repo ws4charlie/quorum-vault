@@ -44,6 +44,16 @@ func (s *system) reconcileRun() {
 	}
 }
 
+// reconcileTimer restarts the core with its Reconcile timer at every (the config's reconcile.interval). The test calls no Reconcile of its own while the
+// timer runs fast: the two would collide in bitcoind, which runs one scantxoutset at a time.
+func (s *system) reconcileTimer(every string) {
+	s.t.Helper()
+	s.core.stop()
+	s.cf.Reconcile.Interval = every
+	s.writeConfig(s.cf)
+	s.startCore()
+}
+
 func (s *system) coreLogHas(sub string) bool { return fileContains(s.core.log, sub) }
 
 // Books vs chain at Reconcile (VB2): a booked available hot output that is spent outside the system (as a leaked key would) is seen by the first
@@ -241,6 +251,7 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	if code, out := approve(forged, "bob", forger, fh); code != 200 || out["status"] != "approved" {
 		t.Fatalf("the forged bob: %d %v", code, out)
 	}
+	s.reconcileTimer("2s") // the timer's ticks apply or cancel write-offs; no GET /v2/reconcile until it is slow again
 	s.waitFor(60*time.Second, "the zone refuses the forged approval and the timer cancels the change", func() bool { return chStatus(forged) == "cancelled" })
 	var zoneErr string
 	if err := s.pool.QueryRow(s.ctx, `SELECT COALESCE(apply_error, '') FROM change_requests WHERE id=$1 AND zone_applied_at IS NULL`, forged).Scan(&zoneErr); err != nil || !strings.Contains(zoneErr, "1 valid signatures") {
@@ -262,6 +273,7 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 		t.Fatalf("bob: %d %v", code, out)
 	}
 	s.waitFor(60*time.Second, "the zone verifies the approvals and the timer applies the write-off", func() bool { return chStatus(id) == "applied" })
+	s.reconcileTimer("1h")
 	if got := s.posted(custody.HotAccount(part)).Int64(); got != hotBefore+30_000_000 {
 		t.Fatalf("hot posted %d after the write-off, want %d", got, hotBefore+30_000_000)
 	}

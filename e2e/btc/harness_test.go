@@ -421,8 +421,9 @@ type opts struct {
 	// withdraw starts the whole withdrawal path: the signing gateway and party B's cosigner, one hot shard, approvers and the automated key.
 	withdraw bool
 	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one). With withdraw it
-	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2), and runs the core's
-	// Reconcile timer every 2 s (the write-off is applied on its ticks; min_gap stays 5m, so the timer quarantines nothing the test does not expect).
+	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2). The core's Reconcile timer
+	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:
+	// a timer run and the test's own GET /v2/reconcile would collide in bitcoind (one scantxoutset at a time). min_gap stays 5m.
 	console bool
 	// failpoint arms the first worker ("withdrawal.after_build", ...): it exits there, and the test restarts it without.
 	failpoint string
@@ -643,7 +644,7 @@ func newSystem(t *testing.T, o opts) *system {
 		s.cf.Sweep.RetryAfter = o.retryAfter
 	}
 	if o.console {
-		s.cf.Reconcile.Interval, s.cf.Reconcile.BooksChain.MinGap = "2s", "5m"
+		s.cf.Reconcile.Interval, s.cf.Reconcile.BooksChain.MinGap = "1h", "5m"
 	}
 	s.cf.Chain.BTC.SweepMaxFeeRate, s.cf.Chain.BTC.SweepUrgentValue = o.sweepMaxRate, o.sweepUrgent
 	if o.maxInputs > 0 {
