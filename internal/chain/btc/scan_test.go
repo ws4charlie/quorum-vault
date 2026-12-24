@@ -31,6 +31,8 @@ type fakeNode struct {
 	estimate    float64         // sat/vB the node answers to estimatesmartfee; 0: no estimate
 	mempoolMin  float64         // sat/vB the node answers to getmempoolinfo as its minimum mempool fee
 	beforeTxOut func()          // called (unlocked state allowed) before gettxout answers, to change the chain between two reads
+	ibd         bool            // getblockchaininfo: initialblockdownload
+	moreHeaders int             // getblockchaininfo: headers beyond the blocks
 }
 
 type out struct {
@@ -57,7 +59,7 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	var res any
 	switch req.Method {
 	case "getblockchaininfo":
-		res = map[string]any{"chain": "regtest"}
+		res = map[string]any{"chain": "regtest", "blocks": len(n.blocks) - 1, "headers": len(n.blocks) - 1 + n.moreHeaders, "initialblockdownload": n.ibd}
 	case "estimatesmartfee":
 		if n.estimate > 0 {
 			res = map[string]any{"feerate": n.estimate / 1e5}

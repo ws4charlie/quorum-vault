@@ -40,6 +40,11 @@ func (e *wEnv) settledTo(owner string, amount int64) (txid string, h int) {
 	return txid, h
 }
 
+// reorgSettles looks above the fork only (the window below it is tested on its own).
+func (e *wEnv) reorgSettles(fork uint64) ([]chain.ReorgSettle, error) {
+	return e.a.ReorgSettles(context.Background(), chain.ForkPoint{Fork: fork, NodeTip: fork}, 0)
+}
+
 func (e *wEnv) attempt(txid string) (state string, settled bool, height int64, hash string) {
 	e.t.Helper()
 	var st, hs *string
@@ -138,6 +143,20 @@ func TestForkPointWalksDownAndRefusesPastTheCap(t *testing.T) {
 	if _, err := a.ForkPoint(ctx, 3); !errors.Is(err, chain.ErrForkTooDeep) {
 		t.Fatalf("past the cap: %v", err)
 	}
+	// A node that cannot show the chain is refused: in initial block download, with headers it has no blocks for, or below what the scanner read.
+	n.ibd = true
+	if _, err := a.ForkPoint(ctx, 100); !errors.Is(err, chain.ErrNodeNotReady) {
+		t.Fatalf("in IBD: %v", err)
+	}
+	n.ibd, n.moreHeaders = false, 3
+	if _, err := a.ForkPoint(ctx, 100); !errors.Is(err, chain.ErrNodeNotReady) {
+		t.Fatalf("headers ahead of blocks: %v", err)
+	}
+	n.moreHeaders = 0
+	n.rewindTo(8) // a node restored from an old snapshot: below block 10, which the scanner read
+	if _, err := a.ForkPoint(ctx, 100); !errors.Is(err, chain.ErrNodeNotReady) {
+		t.Fatalf("behind the scan: %v", err)
+	}
 	n.rewindTo(0) // a fork below everything scanned
 	for range 12 {
 		n.mine()
@@ -169,7 +188,7 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 	}
 	e.forget(t1)
 	e.forget(t2)
-	settles, err := e.a.ReorgSettles(ctx, fork)
+	settles, err := e.reorgSettles(fork)
 	if err != nil || len(settles) != 2 || settles[0].TxID != t2 || settles[1].TxID != t1 || settles[0].Now != nil || settles[0].HeightFallback {
 		t.Fatalf("orphaned settles %+v %v", settles, err)
 	}
@@ -191,7 +210,7 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 			t.Fatalf("%s: %s %v %d %q", id, st, settled, h, hash)
 		}
 	}
-	if again, err := e.a.ReorgSettles(ctx, fork); err != nil || len(again) != 0 {
+	if again, err := e.reorgSettles(fork); err != nil || len(again) != 0 {
 		t.Fatalf("a second look: %+v %v", again, err)
 	}
 
@@ -201,15 +220,15 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 		t.Fatalf("re-confirming %+v %v", atts, err)
 	}
 	sent := len(e.node.sent)
-	if st, _, err := e.a.Reconfirm(ctx, atts[0]); err != nil || st != chain.ReconfirmPending || len(e.node.sent) != sent+1 {
-		t.Fatalf("forgotten: %s %v, sent %d", st, err, len(e.node.sent)-sent)
+	if rc, err := e.a.Reconfirm(ctx, atts[0]); err != nil || rc.State != chain.ReconfirmPending || len(e.node.sent) != sent+1 {
+		t.Fatalf("forgotten: %s %v, sent %d", rc.State, err, len(e.node.sent)-sent)
 	}
-	if st, _, err := e.a.Reconfirm(ctx, atts[0]); err != nil || st != chain.ReconfirmPending || len(e.node.sent) != sent+1 {
-		t.Fatalf("sent again too soon: %s %v", st, err)
+	if rc, err := e.a.Reconfirm(ctx, atts[0]); err != nil || rc.State != chain.ReconfirmPending || len(e.node.sent) != sent+1 {
+		t.Fatalf("sent again too soon: %s %v", rc.State, err)
 	}
 	e.atHeight(t1, e.node.height()-1)
-	if st, _, err := e.a.Reconfirm(ctx, atts[0]); err != nil || st != chain.ReconfirmConfirmed {
-		t.Fatalf("in a block: %s %v", st, err)
+	if rc, err := e.a.Reconfirm(ctx, atts[0]); err != nil || rc.State != chain.ReconfirmConfirmed {
+		t.Fatalf("in a block: %s %v", rc.State, err)
 	}
 	if err := e.commit(func(tx pgx.Tx) error { return settle(ctx, e.a, tx, "withdrawal", "w1", t1) }); err != nil {
 		t.Fatal(err)
@@ -226,7 +245,7 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.atHeight(t2, e.node.height())
-	settles, err = e.a.ReorgSettles(ctx, fork)
+	settles, err = e.reorgSettles(fork)
 	if err != nil || len(settles) != 1 || settles[0].Now == nil || settles[0].Now.Height != uint64(e.node.height()) {
 		t.Fatalf("moved: %+v %v", settles, err)
 	}
@@ -241,11 +260,11 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET settled_block_hash=NULL WHERE txid=$1`, t2); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := e.a.ReorgSettles(ctx, fork); err != nil || len(s) != 0 {
+	if s, err := e.reorgSettles(fork); err != nil || len(s) != 0 {
 		t.Fatalf("no hash, still at its height: %+v %v", s, err)
 	}
 	e.forget(t2)
-	if s, err := e.a.ReorgSettles(ctx, fork); err != nil || len(s) != 1 || !s[0].HeightFallback || s[0].Now != nil {
+	if s, err := e.reorgSettles(fork); err != nil || len(s) != 1 || !s[0].HeightFallback || s[0].Now != nil {
 		t.Fatalf("no hash, gone: %+v %v", s, err)
 	}
 }
@@ -255,17 +274,17 @@ func TestRollbackSettlesUndoesOrphanedSettles(t *testing.T) {
 func TestDropOutput(t *testing.T) {
 	e := newWEnv(t)
 	ctx := context.Background()
-	free, quar, theirs, redriven := e.fund(1_000), e.fund(2_000), e.fund(3_000), e.fund(4_000)
+	free, quar, theirs, redriven, held := e.fund(1_000), e.fund(2_000), e.fund(3_000), e.fund(4_000), e.fund(5_000)
 	if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status) VALUES ('bcd-q','btc-t',$1,'row_gone_no_attempt','reconcile','quarantined')`, quar+":0"); err != nil {
 		t.Fatal(err)
 	}
-	for _, q := range []struct{ id, st, ok, oid string }{{quar, "quarantined", "quarantine", "bcd-q"}, {theirs, "reserved", "sweep", "s9"}, {redriven, "spent", "withdrawal", "w1"}} {
+	for _, q := range []struct{ id, st, ok, oid string }{{quar, "quarantined", "quarantine", "bcd-q"}, {theirs, "reserved", "sweep", "s9"}, {redriven, "spent", "withdrawal", "w1"}, {held, "reserved", ownerKindResend, "b1"}} {
 		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status=$2, owner_kind=$3, owner_id=$4 WHERE txid=$1`, q.id, q.st, q.ok, q.oid); err != nil {
 			t.Fatal(err)
 		}
 	}
-	re := map[string]bool{"withdrawal/w1": true}
-	for _, c := range []struct{ id, act string }{{free, chain.DropRemoved}, {quar, chain.DropRemoved}, {theirs, chain.DropFlagged}, {redriven, chain.DropKept}, {"ab" + free[2:], chain.DropMissing}} {
+	re := map[string]bool{"withdrawal/w1": true, "batch/b1": true} // a cancel's output held for its batch goes with the batch
+	for _, c := range []struct{ id, act string }{{free, chain.DropRemoved}, {quar, chain.DropRemoved}, {theirs, chain.DropFlagged}, {redriven, chain.DropKept}, {held, chain.DropKept}, {"ab" + free[2:], chain.DropMissing}} {
 		var act string
 		if err := e.commit(func(tx pgx.Tx) (err error) { act, _, err = e.a.DropOutput(ctx, tx, c.id, 0, "rb1", re); return err }); err != nil || act != c.act {
 			t.Fatalf("%s: %s %v, want %s", c.id, act, err, c.act)
@@ -297,9 +316,9 @@ func TestReconfirmDoubleSpent(t *testing.T) {
 	e.node.spent[fund+":0"] = true
 	e.node.mu.Unlock()
 	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
-	st, detail, err := e.a.Reconfirm(ctx, r)
-	if err != nil || st != chain.ReconfirmDoubleSpent || detail == "" {
-		t.Fatalf("%s %q %v", st, detail, err)
+	rc, err := e.a.Reconfirm(ctx, r)
+	if err != nil || rc.State != chain.ReconfirmDoubleSpent || rc.Detail == "" {
+		t.Fatalf("%+v %v", rc, err)
 	}
 	if err := e.commit(func(tx pgx.Tx) error { return e.a.MarkDoubleSpent(ctx, tx, r) }); err != nil {
 		t.Fatal(err)
@@ -318,8 +337,144 @@ func TestReconfirmDoubleSpent(t *testing.T) {
 		t1, fund); err != nil {
 		t.Fatal(err)
 	}
-	if st, detail, err := e.a.Reconfirm(ctx, r); err != nil || st != chain.ReconfirmPending {
-		t.Fatalf("parent ours: %s %q %v", st, detail, err)
+	if rc, err := e.a.Reconfirm(ctx, r); err != nil || rc.State != chain.ReconfirmPending {
+		t.Fatalf("parent ours: %+v %v", rc, err)
 	}
 	_ = fmt.Sprint
+}
+
+// A reorganization of 3 blocks orphans a settle made at the spend depth (2) but not what the scanner read (6 deep). The scanner never halts, reads
+// the new chain past the settle's height, and the scan's fork (its top) is above the settle: it is found anyway, by its block hash, in the window
+// below the node's tip.
+func TestReorgSettlesFindsAShallowOrphanTheScannerNeverHaltsOn(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	e.fund(100_000)
+	for range 10 {
+		e.node.mine()
+	}
+	t1, h1 := e.settledTo("w1", 40_000)
+	for h := 1; h <= h1-5; h++ { // what the scanner read: 6 deep
+		if _, err := e.a.pool.Exec(ctx, `INSERT INTO scanned_blocks (chain, height, hash) VALUES ('btc-t',$1,$2) ON CONFLICT DO NOTHING`, h, e.node.blocks[h].Hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.node.rewindTo(h1 - 1)
+	for range 9 { // the new chain, which the scanner then reads past the settle's height
+		e.node.mine()
+	}
+	for h := h1 - 4; h <= e.node.height()-5; h++ {
+		if _, err := e.a.pool.Exec(ctx, `INSERT INTO scanned_blocks (chain, height, hash) VALUES ('btc-t',$1,$2) ON CONFLICT (chain, height) DO UPDATE SET hash=EXCLUDED.hash`, h, e.node.blocks[h].Hash); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.forget(t1)
+	fp, err := e.a.ForkPoint(ctx, 100)
+	if err != nil || fp.Fork != fp.Top || fp.Fork < uint64(h1) {
+		t.Fatalf("the scan sees no reorg: %+v %v", fp, err)
+	}
+	if s, err := e.a.ReorgSettles(ctx, chain.ForkPoint{Fork: fp.Fork, NodeTip: fp.Fork}, 0); err != nil || len(s) != 0 {
+		t.Fatalf("above the scan's fork alone it is invisible: %+v %v", s, err) // what the review found
+	}
+	s, err := e.a.ReorgSettles(ctx, fp, 100)
+	if err != nil || len(s) != 1 || s[0].TxID != t1 || s[0].Now != nil {
+		t.Fatalf("in the window: %+v %v", s, err)
+	}
+	var res []chain.SettleRollback
+	if err := e.commit(func(tx pgx.Tx) (err error) { res, err = e.a.RollbackSettles(ctx, tx, "rb1", s); return err }); err != nil || res[0].Action != "rolled_back" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if st, settled, _, _ := e.attempt(t1); st != "reconfirming" || settled {
+		t.Fatalf("%s %v", st, settled)
+	}
+}
+
+// The plan is read before the rollback's transaction: a row settled again since (another block) or no longer settled is skipped under its lock, and
+// nothing of it changes.
+func TestRollbackSettlesSkipsARowThatChangedSinceThePlan(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	e.fund(100_000)
+	t1, h1 := e.settledTo("w1", 40_000)
+	e.node.rewindTo(h1 - 1)
+	for range 4 {
+		e.node.mine()
+	}
+	e.forget(t1)
+	s, err := e.reorgSettles(uint64(h1 - 1))
+	if err != nil || len(s) != 1 {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET settled_block_hash='another', settled_height=$2 WHERE txid=$1`, t1, h1+1); err != nil {
+		t.Fatal(err)
+	}
+	var res []chain.SettleRollback
+	if err := e.commit(func(tx pgx.Tx) (err error) { res, err = e.a.RollbackSettles(ctx, tx, "rb1", s); return err }); err != nil || res[0].Action != "skipped" || res[0].Detail == "" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if st, settled, h, hash := e.attempt(t1); st != "" || !settled || h != int64(h1+1) || hash != "another" || e.row(t1, 1) != "available" {
+		t.Fatalf("changed: %s %v %d %s, change %s", st, settled, h, hash, e.row(t1, 1))
+	}
+}
+
+// A re-confirming send the node refuses because its inputs are spent, by the owner's own fee bump that the new chain mined: replaced, not double spent.
+// Settling the bump books its outputs, and the replaced attempt's inputs the bump does not spend go back to the shard.
+func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
+	e := newWEnv(t)
+	ctx := context.Background()
+	fund := e.fund(100_000)
+	t1, _ := e.settledTo("w1", 40_000)
+	extra := e.fund(7_000)
+	bump := "b0" + t1[2:]
+	if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) SELECT chain, $2, owner_kind, owner_id, 'send', payload, fee + 300 FROM btc_attempts WHERE txid=$1`,
+		t1, bump); err != nil {
+		t.Fatal(err)
+	}
+	// t1 also spent extra (the bump does not), reserved for w1 as the rollback left it
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET payload = jsonb_set(payload, '{inputs}', payload->'inputs' || jsonb_build_array(jsonb_build_object('txid', $2::text, 'vout', 0, 'value', 7000))),
+		reorg_state='reconfirming', settled_at=NULL, settled_height=NULL, settled_block_hash=NULL, last_sent_at=NULL, reorged_at=now() WHERE txid=$1`, t1, extra); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE txid=ANY($1)`, []string{fund, extra}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `DELETE FROM btc_utxos WHERE txid=$1`, t1); err != nil {
+		t.Fatal(err)
+	}
+	e.forget(t1)
+	e.atHeight(bump, e.node.height()-1)
+	e.node.mu.Lock()
+	e.node.sendErr = &RPCError{Code: -25, Message: "bad-txns-inputs-missingorspent"}
+	e.node.spent[fund+":0"] = true
+	e.node.mu.Unlock()
+	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
+	rc, err := e.a.Reconfirm(ctx, r)
+	if err != nil || rc.State != chain.ReconfirmReplaced || rc.Replacement != bump || rc.ReplacementKind != "send" || rc.FeeDelta != 300 {
+		t.Fatalf("%+v %v", rc, err)
+	}
+	if err := e.commit(func(tx pgx.Tx) error {
+		if err := settle(ctx, e.a, tx, "withdrawal", "w1", bump); err != nil {
+			return err
+		}
+		return e.a.MarkReplaced(ctx, tx, r, bump)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _, _ := e.attempt(t1); st != "replaced" {
+		t.Fatalf("t1 %s", st)
+	}
+	if _, settled, _, hash := e.attempt(bump); !settled || hash == "" {
+		t.Fatalf("the bump is not settled")
+	}
+	if e.row(fund, 0) != "spent withdrawal/w1" || e.row(bump, 1) != "available" || e.row(extra, 0) != "available" {
+		t.Fatalf("rows: funding %s, bump change %s, extra %s", e.row(fund, 0), e.row(bump, 1), e.row(extra, 0))
+	}
+	// A bump still in the mempool: wait, never double spent.
+	e.atHeight(bump, e.node.height()+1)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET reorg_state='reconfirming', last_sent_at=NULL WHERE txid=$1`, t1); err != nil {
+		t.Fatal(err)
+	}
+	if rc, err := e.a.Reconfirm(ctx, r); err != nil || rc.State != chain.ReconfirmPending {
+		t.Fatalf("bump in the mempool: %+v %v", rc, err)
+	}
 }

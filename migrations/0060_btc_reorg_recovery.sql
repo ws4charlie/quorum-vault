@@ -6,9 +6,12 @@
 -- migration has the height only; the rollback treats it as orphaned when it is above the fork, and says so in its plan.
 ALTER TABLE btc_attempts ADD COLUMN settled_block_hash text;
 -- A settle the rollback undid: re-confirming until the transaction (its stored raw form, sent again) is in a block again (reconfirmed), or until an
--- input of it turns out spent by another transaction in the new chain (double_spent: a loss incident with an ALERT, nothing automatic).
-ALTER TABLE btc_attempts ADD COLUMN reorg_state text CHECK (reorg_state IN ('reconfirming', 'reconfirmed', 'double_spent'));
+-- input of it turns out spent by another transaction in the new chain (double_spent: a loss incident with an ALERT, nothing automatic), or until
+-- another attempt of the same owner on the same inputs (a fee bump, a cancel) turns out to be the one the new chain mined (replaced: that one is settled).
+ALTER TABLE btc_attempts ADD COLUMN reorg_state text CHECK (reorg_state IN ('reconfirming', 'reconfirmed', 'double_spent', 'replaced'));
 ALTER TABLE btc_attempts ADD COLUMN reorged_at timestamptz;
+-- The "still not re-confirmed" ALERT was given (once per attempt).
+ALTER TABLE btc_attempts ADD COLUMN reorg_alerted_at timestamptz;
 ALTER TABLE btc_attempts ADD COLUMN reorg_rollback text;
 CREATE INDEX btc_attempts_reconfirming ON btc_attempts (chain) WHERE reorg_state = 'reconfirming';
 

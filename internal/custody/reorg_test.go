@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -31,15 +32,20 @@ type rollbackChain struct {
 	drops     map[string]string // txid -> chain.Drop* (default DropRemoved)
 	fundings  []chain.FundingRef
 	dropped   []string // txids DropOutput removed, in calls that committed or not
-	reconfirm map[string]chain.ReconfirmState
-	settled   []string // txids Settle booked
+	reconfirm map[string]chain.Reconfirmation
+	failing   map[string]error     // txid -> what Reconfirm fails with
+	ages      map[string]time.Time // txid -> when the rollback marked it
+	alerted   map[string]bool
+	skip      map[string]string // txid -> why RollbackSettles skips it
+	settled   []string          // txids Settle booked
 	double    []string
+	replaced  []string // "txid>replacement"
 }
 
 func (r *rollbackChain) ForkPoint(context.Context, int) (chain.ForkPoint, error) {
 	return r.fork, r.forkErr
 }
-func (r *rollbackChain) ReorgSettles(context.Context, uint64) ([]chain.ReorgSettle, error) {
+func (r *rollbackChain) ReorgSettles(context.Context, chain.ForkPoint, int) ([]chain.ReorgSettle, error) {
 	return r.settles, nil
 }
 func (r *rollbackChain) RollbackSettles(_ context.Context, tx pgx.Tx, id string, settles []chain.ReorgSettle) ([]chain.SettleRollback, error) {
@@ -47,6 +53,10 @@ func (r *rollbackChain) RollbackSettles(_ context.Context, tx pgx.Tx, id string,
 	for _, s := range settles {
 		if _, err := tx.Exec(context.Background(), `SELECT 1`); err != nil {
 			return nil, err
+		}
+		if why := r.skip[s.TxID]; why != "" {
+			out = append(out, chain.SettleRollback{ReorgSettle: s, Action: "skipped", Detail: why})
+			continue
 		}
 		out = append(out, chain.SettleRollback{ReorgSettle: s, Action: "rolled_back", InputsReserved: []string{"in:0"}})
 	}
@@ -69,14 +79,37 @@ func (r *rollbackChain) FundingsAbove(context.Context, pgx.Tx, uint64) ([]chain.
 	return r.fundings, nil
 }
 func (r *rollbackChain) Reconfirming(context.Context) ([]chain.ReorgAttempt, error) {
-	var out []chain.ReorgAttempt
+	var ids []string
 	for txid := range r.reconfirm {
-		out = append(out, chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: txid})
+		ids = append(ids, txid)
+	}
+	sort.Strings(ids)
+	var out []chain.ReorgAttempt
+	for _, txid := range ids {
+		out = append(out, chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: txid, ReorgedAt: r.ages[txid], Alerted: r.alerted[txid]})
 	}
 	return out, nil
 }
-func (r *rollbackChain) Reconfirm(_ context.Context, a chain.ReorgAttempt) (chain.ReconfirmState, string, error) {
-	return r.reconfirm[a.TxID], "scripted", nil
+func (r *rollbackChain) Reconfirm(_ context.Context, a chain.ReorgAttempt) (chain.Reconfirmation, error) {
+	if err := r.failing[a.TxID]; err != nil {
+		return chain.Reconfirmation{}, err
+	}
+	rc := r.reconfirm[a.TxID]
+	rc.Detail = "scripted"
+	return rc, nil
+}
+func (r *rollbackChain) MarkReplaced(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt, replacement string) error {
+	r.replaced = append(r.replaced, a.TxID+">"+replacement)
+	delete(r.reconfirm, a.TxID)
+	return nil
+}
+func (r *rollbackChain) MarkReconfirmAlerted(_ context.Context, a chain.ReorgAttempt) (bool, error) {
+	if r.alerted == nil {
+		r.alerted = map[string]bool{}
+	}
+	first := !r.alerted[a.TxID]
+	r.alerted[a.TxID] = true
+	return first, nil
 }
 func (r *rollbackChain) MarkDoubleSpent(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) error {
 	r.double = append(r.double, a.TxID)
@@ -225,7 +258,7 @@ func TestReorgRollbackDryRunApplyAndRescan(t *testing.T) {
 	}
 	want := map[string]string{"dep:" + testChain + ":t6:0": "reversed", "dep:" + testChain + ":t7:0": "flagged", "dep:" + testChain + ":t8:0": "flagged", "dep:" + testChain + ":tk:0": "kept"}
 	if fmt.Sprint(acts) != fmt.Sprint(want) || plan.Applied || !plan.Changed || plan.Fork != 5 || plan.Depth != 3 || plan.CursorFrom != 9 || plan.CursorTo != 6 ||
-		plan.Halt == "" || plan.Deferred != 1 || len(plan.Settles) != 1 || fmt.Sprint(plan.Withdrawals) != "[w1]" || len(plan.Flags) != 2 {
+		plan.Halt == "" || plan.Deferred != 1 || len(plan.Settles) != 1 || fmt.Sprint(plan.Withdrawals) != "[w1]" || len(plan.Flags) != 3 {
 		t.Fatalf("plan %+v", plan)
 	}
 
@@ -244,7 +277,7 @@ func TestReorgRollbackDryRunApplyAndRescan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !applied.Applied || applied.ID == "" || len(applied.Deposits) != len(plan.Deposits) || len(applied.Flags) != 2 {
+	if !applied.Applied || applied.ID == "" || len(applied.Deposits) != len(plan.Deposits) || len(applied.Flags) != 3 {
 		t.Fatalf("applied %+v", applied)
 	}
 	got := g.state()
@@ -389,11 +422,11 @@ func TestReconfirmReorgedSettlesAgainOrRaisesALoss(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Pool = workerPool(t, s)
-	g.rc.reconfirm = map[string]chain.ReconfirmState{"tw": chain.ReconfirmPending}
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tw": {State: chain.ReconfirmPending}}
 	if n, err := s.ReconfirmReorged(ctx); err != nil || n != 0 {
 		t.Fatalf("pending: %d %v", n, err)
 	}
-	g.rc.reconfirm["tw"] = chain.ReconfirmConfirmed
+	g.rc.reconfirm["tw"] = chain.Reconfirmation{State: chain.ReconfirmConfirmed}
 	if n, err := s.ReconfirmReorged(ctx); err != nil || n != 1 || fmt.Sprint(g.rc.settled) != "[tw]" {
 		t.Fatalf("confirmed: %d %v %v", n, err, g.rc.settled)
 	}
@@ -401,8 +434,136 @@ func TestReconfirmReorgedSettlesAgainOrRaisesALoss(t *testing.T) {
 	if err != nil || w.Reorged || w.Status != WdConfirmed {
 		t.Fatalf("w1 %+v %v", w, err)
 	}
-	g.rc.reconfirm = map[string]chain.ReconfirmState{"tx2": chain.ReconfirmDoubleSpent}
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tx2": {State: chain.ReconfirmDoubleSpent}}
 	if _, err := s.ReconfirmReorged(ctx); err != nil || fmt.Sprint(g.rc.double) != "[tx2]" {
 		t.Fatalf("double spent: %v %v", err, g.rc.double)
+	}
+}
+
+// A node behind the books or still syncing is refused (409), like a fork past the cap; nothing changes.
+func TestReorgRollbackRefusesANodeNotReady(t *testing.T) {
+	g := newReorgRig(t)
+	g.rc.forkErr = fmt.Errorf("%w: its tip 7 is below block 8", chain.ErrNodeNotReady)
+	before := g.state()
+	if _, err := g.s.RollbackReorg(context.Background(), false, nil, "alice", ""); !errors.Is(err, ErrReorgRefused) {
+		t.Fatalf("%v", err)
+	}
+	if g.state() != before {
+		t.Fatal("changed")
+	}
+}
+
+// A settle that changed between the plan and the transaction is skipped and flagged: its withdrawal is not flagged reorged, and a deposit it would
+// have kept is not re-driven by it (flagged instead).
+func TestReorgRollbackReportsASkippedSettle(t *testing.T) {
+	g := newReorgRig(t)
+	g.rc.skip = map[string]string{"tw": "settled in block 9 n9 now"}
+	plan, err := g.s.RollbackReorg(context.Background(), false, nil, "alice", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Settles[0].Action != "skipped" || len(plan.Withdrawals) != 0 || !strings.Contains(strings.Join(plan.Flags, "\n"), "settle tw of withdrawal/w1 was skipped") {
+		t.Fatalf("%+v", plan)
+	}
+	for _, d := range plan.Deposits {
+		if strings.HasSuffix(d.ID, ":tk:0") && d.Action != "flagged" {
+			t.Fatalf("tk %s", d.Action)
+		}
+	}
+}
+
+// One attempt failing does not stop the pass: the next is settled, and the pass reports the failure. A replacement of ours in the new chain is settled
+// in place of the attempt and clears the withdrawal's flag; a cancel does not (a person decides). One still pending after an hour gets one ALERT.
+func TestReconfirmReorgedContinuesReplacesAndAlerts(t *testing.T) {
+	ctx := context.Background()
+	g := newReorgRig(t)
+	s := g.s
+	five := uint64(5)
+	if _, err := s.RollbackReorg(ctx, true, &five, "alice", "r"); err != nil {
+		t.Fatal(err)
+	}
+	owner := s.Pool
+	s.Pool = workerPool(t, s)
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"ta": {State: chain.ReconfirmPending}, "tb": {State: chain.ReconfirmConfirmed}}
+	g.rc.failing = map[string]error{"ta": errors.New("node gone")}
+	if n, err := s.ReconfirmReorged(ctx); err == nil || n != 1 || fmt.Sprint(g.rc.settled) != "[tb]" {
+		t.Fatalf("a failing attempt: %d %v %v", n, err, g.rc.settled)
+	}
+
+	g.rc.failing, g.rc.settled = nil, nil
+	if _, err := owner.Exec(ctx, `UPDATE withdrawals SET reorged_at=now() WHERE id='w1'`); err != nil { // tb above cleared it
+		t.Fatal(err)
+	}
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tw": {State: chain.ReconfirmReplaced, Replacement: "tc", ReplacementKind: "cancel"}}
+	if n, err := s.ReconfirmReorged(ctx); err != nil || n != 1 || fmt.Sprint(g.rc.settled) != "[tc]" || fmt.Sprint(g.rc.replaced) != "[tw>tc]" {
+		t.Fatalf("cancel: %d %v %v %v", n, err, g.rc.settled, g.rc.replaced)
+	}
+	if w, err := s.GetWithdrawal(ctx, "w1"); err != nil || !w.Reorged {
+		t.Fatalf("a cancel in the new chain cleared the flag: %+v %v", w, err)
+	}
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tw": {State: chain.ReconfirmReplaced, Replacement: "tw2", ReplacementKind: "send"}}
+	if n, err := s.ReconfirmReorged(ctx); err != nil || n != 1 {
+		t.Fatalf("bump: %d %v", n, err)
+	}
+	if w, err := s.GetWithdrawal(ctx, "w1"); err != nil || w.Reorged {
+		t.Fatalf("a bump in the new chain kept the flag: %+v %v", w, err)
+	}
+	var audits int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_reorg.replaced'`).Scan(&audits); err != nil || audits != 2 {
+		t.Fatalf("audits %d %v", audits, err)
+	}
+
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tp": {State: chain.ReconfirmPending}, "tq": {State: chain.ReconfirmPending}}
+	g.rc.ages = map[string]time.Time{"tp": time.Now().Add(-2 * time.Hour), "tq": time.Now().Add(-time.Minute)}
+	for range 2 {
+		if _, err := s.ReconfirmReorged(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fmt.Sprint(g.rc.alerted) != "map[tp:true]" {
+		t.Fatalf("alerted %v", g.rc.alerted)
+	}
+}
+
+// A withdrawal in a batch keeps its flag while any attempt that pays it is still re-confirming: its own, or its batch's.
+func TestClearReorgedWaitsForEveryAttemptThatPaysTheWithdrawal(t *testing.T) {
+	ctx := context.Background()
+	g := newReorgRig(t)
+	s := g.s
+	var part string
+	if err := s.Pool.QueryRow(ctx, `SELECT partition_id FROM withdrawals WHERE id='w1'`).Scan(&part); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`UPDATE withdrawals SET reorged_at=now() WHERE id='w1'`,
+		`INSERT INTO btc_batches (id, chain, partition_id, status) VALUES ('b1', '` + testChain + `', '` + part + `', 'confirmed')`,
+		`INSERT INTO btc_batch_items (batch_id, withdrawal_id, position, vout, amount) VALUES ('b1', 'w1', 0, 0, 10)`,
+		`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, payload, fee, reorg_state) VALUES ('` + testChain + `', 'tbatch', 'batch', 'b1', '{}', 1, 'reconfirming')`,
+	} {
+		if _, err := s.Pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clear := func(kind, id string) bool {
+		t.Helper()
+		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+			return s.clearReorged(ctx, tx, chain.ReorgAttempt{OwnerKind: kind, OwnerID: id, TxID: "tx"}, "tx")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		w, err := s.GetWithdrawal(ctx, "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return !w.Reorged
+	}
+	if clear("withdrawal", "w1") {
+		t.Fatal("cleared while the batch's attempt is re-confirming")
+	}
+	if _, err := s.Pool.Exec(ctx, `UPDATE btc_attempts SET reorg_state='reconfirmed' WHERE txid='tbatch'`); err != nil {
+		t.Fatal(err)
+	}
+	if !clear("batch", "b1") {
+		t.Fatal("not cleared once nothing that pays it is re-confirming")
 	}
 }
