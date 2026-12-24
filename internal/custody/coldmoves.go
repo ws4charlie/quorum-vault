@@ -322,6 +322,10 @@ func (s *Service) SettleColdMove(ctx context.Context, id, txHash string, status 
 	if err != nil {
 		return err
 	}
+	facts, err := s.prepareSettle(ctx, OwnerKindToCold, id, txHash)
+	if err != nil {
+		return err
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanCold(tx.QueryRow(ctx, `SELECT `+coldCols+` FROM cold_moves WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -337,7 +341,7 @@ func (s *Service) SettleColdMove(ctx context.Context, id, txHash string, status 
 		if st, ok := s.Chain.(chain.Settler); ok {
 			// The cell's own books: the inputs of the confirmed transaction are spent and its change is an available output. On Bitcoin the
 			// only "failed" settlement is a confirmed cancel of the move (the same inputs back to the shard): its output is settled the same way.
-			if err := st.Settle(ctx, tx, OwnerKindToCold, id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, OwnerKindToCold, id, txHash, facts); err != nil {
 				return err
 			}
 		}

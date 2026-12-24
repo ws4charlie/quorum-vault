@@ -99,8 +99,8 @@ func (a *Adapter) RecordDeposit(ctx context.Context, tx pgx.Tx, d chain.Observed
 	}
 	// The path that spends the output carries the generation of the key it belongs to (nothing for generation 1: the stored path is what it always was).
 	path := chain.KeyPathAt(gen, PathString([]uint32{BranchDeposit, uint32(idx)}))
-	_, err = tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, deposit, address) VALUES ($1,$2,$3,$4,$5,$6,true,$7) ON CONFLICT DO NOTHING`,
-		a.cfg.Chain, d.TxHash, int64(vout), d.Amount.Int64(), a.sinkPartition(), path, d.Address)
+	_, err = tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, deposit, address, block_height) VALUES ($1,$2,$3,$4,$5,$6,true,$7,$8) ON CONFLICT DO NOTHING`,
+		a.cfg.Chain, d.TxHash, int64(vout), d.Amount.Int64(), a.sinkPartition(), path, d.Address, int64(d.BlockHeight))
 	return err
 }
 

@@ -56,6 +56,8 @@ type Withdrawal struct {
 	JobID         string             `json:"job_id,omitempty"`
 	Fee           string             `json:"fee,omitempty"`
 	BatchID       string             `json:"batch_id,omitempty"`
+	// Reorged: completed to the customer, its transaction re-confirming after a deep-reorg rollback (docs/runbooks/btc-deep-reorg.md).
+	Reorged bool `json:"reorged_reconfirming,omitempty"`
 }
 
 // Owner returns the withdrawal as a transaction owner.
@@ -64,14 +66,14 @@ func (w Withdrawal) Owner() Owner {
 }
 
 const wdCols = `id, customer_id, chain, asset, to_address, amount::text, partition_id, status, COALESCE(tx_hash,''), requested_by,
-	COALESCE(not_after,0), approvals, hot_reserved, COALESCE(failure_reason,''), COALESCE(job_id,''), COALESCE(fee::text,''), COALESCE(batch_id,'')`
+	COALESCE(not_after,0), approvals, hot_reserved, COALESCE(failure_reason,''), COALESCE(job_id,''), COALESCE(fee::text,''), COALESCE(batch_id,''), reorged_at IS NOT NULL`
 
 func scanWd(row pgx.Row) (Withdrawal, error) {
 	var w Withdrawal
 	var amt string
 	var ap []byte
 	err := row.Scan(&w.ID, &w.Customer, &w.Chain, &w.Asset, &w.To, &amt, &w.PartitionID, &w.Status, &w.TxHash, &w.RequestedBy,
-		&w.NotAfter, &ap, &w.HotReserved, &w.FailureReason, &w.JobID, &w.Fee, &w.BatchID)
+		&w.NotAfter, &ap, &w.HotReserved, &w.FailureReason, &w.JobID, &w.Fee, &w.BatchID, &w.Reorged)
 	if err != nil {
 		return w, err
 	}
@@ -629,6 +631,10 @@ func (s *Service) SettleWithdrawal(ctx context.Context, id, txHash string) error
 	if err != nil {
 		return err
 	}
+	facts, err := s.prepareSettle(ctx, "withdrawal", id, txHash)
+	if err != nil {
+		return err
+	}
 	c := s.Cfg
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		w, err := scanWd(tx.QueryRow(ctx, `SELECT `+wdCols+` FROM withdrawals WHERE id=$1 FOR UPDATE`, id))
@@ -652,7 +658,7 @@ func (s *Service) SettleWithdrawal(ctx context.Context, id, txHash string) error
 			return err
 		}
 		if st, ok := s.Chain.(chain.Settler); ok { // the cell's own books (Bitcoin: spent inputs, new change) change with the settlement
-			if err := st.Settle(ctx, tx, "withdrawal", id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, "withdrawal", id, txHash, facts); err != nil {
 				return err
 			}
 		}
@@ -671,9 +677,13 @@ func (s *Service) SettleWithdrawal(ctx context.Context, id, txHash string) error
 // nonce (a reverted withdrawal or a cancel) whose fee is recorded.
 func (s *Service) VoidWithdrawal(ctx context.Context, id, reason, feeTx string) error {
 	var fee *big.Int
+	var facts chain.SettleFacts
 	if feeTx != "" {
 		var err error
 		if fee, err = s.Chain.TxFee(ctx, feeTx); err != nil {
+			return err
+		}
+		if facts, err = s.prepareSettle(ctx, "withdrawal", id, feeTx); err != nil {
 			return err
 		}
 	}
@@ -690,7 +700,7 @@ func (s *Service) VoidWithdrawal(ctx context.Context, id, reason, feeTx string) 
 		}
 		if feeTx != "" { // a cancel of ours confirmed: its transaction spent what the attempt had reserved, and its output is ours again
 			if st, ok := s.Chain.(chain.Settler); ok {
-				if err := st.Settle(ctx, tx, "withdrawal", id, feeTx); err != nil {
+				if err := st.Settle(ctx, tx, "withdrawal", id, feeTx, facts); err != nil {
 					return err
 				}
 			}

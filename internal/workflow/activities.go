@@ -128,6 +128,11 @@ type ScanResult struct {
 
 // ScanOnce reads the chain from the stored cursor and credits what it finds.
 func (a *Activities) ScanOnce(ctx context.Context) (ScanResult, error) {
+	// Settles a deep-reorg rollback undid are driven here, at every scan pass, whether or not scanning is halted: sent again, settled again once in
+	// a block (docs/runbooks/btc-deep-reorg.md). The workflow's commands do not change. A failure is logged and does not hold the scan.
+	if _, err := a.D.Svc.ReconfirmReorged(ctx); err != nil && ctx.Err() == nil {
+		a.log().Error("reorg re-confirm: the pass failed", "error", err.Error())
+	}
 	n, err := a.D.Svc.ScanOnce(ctx)
 	if errors.Is(err, custody.ErrCursorMoved) {
 		return ScanResult{}, err // retried: re-reads the cursor
@@ -144,6 +149,7 @@ func (a *Activities) ScanOnce(ctx context.Context) (ScanResult, error) {
 	if err != nil {
 		return ScanResult{}, err
 	}
+	a.haltAlerted.Store(false) // scanning again (a rollback cleared the halt): a later halt raises its ALERT again
 	cur, err := a.D.Svc.Cursor(ctx)
 	return ScanResult{Credited: n, Cursor: cur}, err
 }

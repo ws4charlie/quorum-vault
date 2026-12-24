@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ws4charlie/quorum-vault/internal/console/zoneread"
 	"github.com/ws4charlie/quorum-vault/internal/flow"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
@@ -13,7 +14,11 @@ import (
 // OB1: on a zone that never had a gate setting change (version 0, its bootstrap setting has NO audience), the onboarding builds the zone's first setting itself: the core's audience, skew,
 // max_ttl 600, the bootstrap keys plus Gate's key, and the new wallet only. Before, setting_propose failed with invalid_setting after the DKG and the shard had spent a key and an index.
 func TestGateOnboardingBuildsTheZonesFirstSetting(t *testing.T) {
-	r := newOnbRigV0(t) // a real v0 zone: nothing pre-seeded at version 1
+	r := newOnbRigV0(t)                                         // a real v0 zone: nothing pre-seeded at version 1
+	cur, err := zoneread.GateBase(context.Background(), r.pool) // what the approvers' "before" is: the base as the console reads it
+	if err != nil {
+		t.Fatal(err)
+	}
 	var pl gateway.GatePayload
 	var wallet string
 	f := r.runToFinish(t, func(f *flow.Flow) {
@@ -49,10 +54,6 @@ func TestGateOnboardingBuildsTheZonesFirstSetting(t *testing.T) {
 		t.Errorf("wallets %+v, want only the new wallet %s (not the bootstrap one)", s.Wallets, wallet)
 	}
 	// what the approvers see: the audience going from "" to the core's, the key and the wallet
-	var cur gateway.PublicGateSetting
-	cur.Audience = ""
-	cur.Keys = []gateway.PublicGateKey{{KID: onbBootKID}}
-	cur.Wallets = []gateway.PublicGateWallet{{WalletID: onbBootWallet}}
 	d := gateway.DiffGateSetting(cur, s)
 	if d.AudienceFrom != "" || d.AudienceTo != onbCoreAudience || len(d.AddedKeys) != 1 || d.AddedKeys[0] != "acme-1" || len(d.AddedWallets) != 1 || d.AddedWallets[0] != wallet {
 		t.Errorf("the approvers' diff: %+v", d)

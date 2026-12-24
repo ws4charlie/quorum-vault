@@ -8,7 +8,7 @@ Bitcoin has no balances, only coins (UTXOs). Paying is like handing over banknot
 
 ## Addresses come from a public key
 
-The core holds the account's extended public key and derives each customer's address on its own, without asking the signers. A test proves that the address matches the key the parties derive. A deposit is credited only after enough confirmations. If the chain reorganises deeper than that, scanning stops with an alert, credits stay, and an operator decides.
+The core holds the account's extended public key and derives each customer's address on its own, without asking the signers. A test proves that the address matches the key the parties derive. A deposit is credited only after enough confirmations. If the chain reorganises deeper than that, scanning stops with an alert and credits stay; an admin undoes what came from the orphaned blocks with the rollback ([runbook](runbooks/btc-deep-reorg.md)). The node must be a full node with `-txindex` and no wallet ([node requirements](runbooks/btc-node-requirements.md)).
 
 ## A withdrawal spends chosen coins
 

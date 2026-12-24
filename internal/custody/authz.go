@@ -57,6 +57,7 @@ var routeRules = map[string]auth.Rule{
 	"POST /v2/cold/moves":                       {Roles: adminsOnly, StepUp: true, HumanOnly: true},
 	"POST /v2/refills/{id}/rebuild":             {Roles: adminsOnly, StepUp: true, HumanOnly: true},
 	"POST /v2/btc/utxos/{outpoint}/resolve":     {Roles: adminsOnly, StepUp: true, HumanOnly: true}, // books vs chain (docs/runbooks/btc-books-vs-chain.md)
+	"POST /v2/btc/reorg/rollback":               {Roles: adminsOnly, StepUp: true, HumanOnly: true}, // deep-reorg recovery (docs/runbooks/btc-deep-reorg.md)
 	"POST /v2/cold-move/export":                 {Roles: adminsOnly},
 	"POST /v2/cold-move/submit":                 {Roles: adminsOnly, StepUp: true, HumanOnly: true},
 	"POST /v2/refills/{id}/close":               {Roles: operators, StepUp: true},

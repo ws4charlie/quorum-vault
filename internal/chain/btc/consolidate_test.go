@@ -266,7 +266,7 @@ func TestConsolidationBumpCancelAndSettle(t *testing.T) {
 
 	// Settling the cancel (it mined) spends the inputs and makes the one output an available hot row, as for the consolidation itself.
 	cid := payloadTxID(t, e, pc)
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, OwnerKindConsolidate, "c1", cid) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, OwnerKindConsolidate, "c1", cid) }); err != nil {
 		t.Fatal(err)
 	}
 	if e.count("spent") != 5 || e.count("reserved") != 0 || e.count("available") != 3+1 {
@@ -336,7 +336,7 @@ func TestConsolidationCountsOnlyOutputsWorthSpending(t *testing.T) {
 		}
 		id := payloadTxID(t, e, e.payload(u))
 		if err := e.commit(func(tx pgx.Tx) error {
-			return e.a.Settle(context.Background(), tx, OwnerKindConsolidate, fmt.Sprintf("c%d", round), id)
+			return settle(context.Background(), e.a, tx, OwnerKindConsolidate, fmt.Sprintf("c%d", round), id)
 		}); err != nil {
 			t.Fatal(err)
 		}

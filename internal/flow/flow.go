@@ -51,6 +51,15 @@ const (
 // balance or a posted CSR reads that from the database through In.Q and returns ErrNotYet until it is true.
 var ErrNotYet = errors.New("flow: the condition is not met yet")
 
+// notYetNote is ErrNotYet with a note: what the step waits for, stored as the step's result while it waits (a done step overwrites it).
+type notYetNote struct{ note json.RawMessage }
+
+func (*notYetNote) Error() string        { return ErrNotYet.Error() }
+func (*notYetNote) Is(target error) bool { return target == ErrNotYet }
+
+// NotYetWith is ErrNotYet that also says why: the engine stores note (JSON, no secret) in the waiting step's result, for the console to show.
+func NotYetWith(note json.RawMessage) error { return &notYetNote{note: note} }
+
 // StepError is a failure of a step with a stable code and a message fit for the console. Any other error a step returns is logged and shown as code
 // "internal".
 type StepError struct{ Code, Message string }
@@ -74,6 +83,7 @@ type In struct {
 	Attempt     int       // 1 for the first run; counts runs of the step, not calls while it waits
 	StartedAt   time.Time // when the step first started (kept while it waits: a timer counts from here)
 	Now         time.Time
+	Note        json.RawMessage            // the note this step stored while it waited (NotYetWith), nil on its first look: a step keeps facts about its own wait here
 	Results     map[string]json.RawMessage // the stored results of the steps already done, by name
 	Q           Querier                    // read-only use: the engine, not the step, writes the flow's rows
 	// Events are audit events the step asks for with In.Audit: the engine writes them in the transaction that stores the step's result (done), so an event and

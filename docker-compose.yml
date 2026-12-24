@@ -335,6 +335,7 @@ services:
   # bitcoind in regtest, RPC on 18443, cookie authentication: bitcoind writes a new user and password to /home/bitcoin/.bitcoin/regtest/.cookie
   # at every start, and the tests read it with `docker compose exec` (so every compose project, one per lane, has its own). No credential is
   # committed. -txindex=1: the cell reads its own confirmed transactions with getrawtransaction. Pinned: bitcoin/bitcoin 29.0 (the official image, Bitcoin Core 29.0).
+  # The wallet stays on here, unlike a production node (-disablewallet=1, docs/runbooks/btc-node-requirements.md): the e2e harness pays and mines with it.
   bitcoind:
     profiles: ["btc"]
     image: bitcoin/bitcoin:29.0
