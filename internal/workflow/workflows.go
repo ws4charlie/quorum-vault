@@ -454,7 +454,7 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 						if err := broadcast(g.Job); err != nil {
 							return txResult{}, err
 						}
-					} else if strings.HasPrefix(rr.Reason, zoneKeysetRefusal) {
+					} else if strings.Contains(rr.Reason, zoneKeysetRefusal) {
 						// The zone refuses the replacement by the keyset state: rebuilding cannot help. Park, for an operator; when the reason is the
 						// draining generation's (new inputs refused), the remedy is to cancel the send.
 						why := "the replacement of an input spent by a transaction we did not make was refused by the zone: " + rr.Reason
@@ -1372,7 +1372,8 @@ func BatchWorkflow(ctx workflow.Context, in Input) error {
 	return fmt.Errorf("unexpected outcome %q", r.Kind)
 }
 
-// zoneKeysetRefusal is the signing zone's keyset refusal code (gateway.ReasonKeyset), as a refused job's reason starts.
+// zoneKeysetRefusal is the signing zone's keyset refusal code (gateway.ReasonKeyset).
+// It is matched anywhere in the reason: a cosigner's refusal arrives wrapped (signer_refused: ... keyset_state: ...).
 const zoneKeysetRefusal = "keyset_state:"
 
 // zoneDrainingRefusal is in the zone's reason when it refuses a free input of a replacement under a draining generation (gateway decider.go, replay).

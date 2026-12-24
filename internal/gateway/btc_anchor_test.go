@@ -169,3 +169,22 @@ func TestBTCAnchoredConsolidationKeepsTheSameSetButItsCancelMayLeaveOut(t *testi
 	cp.Inputs = []btc.PayloadInput{a, y} // x gone: left out
 	b.mustSignAll(b.jobs("k2", signjob.Intent{Kind: "cancel", ID: "cancel-k2", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp))
 }
+
+// VB3-fix4 (P2). The gateway commits a replacement's claims before the rest of the group signs: when the group stops (a cosigner refuses, a signer
+// fails, only some inputs signed), the free input stays held by the intent. Another owner's spend of it is refused, so core keeps it reserved for the
+// owner (chain/btc TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds); the intent's next replacement reuses it and is signed.
+func TestBTCAnchorFreeInputStaysTheIntentsAfterAPartialGroup(t *testing.T) {
+	b := newBTCHarness(t)
+	in := wdIntent("w1", b.other, 100_000)
+	a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+	p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+	b.mustSignAll(b.jobs("w1", in, p, "auto"))
+	free := btcIn(9, 0, 160_000, 1, 0)
+	r1 := b.jobs("r1", in, anchored(b.withInputs(p, 25_000, a, free)), "auto")
+	b.mustSignAll(r1[:1]) // the group stops after the first input
+	if got := b.claimOwner(op(free)); got != "w1" {
+		t.Fatalf("the free input is held by %q after the partial group", got)
+	}
+	b.mustRefuse(b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(p, 20_000, free, btcIn(6, 0, 150_000, 1, 0))), "auto")[0], ReasonNonceTaken)
+	b.mustSignAll(b.jobs("r2", in, anchored(b.withInputs(p, 26_000, a, free)), "auto"))
+}

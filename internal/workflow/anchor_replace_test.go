@@ -249,6 +249,12 @@ func TestConsumedReplacementRefusedByKeysetParks(t *testing.T) {
 	if err == nil || !has(calls, "Park:it signs nothing") || has(calls, "Park:cancel the send") {
 		t.Fatalf("other keyset reason: err %v, calls %v", err, calls)
 	}
+	// A cosigner's draining refusal arrives wrapped: it parks with the hint too (VB3-fix4 P3-1).
+	calls, _, err = anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 3, consumed: 5,
+		refuse: "signer_refused: cosigner c2: keyset_state: x is free and the inputs are under a draining generation: a replacement takes no new output"})
+	if err == nil || !has(calls, "Drop") || !has(calls, "Park:cancel the send") {
+		t.Fatalf("wrapped cosigner refusal: err %v, calls %v", err, calls)
+	}
 }
 
 // VB3-fix3 (P2). A replacement refused for any other reason is undone too before the workflow waits and builds again.

@@ -198,8 +198,15 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		var txid string
 		var vout uint32
 		var v int64
-		err := tx.QueryRow(ctx, `SELECT txid, vout, value FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND status='available' AND NOT deposit AND path=$3
-			ORDER BY created_at, txid, vout LIMIT 1 FOR UPDATE SKIP LOCKED`, a.cfg.Chain, sh.partition, sh.keyPath()).Scan(&txid, &vout, &v)
+		// First an output already reserved for this owner that no input of the replacement holds (left by a replacement the zone refused, which the
+		// zone may still hold claimed for this intent), then an available one.
+		held := make([]string, 0, len(kept))
+		for _, in := range kept {
+			held = append(held, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
+		}
+		err := tx.QueryRow(ctx, `SELECT txid, vout, value FROM btc_utxos WHERE chain=$1 AND partition_id=$2 AND NOT deposit AND path=$3
+			AND (status='available' OR (status='reserved' AND owner_kind=$4 AND owner_id=$5 AND NOT (txid || ':' || vout) = ANY($6)))
+			ORDER BY status='available', created_at, txid, vout LIMIT 1 FOR UPDATE SKIP LOCKED`, a.cfg.Chain, sh.partition, sh.keyPath(), ownerKind, ownerID, held).Scan(&txid, &vout, &v)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return chain.UnsignedTx{}, nil, fmt.Errorf("%w: %s %s: no available output of %s to replace %d gone input(s)", chain.ErrNotEnoughOutputs, ownerKind, ownerID, sh.partition, len(gone))
 		}
@@ -267,40 +274,42 @@ func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID st
 }
 
 // DropUnsentReplacement implements chain.InputReplacer: the owner's newest send, if it was never broadcast and an earlier send of the owner was, is
-// deleted (as a replacement the node refused is, tx.go), and every output reserved for the owner that no remaining attempt of the owner spends is
-// available again.
+// deleted (as a replacement the node refused is, tx.go). The outputs it reserved stay reserved for the owner: the zone may hold them claimed for the
+// intent (the gateway commits its claims before phase 2, so a cosigner's refusal, a signer failure or a partial group leaves them claimed), and an
+// output set available would be refused to every other owner (replay_nonce_taken). The owner's next replacement takes them first.
 func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error) {
 	tag, err := tx.Exec(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
 		AND a.txid = (SELECT n.txid FROM btc_attempts n WHERE n.chain=$1 AND n.owner_kind=$2 AND n.owner_id=$3 AND n.kind='send' ORDER BY n.created_at DESC, n.txid LIMIT 1)
 		AND EXISTS (SELECT 1 FROM btc_attempts b WHERE b.chain=$1 AND b.owner_kind=$2 AND b.owner_id=$3 AND b.kind='send' AND b.txid <> a.txid
 			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at)`, a.cfg.Chain, ownerKind, ownerID)
-	if err != nil || tag.RowsAffected() == 0 {
-		return false, err
-	}
-	_, err = tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
-		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND NOT EXISTS (
-			SELECT 1 FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
-			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID)
-	return err == nil, err
+	return err == nil && tag.RowsAffected() > 0, err
 }
 
 // whyCancelMissing says why the node no longer has cancelTxID, the cancel of batch old: the old batch confirmed in its place (a reorganization), or
 // neither it nor anything visible took the cancel's inputs (a reorganization or a double spend we cannot tell apart), or (foreign) an input of the
 // cancel is spent in a block and the old batch is not: a transaction this system did not make took it, a possible compromise.
 func (a *Adapter) whyCancelMissing(ctx context.Context, tx pgx.Tx, cancelTxID, old string) (string, bool, error) {
-	rows, err := tx.Query(ctx, `SELECT txid FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='send'`, a.cfg.Chain, OwnerKindBatch, old)
+	// Every attempt of the old batch, its other cancel versions included (a reorganization can mine another version): one confirmed is ours.
+	rows, err := tx.Query(ctx, `SELECT txid, kind FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND txid<>$4 AND kind IN ('send','cancel')
+		ORDER BY created_at, txid`, a.cfg.Chain, OwnerKindBatch, old, cancelTxID)
 	if err != nil {
 		return "", false, err
 	}
-	sends, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	type att struct{ txid, kind string }
+	atts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (att, error) {
+		var x att
+		return x, r.Scan(&x.txid, &x.kind)
+	})
 	if err != nil {
 		return "", false, err
 	}
-	for _, s := range sends {
-		if c, err := a.confirmations(ctx, s); err != nil {
+	for _, x := range atts {
+		if c, err := a.confirmations(ctx, x.txid); err != nil {
 			return "", false, err
-		} else if c >= 1 {
+		} else if c >= 1 && x.kind == "send" {
 			return "batch " + old + " confirmed in its place (a reorganization); this batch cannot confirm", false, nil
+		} else if c >= 1 {
+			return "another version (" + x.txid + ") of the cancel of batch " + old + " confirmed in its place; this batch cannot confirm", false, nil
 		}
 	}
 	var raw []byte

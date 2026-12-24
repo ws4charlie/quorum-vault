@@ -220,7 +220,16 @@ func TestAnchoredResendBatchIsAnchoredAtTheHeldOutput(t *testing.T) {
 		t.Fatalf("the old batch confirmed: %v", err)
 	}
 	delete(e.node.txs, btcTxID(0xB1))
-	e.node.spent[cin+":0"], e.node.txs[cin] = true, 4
+	// Another version of the old batch's cancel confirmed (it spent the cancel's input): ours, drift, not a foreign spend (VB3-fix4 P3-2).
+	e.attemptRow(OwnerKindBatch, btcTxID(0xC2), "old", "cancel", `{}`)
+	e.node.spent[cin+":0"], e.node.txs[cin], e.node.txs[btcTxID(0xC2)] = true, 4, 2
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || !strings.Contains(nr.Why, "another version") {
+		t.Fatalf("another cancel version confirmed: %v", err)
+	}
+	delete(e.node.txs, btcTxID(0xC2))
+	if _, err := e.a.pool.Exec(context.Background(), `DELETE FROM btc_attempts WHERE txid=$1`, btcTxID(0xC2)); err != nil {
+		t.Fatal(err)
+	}
 	var as0 *chain.AnchorSpentError
 	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as0) || as0.Outpoint != held+":0" {
 		t.Fatalf("the cancel's input spent outside: %v", err)
@@ -466,11 +475,26 @@ func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
 	if !drop() {
 		t.Fatal("nothing dropped")
 	}
-	if e.status(free) != "available" || e.status(a) != "reserved" || e.attemptRows() != 1 || e.diffOf(b + ":0")[:len(StatusQuarantined)] != StatusQuarantined {
-		t.Fatalf("after the drop: free %s, anchor %s, %d attempts, gone %s", e.status(free), e.status(a), e.attemptRows(), e.diffOf(b+":0"))
+	// VB3-fix4: the free output stays reserved for the owner (the zone may hold it claimed for the intent; set available it would be refused to
+	// every other owner).
+	if e.status(free) != "reserved" || e.ownerOf(free) != "withdrawal w1" || e.status(a) != "reserved" || e.attemptRows() != 1 ||
+		e.diffOf(b + ":0")[:len(StatusQuarantined)] != StatusQuarantined {
+		t.Fatalf("after the drop: free %s (%s), anchor %s, %d attempts, gone %s", e.status(free), e.ownerOf(free), e.status(a), e.attemptRows(), e.diffOf(b+":0"))
 	}
 	if drop() { // the newest send is the broadcast first one: it stays
 		t.Fatal("dropped the first send")
+	}
+	// The next replacement takes the owner's spare output first, not a newly available one.
+	other := e.fund(100_000)
+	u2, _, err := e.replaceGone("withdrawal", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins := e.payload(u2).Inputs; len(ins) != 2 || ins[0].TxID != a || ins[1].TxID != free || e.status(other) != "available" {
+		t.Fatalf("second replacement inputs %+v, other %s", ins, e.status(other))
+	}
+	if !drop() {
+		t.Fatal("second replacement not dropped")
 	}
 	var c chain.UnsignedTx
 	if err := e.commit(func(tx pgx.Tx) (err error) {
@@ -482,4 +506,16 @@ func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
 	if p := e.payload(c); len(p.Inputs) != 1 || p.Inputs[0].TxID != a {
 		t.Fatalf("cancel inputs %+v: want the anchor alone", p.Inputs)
 	}
+}
+
+func (e *wEnv) ownerOf(txid string) string {
+	e.t.Helper()
+	var k, id *string
+	if err := e.a.pool.QueryRow(context.Background(), `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, txid).Scan(&k, &id); err != nil {
+		e.t.Fatal(err)
+	}
+	if k == nil || id == nil {
+		return ""
+	}
+	return *k + " " + *id
 }
