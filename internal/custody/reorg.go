@@ -524,22 +524,31 @@ func (s *Service) ReconfirmReorged(ctx context.Context) (int, error) {
 	if err != nil || len(atts) == 0 {
 		return 0, err
 	}
+	// The age ALERT first, for every attempt (no node call): a pass that stops at its cap or fails on one attempt never hides an old one.
+	for _, a := range atts {
+		if err := s.reconfirmAgeAlert(ctx, rr, a); err != nil {
+			return 0, err
+		}
+	}
 	budget := reconfirmBudget
 	if dl, ok := ctx.Deadline(); ok {
 		budget = min(budget, time.Until(dl)/3)
 	}
-	start := time.Now()
+	// Every attempt runs under what is left of the pass's budget, so one slow node read cannot overrun it; the least recently looked at go first
+	// (Reconfirming's order), so the cap starves none.
+	pctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	n, failed := 0, 0
 	for i, a := range atts {
-		if i >= reconfirmMaxPerPass || time.Since(start) > budget {
+		if i >= reconfirmMaxPerPass || pctx.Err() != nil {
 			slog.Info("btc reorg: re-confirm pass stopped at its budget; the rest wait for the next pass", "chain", s.Cfg.Chain, "done", i, "left", len(atts)-i)
 			break
 		}
-		settled, err := s.reconfirmOne(ctx, rr, st, a)
+		settled, err := s.reconfirmOne(pctx, rr, st, a)
 		if err != nil {
 			failed++
 			slog.Warn("btc reorg: re-confirm of one attempt failed; the next pass tries again", "chain", s.Cfg.Chain, "owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "err", err)
-			if ctx.Err() != nil {
+			if pctx.Err() != nil {
 				break
 			}
 			continue
@@ -595,15 +604,20 @@ func (s *Service) reconfirmOne(ctx context.Context, rr chain.ReorgRoller, st cha
 		if rc.FeeDelta != 0 {
 			problems = append(problems, fmt.Sprintf("its fee differs from the one the ledger booked by %d sats", rc.FeeDelta))
 		}
+		var held []string
 		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 			if err := st.Settle(ctx, tx, a.OwnerKind, a.OwnerID, rc.Replacement, facts); err != nil {
 				return err
 			}
-			if err := rr.MarkReplaced(ctx, tx, a, rc.Replacement); err != nil {
+			var err error
+			if held, err = rr.MarkReplaced(ctx, tx, a, rc.Replacement, rc.ReplacementKind); err != nil {
+				return err
+			}
+			if err := s.pointAtReplacement(ctx, tx, a, rc.Replacement, rc.ReplacementKind); err != nil {
 				return err
 			}
 			if err := auditEvent(ctx, tx, a.TxID, "btc_reorg.replaced", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID,
-				"replacement": rc.Replacement, "kind": rc.ReplacementKind, "fee_delta": rc.FeeDelta, "detail": rc.Detail}); err != nil {
+				"replacement": rc.Replacement, "kind": rc.ReplacementKind, "fee_delta": rc.FeeDelta, "detail": rc.Detail, "quarantined": held}); err != nil {
 				return err
 			}
 			if rc.ReplacementKind == "cancel" {
@@ -615,6 +629,9 @@ func (s *Service) reconfirmOne(ctx context.Context, rr chain.ReorgRoller, st cha
 		}
 		slog.Info("btc reorg: a rolled-back settle was replaced by our own attempt in the new chain, which is settled", "chain", s.Cfg.Chain,
 			"owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "replacement", rc.Replacement, "kind", rc.ReplacementKind)
+		if len(held) > 0 {
+			problems = append(problems, "quarantined for a person: "+strings.Join(held, ", "))
+		}
 		if len(problems) > 0 {
 			slog.Error(fmt.Sprintf("ALERT: BTC reorg: %s/%s transaction %s was replaced by %s: %s (docs/runbooks/btc-deep-reorg.md)", a.OwnerKind, a.OwnerID, a.TxID,
 				rc.Replacement, strings.Join(problems, "; ")), "chain", s.Cfg.Chain, "tx", a.TxID)
@@ -631,19 +648,55 @@ func (s *Service) reconfirmOne(ctx context.Context, rr chain.ReorgRoller, st cha
 		}
 		slog.Error(fmt.Sprintf("ALERT: BTC reorg loss incident: %s/%s transaction %s can no longer confirm: %s. Nothing is done automatically (docs/runbooks/btc-deep-reorg.md)",
 			a.OwnerKind, a.OwnerID, a.TxID, rc.Detail), "chain", s.Cfg.Chain, "tx", a.TxID)
-	default:
-		if !a.Alerted && !a.ReorgedAt.IsZero() && time.Since(a.ReorgedAt) > reconfirmAlertAfter {
-			first, err := rr.MarkReconfirmAlerted(ctx, a)
-			if err != nil {
-				return false, err
+	case chain.ReconfirmObsolete:
+		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+			if err := rr.MarkObsolete(ctx, tx, a); err != nil {
+				return err
 			}
-			if first {
-				slog.Error(fmt.Sprintf("ALERT: BTC reorg: %s/%s transaction %s is still not re-confirmed %s after the rollback: %s (docs/runbooks/btc-deep-reorg.md)",
-					a.OwnerKind, a.OwnerID, a.TxID, time.Since(a.ReorgedAt).Round(time.Minute), rc.Detail), "chain", s.Cfg.Chain, "tx", a.TxID)
-			}
+			return auditEvent(ctx, tx, a.TxID, "btc_reorg.obsolete", map[string]any{"chain": s.Cfg.Chain, "owner_kind": a.OwnerKind, "owner_id": a.OwnerID, "detail": rc.Detail})
+		}); err != nil {
+			return false, err
 		}
+		slog.Warn("btc reorg: a rolled-back attempt can never confirm: it spends from a transaction of ours that was replaced or double spent (the parent's ALERT covers it)",
+			"chain", s.Cfg.Chain, "owner", a.OwnerKind+"/"+a.OwnerID, "tx", a.TxID, "detail", rc.Detail)
 	}
 	return false, nil
+}
+
+// reconfirmAgeAlert gives the one "still not re-confirmed" ALERT of an attempt waiting longer than reconfirmAlertAfter since its rollback.
+func (s *Service) reconfirmAgeAlert(ctx context.Context, rr chain.ReorgRoller, a chain.ReorgAttempt) error {
+	if a.Alerted || a.ReorgedAt.IsZero() || time.Since(a.ReorgedAt) <= reconfirmAlertAfter {
+		return nil
+	}
+	first, err := rr.MarkReconfirmAlerted(ctx, a)
+	if err != nil || !first {
+		return err
+	}
+	slog.Error(fmt.Sprintf("ALERT: BTC reorg: %s/%s transaction %s is still not re-confirmed %s after the rollback (docs/runbooks/btc-deep-reorg.md)",
+		a.OwnerKind, a.OwnerID, a.TxID, time.Since(a.ReorgedAt).Round(time.Minute)), "chain", s.Cfg.Chain, "tx", a.TxID)
+	return nil
+}
+
+// pointAtReplacement makes the owner's rows name the transaction the new chain mined in place of the rolled-back one: a withdrawal's tx_hash, a
+// batch's and its members' (a send); a batch's cancel_tx (a cancel: the members' tx_hash stays the payment that was not made, for the person who
+// decides).
+func (s *Service) pointAtReplacement(ctx context.Context, tx pgx.Tx, a chain.ReorgAttempt, replacement, kind string) error {
+	var qs []string
+	switch {
+	case a.OwnerKind == "withdrawal" && kind == "send":
+		qs = []string{`UPDATE withdrawals SET tx_hash=$2, updated_at=now() WHERE id=$1 AND tx_hash IS DISTINCT FROM $2`}
+	case a.OwnerKind == OwnerKindBatch && kind == "send":
+		qs = []string{`UPDATE btc_batches SET tx_hash=$2, updated_at=now() WHERE id=$1 AND tx_hash IS DISTINCT FROM $2`,
+			`UPDATE withdrawals SET tx_hash=$2, updated_at=now() WHERE id IN (SELECT withdrawal_id FROM btc_batch_items WHERE batch_id=$1) AND tx_hash IS DISTINCT FROM $2`}
+	case a.OwnerKind == OwnerKindBatch && kind == "cancel":
+		qs = []string{`UPDATE btc_batches SET cancel_tx=$2, updated_at=now() WHERE id=$1`}
+	}
+	for _, q := range qs {
+		if _, err := tx.Exec(ctx, q, a.OwnerID, replacement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // clearReorged ends the "reorged, re-confirming" flag of the withdrawals the owner paid, each only when no attempt that pays it (its own, or its

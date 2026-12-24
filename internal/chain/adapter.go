@@ -390,12 +390,18 @@ type ReorgRoller interface {
 	Reconfirming(ctx context.Context) ([]ReorgAttempt, error)
 	// Reconfirm looks at one on the node: confirmed at the spend depth (the caller settles it again), pending (sent again if the node forgot it),
 	// replaced (another attempt of the same owner that spends the same inputs, a fee bump or a cancel, is in the new chain at the spend depth: the
-	// caller settles that one), or double spent (an input of it is spent by a transaction not of ours: the caller raises a loss incident).
+	// caller settles that one), obsolete (it spends from a transaction of ours that was replaced or double spent: a CPFP child of a replaced parent),
+	// or double spent (an input of it is spent by a transaction not of ours: the caller raises a loss incident).
 	Reconfirm(ctx context.Context, a ReorgAttempt) (Reconfirmation, error)
 	// MarkDoubleSpent records, in tx, that the attempt can no longer confirm.
 	MarkDoubleSpent(ctx context.Context, tx pgx.Tx, a ReorgAttempt) error
-	// MarkReplaced records, in tx, that the attempt was replaced by the owner's attempt replacement, which the caller settled in the same tx.
-	MarkReplaced(ctx context.Context, tx pgx.Tx, a ReorgAttempt, replacement string) error
+	// MarkReplaced records, in tx, that the attempt was replaced by the owner's attempt replacement (of kind replacementKind), which the caller settled
+	// in the same tx. The replaced attempt's outputs still in the books (kept for a spender the rollback re-drove) can never exist: they are
+	// quarantined. A replacement that is a cancel paid its output back to us in place of the payment: that output is quarantined until a person
+	// decides. It returns the outpoints it quarantined.
+	MarkReplaced(ctx context.Context, tx pgx.Tx, a ReorgAttempt, replacement, replacementKind string) ([]string, error)
+	// MarkObsolete records, in tx, that the attempt can never confirm because a transaction of ours it spends from was replaced or double spent.
+	MarkObsolete(ctx context.Context, tx pgx.Tx, a ReorgAttempt) error
 	// MarkReconfirmAlerted records that the "still not re-confirmed" ALERT was given for the attempt; true the first time.
 	MarkReconfirmAlerted(ctx context.Context, a ReorgAttempt) (bool, error)
 }
@@ -481,6 +487,7 @@ const (
 	ReconfirmPending     ReconfirmState = "pending"
 	ReconfirmDoubleSpent ReconfirmState = "double_spent"
 	ReconfirmReplaced    ReconfirmState = "replaced"
+	ReconfirmObsolete    ReconfirmState = "obsolete"
 )
 
 // InputChecker is implemented by a chain cell whose transactions spend outputs the books select (Bitcoin). Before an attempt is signed the core

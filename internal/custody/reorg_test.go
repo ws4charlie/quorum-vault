@@ -40,6 +40,7 @@ type rollbackChain struct {
 	settled   []string          // txids Settle booked
 	double    []string
 	replaced  []string // "txid>replacement"
+	obsolete  []string
 }
 
 func (r *rollbackChain) ForkPoint(context.Context, int) (chain.ForkPoint, error) {
@@ -98,8 +99,16 @@ func (r *rollbackChain) Reconfirm(_ context.Context, a chain.ReorgAttempt) (chai
 	rc.Detail = "scripted"
 	return rc, nil
 }
-func (r *rollbackChain) MarkReplaced(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt, replacement string) error {
+func (r *rollbackChain) MarkReplaced(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt, replacement, kind string) ([]string, error) {
 	r.replaced = append(r.replaced, a.TxID+">"+replacement)
+	delete(r.reconfirm, a.TxID)
+	if kind == "cancel" {
+		return []string{replacement + ":0"}, nil
+	}
+	return nil, nil
+}
+func (r *rollbackChain) MarkObsolete(_ context.Context, _ pgx.Tx, a chain.ReorgAttempt) error {
+	r.obsolete = append(r.obsolete, a.TxID)
 	delete(r.reconfirm, a.TxID)
 	return nil
 }
@@ -565,5 +574,95 @@ func TestClearReorgedWaitsForEveryAttemptThatPaysTheWithdrawal(t *testing.T) {
 	}
 	if !clear("batch", "b1") {
 		t.Fatal("not cleared once nothing that pays it is re-confirming")
+	}
+}
+
+// The age ALERT is given before the pass's cap and on an attempt whose look fails; an obsolete attempt (its parent was replaced) is marked and audited,
+// with no loss ALERT; a send replacement becomes the withdrawal's tx_hash.
+func TestReconfirmReorgedAlertsFirstMarksObsoleteAndPointsAtTheReplacement(t *testing.T) {
+	ctx := context.Background()
+	g := newReorgRig(t)
+	s := g.s
+	five := uint64(5)
+	if _, err := s.RollbackReorg(ctx, true, &five, "alice", "r"); err != nil {
+		t.Fatal(err)
+	}
+	owner := s.Pool
+	s.Pool = workerPool(t, s)
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"told": {State: chain.ReconfirmPending}}
+	g.rc.failing = map[string]error{"told": errors.New("node gone")}
+	g.rc.ages = map[string]time.Time{"told": time.Now().Add(-3 * time.Hour)}
+	if _, err := s.ReconfirmReorged(ctx); err == nil || !g.rc.alerted["told"] {
+		t.Fatalf("an old attempt whose look fails is not ALERTed: %v %v", err, g.rc.alerted)
+	}
+	// Past the cap: every old attempt is ALERTed though only the first reconfirmMaxPerPass are looked at.
+	g.rc.failing, g.rc.alerted = nil, nil
+	g.rc.reconfirm, g.rc.ages = map[string]chain.Reconfirmation{}, map[string]time.Time{}
+	for i := range reconfirmMaxPerPass + 5 {
+		id := fmt.Sprintf("t%03d", i)
+		g.rc.reconfirm[id] = chain.Reconfirmation{State: chain.ReconfirmPending}
+		g.rc.ages[id] = time.Now().Add(-2 * time.Hour)
+	}
+	if _, err := s.ReconfirmReorged(ctx); err != nil || len(g.rc.alerted) != reconfirmMaxPerPass+5 {
+		t.Fatalf("alerted %d of %d: %v", len(g.rc.alerted), reconfirmMaxPerPass+5, err)
+	}
+
+	g.rc.reconfirm, g.rc.ages = map[string]chain.Reconfirmation{"tchild": {State: chain.ReconfirmObsolete}}, nil
+	if _, err := s.ReconfirmReorged(ctx); err != nil || fmt.Sprint(g.rc.obsolete) != "[tchild]" || len(g.rc.double) != 0 {
+		t.Fatalf("obsolete %v double %v %v", g.rc.obsolete, g.rc.double, err)
+	}
+	g.rc.reconfirm = map[string]chain.Reconfirmation{"tw": {State: chain.ReconfirmReplaced, Replacement: "tw2", ReplacementKind: "send"}}
+	if _, err := s.ReconfirmReorged(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := s.GetWithdrawal(ctx, "w1"); err != nil || w.TxHash != "tw2" {
+		t.Fatalf("tx_hash after the replacement: %+v %v", w, err)
+	}
+	var n int
+	if err := owner.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_reorg.obsolete'`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("obsolete audits %d %v", n, err)
+	}
+}
+
+// A batch replaced by its own bump points the batch and its members at the bump; a batch replaced by its cancel records the cancel and leaves the
+// members' tx_hash on the payment that was not made.
+func TestPointAtReplacementForABatch(t *testing.T) {
+	ctx := context.Background()
+	g := newReorgRig(t)
+	s := g.s
+	var part string
+	if err := s.Pool.QueryRow(ctx, `SELECT partition_id FROM withdrawals WHERE id='w1'`).Scan(&part); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`INSERT INTO btc_batches (id, chain, partition_id, status, tx_hash) VALUES ('b1', '` + testChain + `', '` + part + `', 'confirmed', 'tw')`,
+		`INSERT INTO btc_batch_items (batch_id, withdrawal_id, position, vout, amount) VALUES ('b1', 'w1', 0, 0, 10)`,
+	} {
+		if _, err := s.Pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func() (batchTx, cancelTx, wdTx string) {
+		t.Helper()
+		if err := s.Pool.QueryRow(ctx, `SELECT b.tx_hash, COALESCE(b.cancel_tx,''), w.tx_hash FROM btc_batches b, withdrawals w WHERE b.id='b1' AND w.id='w1'`).Scan(&batchTx, &cancelTx, &wdTx); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	point := func(repl, kind string) {
+		t.Helper()
+		if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+			return s.pointAtReplacement(ctx, tx, chain.ReorgAttempt{OwnerKind: OwnerKindBatch, OwnerID: "b1", TxID: "tw"}, repl, kind)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	point("tbump", "send")
+	if b, c, w := get(); b != "tbump" || c != "" || w != "tbump" {
+		t.Fatalf("bump: %s %s %s", b, c, w)
+	}
+	point("tcancel", "cancel")
+	if b, c, w := get(); b != "tbump" || c != "tcancel" || w != "tbump" {
+		t.Fatalf("cancel: %s %s %s", b, c, w)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -153,10 +154,31 @@ func TestForkPointWalksDownAndRefusesPastTheCap(t *testing.T) {
 		t.Fatalf("headers ahead of blocks: %v", err)
 	}
 	n.moreHeaders = 0
-	n.rewindTo(8) // a node restored from an old snapshot: below block 10, which the scanner read
+	var top string // the block the scanner read at 10 (of the chain before the reorg at 6)
+	if err := a.pool.QueryRow(ctx, `SELECT hash FROM scanned_blocks WHERE chain='btc-t' AND height=10`).Scan(&top); err != nil {
+		t.Fatal(err)
+	}
+	n.rewindTo(8) // a node below block 10, which the scanner read, whose chain has less work than that block had: restored from an old snapshot
 	if _, err := a.ForkPoint(ctx, 100); !errors.Is(err, chain.ErrNodeNotReady) {
 		t.Fatalf("behind the scan: %v", err)
 	}
+	// A shorter chain with more work than the scanned top had (a real reorganization, rare) is accepted: the fork is walked below its tip.
+	n.mu.Lock()
+	n.work = map[string]int64{n.blocks[8].Hash: 1000}
+	n.mu.Unlock()
+	if fp, err := a.ForkPoint(ctx, 100); err != nil || fp.Fork != 6 || fp.Top != 10 || fp.NodeTip != 8 { // 7..10 were scanned on the chain before the reorg at 6
+		t.Fatalf("a shorter chain with more work: %+v %v", fp, err)
+	}
+	// One that does not know the block the scanner read (never saw that chain) is refused, whatever its work.
+	n.mu.Lock()
+	delete(n.stale, top)
+	n.mu.Unlock()
+	if _, err := a.ForkPoint(ctx, 100); !errors.Is(err, chain.ErrNodeNotReady) {
+		t.Fatalf("the scanned top unknown to the node: %v", err)
+	}
+	n.mu.Lock()
+	n.work = nil
+	n.mu.Unlock()
 	n.rewindTo(0) // a fork below everything scanned
 	for range 12 {
 		n.mine()
@@ -417,46 +439,63 @@ func TestRollbackSettlesSkipsARowThatChangedSinceThePlan(t *testing.T) {
 	}
 }
 
-// A re-confirming send the node refuses because its inputs are spent, by the owner's own fee bump that the new chain mined: replaced, not double spent.
-// Settling the bump books its outputs, and the replaced attempt's inputs the bump does not spend go back to the shard.
-func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
-	e := newWEnv(t)
+// replacedRig: w1's send t1 was rolled back (re-confirming; its input fund and an extra input reserved for w1 again; its change kept for w2's
+// re-confirming child, which spends it), and the new chain mined w1's other attempt repl of kind kind (on fund only, 300 sats more fee) 2 deep.
+// The node refuses t1 (its input is spent). An attempt of w1 whose payload does not decode is there too.
+func replacedRig(t *testing.T, kind string) (e *wEnv, fund, extra, t1, repl, child string) {
+	e = newWEnv(t)
 	ctx := context.Background()
-	fund := e.fund(100_000)
-	t1, _ := e.settledTo("w1", 40_000)
-	extra := e.fund(7_000)
-	bump := "b0" + t1[2:]
-	if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) SELECT chain, $2, owner_kind, owner_id, 'send', payload, fee + 300 FROM btc_attempts WHERE txid=$1`,
-		t1, bump); err != nil {
-		t.Fatal(err)
-	}
-	// t1 also spent extra (the bump does not), reserved for w1 as the rollback left it
-	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET payload = jsonb_set(payload, '{inputs}', payload->'inputs' || jsonb_build_array(jsonb_build_object('txid', $2::text, 'vout', 0, 'value', 7000))),
-		reorg_state='reconfirming', settled_at=NULL, settled_height=NULL, settled_block_hash=NULL, last_sent_at=NULL, reorged_at=now() WHERE txid=$1`, t1, extra); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE txid=ANY($1)`, []string{fund, extra}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.a.pool.Exec(ctx, `DELETE FROM btc_utxos WHERE txid=$1`, t1); err != nil {
-		t.Fatal(err)
+	fund = e.fund(100_000)
+	t1, _ = e.settledTo("w1", 40_000)
+	extra = e.fund(7_000)
+	repl, child = "b0"+t1[2:], "c0"+t1[2:]
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) SELECT chain, $2, owner_kind, owner_id, $3, payload, fee + 300 FROM btc_attempts WHERE txid=$1`, []any{t1, repl, kind}},
+		{`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ('btc-t', 'dd'||$1, 'withdrawal', 'w1', 'send', '{"not":"a payload"}', 1)`, []any{t1[2:]}},
+		{`UPDATE btc_attempts SET payload = jsonb_set(payload, '{inputs}', payload->'inputs' || jsonb_build_array(jsonb_build_object('txid', $2::text, 'vout', 0, 'value', 7000))),
+			reorg_state='reconfirming', settled_at=NULL, settled_height=NULL, settled_block_hash=NULL, last_sent_at=NULL, reorged_at=now() WHERE txid=$1`, []any{t1, extra}},
+		{`INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee, raw, reorg_state, reorged_at)
+			SELECT chain, $2, 'withdrawal', 'w2', 'send', jsonb_set(payload, '{inputs}', jsonb_build_array(jsonb_build_object('txid', $1::text, 'vout', 1, 'value', 1000))), 100, raw, 'reconfirming', now()
+			FROM btc_attempts WHERE txid=$1`, []any{t1, child}},
+		{`UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w1' WHERE txid=ANY($1)`, []any{[]string{fund, extra}}},
+		{`UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w2' WHERE txid=$1 AND vout=1`, []any{t1}},
+	} {
+		if _, err := e.a.pool.Exec(ctx, q.sql, q.args...); err != nil {
+			t.Fatal(err)
+		}
 	}
 	e.forget(t1)
-	e.atHeight(bump, e.node.height()-1)
+	e.atHeight(repl, e.node.height()-1)
 	e.node.mu.Lock()
 	e.node.sendErr = &RPCError{Code: -25, Message: "bad-txns-inputs-missingorspent"}
 	e.node.spent[fund+":0"] = true
+	e.node.spent[t1+":1"] = true
 	e.node.mu.Unlock()
+	return
+}
+
+// A re-confirming send the node refuses because its inputs are spent, by the owner's own fee bump that the new chain mined: replaced, not double spent
+// (an attempt of the owner whose payload does not decode is passed over). Settling the bump books its outputs; the replaced attempt's input the bump
+// does not spend goes back to the shard; its change, kept for a re-driven child, is quarantined (the chain will never have it), and the child is
+// obsolete, not a second loss.
+func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
+	e, fund, extra, t1, bump, child := replacedRig(t, "send")
+	ctx := context.Background()
 	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
 	rc, err := e.a.Reconfirm(ctx, r)
 	if err != nil || rc.State != chain.ReconfirmReplaced || rc.Replacement != bump || rc.ReplacementKind != "send" || rc.FeeDelta != 300 {
 		t.Fatalf("%+v %v", rc, err)
 	}
-	if err := e.commit(func(tx pgx.Tx) error {
+	var held []string
+	if err := e.commit(func(tx pgx.Tx) (err error) {
 		if err := settle(ctx, e.a, tx, "withdrawal", "w1", bump); err != nil {
 			return err
 		}
-		return e.a.MarkReplaced(ctx, tx, r, bump)
+		held, err = e.a.MarkReplaced(ctx, tx, r, bump, "send")
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -469,6 +508,25 @@ func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
 	if e.row(fund, 0) != "spent withdrawal/w1" || e.row(bump, 1) != "available" || e.row(extra, 0) != "available" {
 		t.Fatalf("rows: funding %s, bump change %s, extra %s", e.row(fund, 0), e.row(bump, 1), e.row(extra, 0))
 	}
+	if fmt.Sprint(held) != "["+t1+":1]" || !strings.HasPrefix(e.row(t1, 1), "quarantined quarantine/bcd-") {
+		t.Fatalf("t1's kept change: held %v, row %s", held, e.row(t1, 1))
+	}
+	var kind, source string
+	if err := e.a.pool.QueryRow(ctx, `SELECT kind, source FROM btc_books_chain_diffs WHERE outpoint=$1 AND status='quarantined'`, t1+":1").Scan(&kind, &source); err != nil ||
+		kind != "reorg_replaced_output" || source != "reorg" {
+		t.Fatalf("record %s %s %v", kind, source, err)
+	}
+	// The child that spent t1's change: obsolete (its parent was replaced), not double spent.
+	cr := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w2", TxID: child}
+	if rc, err := e.a.Reconfirm(ctx, cr); err != nil || rc.State != chain.ReconfirmObsolete {
+		t.Fatalf("child: %+v %v", rc, err)
+	}
+	if err := e.commit(func(tx pgx.Tx) error { return e.a.MarkObsolete(ctx, tx, cr) }); err != nil {
+		t.Fatal(err)
+	}
+	if st, _, _, _ := e.attempt(child); st != "obsolete" {
+		t.Fatalf("child %s", st)
+	}
 	// A bump still in the mempool: wait, never double spent.
 	e.atHeight(bump, e.node.height()+1)
 	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET reorg_state='reconfirming', last_sent_at=NULL WHERE txid=$1`, t1); err != nil {
@@ -476,5 +534,34 @@ func TestReconfirmFindsOurOwnReplacementInTheNewChain(t *testing.T) {
 	}
 	if rc, err := e.a.Reconfirm(ctx, r); err != nil || rc.State != chain.ReconfirmPending {
 		t.Fatalf("bump in the mempool: %+v %v", rc, err)
+	}
+}
+
+// A cancel of ours that the new chain mined in place of the payment: settled, and its output (back to the hot shard) quarantined for a person, not
+// left available to spend.
+func TestReplacementByACancelQuarantinesItsOutput(t *testing.T) {
+	e, _, _, t1, cancel, _ := replacedRig(t, "cancel")
+	ctx := context.Background()
+	r := chain.ReorgAttempt{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t1}
+	rc, err := e.a.Reconfirm(ctx, r)
+	if err != nil || rc.State != chain.ReconfirmReplaced || rc.ReplacementKind != "cancel" {
+		t.Fatalf("%+v %v", rc, err)
+	}
+	var held []string
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		if err := settle(ctx, e.a, tx, "withdrawal", "w1", cancel); err != nil {
+			return err
+		}
+		held, err = e.a.MarkReplaced(ctx, tx, r, cancel, "cancel")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(e.row(cancel, 1), "quarantined quarantine/bcd-") || len(held) != 2 {
+		t.Fatalf("the cancel's output %s, held %v", e.row(cancel, 1), held)
+	}
+	var kind string
+	if err := e.a.pool.QueryRow(ctx, `SELECT kind FROM btc_books_chain_diffs WHERE outpoint=$1 AND status='quarantined'`, cancel+":1").Scan(&kind); err != nil || kind != "reorg_cancel_mined" {
+		t.Fatalf("record %s %v", kind, err)
 	}
 }
