@@ -106,6 +106,7 @@ func anchorRunWith(t *testing.T, o runOpts) (calls, alerts []string, err error) 
 		}
 		return g, nil
 	})
+	reg("DropRefusedReplacement", func(context.Context, OwnerArg) (bool, error) { rec("Drop"); return true, nil })
 	reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: x:0", nil })
 	reg("EnqueueReplacement", func(context.Context, OwnerArg, string, int) (string, error) { rec("Bump"); return "r", nil })
 	reg("SettleWithdrawal", func(context.Context, string, string) error { rec("Settle"); return nil })
@@ -232,10 +233,37 @@ func TestConsumedWithTheBudgetUsedUpStillParks(t *testing.T) {
 func TestConsumedReplacementRefusedByKeysetParks(t *testing.T) {
 	calls, alerts, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 3, consumed: 5,
 		refuse: "keyset_state: c:0 is free and the inputs are under a draining generation"})
-	if err == nil || count(calls, "Replace") != 1 || !has(calls, "Park:keyset_state") || !has(calls, "Park:cancel the send") || has(calls, "Settle") {
+	if err == nil || count(calls, "Replace") != 1 || !has(calls, "Drop") || !has(calls, "Park:keyset_state") || !has(calls, "Park:cancel the send") || has(calls, "Settle") {
 		t.Fatalf("err %v, calls %v", err, calls)
 	}
 	if !hasAlert(alerts, "the generation is draining") {
 		t.Fatalf("alerts %v", alerts)
 	}
+	// Drop comes before Park: the operator's cancel starts from the send the zone signed.
+	if i, j := index(calls, "Drop"), index(calls, "Park"); i < 0 || i > j {
+		t.Fatalf("calls %v", calls)
+	}
+	// Another keyset refusal: parked with the zone's reason, no draining hint (VB3-fix3 P3-2).
+	calls, _, err = anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 3, consumed: 5,
+		refuse: "keyset_state: generation 1 of btc is retired: it signs nothing"})
+	if err == nil || !has(calls, "Park:it signs nothing") || has(calls, "Park:cancel the send") {
+		t.Fatalf("other keyset reason: err %v, calls %v", err, calls)
+	}
+}
+
+// VB3-fix3 (P2). A replacement refused for any other reason is undone too before the workflow waits and builds again.
+func TestConsumedReplacementNotSignedIsDropped(t *testing.T) {
+	calls, _, err := anchorRunWith(t, runOpts{gone: custody.GoneInputs{Job: "wd:w1:r1"}, maxRepl: 3, consumed: 1, refuse: "policy_x: no"})
+	if err != nil || !has(calls, "Drop") || has(calls, "Park") {
+		t.Fatalf("err %v, calls %v", err, calls)
+	}
+}
+
+func index(calls []string, prefix string) int {
+	for i, c := range calls {
+		if strings.HasPrefix(c, prefix) {
+			return i
+		}
+	}
+	return -1
 }

@@ -1034,6 +1034,12 @@ func (a *Activities) ReplaceGoneInputs(ctx context.Context, o OwnerArg, n int, e
 	return r, nonRetry(err)
 }
 
+// DropRefusedReplacement undoes an anchor replacement the signing zone refused (custody.Service.DropRefusedReplacement).
+func (a *Activities) DropRefusedReplacement(ctx context.Context, o OwnerArg) (bool, error) {
+	ok, err := a.D.Svc.DropRefusedReplacement(ctx, o.owner())
+	return ok, nonRetry(err)
+}
+
 // EnqueueCPFP builds and enqueues the n-th CPFP child (or bump of it) that pulls the owner's stuck send in (Bitcoin).
 func (a *Activities) EnqueueCPFP(ctx context.Context, o OwnerArg, n int) (string, error) {
 	id, err := a.D.Svc.EnqueueCPFP(ctx, o.owner(), n)

@@ -506,8 +506,13 @@ type InputChecker interface {
 // rebuilt (a sweep, a consolidation, a drain: their amount is the sum of their inputs; or a resend batch's cancel output, which is never swapped), or
 // when a resend batch's anchor is gone because a reorganization took its cancel out. It returns an *AnchorSpentError when the anchor itself was spent:
 // a real foreign spend, which no replacement can survive. Gone lists what was quarantined.
+//
+// DropUnsentReplacement undoes such a replacement that the signing zone refused: the owner's newest send, never broadcast and not its first, is
+// deleted, and the outputs it alone reserved are available again (the gone inputs it quarantined stay quarantined). Then the owner's newest send is
+// the one the zone signed, and a cancel built from it spends only what the zone holds for the intent. It reports whether it dropped one.
 type InputReplacer interface {
 	ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (u UnsignedTx, gone []MissingInput, err error)
+	DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error)
 }
 
 // ErrNotAnchored: the owner cannot be replaced under the anchor rule (see InputReplacer).

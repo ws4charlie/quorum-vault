@@ -115,8 +115,14 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		if old, err := a.resendOf(ctx, tx, ownerKind, ownerID, anchor); err != nil {
 			return chain.UnsignedTx{}, nil, err
 		} else if old != "" && why == "missing" {
-			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: op, Why: why}},
-				Why: "the anchor is the output of the cancel of batch " + old + ", and the node no longer has that cancel (a reorganization took it out): this batch cannot confirm and batch " + old + " may again"}
+			w, foreign, err := a.whyCancelMissing(ctx, tx, anchor.TxID, old)
+			if err != nil {
+				return chain.UnsignedTx{}, nil, err
+			}
+			if !foreign {
+				return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: op, Why: why}},
+					Why: "the anchor is the output of the cancel of batch " + old + ", and the node no longer has that cancel: " + w}
+			}
 		}
 		return chain.UnsignedTx{}, nil, &chain.AnchorSpentError{Outpoint: op}
 	}
@@ -258,4 +264,57 @@ func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID st
 		return "", nil
 	}
 	return old, err
+}
+
+// DropUnsentReplacement implements chain.InputReplacer: the owner's newest send, if it was never broadcast and an earlier send of the owner was, is
+// deleted (as a replacement the node refused is, tx.go), and every output reserved for the owner that no remaining attempt of the owner spends is
+// available again.
+func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, error) {
+	tag, err := tx.Exec(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
+		AND a.txid = (SELECT n.txid FROM btc_attempts n WHERE n.chain=$1 AND n.owner_kind=$2 AND n.owner_id=$3 AND n.kind='send' ORDER BY n.created_at DESC, n.txid LIMIT 1)
+		AND EXISTS (SELECT 1 FROM btc_attempts b WHERE b.chain=$1 AND b.owner_kind=$2 AND b.owner_id=$3 AND b.kind='send' AND b.txid <> a.txid
+			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at)`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
+		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND NOT EXISTS (
+			SELECT 1 FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
+			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID)
+	return err == nil, err
+}
+
+// whyCancelMissing says why the node no longer has cancelTxID, the cancel of batch old: the old batch confirmed in its place (a reorganization), or
+// neither it nor anything visible took the cancel's inputs (a reorganization or a double spend we cannot tell apart), or (foreign) an input of the
+// cancel is spent in a block and the old batch is not: a transaction this system did not make took it, a possible compromise.
+func (a *Adapter) whyCancelMissing(ctx context.Context, tx pgx.Tx, cancelTxID, old string) (string, bool, error) {
+	rows, err := tx.Query(ctx, `SELECT txid FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='send'`, a.cfg.Chain, OwnerKindBatch, old)
+	if err != nil {
+		return "", false, err
+	}
+	sends, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", false, err
+	}
+	for _, s := range sends {
+		if c, err := a.confirmations(ctx, s); err != nil {
+			return "", false, err
+		} else if c >= 1 {
+			return "batch " + old + " confirmed in its place (a reorganization); this batch cannot confirm", false, nil
+		}
+	}
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$2 AND kind='cancel'`, a.cfg.Chain, cancelTxID).Scan(&raw); err != nil {
+		return "", false, err
+	}
+	var c Payload
+	_ = json.Unmarshal(raw, &c) // a payload that does not parse has no inputs to look at
+	for _, in := range c.Inputs {
+		if why, err := a.goneFor(ctx, in); err != nil {
+			return "", false, err
+		} else if why == "spent" {
+			return "", true, nil
+		}
+	}
+	return "a reorganization or a double spend; this batch cannot confirm, and batch " + old + " may", false, nil
 }

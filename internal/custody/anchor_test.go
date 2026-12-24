@@ -20,6 +20,10 @@ type replaceChain struct {
 	err    error
 }
 
+func (r *replaceChain) DropUnsentReplacement(context.Context, pgx.Tx, string, string) (bool, error) {
+	return false, nil
+}
+
 func (r *replaceChain) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (chain.UnsignedTx, []chain.MissingInput, error) {
 	if r.err != nil {
 		return chain.UnsignedTx{}, nil, r.err

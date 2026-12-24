@@ -24,7 +24,9 @@ type GoneInputs struct {
 	// Drift: Park is set, and the anchor is unspent: inputs are gone (books vs chain drift), but the owner is not rebuilt around them
 	// (chain.GoneNotReplacedError). The ALERT says drift, not a possible compromise.
 	Drift bool
-	// Exhausted: a replacement would have been built, but the replacement budget is used up; nothing was quarantined or enqueued.
+	// Exhausted: a replacement would have been built, but the replacement budget is used up: nothing was enqueued and the build was rolled back. A free
+	// output the pre-sign check found gone on the way stays quarantined (checkedBuild re-applies its quarantine after the rollback, presign.go): that is
+	// books vs chain drift found, whatever is built.
 	Exhausted bool
 }
 
@@ -113,4 +115,20 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 		return GoneInputs{Exhausted: true}, nil
 	}
 	return res, err
+}
+
+// DropRefusedReplacement undoes an anchor replacement the signing zone refused (chain.InputReplacer.DropUnsentReplacement): its attempt goes, the
+// free outputs it reserved are available again, and the owner's newest send is the one the zone signed, so that the operator's cancel spends what the
+// zone holds for the intent. A chain without the anchor rule has nothing to undo.
+func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner) (bool, error) {
+	ir, ok := s.Chain.(chain.InputReplacer)
+	if !ok {
+		return false, nil
+	}
+	var dropped bool
+	err := InTx(ctx, s.Pool, func(tx pgx.Tx) (err error) {
+		dropped, err = ir.DropUnsentReplacement(ctx, tx, o.Kind, o.ID)
+		return err
+	})
+	return dropped, err
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 )
 
 func anchorEnv(t *testing.T) *wEnv {
@@ -202,14 +203,30 @@ func TestAnchoredResendBatchIsAnchoredAtTheHeldOutput(t *testing.T) {
 	if p := e.payload(b.Tx); !p.AnchorRule || len(p.Inputs) != 2 || p.Inputs[0].TxID != held {
 		t.Fatalf("anchor_rule %v, input 0 %s: want the held output %s", p.AnchorRule, p.Inputs[0].TxID, held)
 	}
-	// The held output gone because a reorganization took the cancel out (the node no longer has it): drift naming the old batch, not a compromise;
-	// the batch is not rebuilt around it. Spent by a transaction in a block: a foreign spend of the anchor.
-	e.cancelAttempt(held, "old")
+	// The node no longer has the cancel whose output is the anchor (VB3-fix3 P3-1):
+	//   - nothing visible took the cancel's inputs: drift, "a reorganization or a double spend";
+	//   - the old batch confirmed in its place: drift, it says so;
+	//   - an input of the cancel is spent in a block and the old batch is not confirmed: a foreign spend, a possible compromise.
+	cin := btcTxID(0xC1)
+	e.attemptRow(OwnerKindBatch, held, "old", "cancel", `{"version":2,"inputs":[{"txid":"`+cin+`","vout":0,"value":1,"path":[1,0],"sequence":1}],"outputs":[]}`)
+	e.attemptRow(OwnerKindBatch, btcTxID(0xB1), "old", "send", `{}`)
 	e.node.spent[held+":0"] = true
 	var nr *chain.GoneNotReplacedError
-	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "reorganization") {
-		t.Fatalf("the cancel reorganized out: %v", err)
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "a reorganization or a double spend") {
+		t.Fatalf("the cancel gone, nothing visible: %v", err)
 	}
+	e.node.txs[btcTxID(0xB1)] = 2
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || !strings.Contains(nr.Why, "batch old confirmed in its place") {
+		t.Fatalf("the old batch confirmed: %v", err)
+	}
+	delete(e.node.txs, btcTxID(0xB1))
+	e.node.spent[cin+":0"], e.node.txs[cin] = true, 4
+	var as0 *chain.AnchorSpentError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as0) || as0.Outpoint != held+":0" {
+		t.Fatalf("the cancel's input spent outside: %v", err)
+	}
+	delete(e.node.spent, cin+":0")
+	delete(e.node.txs, cin)
 	e.node.txs[held] = 3
 	var as *chain.AnchorSpentError
 	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as) || as.Outpoint != held+":0" {
@@ -317,16 +334,21 @@ func mustBatchTx(t *testing.T, e *wEnv, id string) chain.UnsignedTx {
 func (e *wEnv) cancelAttempt(txid, owner string) { e.cancelAttemptOf(OwnerKindBatch, txid, owner) }
 
 func (e *wEnv) cancelAttemptOf(kind, txid, owner string) {
+	e.attemptRow(kind, txid, owner, "cancel", "{}")
+}
+
+// attemptRow records an attempt of owner (kind, id) as txid with the payload.
+func (e *wEnv) attemptRow(kind, txid, owner, akind, payload string) {
 	e.t.Helper()
-	if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,$2,$3,$4,'cancel','{}'::jsonb,1000)`,
-		e.cfg.Chain, txid, kind, owner); err != nil {
+	if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,$2,$3,$4,$5,$6::jsonb,1000)`,
+		e.cfg.Chain, txid, kind, owner, akind, payload); err != nil {
 		e.t.Fatal(err)
 	}
 }
 
 // VB3-fix1/fix2 (P2). A real anchored consolidation and a real anchored sweep (one output each) with a gone input and the anchor unspent are not
 // rebuilt (their amount is the sum of their inputs): a GoneNotReplacedError (drift) naming the input, nothing quarantined. The anchor gone: an
-// AnchorSpentError. A drain is the same single-output shape (its attempt here is a real consolidation's, relabelled).
+// AnchorSpentError. And a real drain (BuildDrain, generation 1 draining).
 func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 	check := func(t *testing.T, e *wEnv, kind, id string, u chain.UnsignedTx) {
 		t.Helper()
@@ -350,7 +372,7 @@ func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 			t.Fatalf("%s: anchor gone: %v", kind, err)
 		}
 	}
-	for _, kind := range []string{OwnerKindConsolidate, OwnerKindDrain} {
+	{
 		e := newWEnvWith(t, func(c *Config) {
 			c.ConsolidateAbove, c.ConsolidateMaxFeeRate, c.SweepMaxFeeRate, c.AnchorMode = 6, 20, 30, true
 		})
@@ -362,12 +384,36 @@ func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if kind == OwnerKindDrain {
-			if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET owner_kind=$1 WHERE owner_id='c1'`, OwnerKindDrain); err != nil {
-				t.Fatal(err)
+		check(t, e, OwnerKindConsolidate, "c1", u)
+	}
+	{ // a real drain: generation 1 draining into an active generation 2, its hot shard moved to the successor's
+		e := newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
+		e.registerTree(secondXpub(t))
+		e.setTree(func(ctx context.Context, tx pgx.Tx, id partition.ShardID) error {
+			if _, err := partition.StartDraining(ctx, tx, "t", id, 1); err != nil {
+				return err
 			}
+			_, err := partition.Activate(ctx, tx, "t", id, 2)
+			return err
+		})
+		e.fund(100_000)
+		e.fund(100_000)
+		to, err := e.a.shardOfGen(wPart, 2)
+		if err != nil {
+			t.Fatal(err)
 		}
-		check(t, e, kind, "c1", u)
+		plan, err := e.a.PlanDrain(context.Background(), wPart, e.hot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u chain.UnsignedTx
+		if err := e.commit(func(tx pgx.Tx) (err error) {
+			u, err = e.a.BuildDrain(context.Background(), tx, DrainRequest{ID: "d1", PartitionID: wPart, From: e.hot, To: to.address, Amount: plan.Amount})
+			return
+		}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, e, OwnerKindDrain, "d1", u)
 	}
 	e := newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
 	addr := e.depositAddr(4)
@@ -381,3 +427,59 @@ func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 }
 
 func op(in PayloadInput) string { return fmt.Sprintf("%s:%d", in.TxID, in.Vout) }
+
+func btcTxID(b byte) string { return strings.Repeat(fmt.Sprintf("%02x", b), 32) }
+
+// VB3-fix3 (P2). A replacement the zone refused is undone: its attempt goes, the free output it reserved is available again, the gone input stays
+// quarantined. Then the cancel is built from the send the zone signed, leaving out the quarantined input and keeping the anchor: the subset the zone
+// accepts for an anchored intent (gateway TestBTCZoneCancelAfterARefusedReplacement).
+func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	free := e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	if _, _, err := e.replaceGone("withdrawal", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if e.status(free) != "reserved" || e.attemptRows() != 2 {
+		t.Fatalf("the replacement: %s, %d attempts", e.status(free), e.attemptRows())
+	}
+	drop := func() bool {
+		t.Helper()
+		var dropped bool
+		if err := e.commit(func(tx pgx.Tx) (err error) {
+			dropped, err = e.a.DropUnsentReplacement(context.Background(), tx, "withdrawal", "w1")
+			return
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dropped
+	}
+	if !drop() {
+		t.Fatal("nothing dropped")
+	}
+	if e.status(free) != "available" || e.status(a) != "reserved" || e.attemptRows() != 1 || e.diffOf(b + ":0")[:len(StatusQuarantined)] != StatusQuarantined {
+		t.Fatalf("after the drop: free %s, anchor %s, %d attempts, gone %s", e.status(free), e.status(a), e.attemptRows(), e.diffOf(b+":0"))
+	}
+	if drop() { // the newest send is the broadcast first one: it stays
+		t.Fatal("dropped the first send")
+	}
+	var c chain.UnsignedTx
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		c, err = e.a.buildCancel(context.Background(), tx, "withdrawal", "w1")
+		return
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.payload(c); len(p.Inputs) != 1 || p.Inputs[0].TxID != a {
+		t.Fatalf("cancel inputs %+v: want the anchor alone", p.Inputs)
+	}
+}

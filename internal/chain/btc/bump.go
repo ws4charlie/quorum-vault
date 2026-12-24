@@ -193,6 +193,21 @@ func (a *Adapter) buildCancel(ctx context.Context, tx pgx.Tx, ownerKind, ownerID
 	if err != nil {
 		return chain.UnsignedTx{}, err
 	}
+	// Under the anchor rule a cancel spends the anchor and may leave out an input the books quarantined as gone (the zone takes the subset; the
+	// node would refuse an input spent elsewhere). The anchor stays, whatever its row says.
+	if p.AnchorRule {
+		kept := p.Inputs[:1:1]
+		for _, in := range p.Inputs[1:] {
+			var st string
+			if err := tx.QueryRow(ctx, `SELECT status FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, in.TxID, in.Vout).Scan(&st); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return chain.UnsignedTx{}, err
+			}
+			if st != StatusQuarantined {
+				kept = append(kept, in)
+			}
+		}
+		p.Inputs = kept
+	}
 	var top int64
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(fee),0) FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3`, a.cfg.Chain, ownerKind, ownerID).Scan(&top); err != nil {
 		return chain.UnsignedTx{}, err

@@ -534,3 +534,22 @@ func TestBTCZoneAnchoredDrainTakesAFreeInput(t *testing.T) {
 	r.signs(r.jobs("d1", in, drain(1_000, a, x)), 1)
 	r.signs(r.jobs("d2", in, drain(1_500, a, free)), 1)
 }
+
+// VB3-fix3 (P2). After the zone refuses an anchored replacement because the generation is draining, the operator's cancel (built by the worker from the
+// send the zone signed, the gone input left out: chain/btc TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds) is signed. A cancel that
+// spends the refused replacement's free input is not: the zone never claimed it.
+func TestBTCZoneCancelAfterARefusedReplacement(t *testing.T) {
+	r := newBTCGenRig(t)
+	a, x, free := btcIn(50, 0, 300_000, 1, 0), btcIn(51, 0, 300_000, 1, 0), btcIn(52, 0, 300_000, 1, 0)
+	pay := func(fee uint64, ins ...btc.PayloadInput) btc.Payload {
+		return btc.Payload{Version: 2, AnchorRule: true, Inputs: ins, Outputs: []btc.PayloadOutput{{Address: r.any, Value: 100_000}, {Address: r.hot0, Value: 500_000 - fee}}}
+	}
+	in := wdIntent("w-cx", r.any, 100_000)
+	r.signs(r.jobs("w1", in, pay(10_000, a, x), "auto"), 1)
+	r.candidate()
+	r.drain1()
+	r.activate2()
+	r.refuses(r.jobs("w2", in, pay(11_000, a, free), "auto")[:1], ReasonKeyset)
+	r.refuses(r.cancelOf("k-free", []btc.PayloadInput{a, free}, r.hot0)[:1], ReasonCancelClaims)
+	r.signs(r.cancelOf("k1", []btc.PayloadInput{a}, r.hot0), 1)
+}

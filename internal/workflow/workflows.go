@@ -443,15 +443,24 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					if err != nil {
 						return txResult{}, err
 					}
+					if rr.Status != custody.JobDone {
+						// Not signed: the replacement's attempt and the free outputs it reserved go, so the newest send is again the one the zone
+						// signed, and a later replacement or the operator's cancel starts from it.
+						if err := call(ctx, opts(ctx), nil, a.DropRefusedReplacement, o); err != nil {
+							return txResult{}, err
+						}
+					}
 					if rr.Status == custody.JobDone {
 						if err := broadcast(g.Job); err != nil {
 							return txResult{}, err
 						}
 					} else if strings.HasPrefix(rr.Reason, zoneKeysetRefusal) {
-						// The zone refuses new inputs for a payment of a draining generation (gateway: keyset_state): rebuilding cannot help.
-						// Park, for an operator to cancel the send.
-						why := "the replacement of an input spent by a transaction we did not make was refused by the zone: " + rr.Reason +
-							"; the generation is draining: cancel the send"
+						// The zone refuses the replacement by the keyset state: rebuilding cannot help. Park, for an operator; when the reason is the
+						// draining generation's (new inputs refused), the remedy is to cancel the send.
+						why := "the replacement of an input spent by a transaction we did not make was refused by the zone: " + rr.Reason
+						if strings.Contains(rr.Reason, zoneDrainingRefusal) {
+							why += "; the generation is draining: cancel the send"
+						}
 						workflow.GetLogger(ctx).Error("ALERT: "+why, "owner", o.Kind+" "+o.ID)
 						if err := call(ctx, opts(ctx), nil, a.Park, o, why); err != nil {
 							return txResult{}, err
@@ -1365,3 +1374,6 @@ func BatchWorkflow(ctx workflow.Context, in Input) error {
 
 // zoneKeysetRefusal is the signing zone's keyset refusal code (gateway.ReasonKeyset), as a refused job's reason starts.
 const zoneKeysetRefusal = "keyset_state:"
+
+// zoneDrainingRefusal is in the zone's reason when it refuses a free input of a replacement under a draining generation (gateway decider.go, replay).
+const zoneDrainingRefusal = "the inputs are under a draining generation"
