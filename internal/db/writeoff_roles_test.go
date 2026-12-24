@@ -49,7 +49,7 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 	c := as(t, pool, core)
 	allowed(t, c, core.role, `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '00000000-0000-0000-0000-0000000000a1', 'writeoff:bcd-r', 'btc-r', 'aa:0', 5, 'hot:r')`)
 	refused(`UPDATE change_requests SET status = 'applied' `+a1, "applied only after the zone verified")
-	allowed(t, as(t, pool, gateway), gateway.role, `SELECT zone_writeoff_mark('00000000-0000-0000-0000-0000000000a1', true, NULL)`)
+	allowed(t, as(t, pool, gateway), gateway.role, `SELECT zone_writeoff_mark('00000000-0000-0000-0000-0000000000a1', true, NULL, now(), ARRAY['alice','bob'], 'zone-1', decode(repeat('ab', 64), 'hex'))`)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'applied' `+a1)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'cancelled' WHERE id = '00000000-0000-0000-0000-0000000000a2'`)
 	allowed(t, c, core.role, `SELECT count(*) FROM btc_writeoffs`)
@@ -135,11 +135,11 @@ func TestZoneWriteoffMarkRules(t *testing.T) {
 		c := as(t, pool, s)
 		denied(t, c, s.role, `UPDATE change_requests SET zone_applied_at = now() WHERE id = '`+ids["wo1"]+`'`)
 		denied(t, c, s.role, `UPDATE change_requests SET apply_error = 'x' WHERE id = '`+ids["wo1"]+`'`)
-		denied(t, c, s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL)`)
+		denied(t, c, s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL`+verdictArgs+`)`)
 		denied(t, c, s.role, `SELECT count(*) FROM zone_writeoff_changes`)
 	}
 	for _, s := range []service{relay, archive} {
-		denied(t, as(t, pool, s), s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL)`)
+		denied(t, as(t, pool, s), s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL`+verdictArgs+`)`)
 	}
 	// even the owner (who holds every column privilege) cannot write the verdict of a btc_writeoff with an UPDATE, nor by setting the function's flag for another change
 	for _, q := range []string{
@@ -167,7 +167,7 @@ func TestZoneWriteoffMarkRules(t *testing.T) {
 	mark := func(id string, ok bool, reason *string) bool {
 		t.Helper()
 		var marked bool
-		if err := g.QueryRow(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, id, ok, reason).Scan(&marked); err != nil {
+		if err := g.QueryRow(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3`+verdictArgs+`)`, id, ok, reason).Scan(&marked); err != nil {
 			t.Fatalf("mark %s: %v", id, err)
 		}
 		return marked
@@ -184,7 +184,7 @@ func TestZoneWriteoffMarkRules(t *testing.T) {
 		reason *string
 		want   string
 	}{{true, &long, "either verified or refused"}, {false, nil, "needs its reason"}} {
-		if _, err := g.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, ids["wo3"], args.ok, args.reason); err == nil || !strings.Contains(err.Error(), args.want) {
+		if _, err := g.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3`+verdictArgs+`)`, ids["wo3"], args.ok, args.reason); err == nil || !strings.Contains(err.Error(), args.want) {
 			t.Errorf("mark(%v): %v", args.ok, err)
 		}
 	}
@@ -200,11 +200,102 @@ func TestZoneWriteoffMarkRules(t *testing.T) {
 	}
 	// a marked change cannot be changed afterwards, not even in the transaction of its mark
 	tx, _ = pool.Begin(ctx)
-	if _, err := tx.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, true, NULL)`, ids["wo3"]); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, true, NULL`+verdictArgs+`)`, ids["wo3"]); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE change_requests SET apply_error = 'x' WHERE id = '`+ids["wo3"]+`'`); err == nil {
 		t.Error("an UPDATE after the mark in its transaction was allowed")
 	}
 	_ = tx.Rollback(ctx)
+	// VW1-fix2a: the signed verdict is stored with the mark, as given
+	var at bool
+	var kid string
+	var ops []string
+	var sigLen int
+	if err := pool.QueryRow(ctx, `SELECT zone_verdict_at IS NOT NULL, zone_verdict_operators, zone_verdict_kid, octet_length(zone_verdict_sig) FROM change_requests WHERE id = $1`, ids["wo1"]).
+		Scan(&at, &ops, &kid, &sigLen); err != nil || !at || strings.Join(ops, ",") != "alice,bob" || kid != "zone-1" || sigLen != 64 {
+		t.Errorf("wo1 verdict: %v %v %s %d %v", at, ops, kid, sigLen, err)
+	}
+	// and the function refuses a verdict without its signed part, a signature not 64 bytes, a verified one with fewer than two operators
+	for args, want := range map[string]string{
+		`true, NULL, NULL, ARRAY['a','b'], 'k', decode(repeat('ab', 64), 'hex')`:   "carries its time",
+		`true, NULL, now(), ARRAY['a','b'], '', decode(repeat('ab', 64), 'hex')`:   "carries its time",
+		`true, NULL, now(), ARRAY['a','b'], 'k', NULL`:                             "carries its time",
+		`true, NULL, now(), ARRAY['a','b'], 'k', decode(repeat('ab', 63), 'hex')`:  "64-byte signature",
+		`true, NULL, now(), NULL, 'k', decode(repeat('ab', 64), 'hex')`:            "carries its time",
+		`true, NULL, now(), ARRAY['a'], 'k', decode(repeat('ab', 64), 'hex')`:      "at least two operators",
+		`true, NULL, now(), ARRAY[]::text[], 'k', decode(repeat('ab', 64), 'hex')`: "at least two operators",
+	} {
+		if _, err := g.Exec(ctx, `SELECT zone_writeoff_mark('`+ids["wo3"]+`', `+args+`)`); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("mark(%s): %v", args, err)
+		}
+	}
+}
+
+// verdictArgs are the signed part of a mark in these tests: a time, two operators, a kid and 64 signature bytes (the database stores them as given; the core verifies).
+const verdictArgs = `, now(), ARRAY['alice','bob'], 'zone-1', decode(repeat('ab', 64), 'hex')`
+
+// VW1-fix2a and condition (d): the signed verdict's columns are written only by zone_writeoff_mark, once, on a btc_writeoff. The core and the worker cannot write
+// them; the owner's plain UPDATE is refused by the trigger, on a btc_writeoff and on any other kind; setting the function's flag for another change does not
+// help; and a marked change's verdict cannot be rewritten, not even under the function's own flag for that change.
+func TestZoneWriteoffVerdictColumns(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	wo, wo2, gate := "00000000-0000-0000-0000-0000000000c1", "00000000-0000-0000-0000-0000000000c2", "00000000-0000-0000-0000-0000000000c3"
+	for _, q := range []string{
+		changeInsertSQL(wo, "btc_writeoff", `{}`, nil),
+		changeInsertSQL(wo2, "btc_writeoff", `{}`, nil),
+		changeInsertSQL(gate, "gate_setting", `{}`, nil),
+		`UPDATE change_requests SET status = 'approved'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	cols := map[string]string{
+		"zone_verdict_at":        `now()`,
+		"zone_verdict_operators": `ARRAY['alice','bob']`,
+		"zone_verdict_kid":       `'zone-1'`,
+		"zone_verdict_sig":       `decode(repeat('ab', 64), 'hex')`,
+	}
+	for col, val := range cols {
+		for _, s := range []service{core, worker} {
+			denied(t, as(t, pool, s), s.role, `UPDATE change_requests SET `+col+` = `+val+` WHERE id = '`+wo+`'`)
+		}
+		for _, id := range []string{wo, gate} {
+			if _, err := pool.Exec(ctx, `UPDATE change_requests SET `+col+` = `+val+` WHERE id = '`+id+`'`); err == nil ||
+				!strings.Contains(err.Error(), "written once, only by zone_writeoff_mark") {
+				t.Errorf("owner: %s on %s: %v", col, id, err)
+			}
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `SELECT set_config('qv.zone_writeoff_mark', $1, true)`, wo2); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET `+col+` = `+val+` WHERE id = '`+wo+`'`); err == nil || !strings.Contains(err.Error(), "only by zone_writeoff_mark") {
+			t.Errorf("%s with the flag of another change: %v", col, err)
+		}
+		_ = tx.Rollback(ctx)
+	}
+	if _, err := as(t, pool, gateway).Exec(ctx, `SELECT zone_writeoff_mark('`+wo+`', true, NULL`+verdictArgs+`)`); err != nil {
+		t.Fatal(err)
+	}
+	for col, val := range map[string]string{"zone_verdict_at": `now() + interval '1 hour'`, "zone_verdict_operators": `ARRAY['alice','mallory']`,
+		"zone_verdict_kid": `'zone-2'`, "zone_verdict_sig": `decode(repeat('cd', 64), 'hex')`} {
+		if _, err := pool.Exec(ctx, `UPDATE change_requests SET `+col+` = `+val+` WHERE id = '`+wo+`'`); err == nil {
+			t.Errorf("owner rewrote %s after the mark", col)
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = tx.Exec(ctx, `SELECT set_config('qv.zone_writeoff_mark', $1, true)`, wo)
+		if _, err := tx.Exec(ctx, `UPDATE change_requests SET `+col+` = `+val+` WHERE id = '`+wo+`'`); err == nil || !strings.Contains(err.Error(), "written once") {
+			t.Errorf("%s rewritten under the flag: %v", col, err)
+		}
+		_ = tx.Rollback(ctx)
+	}
 }

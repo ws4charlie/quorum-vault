@@ -35,7 +35,17 @@ GRANT SELECT, INSERT ON btc_writeoffs TO qv_core;
 --   approved -> cancelled: the core's apply found the record, the row or the value changed since the request (or the output already written off), so
 --     the change ends there with the reason audited (change.cancelled); it never stays approved;
 --   approved -> applied: only together with its btc_writeoffs row (the same transaction writes both), and only after the zone verified it (below);
---   the zone markers (zone_applied_at for verified, apply_error for refused) only through zone_writeoff_mark.
+--   the zone markers (zone_applied_at for verified, apply_error for refused) and the signed verdict (below) only through zone_writeoff_mark.
+
+-- VW1-fix2a: the zone's signed verdict on a btc_writeoff (internal/change/verdict.go). The zone signs org, id, hash, ok, the counted operators' identities and
+-- its verify time with its verdict key; the core books, and Reconcile stays clean, only while the signature verifies under a key in its config. NULL on every
+-- other kind; written once, with the markers, by zone_writeoff_mark only.
+ALTER TABLE change_requests
+    ADD COLUMN zone_verdict_at timestamptz,
+    ADD COLUMN zone_verdict_operators text[],
+    ADD COLUMN zone_verdict_kid text,
+    ADD COLUMN zone_verdict_sig bytea;
+
 CREATE OR REPLACE FUNCTION change_requests_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org IS DISTINCT FROM OLD.org OR NEW.kind IS DISTINCT FROM OLD.kind
@@ -44,6 +54,12 @@ BEGIN
        OR NEW.expires_at IS DISTINCT FROM OLD.expires_at OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
        OR NEW.request_hash IS DISTINCT FROM OLD.request_hash THEN
         RAISE EXCEPTION 'change_requests: only status, approvals and updated_at may change (the zone markers have their own rule)';
+    END IF;
+    IF (NEW.zone_verdict_at IS DISTINCT FROM OLD.zone_verdict_at OR NEW.zone_verdict_operators IS DISTINCT FROM OLD.zone_verdict_operators
+        OR NEW.zone_verdict_kid IS DISTINCT FROM OLD.zone_verdict_kid OR NEW.zone_verdict_sig IS DISTINCT FROM OLD.zone_verdict_sig) THEN
+        IF OLD.kind <> 'btc_writeoff' OR current_setting('qv.zone_writeoff_mark', true) IS DISTINCT FROM OLD.id::text OR OLD.zone_verdict_sig IS NOT NULL THEN
+            RAISE EXCEPTION 'change_requests: the signed zone verdict of a btc_writeoff is written once, only by zone_writeoff_mark';
+        END IF;
     END IF;
     IF (NEW.zone_applied_at IS DISTINCT FROM OLD.zone_applied_at OR NEW.apply_error IS DISTINCT FROM OLD.apply_error OR NEW.zone_result IS DISTINCT FROM OLD.zone_result) THEN
         IF OLD.kind NOT IN ('gate_setting', 'dkg_authorization', 'shard_activation', 'btc_writeoff') OR OLD.status <> 'approved' OR OLD.zone_applied_at IS NOT NULL OR OLD.apply_error IS NOT NULL OR OLD.zone_result IS NOT NULL THEN
@@ -107,7 +123,8 @@ CREATE VIEW zone_writeoff_changes WITH (security_barrier) AS
     FROM change_requests
     WHERE kind = 'btc_writeoff' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
 
-CREATE FUNCTION zone_writeoff_mark(p_id uuid, p_ok boolean, p_error text) RETURNS boolean
+-- The signed part (p_at, p_operators, p_kid, p_sig) is stored as given: the database cannot check an Ed25519 signature, the core does (custody/writeoff.go).
+CREATE FUNCTION zone_writeoff_mark(p_id uuid, p_ok boolean, p_error text, p_at timestamptz, p_operators text[], p_kid text, p_sig bytea) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE n int;
 BEGIN
@@ -117,14 +134,21 @@ BEGIN
     IF NOT p_ok AND (p_error IS NULL OR p_error = '') THEN
         RAISE EXCEPTION 'a refusal needs its reason';
     END IF;
+    IF p_at IS NULL OR p_operators IS NULL OR p_kid IS NULL OR p_kid = '' OR p_sig IS NULL OR octet_length(p_sig) <> 64 THEN
+        RAISE EXCEPTION 'a zone verdict carries its time, operators, kid and a 64-byte signature';
+    END IF;
+    IF p_ok AND cardinality(p_operators) < 2 THEN
+        RAISE EXCEPTION 'a verified write-off names at least two operators';
+    END IF;
     PERFORM set_config('qv.zone_writeoff_mark', p_id::text, true);
     UPDATE change_requests
-       SET zone_applied_at = CASE WHEN p_ok THEN now() END, apply_error = CASE WHEN p_ok THEN NULL ELSE left(p_error, 512) END, updated_at = now()
+       SET zone_applied_at = CASE WHEN p_ok THEN now() END, apply_error = CASE WHEN p_ok THEN NULL ELSE left(p_error, 512) END, updated_at = now(),
+           zone_verdict_at = p_at, zone_verdict_operators = p_operators, zone_verdict_kid = left(p_kid, 64), zone_verdict_sig = p_sig
      WHERE id = p_id AND kind = 'btc_writeoff' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
     GET DIAGNOSTICS n = ROW_COUNT;
     PERFORM set_config('qv.zone_writeoff_mark', '', true);
     RETURN n = 1;
 END $$;
-REVOKE ALL ON FUNCTION zone_writeoff_mark(uuid, boolean, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION zone_writeoff_mark(uuid, boolean, text) TO qv_gateway;
+REVOKE ALL ON FUNCTION zone_writeoff_mark(uuid, boolean, text, timestamptz, text[], text, bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION zone_writeoff_mark(uuid, boolean, text, timestamptz, text[], text, bytea) TO qv_gateway;
 GRANT SELECT ON zone_writeoff_changes TO qv_gateway;

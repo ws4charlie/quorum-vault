@@ -3,13 +3,19 @@ package custody
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"regexp"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,6 +42,7 @@ type woEnv struct {
 	part string
 	cold string // the partition's cold address
 	n    int
+	vkey ed25519.PrivateKey // the zone's verdict key (kid "zone-1"), whose public key is in the core's writeoff_verdict_keys
 }
 
 func newWoEnv(t *testing.T) *woEnv {
@@ -58,6 +65,11 @@ func newWoEnv(t *testing.T) *woEnv {
 	}
 	part := cfg.PartitionKey(btc.Native, 0)
 	cfg.BTC.ColdAddresses = map[string]string{string(part.Pool) + "/native": cold}
+	vpub, vkey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.WriteoffVerdictKeys = []change.VerdictKey{{Kid: "zone-1", Key: vpub}}
 	s := New(dbtest.New(t), cfg, &btcViewChain{}, &movingReader{constant: true})
 	if err := s.Bootstrap(ctx); err != nil {
 		t.Fatal(err)
@@ -67,7 +79,7 @@ func newWoEnv(t *testing.T) *woEnv {
 	}
 	s.ChangeCfg = ChangeSettings{Org: "org-1", TTL: time.Hour}
 	is, h := apiWith(t, s, false)
-	e := &woEnv{t: t, ctx: ctx, s: s, is: is, h: h, part: part.String(), cold: cold}
+	e := &woEnv{t: t, ctx: ctx, s: s, is: is, h: h, part: part.String(), cold: cold, vkey: vkey}
 	// a customer with a balance: the write-offs must leave it as it is
 	if _, _, err := s.CreateCustomer(ctx, "ops", "c1", ""); err != nil {
 		t.Fatal(err)
@@ -170,15 +182,48 @@ func (e *woEnv) approve(id, who, cred string) (int, map[string]any) {
 	return w.Code, out
 }
 
-// zone records the zone's verdict on the change as the gateway does (zone_writeoff_mark; the test pool owns the function).
+// zone records the zone's verdict on the change as the gateway does (zone_writeoff_mark; the test pool owns the function): signed with the verdict key, the
+// change's approvers counted as the operators of a verified one.
 func (e *woEnv) zone(id string, ok bool, reason string) {
 	e.t.Helper()
+	e.zoneMark(id, ok, reason, nil)
+}
+
+// zoneMark is zone with a hook that may change the stored verdict or what is signed (the kid, the signature) before the mark: a forger's mark.
+func (e *woEnv) zoneMark(id string, ok bool, reason string, tamper func(signed *change.Verdict, stored *change.Verdict, kid *string, sig *[]byte)) {
+	e.t.Helper()
+	c, err := e.s.GetChange(e.ctx, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var ops []string
+	if ok {
+		for _, a := range c.Approvals {
+			ops = append(ops, a.Actor)
+		}
+		sort.Strings(ops)
+	}
+	stored := change.Verdict{Org: c.Org, ChangeID: c.ID, ChangeHash: c.Hash[:], OK: ok, Operators: ops, VerifiedAt: time.Now().UTC().Truncate(time.Second)}
+	signed := stored
+	signed.Operators = slices.Clone(ops)
+	kid := "zone-1"
+	var sig []byte
+	if tamper != nil {
+		tamper(&signed, &stored, &kid, &sig)
+	}
+	if sig == nil {
+		sig = signed.Sign(e.vkey)
+	}
 	var r *string
 	if !ok {
 		r = &reason
 	}
+	if stored.Operators == nil {
+		stored.Operators = []string{}
+	}
 	var marked bool
-	if err := e.s.Pool.QueryRow(e.ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, id, ok, r).Scan(&marked); err != nil || !marked {
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3, $4, $5, $6, $7)`, id, stored.OK, r, stored.VerifiedAt, stored.Operators, kid, sig).
+		Scan(&marked); err != nil || !marked {
 		e.t.Fatalf("zone mark of %s: %v %v", id, marked, err)
 	}
 }
@@ -780,4 +825,221 @@ func TestWriteoffUnverifiedPastExpiryEndsCancelled(t *testing.T) {
 func atoi(s string) int {
 	n, _ := strconv.Atoi(s)
 	return n
+}
+
+// writeoffVerdictsCheck is Reconcile's writeoff_verdicts check.
+func writeoffVerdictsCheck(t *testing.T, rep Report) Check {
+	t.Helper()
+	for _, c := range rep.Checks {
+		if c.Name == "writeoff_verdicts" {
+			return c
+		}
+	}
+	t.Fatalf("no writeoff_verdicts check in %+v", rep.Checks)
+	return Check{}
+}
+
+func verdictInvalidMetric(t *testing.T) string {
+	t.Helper()
+	var m bytes.Buffer
+	WriteBooksChainMetrics(&m)
+	g := regexp.MustCompile(`qv_btc_writeoff_verdict_invalid\{chain="btc-reg"\} (\d+)`).FindStringSubmatch(m.String())
+	if g == nil {
+		t.Fatalf("no qv_btc_writeoff_verdict_invalid:\n%s", m.String())
+	}
+	return g[1]
+}
+
+// VW1-fix2a: the core books a write-off only on a zone verdict whose signature verifies. A forged signature, a signature over another prefix, a change to any
+// one signed field, an unknown kid: each one refuses the apply (nothing booked, the change stays approved), turns Reconcile red (writeoff_verdicts) and raises
+// qv_btc_writeoff_verdict_invalid (which pages). A valid verdict then lets an identical write-off apply.
+func TestWriteoffVerdictMustVerify(t *testing.T) {
+	_, otherKey, _ := ed25519.GenerateKey(rand.Reader)
+	type tamperFn = func(signed, stored *change.Verdict, kid *string, sig *[]byte)
+	cases := map[string]func(zoneKey ed25519.PrivateKey) tamperFn{
+		"forged signature": func(ed25519.PrivateKey) tamperFn {
+			return func(signed, _ *change.Verdict, _ *string, sig *[]byte) { *sig = signed.Sign(otherKey) }
+		},
+		"wrong prefix": func(zk ed25519.PrivateKey) tamperFn { // the zone's own key over the same fields under another prefix
+			return func(signed, _ *change.Verdict, _ *string, sig *[]byte) {
+				*sig = ed25519.Sign(zk, append([]byte("qv-writeoff-verdict-v0"), signed.Bytes()[len(change.VerdictPrefix):]...))
+			}
+		},
+		"field org": func(ed25519.PrivateKey) tamperFn {
+			return func(signed, _ *change.Verdict, _ *string, _ *[]byte) { signed.Org = "org-2" }
+		},
+		"field change_id": func(ed25519.PrivateKey) tamperFn {
+			return func(signed, _ *change.Verdict, _ *string, _ *[]byte) {
+				signed.ChangeID = "00000000-0000-0000-0000-000000000001"
+			}
+		},
+		"field change_hash": func(ed25519.PrivateKey) tamperFn {
+			return func(signed, _ *change.Verdict, _ *string, _ *[]byte) { signed.ChangeHash = make([]byte, 32) }
+		},
+		"field ok": func(ed25519.PrivateKey) tamperFn {
+			return func(signed, _ *change.Verdict, _ *string, _ *[]byte) { signed.OK = false }
+		},
+		"field operators": func(ed25519.PrivateKey) tamperFn {
+			return func(_, stored *change.Verdict, _ *string, _ *[]byte) { stored.Operators = []string{"alice", "carol"} }
+		},
+		"field verified_at": func(ed25519.PrivateKey) tamperFn {
+			return func(_, stored *change.Verdict, _ *string, _ *[]byte) {
+				stored.VerifiedAt = stored.VerifiedAt.Add(time.Second)
+			}
+		},
+		"unknown kid": func(ed25519.PrivateKey) tamperFn {
+			return func(_, _ *change.Verdict, kid *string, _ *[]byte) { *kid = "zone-9" }
+		},
+	}
+	for name, tamper := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newWoEnv(t)
+			rec, _ := e.lost(change.HoldingHot, 40_000)
+			hot := HotAccount(e.part)
+			before := e.posted(hot)
+			_, out := e.request(rec, "k1")
+			id := out["change"].(string)
+			e.approve(id, "alice", "cred-a")
+			e.approve(id, "bob", "cred-b")
+			e.zoneMark(id, true, "", tamper(e.vkey))
+			out2, err := e.s.ApplyBTCWriteoff(e.ctx, id)
+			if err != nil || out2 != WriteoffVerdictInvalid {
+				t.Fatalf("apply: %q %v", out2, err)
+			}
+			if st := e.tick(id); st != ChangeApproved || e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 || e.posted(hot) != before {
+				t.Fatalf("booked or moved: %s", st)
+			}
+			rep := e.reconcile()
+			if ck := writeoffVerdictsCheck(t, rep); ck.OK || !strings.Contains(ck.Detail, id) || rep.Clean {
+				t.Fatalf("Reconcile: %+v clean=%v", ck, rep.Clean)
+			}
+			if g := verdictInvalidMetric(t); g != "1" {
+				t.Fatalf("qv_btc_writeoff_verdict_invalid %s", g)
+			}
+			// at the window's end the change is cancelled, the reason audited, and the gauge drops
+			c, _ := e.s.GetChange(e.ctx, id)
+			e.s.Now = func() time.Time { return c.ExpiresAt.Add(time.Second) }
+			if st := e.tick(id); st != ChangeCancelled {
+				t.Fatalf("after the expiry: %s", st)
+			}
+			if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_verdict_invalid'`, id) != 1 {
+				t.Fatal("no change.cancelled with writeoff_verdict_invalid")
+			}
+			e.reconcile()
+			if g := verdictInvalidMetric(t); g != "0" {
+				t.Fatalf("qv_btc_writeoff_verdict_invalid after the cancel %s", g)
+			}
+		})
+	}
+}
+
+// A mark with no signature at all (written by a database superuser past the trigger, as an attacker with the business database would): refused, red, paged.
+// And an applied write-off whose stored verdict is changed afterwards turns Reconcile red on the next run (the check covers every applied write-off).
+func TestWriteoffVerdictMissingAndAppliedTampered(t *testing.T) {
+	e := newWoEnv(t)
+	var super bool
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT rolsuper FROM pg_roles WHERE rolname = current_user`).Scan(&super); err != nil || !super {
+		t.Skip("the test database user is not a superuser: cannot write past the trigger")
+	}
+	bypass := func(q string, args ...any) {
+		t.Helper()
+		if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(e.ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+				return err
+			}
+			_, err := tx.Exec(e.ctx, q, args...)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	hot := HotAccount(e.part)
+	before := e.posted(hot)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	bypass(`UPDATE change_requests SET zone_applied_at = now() WHERE id = $1`, id)
+	if o, err := e.s.ApplyBTCWriteoff(e.ctx, id); err != nil || o != WriteoffVerdictInvalid || e.posted(hot) != before {
+		t.Fatalf("a mark with no signature: %q %v", o, err)
+	}
+	if ck := writeoffVerdictsCheck(t, e.reconcile()); ck.OK || !strings.Contains(ck.Detail, "no signature") {
+		t.Fatalf("Reconcile: %+v", ck)
+	}
+
+	// a second record, verified and applied properly; then its stored verdict is changed
+	rec2, _ := e.lost(change.HoldingHot, 50_000)
+	_, out = e.request(rec2, "k2")
+	id2 := out["change"].(string)
+	e.approve(id2, "alice", "cred-a")
+	e.approve(id2, "bob", "cred-b")
+	e.zone(id2, true, "")
+	if st := e.tick(id2); st != ChangeApplied {
+		t.Fatalf("a valid verdict: %s", st)
+	}
+	if e.posted(hot) != -40_000 {
+		t.Fatalf("not booked: hot %d", e.posted(hot))
+	}
+	bypass(`UPDATE change_requests SET status = 'cancelled' WHERE id = $1`, id) // the first one out of the way
+	if ck := writeoffVerdictsCheck(t, e.reconcile()); !ck.OK || ck.Ledger != "1" {
+		t.Fatalf("an applied write-off with a valid verdict: %+v", ck)
+	}
+	bypass(`UPDATE change_requests SET zone_verdict_operators = ARRAY['alice','carol'] WHERE id = $1`, id2)
+	if ck := writeoffVerdictsCheck(t, e.reconcile()); ck.OK || !strings.Contains(ck.Detail, id2+" (applied)") {
+		t.Fatalf("an applied write-off with a changed verdict: %+v", ck)
+	}
+	if g := verdictInvalidMetric(t); g != "1" {
+		t.Fatalf("qv_btc_writeoff_verdict_invalid %s", g)
+	}
+}
+
+// A verdict made under the old kid still lets the write-off apply while both kids are configured (a rotation), and the info metric shows both keys'
+// fingerprints.
+func TestWriteoffVerdictRotationAndKeyInfo(t *testing.T) {
+	e := newWoEnv(t)
+	newPub, newKey, _ := ed25519.GenerateKey(rand.Reader)
+	e.s.Cfg.WriteoffVerdictKeys = append([]change.VerdictKey{{Kid: "zone-2", Key: newPub}}, e.s.Cfg.WriteoffVerdictKeys...)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	hot := HotAccount(e.part)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	e.zone(id, true, "") // signed under zone-1, the old kid
+	if st := e.tick(id); st != ChangeApplied || e.posted(hot) != 0 {
+		t.Fatalf("old kid during the rotation: %s", st)
+	}
+	rec2, _ := e.lost(change.HoldingHot, 50_000)
+	_, out = e.request(rec2, "k2")
+	id2 := out["change"].(string)
+	e.approve(id2, "alice", "cred-a")
+	e.approve(id2, "bob", "cred-b")
+	e.zoneMark(id2, true, "", func(signed, _ *change.Verdict, kid *string, sig *[]byte) { *kid, *sig = "zone-2", signed.Sign(newKey) })
+	if st := e.tick(id2); st != ChangeApplied {
+		t.Fatalf("new kid: %s", st)
+	}
+	if ck := writeoffVerdictsCheck(t, e.reconcile()); !ck.OK || ck.Ledger != "2" {
+		t.Fatalf("both verdicts: %+v", ck)
+	}
+	PublishVerdictKeys(e.s.Cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var m bytes.Buffer
+	WriteBooksChainMetrics(&m)
+	for _, k := range e.s.Cfg.WriteoffVerdictKeys {
+		line := fmt.Sprintf("qv_writeoff_verdict_key_info{kid=%q,fingerprint=%q} 1", k.Kid, k.Fingerprint())
+		if !strings.Contains(m.String(), line) {
+			t.Fatalf("no %s in\n%s", line, m.String())
+		}
+	}
+}
+
+// A core with no verdict key takes no write-off request: it could book none.
+func TestWriteoffRefusedWithoutVerdictKeys(t *testing.T) {
+	e := newWoEnv(t)
+	e.s.Cfg.WriteoffVerdictKeys = nil
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	code, out := e.request(rec, "k1")
+	if code != 503 || out["error"] != "writeoff_verdict_keys_off" {
+		t.Fatalf("%d %v", code, out)
+	}
 }

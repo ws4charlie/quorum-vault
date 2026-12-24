@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -401,8 +403,10 @@ type system struct {
 	cosGuard string // party B's cosigner's guard database (withdraw)
 	ops      map[string]ed25519.PrivateKey
 	woKeys   map[string]ed25519.PrivateKey // opts.console: the zone operators alice and bob (VW2)
-	tc       client.Client
-	tag      string
+	// opts.console: the zone's write-off verdict key (VW1-fix2a), generated per test into its temp dir (never in the repo); the gateway signs with it
+	verdictKeyPath, verdictPub string
+	tc                         client.Client
+	tag                        string
 
 	workerFailpoint string
 	lease           string
@@ -645,6 +649,7 @@ func newSystem(t *testing.T, o opts) *system {
 	}
 	if o.console {
 		s.cf.Reconcile.Interval, s.cf.Reconcile.BooksChain.MinGap = "1h", "5m"
+		s.cf.WriteoffVerdictKeys = []custody.VerdictKeyFile{{Kid: "e2e-zone-1", PublicKey: s.verdictKey(t)}}
 	}
 	s.cf.Chain.BTC.SweepMaxFeeRate, s.cf.Chain.BTC.SweepUrgentValue = o.sweepMaxRate, o.sweepUrgent
 	if o.maxInputs > 0 {
@@ -852,3 +857,21 @@ func (s *system) cursor() int64 {
 }
 
 func mustJSON(v any) []byte { b, _ := json.Marshal(v); return b }
+
+// verdictKey makes the zone's write-off verdict key once per test (a mock key: a fresh seed in the test's temp dir, mode 0600) and returns its public key in hex.
+func (s *system) verdictKey(t *testing.T) string {
+	t.Helper()
+	if s.verdictPub != "" {
+		return s.verdictPub
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.verdictKeyPath = filepath.Join(s.dir, "writeoff-verdict.key")
+	if err := os.WriteFile(s.verdictKeyPath, []byte(hex.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.verdictPub = hex.EncodeToString(pub)
+	return s.verdictPub
+}

@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -176,17 +178,38 @@ func TestWriteoffRetiredAndRotatedOperators(t *testing.T) {
 type fakeWoSource struct {
 	pending []PendingChange
 	marks   map[string]string // id -> "ok" or the reason
+	signed  map[string]WriteoffMark
 }
 
 func (f *fakeWoSource) PendingWriteoffs(context.Context) ([]PendingChange, error) {
 	return f.pending, nil
 }
-func (f *fakeWoSource) MarkWriteoff(_ context.Context, id string, ok bool, reason string) (bool, error) {
-	if ok {
+func (f *fakeWoSource) MarkWriteoff(_ context.Context, id string, m WriteoffMark) (bool, error) {
+	reason := m.Reason
+	if m.OK {
 		reason = "ok"
 	}
 	f.marks[id] = reason
+	if f.signed == nil {
+		f.signed = map[string]WriteoffMark{}
+	}
+	f.signed[id] = m
 	return true, nil
+}
+
+func woID(t *testing.T, e GateEnvelope) string {
+	t.Helper()
+	f, err := change.Parse(e.Canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f.ID
+}
+
+func testVerdictSigner(t *testing.T) *VerdictSigner {
+	t.Helper()
+	_, priv := newEd(t)
+	return &VerdictSigner{Kid: "zone-test", Key: priv}
 }
 
 // A round: each pending write-off gets its verdict recorded in the zone's own audit chain (writeoff.verified with the change hash and the operators, or
@@ -196,23 +219,88 @@ func TestWriteoffVerifierRecordsThenMarks(t *testing.T) {
 	good := r.woGood()
 	bad := r.woEnvelope(woOpt{})
 	bad = r.signed(bad, r.edApproval(bad), r.pkApproval(bad, r.pk, "zed", webauthntest.Options{}))
-	src := &fakeWoSource{pending: []PendingChange{{ID: "c-good", Envelope: good}, {ID: "c-bad", Envelope: bad}}, marks: map[string]string{}}
-	n, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, r.clock(), slog.Default())
-	if err != nil || n != 2 {
+	gid, bid := woID(t, good), woID(t, bad)
+	other := r.woGood() // a row whose id is not the one its bytes name
+	src := &fakeWoSource{pending: []PendingChange{{ID: gid, Envelope: good}, {ID: bid, Envelope: bad}, {ID: gid[:35] + "f", Envelope: other}}, marks: map[string]string{}}
+	signer := testVerdictSigner(t)
+	n, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, signer, r.clock(), slog.Default())
+	if err != nil || n != 3 {
 		t.Fatalf("round: %d %v", n, err)
 	}
-	if src.marks["c-good"] != "ok" || src.marks["c-bad"] != "approver zed not a zone operator" {
+	if src.marks[gid] != "ok" || src.marks[bid] != "approver zed not a zone operator" || !strings.Contains(src.marks[gid[:35]+"f"], "another change id") {
 		t.Fatalf("marks %v", src.marks)
+	}
+	// VW1-fix2a: every mark carries the zone's signature over the verdict (org, id, hash, ok, the operators' identities sorted, the verify time)
+	keys := []change.VerdictKey{{Kid: signer.Kid, Key: signer.Key.Public().(ed25519.PublicKey)}}
+	gm := src.signed[gid]
+	gh := sha256.Sum256(good.Canonical)
+	if strings.Join(gm.Operators, ",") != "alice,eve" || gm.Kid != "zone-test" || !gm.VerifiedAt.Equal(r.clock().UTC().Truncate(time.Second)) {
+		t.Fatalf("signed mark %+v", gm)
+	}
+	if err := change.VerifyVerdict(keys, gm.Kid, gm.Signature, change.Verdict{Org: r.cfg.ChangeOrg, ChangeID: gid, ChangeHash: gh[:], OK: true, Operators: gm.Operators,
+		VerifiedAt: gm.VerifiedAt}); err != nil {
+		t.Fatalf("verified verdict: %v", err)
+	}
+	bm := src.signed[bid]
+	bh := sha256.Sum256(bad.Canonical)
+	if len(bm.Operators) != 0 || change.VerifyVerdict(keys, bm.Kid, bm.Signature, change.Verdict{Org: r.cfg.ChangeOrg, ChangeID: bid, ChangeHash: bh[:], OK: false,
+		VerifiedAt: bm.VerifiedAt}) != nil {
+		t.Fatalf("refused verdict: %+v", bm)
+	}
+	if change.VerifyVerdict(keys, gm.Kid, gm.Signature, change.Verdict{Org: r.cfg.ChangeOrg, ChangeID: gid, ChangeHash: gh[:], OK: false, Operators: gm.Operators,
+		VerifiedAt: gm.VerifiedAt}) == nil {
+		t.Fatal("a verified verdict also verifies as refused")
+	}
+	if _, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, nil, r.clock(), slog.Default()); err == nil {
+		t.Fatal("a round without a verdict key")
 	}
 	h := sha256.Sum256(good.Canonical)
 	var ops string
-	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'operators' FROM audit_log WHERE type = $1 AND payload->>'change_id' = 'c-good' AND payload->>'change_hash' = $2`,
-		EventWriteoffVerified, hex.EncodeToString(h[:])).Scan(&ops); err != nil || ops != `["op-ed", "op-pk"]` {
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'operators' FROM audit_log WHERE type = $1 AND payload->>'change_id' = $3 AND payload->>'change_hash' = $2 AND payload->>'kid' = 'zone-test'`,
+		EventWriteoffVerified, hex.EncodeToString(h[:]), gid).Scan(&ops); err != nil || ops != `["op-ed", "op-pk"]` {
 		t.Fatalf("writeoff.verified: %q %v", ops, err)
 	}
 	var reason string
-	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'reason' FROM audit_log WHERE type = $1 AND payload->>'change_id' = 'c-bad'`, EventWriteoffRefused).Scan(&reason); err != nil ||
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'reason' FROM audit_log WHERE type = $1 AND payload->>'change_id' = $2`, EventWriteoffRefused, bid).Scan(&reason); err != nil ||
 		reason != "approver zed not a zone operator" {
 		t.Fatalf("writeoff.refused: %q %v", reason, err)
+	}
+}
+
+// The verdict key: loaded from its file, and refused when it is an operator's or an approver's key (a key of its own, used for nothing else).
+func TestLoadVerdictKey(t *testing.T) {
+	r := newEnvRig(t)
+	dir := t.TempDir()
+	write := func(name string, seed []byte) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(hex.EncodeToString(seed)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	if v, err := LoadVerdictKey(&Config{}); v != nil || err != nil {
+		t.Fatalf("no key configured: %v %v", v, err)
+	}
+	_, own := newEd(t)
+	cfg := *r.cfg
+	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: write("own.key", own.Seed())}
+	v, err := LoadVerdictKey(&cfg)
+	if err != nil || v.Kid != "zone-1" || !v.Key.Equal(own) || !strings.HasPrefix(v.Fingerprint(), "SHA256:") {
+		t.Fatalf("own key: %v %v", v, err)
+	}
+	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: write("op.key", r.edPriv.Seed())}
+	if _, err := LoadVerdictKey(&cfg); err == nil || !strings.Contains(err.Error(), "operator") {
+		t.Fatalf("an operator's key: %v", err)
+	}
+	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: filepath.Join(dir, "missing.key")}
+	if _, err := LoadVerdictKey(&cfg); err == nil {
+		t.Fatal("a missing file")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.key"), []byte("not hex"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: filepath.Join(dir, "bad.key")}
+	if _, err := LoadVerdictKey(&cfg); err == nil {
+		t.Fatal("a file that is not a seed")
 	}
 }

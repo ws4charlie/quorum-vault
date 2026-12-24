@@ -1,13 +1,17 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -121,6 +125,57 @@ func (c *Config) VerifyWriteoff(env GateEnvelope, now time.Time) ([]byte, []stri
 	return hash[:], ops, nil
 }
 
+// VerdictSigner is the zone's verdict key (VW1-fix2a): it signs every verdict, verified or refused, so the core can tell the zone's word from a row
+// written without it.
+type VerdictSigner struct {
+	Kid string
+	Key ed25519.PrivateKey
+}
+
+// Fingerprint is the verdict public key's fingerprint, as the core logs and exports it (change.VerdictKey.Fingerprint).
+func (v *VerdictSigner) Fingerprint() string {
+	return change.VerdictKey{Kid: v.Kid, Key: v.Key.Public().(ed25519.PublicKey)}.Fingerprint()
+}
+
+// LoadVerdictKey reads the verdict key the config names. The key must be one of its own: not an operator's or an approver's key.
+func LoadVerdictKey(cfg *Config) (*VerdictSigner, error) {
+	if cfg.WriteoffVerdict == nil {
+		return nil, nil
+	}
+	b, err := os.ReadFile(cfg.WriteoffVerdict.PrivateKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %w", err)
+	}
+	key, err := change.ParseVerdictPrivateKey(b)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %w", err)
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	if cfg.Operators != nil {
+		for name, k := range cfg.Operators.Keys {
+			if bytes.Equal(k, pub) {
+				return nil, fmt.Errorf("gateway: writeoff_verdict_key: it is operator %q's key: the verdict key is used for nothing else", name)
+			}
+		}
+	}
+	for name, a := range cfg.Approvers {
+		if bytes.Equal(a.Key, pub) {
+			return nil, fmt.Errorf("gateway: writeoff_verdict_key: it is approver %q's key: the verdict key is used for nothing else", name)
+		}
+	}
+	return &VerdictSigner{Kid: cfg.WriteoffVerdict.Kid, Key: key}, nil
+}
+
+// identities are the counted operators' identities, sorted.
+func (c *Config) identities(ops []string) []string {
+	out := make([]string, 0, len(ops))
+	for _, o := range ops {
+		out = append(out, c.Operators.identityOf(o))
+	}
+	sort.Strings(out)
+	return out
+}
+
 // PendingWriteoffs lists the approved btc_writeoff changes the zone has not marked yet, oldest first.
 func (s PGSource) PendingWriteoffs(ctx context.Context) ([]PendingChange, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT id::text, canonical, approvals FROM zone_writeoff_changes ORDER BY expires_at, id LIMIT 20`)
@@ -143,27 +198,43 @@ func (s PGSource) PendingWriteoffs(ctx context.Context) ([]PendingChange, error)
 	return out, rows.Err()
 }
 
+// WriteoffMark is the zone's verdict as it is stored on the change: the decision, the refusal's reason, and the signed part (time, operator identities,
+// kid, signature).
+type WriteoffMark struct {
+	OK         bool
+	Reason     string
+	VerifiedAt time.Time
+	Operators  []string
+	Kid        string
+	Signature  []byte
+}
+
 // MarkWriteoff records the zone's verdict on the change (zone_writeoff_mark). It reports whether the change was still markable.
-func (s PGSource) MarkWriteoff(ctx context.Context, id string, ok bool, reason string) (bool, error) {
+func (s PGSource) MarkWriteoff(ctx context.Context, id string, m WriteoffMark) (bool, error) {
 	var r *string
-	if !ok {
-		r = &reason
+	if !m.OK {
+		r = &m.Reason
+	}
+	ops := m.Operators
+	if ops == nil {
+		ops = []string{}
 	}
 	var marked bool
-	err := s.Pool.QueryRow(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, id, ok, r).Scan(&marked)
+	err := s.Pool.QueryRow(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3, $4, $5, $6, $7)`, id, m.OK, r, m.VerifiedAt, ops, m.Kid, m.Signature).Scan(&marked)
 	return marked, err
 }
 
 // WriteoffSource is the gateway's side of the business database for write-offs.
 type WriteoffSource interface {
 	PendingWriteoffs(ctx context.Context) ([]PendingChange, error)
-	MarkWriteoff(ctx context.Context, id string, ok bool, reason string) (bool, error)
+	MarkWriteoff(ctx context.Context, id string, m WriteoffMark) (bool, error)
 }
 
-// RecordWriteoffVerdict appends the zone's verdict to the guard database's audit chain: the change, its hash, the operators counted or the reason.
-func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash []byte, operators []string, reason string) error {
+// RecordWriteoffVerdict appends the zone's verdict to the guard database's audit chain: the change, its hash, the operators counted or the reason, the
+// verify time and the verdict key's kid (never the signature).
+func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash []byte, operators []string, reason string, at time.Time, kid string) error {
 	typ := EventWriteoffVerified
-	p := map[string]any{"change_id": changeID, "change_hash": hex.EncodeToString(hash), "kind": ChangeKindBTCWriteoff}
+	p := map[string]any{"change_id": changeID, "change_hash": hex.EncodeToString(hash), "kind": ChangeKindBTCWriteoff, "verified_at": at.UTC().Format(time.RFC3339), "kid": kid}
 	if reason != "" {
 		typ = EventWriteoffRefused
 		p["reason"] = reason
@@ -185,9 +256,13 @@ func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash
 	return tx.Commit(ctx)
 }
 
-// VerifyPendingWriteoffs does one round: each pending write-off is verified, the verdict recorded in the zone's audit chain, then marked. The record comes
-// first, so every mark has one (a mark that fails is verified and recorded again next round). It returns how many it marked.
-func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, cfg *Config, now time.Time, log *slog.Logger) (int, error) {
+// VerifyPendingWriteoffs does one round: each pending write-off is verified, the verdict signed with the verdict key, recorded in the zone's audit chain,
+// then marked. The record comes first, so every mark has one (a mark that fails is verified and recorded again next round). It returns how many it marked.
+func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, cfg *Config, signer *VerdictSigner, now time.Time, log *slog.Logger) (int, error) {
+	if signer == nil {
+		return 0, errors.New("no writeoff_verdict_key: the zone cannot sign its verdicts")
+	}
+	now = now.UTC().Truncate(time.Second) // the signed time is whole seconds
 	pending, err := src.PendingWriteoffs(ctx)
 	if err != nil {
 		return 0, err
@@ -196,6 +271,12 @@ func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, c
 	var first error
 	for _, p := range pending {
 		hash, ops, verr := cfg.VerifyWriteoff(p.Envelope, now)
+		if verr == nil {
+			if f, err := change.Parse(p.Envelope.Canonical); err != nil || f.ID != p.ID {
+				verr = fmt.Errorf("%w: the change's bytes name another change id", ErrWriteoffRefused)
+				ops = nil
+			}
+		}
 		reason := ""
 		if verr != nil {
 			if !errors.Is(verr, ErrWriteoffRefused) {
@@ -207,13 +288,18 @@ func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, c
 			reason = strings.TrimPrefix(verr.Error(), ErrWriteoffRefused.Error()+": ")
 			log.Error("ALERT btc write-off refused by the zone: it is recorded, and the core cancels it", "change", p.ID, "reason", reason)
 		}
-		if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, reason); err != nil {
+		var ids []string
+		if verr == nil {
+			ids = cfg.identities(ops)
+		}
+		v := change.Verdict{Org: cfg.ChangeOrg, ChangeID: p.ID, ChangeHash: hash, OK: verr == nil, Operators: ids, VerifiedAt: now}
+		if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, reason, now, signer.Kid); err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)
 			}
 			continue
 		}
-		ok, err := src.MarkWriteoff(ctx, p.ID, verr == nil, reason)
+		ok, err := src.MarkWriteoff(ctx, p.ID, WriteoffMark{OK: verr == nil, Reason: reason, VerifiedAt: now, Operators: ids, Kid: signer.Kid, Signature: v.Sign(signer.Key)})
 		if err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)
@@ -231,11 +317,11 @@ func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, c
 }
 
 // RunWriteoffVerifier runs VerifyPendingWriteoffs every interval until ctx ends. It needs no Kafka: nothing is forwarded.
-func RunWriteoffVerifier(ctx context.Context, src WriteoffSource, g *Guard, cfg *Config, every time.Duration, log *slog.Logger) {
+func RunWriteoffVerifier(ctx context.Context, src WriteoffSource, g *Guard, cfg *Config, signer *VerdictSigner, every time.Duration, log *slog.Logger) {
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
-		if _, err := VerifyPendingWriteoffs(ctx, src, g, cfg, time.Now(), log); err != nil && ctx.Err() == nil {
+		if _, err := VerifyPendingWriteoffs(ctx, src, g, cfg, signer, time.Now(), log); err != nil && ctx.Err() == nil {
 			log.Warn("zone write-off verifier: a round failed; it tries again", "error", err.Error())
 		}
 		select {

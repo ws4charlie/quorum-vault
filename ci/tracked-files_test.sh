@@ -36,6 +36,12 @@ t fail "an ar archive (static library)"                lib/libx.a 213c617263683e
 pe="4d5a$(printf '00%.0s' $(seq 1 58))4000000050450000"
 t fail "a PE executable"                               win/tool.exe "$pe" 200
 t ok   "MZ without a PE signature (not an executable)" odd/mz.txt 4d5a0000 200
+t fail "a PEM private key"                            certs/tls.pem 2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d0a
+t fail "a PEM EC private key under a harmless name"    docs/notes.txt 2d2d2d2d2d424547494e2045432050524956415445204b45592d2d2d2d2d0a
+t ok   "a PEM certificate"                             certs/ca.crt 2d2d2d2d2d424547494e2043455254494649434154452d2d2d2d2d0a
+t fail "a hex verdict seed named .key"                 e2e/writeoff-verdict.key 303031313232333334343535363637373838393961616262636364646565666630303131323233333434353536363737383839396161626263636464656566660a
+t fail "a file named .seed"                            k/x.seed 303031313232333334343535363637373838393961616262636364646565666630303131323233333434353536363737383839396161626263636464656566660a
+t ok   "a hex string in a file not named as a key"     e2e/fixture.txt 303031313232333334343535363637373838393961616262636364646565666630303131323233333434353536363737383839396161626263636464656566660a
 t fail "a file over the size limit"                    data/big.bin 00 600000
 t ok   "exactly the limit"                             data/limit.bin 00 524288
 t fail "over the limit by one byte"                    data/limit1.bin 00 524289

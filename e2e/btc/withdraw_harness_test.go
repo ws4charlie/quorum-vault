@@ -141,6 +141,8 @@ func (s *system) setupWithdrawals(o opts) {
 			gf.Operators.Keys["wo-"+who] = gateway.OperatorFile{PublicKey: hex.EncodeToString(pub), Identity: who}
 		}
 		gf.ChangeOrg = "e2e-org"
+		s.verdictKey(t)
+		gf.WriteoffVerdictKey = &gateway.VerdictKeyFile{Kid: "e2e-zone-1", PrivateKeyFile: s.verdictKeyPath}
 	}
 	s.gwFile = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")

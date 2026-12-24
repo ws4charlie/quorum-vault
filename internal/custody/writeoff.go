@@ -45,6 +45,8 @@ var (
 	// ErrWriteoffNoTimer is returned when this core's Reconcile timer is off (reconcile.interval: off): nothing would retry a write-off left approved by a
 	// core that stopped between the last approval and the apply.
 	ErrWriteoffNoTimer = errors.New("custody: write-offs need the core's Reconcile timer (reconcile.interval is off): it applies a write-off left approved")
+	// ErrWriteoffNoVerdictKeys is returned when this core holds no zone verdict key (writeoff_verdict_keys): it could book no write-off (VW1-fix2a).
+	ErrWriteoffNoVerdictKeys = errors.New("custody: write-offs need the signing zone's verdict keys (writeoff_verdict_keys): the core books only a zone-signed verdict")
 )
 
 // Write-off apply outcomes.
@@ -53,6 +55,9 @@ const (
 	WriteoffAlready      = "already"       // applied before: nothing to do
 	WriteoffCancelled    = "cancelled"     // the zone refused it, its window ended unverified, or the re-check failed: cancelled, the reason audited
 	WriteoffAwaitingZone = "awaiting_zone" // approved, the zone has not verified it yet: nothing booked, tried again next tick
+	// WriteoffVerdictInvalid: the stored verdict's signature does not verify (missing, forged, an unknown kid, or a field changed since the zone signed):
+	// nothing booked, an ALERT, Reconcile red. Tried again next tick; at the window's end the change is cancelled (writeoff_verdict_invalid).
+	WriteoffVerdictInvalid = "verdict_invalid"
 	WriteoffNotApproved  = "not_approved"  // still pending, or rejected, expired or cancelled
 	WriteoffOtherChain   = "other_chain"   // the core of another chain applies it
 )
@@ -144,6 +149,9 @@ func (s *Service) RequestBTCWriteoff(ctx context.Context, r WriteoffRequest) (Ch
 	}
 	if s.Cfg.ReconcileInterval <= 0 {
 		return Change{}, false, ErrWriteoffNoTimer
+	}
+	if len(s.Cfg.WriteoffVerdictKeys) == 0 {
+		return Change{}, false, ErrWriteoffNoVerdictKeys
 	}
 	r.Reason, r.Incident = strings.TrimSpace(r.Reason), strings.TrimSpace(r.Incident)
 	for _, f := range []struct{ name, v string }{{"record", r.Record}, {"reason", r.Reason}, {"incident", r.Incident}} {
@@ -237,11 +245,24 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 		var zoneAt *time.Time
 		var zoneErr *string
 		if why == "" {
-			// the zone's verdict, under the row lock lockChange took: only zone_writeoff_mark (the gateway's) writes it
-			if err := tx.QueryRow(ctx, `SELECT zone_applied_at, apply_error FROM change_requests WHERE id = $1`, id).Scan(&zoneAt, &zoneErr); err != nil {
+			// the zone's verdict, under the row lock lockChange took: only zone_writeoff_mark (the gateway's) writes it, and the zone's signature over it
+			// must verify under a key this core holds (VW1-fix2a) before anything in it counts
+			v, err := readVerdict(ctx, tx, id)
+			if err != nil {
 				return err
 			}
+			zoneAt, zoneErr = v.zoneAt, v.zoneErr
+			if v.present() {
+				if verr := s.checkVerdict(c, v); verr != nil {
+					if s.Now().Before(c.ExpiresAt) {
+						outcome, why = WriteoffVerdictInvalid, verr.Error()
+						return nil
+					}
+					reason, why = "writeoff_verdict_invalid", "the zone verdict does not verify: "+verr.Error()
+				}
+			}
 			switch {
+			case why != "":
 			case zoneErr != nil:
 				reason, why = "writeoff_zone_refused", "the zone refused the approvals: "+*zoneErr
 			case zoneAt == nil && !s.Now().Before(c.ExpiresAt):
@@ -295,9 +316,124 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 	case WriteoffApplied:
 		slog.Info("btc output written off", "chain", w.Chain, "outpoint", w.Outpoint, "value", w.ValueSats, "account", w.Account, "change", id, "record", w.Record)
 	case WriteoffCancelled:
-		slog.Warn("btc write-off cancelled (zone refusal, no zone verdict by expiry, or the apply re-check)", "chain", s.Cfg.Chain, "change", id, "record", w.Record, "reason", why)
+		slog.Warn("btc write-off cancelled (zone refusal, no zone verdict by expiry, an invalid verdict at expiry, or the apply re-check)", "chain", s.Cfg.Chain, "change", id, "record", w.Record, "reason", why)
+	case WriteoffVerdictInvalid:
+		slog.Error("ALERT btc write-off: the zone verdict does not verify, nothing booked: a verdict was written without the zone's verdict key, or changed since (docs/runbooks/btc-books-vs-chain.md)",
+			"chain", s.Cfg.Chain, "change", id, "record", w.Record, "error", why)
 	}
 	return outcome, nil
+}
+
+// storedVerdict is a btc_writeoff change's zone markers and signed verdict, as stored.
+type storedVerdict struct {
+	zoneAt    *time.Time
+	zoneErr   *string
+	at        *time.Time
+	operators []string
+	kid       *string
+	sig       []byte
+}
+
+// present: the zone (or someone) marked the change. A mark with no signature is present and fails the check.
+func (v storedVerdict) present() bool { return v.zoneAt != nil || v.zoneErr != nil || v.sig != nil }
+
+func readVerdict(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, id string) (storedVerdict, error) {
+	var v storedVerdict
+	err := q.QueryRow(ctx, `SELECT zone_applied_at, apply_error, zone_verdict_at, zone_verdict_operators, zone_verdict_kid, zone_verdict_sig FROM change_requests WHERE id = $1`, id).
+		Scan(&v.zoneAt, &v.zoneErr, &v.at, &v.operators, &v.kid, &v.sig)
+	return v, err
+}
+
+// checkVerdict verifies the zone's signature over the stored verdict (change.VerifyVerdict) with the change's own org, id and hash, and checks what the
+// verdict says against the change: a verified one names at least two distinct approvers of the change, none of them its requester.
+func (s *Service) checkVerdict(c Change, v storedVerdict) error {
+	if v.at == nil || v.kid == nil || v.sig == nil {
+		return change.ErrVerdictMissing
+	}
+	if (v.zoneAt == nil) == (v.zoneErr == nil) {
+		return errors.New("the zone markers say neither verified nor refused (or both)")
+	}
+	ok := v.zoneAt != nil
+	if err := change.VerifyVerdict(s.Cfg.WriteoffVerdictKeys, *v.kid, v.sig, change.Verdict{Org: c.Org, ChangeID: c.ID, ChangeHash: c.Hash[:], OK: ok,
+		Operators: v.operators, VerifiedAt: *v.at}); err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	approvers := map[string]bool{}
+	for _, a := range c.Approvals {
+		approvers[a.Actor] = true
+	}
+	seen := map[string]bool{}
+	for _, o := range v.operators {
+		switch {
+		case seen[o]:
+			return fmt.Errorf("the verdict counts operator %q twice", o)
+		case o == c.RequestedBy:
+			return fmt.Errorf("the verdict counts the requester %q", o)
+		case !approvers[o]:
+			return fmt.Errorf("the verdict counts %q, who did not approve the change", o)
+		}
+		seen[o] = true
+	}
+	if len(seen) < 2 {
+		return fmt.Errorf("the verdict counts %d operators, a write-off needs 2", len(seen))
+	}
+	return nil
+}
+
+// writeoffVerdictCheck is Reconcile's check of the zone verdicts (VW1-fix2a), on every run: every applied btc_writeoff of this chain, and every approved
+// one the zone has marked, must carry a verdict whose signature verifies under a key in writeoff_verdict_keys. A failure is a real difference (red, an
+// ALERT, qv_btc_writeoff_verdict_invalid above 0, which pages): a booked loss the zone never signed for, or a mark written without the zone's key.
+func (s *Service) writeoffVerdictCheck(ctx context.Context, rep *Report) error {
+	rows, err := s.Pool.Query(ctx, `SELECT id::text FROM change_requests WHERE kind = $1 AND payload->>'chain' = $2
+		AND (status = 'applied' OR (status = 'approved' AND (zone_applied_at IS NOT NULL OR apply_error IS NOT NULL OR zone_verdict_sig IS NOT NULL))) ORDER BY created_at, id`,
+		change.KindBTCWriteoff, s.Cfg.Chain)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var bad []string
+	for _, id := range ids {
+		c, err := s.GetChange(ctx, id)
+		if err != nil {
+			return err
+		}
+		v, err := readVerdict(ctx, s.Pool, id)
+		if err != nil {
+			return err
+		}
+		if verr := s.checkVerdict(c, v); verr != nil {
+			bad = append(bad, id+" ("+c.Status+"): "+verr.Error())
+		}
+	}
+	setWriteoffVerdictInvalid(s.Cfg.Chain, len(bad))
+	ck := Check{Name: "writeoff_verdicts", Asset: s.Cfg.Native, Ledger: fmt.Sprint(len(ids)), Chain: fmt.Sprint(len(ids) - len(bad)), OK: len(bad) == 0,
+		Detail: fmt.Sprintf("%d write-off verdicts verify under the zone's verdict keys", len(ids))}
+	if len(bad) > 0 {
+		if len(bad) > 10 {
+			bad = append(bad[:10], fmt.Sprintf("and %d more", len(bad)-10))
+		}
+		ck.Detail = fmt.Sprintf("%d of %d write-off verdicts do not verify under the zone's verdict keys (written without the zone's key, changed since, or a kid no longer configured): %s",
+			len(bad), len(ids), strings.Join(bad, "; "))
+	}
+	rep.add(ck)
+	return nil
 }
 
 // writeoffRecheck checks the payload against the tables again, under the record's lock: the reason it can no longer be applied, or "".

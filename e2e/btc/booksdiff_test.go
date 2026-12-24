@@ -283,9 +283,23 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_output.written_off' AND payload->>'id'=$1`, op).Scan(&audited); err != nil || audited != 1 {
 		t.Fatalf("written_off audit rows %d %v, want 1", audited, err)
 	}
-	s.reconcileClean()
+	if r := s.reconcileClean(); !r.has("writeoff_verdicts") {
+		t.Fatal("Reconcile has no writeoff_verdicts check")
+	}
 	if v := s.coreMetric("qv_btc_writeoff_pending", pend); v != 0 {
 		t.Fatalf("qv_btc_writeoff_pending{%s} = %v after the write-off, want 0", pend, v)
+	}
+	// VW1-fix2a: the zone signed both verdicts with its verdict key; the core logged the key's fingerprint and verified them (writeoff_verdicts above)
+	var nSigned int
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM change_requests WHERE id IN ($1, $2) AND zone_verdict_kid = 'e2e-zone-1' AND octet_length(zone_verdict_sig) = 64`, forged, id).
+		Scan(&nSigned); err != nil || nSigned != 2 {
+		t.Fatalf("signed verdicts %d %v, want 2", nSigned, err)
+	}
+	if !s.coreLogHas(`"zone verdict key"`) {
+		t.Fatal("the core did not log the verdict key's fingerprint")
+	}
+	if v := s.coreMetric("qv_btc_writeoff_verdict_invalid", pend); v != 0 {
+		t.Fatalf("qv_btc_writeoff_verdict_invalid{%s} = %v, want 0", pend, v)
 	}
 }
 

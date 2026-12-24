@@ -8,6 +8,8 @@
 # - History: a file added by a commit and removed by a later commit of the same pull request passes the final-tree check, yet a merge commit puts its blob into
 #   main's history for good (a 34 MB Go binary once did). `--range <base>..<head>` therefore checks every blob that is reachable from head but not from base,
 #   with the same rules, and names the commit that first added it. The exceptions file covers size by path as above (no stale check in this mode).
+# - Private keys (VW1-fix2a): a blob that starts as a PEM private key ("-----BEGIN ... PRIVATE KEY-----"), and any file named *.key or *.seed (the mock
+#   verdict key and similar raw keys are hex, so their name is what marks them), fail. Keys are generated at setup into gitignored files; no exception.
 # Usage: ci/tracked-files.sh                     (in a git checkout; QV_TRACKED_EXCEPTIONS overrides the exceptions file, for the test)
 #        ci/tracked-files.sh --range <base>..<head>
 set -uo pipefail
@@ -58,6 +60,7 @@ perl -MIPC::Open2 -e '
       if ($h =~ /^(feedface|feedfacf|cefaedfe|cffaedfe)/) { $kind = "Mach-O executable or object" }
       elsif ($h =~ /^7f454c46/) { $kind = "ELF executable or object" }
       elsif ($h =~ /^213c617263683e0a/) { $kind = "ar archive (static library)" }
+      elsif ($head =~ /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/) { $kind = "PRIVATE KEY" }
       elsif ($h =~ /^cafebabe/ && length($h) >= 16 && hex(substr($h, 8, 8)) < 45) { $kind = "fat Mach-O binary" }
       elsif ($h =~ /^4d5a/ && length($h) >= 128) {
         my $off = unpack("V", substr($head, 60, 4));
@@ -73,6 +76,8 @@ perl -MIPC::Open2 -e '
 
 while IFS=$'\t' read -r kind size path commit; do
   at=""; [ -n "$range" ] && at=" (added in commit $commit; a later commit removing it does not help, a merge commit keeps the blob in history: rewrite the branch so it never contained it)"
+  case "$kind" in "PRIVATE KEY") bad=1; echo "PRIVATE KEY: $path is a PEM private key$at. Remove it from git; keys are generated at setup into gitignored files."; continue ;; esac
+  case "$path" in *.key|*.seed) bad=1; echo "PRIVATE KEY: $path is named as a key file$at. Remove it from git; keys are generated at setup into gitignored files."; continue ;; esac
   if [ "$kind" != - ]; then bad=1; echo "BUILD OUTPUT: $path is a $kind ($size bytes)$at. Remove it from git (and ignore it in .gitignore); a build output is never committed."; continue; fi
   if [ "$size" -gt "$LIMIT" ]; then
     if [ -r "$exc" ] && awk -F'\t' -v p="$path" '$0 !~ /^#/ && $1==p && $2!="" {f=1} END{exit !f}' "$exc"; then continue; fi

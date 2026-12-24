@@ -50,6 +50,12 @@ groups:
         annotations:
           summary: "A Bitcoin output resolved spent has awaited its write-off for 24 hours"
           description: "{{ $value }} resolved spent outputs are still in the ledger, so Reconcile is not Clean (awaiting_writeoff lists them). Request a write-off of each with POST /v2/btc/writeoffs and have two other people approve it (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcWriteoffVerdictInvalid
+        expr: max by (chain) (qv_btc_writeoff_verdict_invalid) > 0
+        labels: {severity: page}
+        annotations:
+          summary: "A Bitcoin write-off's zone verdict does not verify"
+          description: "{{ $value }} write-offs carry a zone verdict that does not verify under the core's writeoff_verdict_keys: a verdict written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured. Nothing more is booked for them; Reconcile names them under writeoff_verdicts (docs/runbooks/btc-books-vs-chain.md)."
       - alert: QVBtcWriteoffUnverified
         expr: max by (chain) (qv_btc_writeoff_unverified_seconds) > 3600
         for: 5m

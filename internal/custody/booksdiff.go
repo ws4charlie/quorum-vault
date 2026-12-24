@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 )
 
 // recordBooksChain is what one consistent Reconcile read of a Bitcoin cell leaves behind (VB2, docs/runbooks/btc-books-vs-chain.md):
@@ -131,6 +132,63 @@ var writeoffGauge = struct {
 	byChain map[string]writeoffPending
 }{byChain: map[string]writeoffPending{}}
 
+// verdictGauge: per chain, how many write-off verdicts failed their signature check at the last Reconcile (writeoffVerdictCheck); verdictKeys: the
+// configured zone verdict keys (PublishVerdictKeys).
+var verdictGauge = struct {
+	sync.Mutex
+	invalid map[string]int
+	keys    []change.VerdictKey
+}{invalid: map[string]int{}}
+
+func setWriteoffVerdictInvalid(chainName string, n int) {
+	verdictGauge.Lock()
+	defer verdictGauge.Unlock()
+	verdictGauge.invalid[chainName] = n
+}
+
+// PublishVerdictKeys logs the zone verdict keys' fingerprints and exports them (qv_writeoff_verdict_key_info): a fingerprint that changes for a kid means
+// the key behind it was swapped (docs/runbooks/btc-books-vs-chain.md). qv-core calls it at start; the BTC chains' gauge starts at 0 here too.
+func PublishVerdictKeys(cfg *Config, log *slog.Logger) {
+	verdictGauge.Lock()
+	defer verdictGauge.Unlock()
+	verdictGauge.keys = append([]change.VerdictKey(nil), cfg.WriteoffVerdictKeys...)
+	if cfg.Family == FamilyBTC {
+		if _, ok := verdictGauge.invalid[cfg.Chain]; !ok {
+			verdictGauge.invalid[cfg.Chain] = 0
+		}
+	}
+	for _, k := range cfg.WriteoffVerdictKeys {
+		log.Info("zone verdict key", "chain", cfg.Chain, "kid", k.Kid, "fingerprint", k.Fingerprint())
+	}
+	if len(cfg.WriteoffVerdictKeys) == 0 && cfg.Family == FamilyBTC {
+		log.Info("no zone verdict keys (writeoff_verdict_keys): write-off requests are refused", "chain", cfg.Chain)
+	}
+}
+
+func writeVerdictMetrics(w io.Writer) {
+	verdictGauge.Lock()
+	defer verdictGauge.Unlock()
+	if len(verdictGauge.keys) > 0 {
+		fmt.Fprintln(w, "# HELP qv_writeoff_verdict_key_info The signing zone's write-off verdict public keys this core accepts, by kid and fingerprint (always 1).")
+		fmt.Fprintln(w, "# TYPE qv_writeoff_verdict_key_info gauge")
+		for _, k := range verdictGauge.keys {
+			fmt.Fprintf(w, "qv_writeoff_verdict_key_info{kid=%q,fingerprint=%q} 1\n", k.Kid, k.Fingerprint())
+		}
+	}
+	var chains []string
+	for c := range verdictGauge.invalid {
+		chains = append(chains, c)
+	}
+	sort.Strings(chains)
+	if len(chains) > 0 {
+		fmt.Fprintln(w, "# HELP qv_btc_writeoff_verdict_invalid Bitcoin write-offs whose zone verdict did not verify at the last Reconcile (applied, or approved and marked).")
+		fmt.Fprintln(w, "# TYPE qv_btc_writeoff_verdict_invalid gauge")
+		for _, c := range chains {
+			fmt.Fprintf(w, "qv_btc_writeoff_verdict_invalid{chain=%q} %d\n", c, verdictGauge.invalid[c])
+		}
+	}
+}
+
 func setWriteoffPending(chainName string, wp writeoffPending) {
 	writeoffGauge.Lock()
 	defer writeoffGauge.Unlock()
@@ -144,7 +202,10 @@ func setWriteoffPending(chainName string, wp writeoffPending) {
 //	qv_btc_books_chain_last_read_timestamp_seconds{chain}  when that read was made
 //	qv_btc_writeoff_pending{chain}       resolved spent outputs still in the ledger (no write-off applied) at that read
 //	qv_btc_writeoff_pending_sats{chain}  their value in satoshis
+//	qv_btc_writeoff_verdict_invalid{chain}  write-offs whose zone verdict did not verify at the last Reconcile (VW1-fix2a)
+//	qv_writeoff_verdict_key_info{kid,fingerprint}  1 per configured zone verdict key
 func WriteBooksChainMetrics(w io.Writer) {
+	writeVerdictMetrics(w)
 	writeWriteoffMetrics(w)
 	booksChain.Lock()
 	defer booksChain.Unlock()

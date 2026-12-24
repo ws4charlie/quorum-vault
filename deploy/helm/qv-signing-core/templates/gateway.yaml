@@ -74,6 +74,9 @@ spec:
             {{- if $pin }}
             - { name: hsm-pin, mountPath: /etc/qv/hsm-pin, readOnly: true }
             {{- end }}
+            {{- if .Values.writeoffVerdictKey.secretName }}
+            - { name: writeoff-verdict, mountPath: /etc/qv/writeoff-verdict, readOnly: true }
+            {{- end }}
             {{- if eq .Values.hsm.mode "pkcs11" }}
             - { name: hsm-module, mountPath: {{ .Values.hsm.pkcs11.mountPath }}/lib, readOnly: true }
             {{- if .Values.hsm.pkcs11.clientConfig }}
@@ -103,6 +106,14 @@ spec:
           configMap: { name: {{ include "qvs.signingConfigName" . }} }
         - name: metrics
           emptyDir: { sizeLimit: 16Mi }
+        {{- if .Values.writeoffVerdictKey.secretName }}
+        # The zone's write-off verdict key (signing config writeoff_verdict_key): only the `key` key, mode 0440, group = fsGroup.
+        - name: writeoff-verdict
+          secret:
+            secretName: {{ .Values.writeoffVerdictKey.secretName | quote }}
+            defaultMode: 288
+            items: [{ key: key, path: key }]
+        {{- end }}
         {{- if $pin }}
         # The PIN as a file (QV_HSM_PIN_FILE): only the `pin` key, mode 0440, group = fsGroup. The gateway accepts 0440 and refuses a world bit or a group write bit.
         - name: hsm-pin
