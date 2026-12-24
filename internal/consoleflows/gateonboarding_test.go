@@ -56,18 +56,32 @@ type onbRig struct {
 	gate   ed25519.PublicKey // Gate's credential key
 	dkgKey *ecdsa.PrivateKey // the keyset the "parties" made
 	sealed bool
+	start0 int64 // the setting version the zone started at (0: its bootstrap setting; 1: a setting made before the onboarding)
 }
 
 const usdcCap = 1_000_000_000
 
-func newOnbRig(t *testing.T) *onbRig {
+const (
+	onbCoreAudience = "qv-gate-cred" // the core's gate section: the audience of Gate's credentials
+	onbBootKID      = "boot-1"       // a key of the zone's bootstrap setting
+	onbBootWallet   = "00000000-0000-4000-8000-0000000000b0"
+)
+
+// newOnbRig is a zone that already holds a setting at version 1 (made by hand before the onboarding), with the core's audience. newOnbRigV0 is a fresh zone.
+func newOnbRig(t *testing.T) *onbRig { return newOnbRigAt(t, 1) }
+
+// newOnbRigV0 is a zone that never had a gate setting change: the gateway reports its bootstrap setting, version 0, with NO audience, one bootstrap key and one bootstrap wallet.
+func newOnbRigV0(t *testing.T) *onbRig { return newOnbRigAt(t, 0) }
+
+func newOnbRigAt(t *testing.T, version int64) *onbRig {
 	t.Helper()
 	gateway.RegisterChangeKinds()
 	ceremony.RegisterChangeKinds()
 	pool := dbtest.New(t)
 	hot0 := common.HexToAddress("0x00000000000000000000000000000000000000a0")
 	cfg := &custody.Config{Family: custody.FamilyEVM, Entity: "qv-us", Chain: "evm-kind", Native: "ETH", HotShards: []common.Address{hot0}, AssetList: []string{"ETH", "USDC"},
-		EVM: evm.Config{X402: map[string]evm.X402Token{"USDC": {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: big.NewInt(usdcCap)}}}}
+		Gate: &custody.GateConfig{Audience: onbCoreAudience, Skew: 45 * time.Second},
+		EVM:  evm.Config{X402: map[string]evm.X402Token{"USDC": {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: big.NewInt(usdcCap)}}}}
 	rolePool := func(cert, role string) *pgxpool.Pool {
 		p, err := pgxpool.New(context.Background(), pkitest.WithCert(dbtest.ServiceDSN(t, dbtest.DSN(pool), role), pki.ZoneBusiness, cert, pki.ZoneBusiness))
 		if err != nil {
@@ -79,7 +93,7 @@ func newOnbRig(t *testing.T) *onbRig {
 	corePool, workerPool := rolePool("core", dbtest.RoleCore), rolePool("worker", dbtest.RoleWorker)
 	svc := custody.New(corePool, cfg, nil, nil)
 	wsvc := custody.New(workerPool, cfg, nil, nil) // the same config: a restart with the new config is a change of this one value
-	r := &onbRig{pool: pool, core: corePool, worker: workerPool, svc: svc, wsvc: wsvc, logs: &syncBuf{}}
+	r := &onbRig{pool: pool, core: corePool, worker: workerPool, svc: svc, wsvc: wsvc, logs: &syncBuf{}, start0: version}
 	var pubs [][]byte
 	for i := 0; i < 3; i++ {
 		pub, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -116,10 +130,16 @@ func newOnbRig(t *testing.T) *onbRig {
 	r.key, _ = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	r.gate, _, _ = ed25519.GenerateKey(rand.Reader)
 	r.dkgKey, _ = crypto.GenerateKey()
-	// the signing zone reports the setting in force (version 1, no Gate yet)
-	pubj, _ := json.Marshal(gateway.PublicGateSetting{Version: 1, Audience: "qv-test", Keys: []gateway.PublicGateKey{}, Wallets: []gateway.PublicGateWallet{}, Signers: []string{}})
+	// the signing zone reports the setting in force: version 1 (no Gate yet, the core's audience), or the bootstrap setting at version 0 (no audience, a key and a wallet nobody asked for)
+	pub := gateway.PublicGateSetting{Version: version, Audience: onbCoreAudience, Keys: []gateway.PublicGateKey{}, Wallets: []gateway.PublicGateWallet{}, Signers: []string{}}
+	if version == 0 {
+		pub.Audience = ""
+		pub.Keys = []gateway.PublicGateKey{{KID: onbBootKID, PublicKey: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}}
+		pub.Wallets = []gateway.PublicGateWallet{{WalletID: onbBootWallet, Partition: "qv-us/evm-kind/USDC/hot/omnibus/0"}}
+	}
+	pubj, _ := json.Marshal(pub)
 	for _, n := range []string{"gateway", "cosigner-b", "cosigner-c"} {
-		if _, err := pool.Exec(context.Background(), `INSERT INTO zone_status (name, heartbeat, setting_version, gate_setting) VALUES ($1, now(), 1, $2)`, n, pubj); err != nil {
+		if _, err := pool.Exec(context.Background(), `INSERT INTO zone_status (name, heartbeat, setting_version, gate_setting) VALUES ($1, now(), $2, $3)`, n, version, pubj); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -386,7 +406,7 @@ func (r *onbRig) runToFinish(t *testing.T, at ...func(f *flow.Flow)) *flow.Flow 
 	if _, err := r.pool.Exec(ctx, `SELECT zone_gate_change_mark($1::uuid, true, NULL)`, scid); err != nil {
 		t.Fatal(err)
 	}
-	r.zone(t, 2)
+	r.zone(t, r.start0+1)
 	f = r.until(t, f.ID, waitingAt("idp"))
 	hook(f)
 	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "idp", "admin-1"); err != nil {
@@ -451,7 +471,7 @@ func TestGateOnboardingEndToEnd(t *testing.T) {
 	var pl gateway.GatePayload
 	c, _ := r.svc.GetChange(ctx, r.changeID(t, f, "setting_propose"))
 	json.Unmarshal(c.Payload, &pl)
-	if pl.Setting.Audience != "qv-test" || len(pl.Setting.Keys) != 1 || pl.Setting.Keys[0].KID != "acme-1" || len(pl.Setting.Wallets) != 1 || pl.Setting.Wallets[0].WalletID != fin.WalletID ||
+	if pl.Setting.Audience != onbCoreAudience || len(pl.Setting.Keys) != 1 || pl.Setting.Keys[0].KID != "acme-1" || len(pl.Setting.Wallets) != 1 || pl.Setting.Wallets[0].WalletID != fin.WalletID ||
 		pl.Setting.Wallets[0].Limits["USDC"].PerDay != "5000000" {
 		t.Errorf("setting %s", c.Payload)
 	}
@@ -567,7 +587,7 @@ func TestAssistedConfirmGuards(t *testing.T) {
 	}
 	r.until(t, f.ID, waitingAt("setting_await_apply"))
 	r.pool.Exec(ctx, `SELECT zone_gate_change_mark($1::uuid, true, NULL)`, scid)
-	r.zone(t, 2)
+	r.zone(t, r.start0+1)
 	f = r.until(t, f.ID, waitingAt("idp"))
 	if _, err := flow.ConfirmBy(ctx, r.core, r.reg, onbOrg, f.ID, "idp", "admin-1"); err != nil {
 		t.Fatal(err)
