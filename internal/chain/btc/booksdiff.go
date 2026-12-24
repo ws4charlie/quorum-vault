@@ -25,6 +25,7 @@ const (
 const (
 	diffSourcePresign   = "presign"
 	diffSourceReconcile = "reconcile"
+	diffSourceReorg     = "reorg"
 )
 
 // attemptSpends says whether a signed transaction of ours (an attempt with its signed bytes: it was given to the node) has the output among its inputs.

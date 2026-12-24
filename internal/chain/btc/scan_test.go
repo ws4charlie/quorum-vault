@@ -34,6 +34,17 @@ type fakeNode struct {
 	depth       map[string]int64 // "txid:vout" -> confirmations gettxout answers (default 10)
 	ibd         bool             // getblockchaininfo: initialblockdownload
 	moreHeaders int              // getblockchaininfo: headers beyond the blocks
+	stale       map[string]int   // hash -> height of a block rewindTo dropped (getblockheader still knows it, off the main chain)
+	work        map[string]int64 // hash -> chainwork of the chain up to that block (default: height + 1)
+}
+
+// workOf is the chainwork the node answers for a block (call with mu held).
+func (n *fakeNode) workOf(hash string, h int) string {
+	w := int64(h + 1)
+	if v, ok := n.work[hash]; ok {
+		w = v
+	}
+	return fmt.Sprintf("%064x", w)
 }
 
 type out struct {
@@ -60,7 +71,8 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 	var res any
 	switch req.Method {
 	case "getblockchaininfo":
-		res = map[string]any{"chain": "regtest", "blocks": len(n.blocks) - 1, "headers": len(n.blocks) - 1 + n.moreHeaders, "initialblockdownload": n.ibd}
+		tip := len(n.blocks) - 1
+		res = map[string]any{"chain": "regtest", "blocks": tip, "headers": tip + n.moreHeaders, "initialblockdownload": n.ibd, "chainwork": n.workOf(n.blocks[tip].Hash, tip)}
 	case "estimatesmartfee":
 		if n.estimate > 0 {
 			res = map[string]any{"feerate": n.estimate / 1e5}
@@ -92,13 +104,17 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 				h, ok = i, true
 			}
 		}
+		if sh, isStale := n.stale[hash]; !ok && isStale {
+			res = map[string]any{"hash": hash, "height": sh, "confirmations": -1, "chainwork": n.workOf(hash, sh)}
+			break
+		}
 		if !ok {
 			if _, err := fmt.Sscanf(hash, "bh@%d", &h); err != nil {
 				json.NewEncoder(w).Encode(map[string]any{"result": nil, "error": map[string]any{"code": -5, "message": "Block not found"}})
 				return
 			}
 		}
-		res = map[string]any{"hash": hash, "height": max(h, 0), "confirmations": len(n.blocks) - h} // a made-up block deeper than the chain: height 0
+		res = map[string]any{"hash": hash, "height": max(h, 0), "confirmations": len(n.blocks) - h, "chainwork": n.workOf(hash, max(h, 0))} // a made-up block deeper than the chain: height 0
 	case "gettxout":
 		var id string
 		var vout int
@@ -207,6 +223,12 @@ func (n *fakeNode) mineCB(coinbase bool, txs ...[]out) {
 
 func (n *fakeNode) rewindTo(height int) { // drop blocks above height
 	n.mu.Lock()
+	if n.stale == nil {
+		n.stale = map[string]int{}
+	}
+	for h := height + 1; h < len(n.blocks); h++ {
+		n.stale[n.blocks[h].Hash] = h
+	}
 	n.blocks = n.blocks[:height+1]
 	n.mu.Unlock()
 }

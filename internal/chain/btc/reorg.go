@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"math/big"
 	"strings"
 	"time"
 
@@ -98,9 +100,10 @@ func (a *Adapter) ForkPoint(ctx context.Context, maxDepth int) (chain.ForkPoint,
 		return chain.ForkPoint{}, fmt.Errorf("btc: fork point: a cap of %d blocks", maxDepth)
 	}
 	var info struct {
-		Blocks  int64 `json:"blocks"`
-		Headers int64 `json:"headers"`
-		IBD     bool  `json:"initialblockdownload"`
+		Blocks  int64  `json:"blocks"`
+		Headers int64  `json:"headers"`
+		IBD     bool   `json:"initialblockdownload"`
+		Work    string `json:"chainwork"`
 	}
 	if err := a.rpc.Call(ctx, &info, "getblockchaininfo"); err != nil {
 		return chain.ForkPoint{}, err
@@ -129,9 +132,12 @@ func (a *Adapter) ForkPoint(ctx context.Context, maxDepth int) (chain.ForkPoint,
 	}
 	fp.Scanned, fp.Top = true, uint64(*top)
 	if tip < *top {
-		// A real reorganization replaces blocks with a chain of more work, which in practice is at least as long; a node below what the scanner read
-		// was restored from an old snapshot or is resyncing, and would make every credit above its tip look orphaned.
-		return fp, fmt.Errorf("%w: its tip %d is below block %d, which the scanner read: fix the node (docs/runbooks/btc-deep-reorg.md)", chain.ErrNodeNotReady, tip, *top)
+		// A real reorganization replaces blocks with a chain of more work, which is nearly always at least as long; a node below what the scanner read
+		// was restored from an old snapshot or is resyncing, and would make every credit above its tip look orphaned. A shorter chain is accepted only
+		// when the node knows the block the scanner read last and its own chain has more work than that block's.
+		if err := a.moreWorkThan(ctx, *top, info.Work); err != nil {
+			return fp, fmt.Errorf("%w: its tip %d is below block %d, which the scanner read, and %v: fix the node (docs/runbooks/btc-deep-reorg.md)", chain.ErrNodeNotReady, tip, *top, err)
+		}
 	}
 	rows, err := a.pool.Query(ctx, `SELECT height, hash FROM scanned_blocks WHERE chain=$1 AND height >= $2 ORDER BY height DESC`, a.cfg.Chain, *top-int64(maxDepth))
 	if err != nil {
@@ -158,6 +164,9 @@ func (a *Adapter) ForkPoint(ctx context.Context, maxDepth int) (chain.ForkPoint,
 		if i > 0 && b.h != blks[i-1].h-1 {
 			break // a gap: the scan history does not go on down from here
 		}
+		if b.h > tip {
+			continue // a shorter chain with more work (moreWorkThan): the node has no block this high
+		}
 		now, err := a.rpc.BlockHash(ctx, uint64(b.h))
 		if err != nil {
 			return fp, err
@@ -168,6 +177,30 @@ func (a *Adapter) ForkPoint(ctx context.Context, maxDepth int) (chain.ForkPoint,
 		}
 	}
 	return fp, fmt.Errorf("%w: no block of the %d scanned below height %d matches the node (cap %d)", chain.ErrForkTooDeep, len(blks), fp.Top, maxDepth)
+}
+
+// moreWorkThan says (nil) whether the node's chain (work, from getblockchaininfo) has more work than the scanned block at height h had: the node must
+// know that block's header.
+func (a *Adapter) moreWorkThan(ctx context.Context, h int64, work string) error {
+	var hash string
+	if err := a.pool.QueryRow(ctx, `SELECT hash FROM scanned_blocks WHERE chain=$1 AND height=$2`, a.cfg.Chain, h).Scan(&hash); err != nil {
+		return err
+	}
+	var hdr struct {
+		Work string `json:"chainwork"`
+	}
+	if err := a.rpc.Call(ctx, &hdr, "getblockheader", hash, true); err != nil {
+		return fmt.Errorf("the node does not know block %s: %w", hash, err)
+	}
+	old, ok1 := new(big.Int).SetString(hdr.Work, 16)
+	now, ok2 := new(big.Int).SetString(work, 16)
+	if !ok1 || !ok2 {
+		return fmt.Errorf("chainwork %q / %q does not parse", hdr.Work, work)
+	}
+	if now.Cmp(old) <= 0 {
+		return fmt.Errorf("its chain has no more work (%s) than block %s had (%s)", work, hash, hdr.Work)
+	}
+	return nil
 }
 
 // ReorgSettles lists the settled attempts whose block the node no longer has, highest first (a spender before what it spent). It looks above
@@ -424,10 +457,11 @@ func (a *Adapter) FundingsAbove(ctx context.Context, tx pgx.Tx, fork uint64) ([]
 	return out, rows.Err()
 }
 
-// Reconfirming lists the attempts a rollback marked re-confirming, oldest first (a parent before the CPFP child that spends its change).
+// Reconfirming lists the attempts a rollback marked re-confirming, the least recently looked at first (never looked at: oldest first, a parent before
+// the CPFP child that spends its change), so a pass that stops at its cap starves none.
 func (a *Adapter) Reconfirming(ctx context.Context) ([]chain.ReorgAttempt, error) {
 	rows, err := a.pool.Query(ctx, `SELECT owner_kind, owner_id, txid, COALESCE(reorged_at, now()), reorg_alerted_at IS NOT NULL FROM btc_attempts
-		WHERE chain=$1 AND reorg_state='reconfirming' ORDER BY created_at, txid`, a.cfg.Chain)
+		WHERE chain=$1 AND reorg_state='reconfirming' ORDER BY reorg_checked_at NULLS FIRST, created_at, txid`, a.cfg.Chain)
 	if err != nil {
 		return nil, err
 	}
@@ -453,6 +487,9 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 	pending := func(d string) (chain.Reconfirmation, error) {
 		return chain.Reconfirmation{State: chain.ReconfirmPending, Detail: d}, nil
 	}
+	if _, err := a.pool.Exec(ctx, `UPDATE btc_attempts SET reorg_checked_at=now() WHERE chain=$1 AND txid=$2`, a.cfg.Chain, r.TxID); err != nil {
+		return chain.Reconfirmation{}, err
+	}
 	n, err := a.confirmations(ctx, r.TxID)
 	if err != nil {
 		return chain.Reconfirmation{}, err
@@ -466,7 +503,8 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 	var raw, payload []byte
 	var sent *time.Time
 	var fee int64
-	if err := a.pool.QueryRow(ctx, `SELECT raw, payload, last_sent_at, fee FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, r.TxID).Scan(&raw, &payload, &sent, &fee); err != nil {
+	var kind string
+	if err := a.pool.QueryRow(ctx, `SELECT raw, payload, last_sent_at, fee, kind FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, r.TxID).Scan(&raw, &payload, &sent, &fee, &kind); err != nil {
 		return chain.Reconfirmation{}, err
 	}
 	if len(raw) == 0 {
@@ -512,9 +550,9 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 			return chain.Reconfirmation{}, err
 		}
 		q, err := DecodePayload(sp)
-		if err != nil {
-			rows.Close()
-			return chain.Reconfirmation{}, err
+		if err != nil { // one bad row must not block its owner every pass: it cannot be the replacement the node mined if we cannot read it
+			slog.Warn("btc reorg: an attempt's payload does not decode; it is not considered as a replacement", "chain", a.cfg.Chain, "tx", x.txid, "err", err)
+			continue
 		}
 		for _, in := range q.Inputs {
 			if mine[fmt.Sprintf("%s:%d", in.TxID, in.Vout)] {
@@ -540,7 +578,7 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 			return pending(fmt.Sprintf("own attempt %s (%s) on the same inputs has %d confirmations", x.txid, x.kind, c))
 		}
 	}
-	var gone []string
+	var gone, obsolete []string
 	for _, in := range p.Inputs {
 		var o json.RawMessage
 		if err := a.rpc.Call(ctx, &o, "gettxout", in.TxID, in.Vout, true); err != nil {
@@ -549,14 +587,29 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 		if len(o) != 0 && string(o) != "null" {
 			continue
 		}
-		var ours int
-		if err := a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_attempts WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, in.TxID).Scan(&ours); err != nil {
+		var parent, pkind, pid string
+		err := a.pool.QueryRow(ctx, `SELECT COALESCE(reorg_state, ''), owner_kind, owner_id FROM btc_attempts WHERE chain=$1 AND txid=$2`, a.cfg.Chain, in.TxID).Scan(&parent, &pkind, &pid)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return chain.Reconfirmation{}, err
 		}
-		if ours > 0 {
+		op := fmt.Sprintf("%s:%d", in.TxID, in.Vout)
+		switch {
+		case parent == "reconfirming":
 			continue // its parent is ours and is re-confirming too: it comes back first
+		case parent == "replaced" && kind == "cpfp" && pkind == r.OwnerKind && pid == r.OwnerID:
+			// The owner's own CPFP child of a send the new chain replaced (by a bump or a cancel of the same owner): the replacement is what the owner
+			// paid with, and the child's only purpose went with its parent. Anything else that spends from a dead transaction of ours (another owner's
+			// payment built on its change) is a payment that will not happen: a loss incident, below.
+			obsolete = append(obsolete, op+" (replaced)")
+			continue
+		case parent == "replaced" || parent == "double_spent" || parent == "obsolete":
+			gone = append(gone, fmt.Sprintf("%s (spends from our %s %s of %s/%s)", op, parent, in.TxID, pkind, pid))
+			continue
 		}
-		gone = append(gone, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
+		gone = append(gone, op)
+	}
+	if len(gone) == 0 && len(obsolete) > 0 {
+		return chain.Reconfirmation{State: chain.ReconfirmObsolete, Detail: "it spends from a transaction of ours that will never confirm: " + strings.Join(obsolete, ", ")}, nil
 	}
 	if len(gone) == 0 {
 		return pending("the node refused it: " + serr.Error())
@@ -565,30 +618,34 @@ func (a *Adapter) Reconfirm(ctx context.Context, r chain.ReorgAttempt) (chain.Re
 }
 
 // MarkDoubleSpent: see chain.ReorgRoller.
-func (a *Adapter) MarkDoubleSpent(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) error {
-	_, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='double_spent' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
-	return err
+func (a *Adapter) MarkDoubleSpent(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) ([]string, error) {
+	tag, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='double_spent' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return nil, err
+	}
+	return a.holdOutputs(ctx, tx, r.TxID, "reorg_dead_output", fmt.Sprintf("an output of %s, which can no longer confirm (double spent in the new chain): the chain will never have it", r.TxID))
 }
 
 // MarkReplaced: see chain.ReorgRoller. The inputs of the replaced attempt that its replacement does not spend go back to the shard when this owner
-// still holds them (the replacement is what the owner paid with).
-func (a *Adapter) MarkReplaced(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt, replacement string) error {
+// still holds them (the replacement is what the owner paid with). Its outputs still in the books, and the output of a cancel replacement, are
+// quarantined under a diff record (source reorg): Reconcile keeps them visible, and a person resolves them (restore, or spent).
+func (a *Adapter) MarkReplaced(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt, replacement, replacementKind string) ([]string, error) {
 	tag, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='replaced' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
 	if err != nil || tag.RowsAffected() == 0 {
-		return err
+		return nil, err
 	}
 	var rp, np []byte
 	if err := tx.QueryRow(ctx, `SELECT (SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$2), (SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$3)`,
 		a.cfg.Chain, r.TxID, replacement).Scan(&rp, &np); err != nil {
-		return err
+		return nil, err
 	}
 	old, err := DecodePayload(rp)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	repl, err := DecodePayload(np)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	used := map[string]bool{}
 	for _, in := range repl.Inputs {
@@ -600,10 +657,78 @@ func (a *Adapter) MarkReplaced(ctx context.Context, tx pgx.Tx, r chain.ReorgAtte
 		}
 		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
 			WHERE chain=$1 AND txid=$2 AND vout=$3 AND status='reserved' AND owner_kind=$4 AND owner_id=$5`, a.cfg.Chain, in.TxID, in.Vout, r.OwnerKind, r.OwnerID); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	held, err := a.holdOutputs(ctx, tx, r.TxID, "reorg_replaced_output", fmt.Sprintf("an output of %s, which %s replaced in the new chain: the chain will never have it", r.TxID, replacement))
+	if err != nil {
+		return nil, err
+	}
+	if replacementKind == "cancel" {
+		more, err := a.holdOutputs(ctx, tx, replacement, "reorg_cancel_mined", fmt.Sprintf("the output of our cancel %s, which the new chain mined in place of %s/%s's payment %s: a person decides",
+			replacement, r.OwnerKind, r.OwnerID, r.TxID))
+		if err != nil {
+			return nil, err
+		}
+		held = append(held, more...)
+	}
+	return held, nil
+}
+
+// holdOutputs quarantines, under a diff record of source reorg, the outputs of txid still in the books as available or reserved: a transaction of ours
+// that will never confirm (replaced, double spent, obsolete) has outputs the chain will never have, and one kept for a spender of ours must not stay
+// reserved for it. It returns the outpoints.
+func (a *Adapter) holdOutputs(ctx context.Context, tx pgx.Tx, txid, kind, detail string) ([]string, error) {
+	var held []string
+	hold := func(txid, kind, detail string) error {
+		rows, err := tx.Query(ctx, `SELECT vout, status, COALESCE(owner_kind,'') || '/' || COALESCE(owner_id,'') FROM btc_utxos
+			WHERE chain=$1 AND txid=$2 AND status IN ('available', 'reserved') ORDER BY vout FOR UPDATE`, a.cfg.Chain, txid)
+		if err != nil {
+			return err
+		}
+		type row struct {
+			vout       int
+			st, holder string
+		}
+		var rs []row
+		for rows.Next() {
+			var x row
+			if err := rows.Scan(&x.vout, &x.st, &x.holder); err != nil {
+				rows.Close()
+				return err
+			}
+			rs = append(rs, x)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, x := range rs {
+			op := fmt.Sprintf("%s:%d", txid, x.vout)
+			id, err := a.openDiff(ctx, tx, op, sighting{kind: kind, source: diffSourceReorg, detail: fmt.Sprintf("%s (was %s %s)", detail, x.st, x.holder)}, true)
+			if err != nil {
+				return err
+			}
+			if err := a.quarantineRow(ctx, tx, txid, x.vout, id); err != nil {
+				return err
+			}
+			held = append(held, op)
+		}
+		return nil
+	}
+	if err := hold(txid, kind, detail); err != nil {
+		return nil, err
+	}
+	return held, nil
+}
+
+// MarkObsolete: see chain.ReorgRoller.
+func (a *Adapter) MarkObsolete(ctx context.Context, tx pgx.Tx, r chain.ReorgAttempt) ([]string, error) {
+	tag, err := tx.Exec(ctx, `UPDATE btc_attempts SET reorg_state='obsolete' WHERE chain=$1 AND txid=$2 AND reorg_state='reconfirming'`, a.cfg.Chain, r.TxID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return nil, err
+	}
+	return a.holdOutputs(ctx, tx, r.TxID, "reorg_dead_output", fmt.Sprintf("an output of %s, a CPFP child of a replaced send: the chain will never have it", r.TxID))
 }
 
 // MarkReconfirmAlerted: see chain.ReorgRoller.
