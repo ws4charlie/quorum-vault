@@ -272,7 +272,12 @@ gf_shard_approve() {
 gf_setting_approve() {
   local chg
   # the live change: after a re-proposal (OB2) setting_propose still names the first, cancelled one; setting_await_approval's note (waiting) or result (done) names the latest
-  chg="$(stepres setting_await_approval change_id)"; [ -n "$chg" ] || chg="$(stepres setting_propose change_id)"
+  chg="$(stepres setting_await_approval change_id)"
+  if [ -z "$chg" ]; then
+    # a note without a change (waiting_for the zone's setting) means the first change is cancelled and the re-proposal is not made yet: approving setting_propose's change would be the dead one
+    [ -z "$(stepres setting_await_approval reason)" ] || { echo "gate-flow: the zone's gate setting is not settled yet ($(stepres setting_await_approval reason)): no live change to approve" >&2; return 1; }
+    chg="$(stepres setting_propose change_id)"
+  fi
   [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
   gf_approve_change gate_setting "$chg" bob carol
 }
@@ -314,7 +319,7 @@ gf_drive() {
       case "$n" in
         dkg_await_approval) gf_dkg_sign "$flow" || true ;;
         shard_await_approval) gf_shard_approve "$flow" || true ;;
-        setting_await_approval) gf_setting_approve "$flow" || true ;;
+        setting_await_approval) gf_setting_approve "$flow" || continue ;; # not settled yet: look again on the next round (not marked done)
         await_funding) gf_fund "$flow" "$2" "$3" || true ;;
       esac
       did="$did$n "

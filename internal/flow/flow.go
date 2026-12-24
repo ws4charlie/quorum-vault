@@ -83,6 +83,7 @@ type In struct {
 	Attempt     int       // 1 for the first run; counts runs of the step, not calls while it waits
 	StartedAt   time.Time // when the step first started (kept while it waits: a timer counts from here)
 	Now         time.Time
+	Note        json.RawMessage            // the note this step stored while it waited (NotYetWith), nil on its first look: a step keeps facts about its own wait here
 	Results     map[string]json.RawMessage // the stored results of the steps already done, by name
 	Q           Querier                    // read-only use: the engine, not the step, writes the flow's rows
 	// Events are audit events the step asks for with In.Audit: the engine writes them in the transaction that stores the step's result (done), so an event and

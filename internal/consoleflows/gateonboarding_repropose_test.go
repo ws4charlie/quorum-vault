@@ -305,10 +305,41 @@ func TestGateOnboardingBaseUnknownWaitIsBounded(t *testing.T) {
 	f = r.until(t, f.ID, status(flow.FlowFailed))
 	if st := stepOf(f, "setting_await_approval"); st.ErrorCode == nil || *st.ErrorCode != "setting_base_unknown" {
 		t.Errorf("setting_await_approval: %+v, want setting_base_unknown", st)
+	} else if len(st.Result) != 0 && string(st.Result) != "null" {
+		t.Errorf("the failed step keeps its wait note: %s", st.Result) // it would survive a Retry
 	}
 	if _, err := r.settingChange(t, f, "-setting-r1"); !errors.Is(err, custody.ErrNotFound) {
 		t.Errorf("a re-proposal on an unknown base: %v", err)
 	}
+}
+
+// OB2 fix2: the base wait is timed from when the wait began, not from the step's start: a step that waited for approvals longer than BaseWait still waits for a manual change to be recorded.
+func TestGateOnboardingBaseWaitCountsFromItsOwnStart(t *testing.T) {
+	ctx := context.Background()
+	r, f, v := scenarios[2].setup(t)
+	r.d.BaseWait = 2 * time.Second
+	began := time.Now()
+	f = r.until(t, f.ID, func(*flow.Flow) bool { return time.Since(began) > 3*time.Second }) // the approvals take longer than BaseWait
+	if st := stepOf(f, "setting_await_approval"); st.Status != flow.StepWaiting {
+		t.Fatalf("setting_await_approval %s, want waiting", st.Status)
+	}
+	id := r.manualChange(t, v)
+	r.land(t, id) // the zone reports it; the core has not recorded it
+	f = r.until(t, f.ID, func(f *flow.Flow) bool {
+		return strings.Contains(string(stepOf(f, "setting_await_approval").Result), "reason")
+	})
+	if st := stepOf(f, "setting_await_approval"); st.Status != flow.StepWaiting {
+		t.Fatalf("the step is %s (%v), want waiting: its wait began just now", st.Status, st.ErrorCode)
+	}
+	if !strings.Contains(string(stepOf(f, "setting_await_approval").Result), "since") {
+		t.Errorf("the zone-wait note has no since: %s", stepOf(f, "setting_await_approval").Result)
+	}
+	r.apply(t, id)
+	re := r.untilChange(t, f, "-setting-r1")
+	if payloadOf(t, re).Version != v+1 {
+		t.Errorf("the re-proposal has version %d, want %d", payloadOf(t, re).Version, v+1)
+	}
+	_ = ctx
 }
 
 // OB2 fix1: the same key in another base64 form is the same key.

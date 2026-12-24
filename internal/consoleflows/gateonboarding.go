@@ -246,7 +246,7 @@ func withLiveChange(in *flow.In, proposeStep, waitingFor string) func(json.RawMe
 		}
 		p, perr := proposalOf(in, proposeStep)
 		if perr != nil {
-			return res, err
+			return nil, flow.NotYetWith(json.RawMessage("null")) // no change to name: clear an older note
 		}
 		note, _ := json.Marshal(map[string]any{"waiting_for": waitingFor, "change_id": p.ChangeID, "version": p.Version})
 		return nil, flow.NotYetWith(note)
@@ -478,12 +478,24 @@ func (e *baseUnknown) Error() string { return e.reason }
 
 // waitOrFail is how the setting step waits for the zone: ErrNotYet with the reason as the step's note, until the step has waited longer than wait; then setting_base_unknown.
 func waitOrFail(in *flow.In, wait time.Duration, reason string) error {
-	if !in.StartedAt.IsZero() && in.Now.Sub(in.StartedAt) > wait {
+	// The wait is timed from when THIS wait began, not from the step's start (the step may have waited long for approvals): the first look stores `since` in the step's note and later looks keep it.
+	since := in.Now
+	var prev struct {
+		WaitingFor string    `json:"waiting_for"`
+		Since      time.Time `json:"since"`
+	}
+	if json.Unmarshal(in.Note, &prev) == nil && prev.WaitingFor == zoneWait && !prev.Since.IsZero() {
+		since = prev.Since
+	}
+	if in.Now.Sub(since) > wait {
 		return &flow.StepError{Code: "setting_base_unknown", Message: reason + " (still so after waiting " + wait.String() + ")"}
 	}
-	note, _ := json.Marshal(map[string]any{"waiting_for": "the zone's Gate setting", "reason": reason, "since": in.StartedAt})
+	note, _ := json.Marshal(map[string]any{"waiting_for": zoneWait, "reason": reason, "since": since})
 	return flow.NotYetWith(note)
 }
+
+// zoneWait is the waiting_for of the note of a wait on the zone's setting.
+const zoneWait = "the zone's Gate setting"
 
 // sameKey compares two public keys as bytes, whatever the base64 form (URL or standard alphabet, padded or not); a text that is not base64 is compared as text.
 func sameKey(a, b string) bool {

@@ -274,6 +274,11 @@ func (e *Engine) advance(ctx context.Context, c *claimed) error {
 	began := time.Now()
 	in := &In{FlowID: c.id, Org: c.org, Kind: c.kind, RequestedBy: c.requestedBy, Params: c.params, Step: s.name, Attempt: attempt,
 		StartedAt: startedAt, Now: now, Results: results, Q: e.Pool}
+	for _, st := range steps {
+		if st.name == s.name && st.status == StepWaiting {
+			in.Note = st.result
+		}
+	}
 	res, runErr := e.run(ctx, fn, in)
 	if err := e.hook(HookEffectDone, c.id, s.name); err != nil {
 		return err
@@ -449,7 +454,7 @@ func (e *Engine) commit(ctx context.Context, c *claimed, s *stepState, wasWaitin
 		}
 	case o.failed != nil:
 		if stepName != "" {
-			if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'failed', finished_at = now(), error_code = $3, error_msg = $4
+			if _, err := tx.Exec(ctx, `UPDATE flow_steps SET status = 'failed', finished_at = now(), result = NULL, error_code = $3, error_msg = $4
 				WHERE flow_id = $1 AND name = $2 AND status IN ('pending', 'running', 'waiting')`, c.id, stepName, o.failed.Code, o.failed.Message); err != nil {
 				return err
 			}
