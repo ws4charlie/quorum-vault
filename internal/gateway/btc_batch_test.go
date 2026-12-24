@@ -465,3 +465,119 @@ func TestBTCBatchResendAfterACancel(t *testing.T) {
 	b.mustRefuse(b.batchJobs("b3-2", b3, b.batchPayload([]btc.PayloadInput{out1, btcIn(9, 0, 300_000, 1, 0)}, ms, 2_000))[0], ReasonMemberReused) // out1 belongs to the first cancel: b2, not b1, is the members' latest batch
 	b.mustSignAll(b.batchJobs("b3", b3, b.batchPayload([]btc.PayloadInput{out2, btcIn(10, 0, 300_000, 1, 0)}, ms, 2_000)))
 }
+
+// cancelOfBatch is the cancel of batch id, spending ins (worth total) back to the shard, and its output: the coin a resend of the batch's members spends.
+func (b *btcH) cancelOfBatch(id string, ins []btc.PayloadInput, total uint64) (btc.PayloadInput, []signjob.Job) {
+	b.t.Helper()
+	p := btc.Payload{Version: 2, Inputs: ins, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: total - 3_000}}}
+	u, err := btc.BuildUnsigned(p, b.acct)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	cin := signjob.Intent{Kind: "cancel", ID: "cancel:batch:" + id, PartitionID: btcPartition, Chain: btcChain, Asset: "BTC", To: b.hot0, Amount: "0"}
+	return btc.PayloadInput{TxID: u.TxID, Vout: 0, Value: total - 3_000, Path: []uint32{1, 0}, Sequence: btc.SequenceRBF}, b.jobs("c-"+id, cin, p)
+}
+
+// zoneParty signs or refuses jobs as one zone party: the gateway (its decider, guard and signer), or a cosigner (the same decider in cosigner mode,
+// with a guard database of its own).
+type zoneParty struct {
+	sign   func([]signjob.Job)
+	refuse func(signjob.Job, string)
+}
+
+func (b *btcH) parties() map[string]func() zoneParty {
+	return map[string]func() zoneParty{
+		"gateway": func() zoneParty { return zoneParty{b.mustSignAll, b.mustRefuse} },
+		"cosigner": func() zoneParty {
+			cos := NewDecider(b.cfg, b.gw.codecs, mustGuard(b.t, b.harness), ModeCosigner, b.clock)
+			decide := func(j signjob.Job) error {
+				path, err := btc.ParsePath(j.KeyRef)
+				if err != nil {
+					b.t.Fatal(err)
+				}
+				key, err := b.tree.At(context.Background(), path)
+				if err != nil {
+					b.t.Fatal(err)
+				}
+				_, err = cos.Decide(context.Background(), j, key.PublicKey())
+				return err
+			}
+			return zoneParty{
+				sign: func(js []signjob.Job) {
+					b.t.Helper()
+					for _, j := range js {
+						if err := decide(j); err != nil {
+							b.t.Fatalf("cosigner, job %s: %v", j.ID, err)
+						}
+					}
+				},
+				refuse: func(j signjob.Job, code string) {
+					b.t.Helper()
+					if why, _ := IsRejection(decide(j)); !strings.HasPrefix(why, code+":") {
+						b.t.Fatalf("cosigner, job %s: %q, want %s", j.ID, why, code)
+					}
+				},
+			}
+		},
+	}
+}
+
+// VB3-fix1 (P0). A batch that sends members again after their batch's cancel is signed must spend the cancel's output: then the old batch and the new one
+// cannot both confirm. That check runs at the batch's first record. Under the anchor rule a later digest keeps only the anchor, so an anchored resend
+// must have the cancel's output as its anchor. Otherwise:
+//
+//	B1 pays the members; its cancel C1 is signed, not broadcast. B2 = [X2, O] (anchor X2) passes the check, and B2' = [X2, Z] keeps the anchor and
+//	drops O: B1 and B2' are disjoint, both confirm, and every member is paid twice.
+//
+// In every party of the zone.
+func TestBTCAnchoredBatchResendKeepsTheCancelOutput(t *testing.T) {
+	for _, name := range []string{"gateway", "cosigner"} {
+		t.Run(name+"/attack", func(t *testing.T) {
+			b := newBatchHarness(t, nil)
+			p := b.parties()[name]()
+			ms := b.threeMembers("m")
+			p.sign(b.batchJobs("b1", b.batchOf("b1", ms...), b.batchPayload(b.twoIn(1), ms, 2_000)))
+			out1, c1 := b.cancelOfBatch("b1", b.twoIn(1), 600_000)
+			p.sign(c1)
+			b2 := b.batchOf("b2", ms...)
+			x2, z := btcIn(6, 0, 300_000, 1, 0), btcIn(7, 0, 300_000, 1, 0)
+			// Step 2 of the attack: anchored at X2, spending O. Refused: an anchored resend is anchored at O.
+			b.mustNotHold(p, b.batchJobs("a2", b2, anchored(b.batchPayload([]btc.PayloadInput{x2, out1}, ms, 2_000)))[0], ReasonAnchor)
+			// The same batch without the rule is signed and keeps the same set; asking for the rule on a later digest changes nothing, so step 3
+			// (X2 kept, O dropped) is refused.
+			p.sign(b.batchJobs("b2", b2, b.batchPayload([]btc.PayloadInput{x2, out1}, ms, 2_000)))
+			p.refuse(b.batchJobs("a3", b2, anchored(b.batchPayload([]btc.PayloadInput{x2, z}, ms, 3_000)))[0], ReasonNonceChanged)
+			p.refuse(b.batchJobs("a4", b2, b.batchPayload([]btc.PayloadInput{x2, z}, ms, 3_000))[0], ReasonNonceChanged)
+		})
+		t.Run(name+"/anchored-at-the-cancel-output", func(t *testing.T) {
+			b := newBatchHarness(t, nil)
+			p := b.parties()[name]()
+			ms := b.threeMembers("m")
+			p.sign(b.batchJobs("b1", b.batchOf("b1", ms...), b.batchPayload(b.twoIn(1), ms, 2_000)))
+			out1, c1 := b.cancelOfBatch("b1", b.twoIn(1), 600_000)
+			p.sign(c1)
+			b2 := b.batchOf("b2", ms...)
+			x2, z := btcIn(6, 0, 300_000, 1, 0), btcIn(7, 0, 300_000, 1, 0)
+			p.sign(b.batchJobs("b2", b2, anchored(b.batchPayload([]btc.PayloadInput{out1, x2}, ms, 2_000))))
+			if name == "gateway" {
+				if got := b.anchorOf("b2"); got != op(out1) {
+					t.Fatalf("anchor %q, want the cancel's output %q", got, op(out1))
+				}
+			}
+			// No later digest drops O: it is the anchor.
+			p.refuse(b.batchJobs("r1", b2, anchored(b.batchPayload([]btc.PayloadInput{x2, z}, ms, 3_000)))[0], ReasonAnchor)
+			p.refuse(b.batchJobs("r2", b2, anchored(b.batchPayload([]btc.PayloadInput{z, out1}, ms, 3_000)))[0], ReasonAnchor)
+			// X2 gone: replaced by a free coin, O kept first.
+			p.sign(b.batchJobs("r3", b2, anchored(b.batchPayload([]btc.PayloadInput{out1, z}, ms, 3_000))))
+		})
+	}
+}
+
+// mustNotHold refuses j in party p and checks it left nothing recorded for the batch.
+func (b *btcH) mustNotHold(p zoneParty, j signjob.Job, code string) {
+	b.t.Helper()
+	p.refuse(j, code)
+	if n := b.guardCount(`intent_id=$1`, "b2"); n != 0 {
+		b.t.Fatalf("a refused resend left %d records", n)
+	}
+}

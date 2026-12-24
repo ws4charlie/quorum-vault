@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -374,6 +375,22 @@ var ErrNotAnchored = errors.New("chain: not an anchored attempt")
 
 // ErrNothingGone: every input of the owner's newest attempt is still on chain: there is nothing to replace (the caller looks again).
 var ErrNothingGone = errors.New("chain: no input of the attempt is gone")
+
+// GoneNotReplacedError: inputs of an anchored owner other than the anchor are gone and the anchor is unspent (books vs chain drift), but the owner is
+// not rebuilt around them: its kind's amount is the sum of its inputs (a sweep, a consolidation, a drain), or a gone input is the output of a cancel this
+// system signed (in a batch it keeps the batch from paying its members a second time). Nothing was quarantined or built: the caller parks, as drift.
+type GoneNotReplacedError struct {
+	Gone []MissingInput
+	Why  string
+}
+
+func (e *GoneNotReplacedError) Error() string {
+	var ops []string
+	for _, m := range e.Gone {
+		ops = append(ops, m.Outpoint+" ("+m.Why+")")
+	}
+	return "chain: " + strings.Join(ops, ", ") + " gone, the anchor unspent: not replaced: " + e.Why
+}
 
 // AnchorSpentError: the anchor of an anchored owner was spent by a transaction this system did not make.
 type AnchorSpentError struct{ Outpoint string }

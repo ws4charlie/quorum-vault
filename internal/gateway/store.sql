@@ -149,6 +149,49 @@ CREATE OR REPLACE TRIGGER exclusive_claims_no_truncate
     BEFORE TRUNCATE ON exclusive_claims
     FOR EACH STATEMENT EXECUTE FUNCTION exclusive_claims_immutable();
 
+-- A signed digest's facts never change: its intent, fees, payload hash and transaction identity are what later digests are judged against (the
+-- fee of every anchored replacement must be higher than every earlier one). The only updates: reserved_at refreshed while the digest is unsigned,
+-- the signature (and signed_at) written once, and fees written once over NULL (the nonce upgrade above). The parent record of a child (CPFP) is
+-- written once. These guard against a bug of this code; the guard role owns its tables, so they do not stop a party whose role is taken over.
+CREATE OR REPLACE FUNCTION signed_digests_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'UPDATE' THEN
+        RAISE EXCEPTION 'signed_digests is never deleted or truncated';
+    END IF;
+    IF (to_jsonb(NEW) - 'reserved_at' - 'signature' - 'signed_at' - 'fees') IS DISTINCT FROM (to_jsonb(OLD) - 'reserved_at' - 'signature' - 'signed_at' - 'fees')
+        OR (NEW.reserved_at IS DISTINCT FROM OLD.reserved_at AND OLD.signature IS NOT NULL)
+        OR ((NEW.signature IS DISTINCT FROM OLD.signature OR NEW.signed_at IS DISTINCT FROM OLD.signed_at) AND OLD.signature IS NOT NULL)
+        OR (NEW.fees IS DISTINCT FROM OLD.fees AND OLD.fees IS NOT NULL) THEN
+        RAISE EXCEPTION 'signed_digests %: a signed digest is not rewritten (only reserved_at while unsigned, the signature once, fees once over NULL)', encode(OLD.digest, 'hex');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER signed_digests_no_rewrite
+    BEFORE UPDATE OR DELETE ON signed_digests
+    FOR EACH ROW EXECUTE FUNCTION signed_digests_immutable();
+
+CREATE OR REPLACE TRIGGER signed_digests_no_truncate
+    BEFORE TRUNCATE ON signed_digests
+    FOR EACH STATEMENT EXECUTE FUNCTION signed_digests_immutable();
+
+CREATE OR REPLACE FUNCTION signed_parents_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'signed_parents is written once: never updated, deleted or truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER signed_parents_no_rewrite
+    BEFORE UPDATE OR DELETE ON signed_parents
+    FOR EACH ROW EXECUTE FUNCTION signed_parents_immutable();
+
+CREATE OR REPLACE TRIGGER signed_parents_no_truncate
+    BEFORE TRUNCATE ON signed_parents
+    FOR EACH STATEMENT EXECUTE FUNCTION signed_parents_immutable();
+
 -- The zone's own hash-chained audit log (same shape as the business database's, see internal/audit): every decision, signed or
 -- refused, in this database, so it does not depend on the business zone being up or honest. Append-only by trigger.
 CREATE TABLE IF NOT EXISTS audit_log (

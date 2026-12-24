@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -220,7 +221,17 @@ func (a *Adapter) BuildBatch(ctx context.Context, tx pgx.Tx, batchID, partitionI
 	}
 	change := sum - pay - fee // the selection keeps at least the fee cap's room and a dust change above the payments
 	p.Outputs = append(p.Outputs, PayloadOutput{Address: sh.address, Value: change})
-	if err := a.anchorFirst(ctx, &p); err != nil {
+	// A batch that pays members of a cancelled batch again is anchored at that cancel's held output (none when it pays the members of two).
+	var only []string
+	if groups := forcedGroups(members[:funded]); len(groups) > 0 {
+		only = []string{}
+		if len(groups) == 1 {
+			for _, u := range held[groups[0]] {
+				only = append(only, fmt.Sprintf("%s:%d", u.txid, u.vout))
+			}
+		}
+	}
+	if err := a.anchorAmong(ctx, &p, only); err != nil {
 		return BatchBuild{}, err
 	}
 	built, err := BuildUnsigned(p, a.acct)
@@ -412,4 +423,15 @@ func (a *Adapter) driftOfResend(ctx context.Context, tx pgx.Tx, oldBatchID strin
 		return "", err
 	}
 	return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)", op, id), nil
+}
+
+// forcedGroups is the cancelled batches whose members ms pay again, in order, each once.
+func forcedGroups(ms []BatchMember) []string {
+	var out []string
+	for _, m := range ms {
+		if m.ResendOf != "" && !slices.Contains(out, m.ResendOf) {
+			out = append(out, m.ResendOf)
+		}
+	}
+	return out
 }

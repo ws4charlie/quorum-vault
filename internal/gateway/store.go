@@ -408,24 +408,27 @@ type Release struct {
 	CosignerFreeCancel bool
 	GenRef             string // Bitcoin: the generation of the account key the inputs are under ("1", "2", ...)
 	Anchor             string // Bitcoin: the intent's anchor, recorded with a new intent (see IntentRecord.Anchor)
-	IntentID           string
-	IntentHash         []byte
-	Kind               string
-	Asset              string
-	Amount             *big.Int
-	Sender             string
-	PartitionID        string
-	Claims             []string // what the transaction consumes
-	Pins               []string // one per claim, or none (EVM); the codec's pin of each claim
-	Identity           string   // the codec's identity of the transaction; empty when the chain has none
-	Digest             []byte
-	Fees               []*big.Int
-	PayloadHash        []byte
-	Signature          []byte    // nil: reservation
-	At                 time.Time // reservation time
-	NewIntent          bool      // false: another signature for an intent already recorded
-	NewClaims          []string  // claims nobody holds yet, taken by this intent
-	TakeClaims         []string  // a cancel taking over the claims of a different intent
+	// Draining: the inputs are under a draining Bitcoin generation (this guard's view). An anchored replacement then takes no free output: a known
+	// intent of a draining generation may be replaced, but it must not absorb outputs the drain is to move. Not stored.
+	Draining    bool
+	IntentID    string
+	IntentHash  []byte
+	Kind        string
+	Asset       string
+	Amount      *big.Int
+	Sender      string
+	PartitionID string
+	Claims      []string // what the transaction consumes
+	Pins        []string // one per claim, or none (EVM); the codec's pin of each claim
+	Identity    string   // the codec's identity of the transaction; empty when the chain has none
+	Digest      []byte
+	Fees        []*big.Int
+	PayloadHash []byte
+	Signature   []byte    // nil: reservation
+	At          time.Time // reservation time
+	NewIntent   bool      // false: another signature for an intent already recorded
+	NewClaims   []string  // claims nobody holds yet, taken by this intent
+	TakeClaims  []string  // a cancel taking over the claims of a different intent
 	// Parent, when set, is recorded as the change of the transaction Identity (see ParentFacts).
 	Parent *ParentFacts
 	// Members are the withdrawals of a batch, recorded as rows of their own when the batch is first reserved (NewIntent).

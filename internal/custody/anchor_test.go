@@ -112,17 +112,20 @@ func TestReplaceGoneInputsOutcomes(t *testing.T) {
 		err     error
 		park    string
 		wait    bool
+		drift   bool
 		wantErr bool
 	}{
 		{err: chain.ErrNotAnchored},
 		{err: chain.ErrNothingGone, wait: true},
 		{err: &chain.AnchorSpentError{Outpoint: "a:0"}, park: "a:0: the anchor"},
+		{err: &chain.GoneNotReplacedError{Gone: []chain.MissingInput{{Outpoint: "b:0", Why: "spent"}}, Why: "a sweep's amount is the sum of its inputs"},
+			park: "books vs chain drift: b:0 (spent) gone, the anchor unspent; not replaced: a sweep's amount", drift: true},
 		{err: chain.ErrNotEnoughOutputs, wantErr: true},
 	} {
 		s, r := replaceEnv(t)
 		r.err = c.err
 		g, err := s.ReplaceGoneInputs(context.Background(), o, 1)
-		if (err != nil) != c.wantErr || g.Job != "" || g.Wait != c.wait || (c.park == "") != (g.Park == "") || !strings.Contains(g.Park, c.park) {
+		if (err != nil) != c.wantErr || g.Job != "" || g.Wait != c.wait || g.Drift != c.drift || (c.park == "") != (g.Park == "") || !strings.Contains(g.Park, c.park) {
 			t.Fatalf("%v: result %+v err %v", c.err, g, err)
 		}
 		if got, want := utxoRows(t, s), "a=reserved/withdrawal/w1 b=reserved/withdrawal/w1 c=available//"; got != want {

@@ -498,3 +498,23 @@ func TestBTCZoneRetireWaitsForTheSignedWindow(t *testing.T) {
 		t.Fatal("a window on activate")
 	}
 }
+
+// VB3-fix1 (P3-4). A draining generation's hot shard may still replace a send it signed while active, but an anchored replacement takes no free output
+// of it: those are the drain's to move, and a known intent that kept absorbing them could hold the drain back.
+func TestBTCZoneDrainingGenerationTakesNoFreeInput(t *testing.T) {
+	r := newBTCGenRig(t)
+	a, x, free := btcIn(30, 0, 300_000, 1, 0), btcIn(31, 0, 300_000, 1, 0), btcIn(32, 0, 300_000, 1, 0)
+	pay := func(fee uint64, ins ...btc.PayloadInput) btc.Payload {
+		return btc.Payload{Version: 2, AnchorRule: true, Inputs: ins, Outputs: []btc.PayloadOutput{{Address: r.any, Value: 100_000}, {Address: r.hot0, Value: 500_000 - fee}}}
+	}
+	in := wdIntent("w-anchored", r.any, 100_000)
+	r.signs(r.jobs("w1", in, pay(10_000, a, x), "auto"), 1)
+	r.candidate()
+	r.drain1()
+	r.activate2()
+	why := r.refuses(r.jobs("w2", in, pay(11_000, a, free), "auto")[:1], ReasonKeyset)
+	if !strings.Contains(why, "draining") {
+		t.Fatalf("reason %q", why)
+	}
+	r.signs(r.jobs("w3", in, pay(11_000, a, x), "auto"), 1) // the same inputs, a higher fee: still signed
+}

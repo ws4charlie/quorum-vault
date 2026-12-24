@@ -410,8 +410,17 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			// compromise: the input is quarantined and a replacement under the same intent takes a free output in its place, keeping the anchor and every
 			// good input. The anchor itself gone is a real foreign spend: parked below, with the outpoint. Executions that started before this see
 			// DefaultVersion and park as before (replay-safe).
-			parkWhy := ""
+			parkWhy, drift := "", false
 			if track == custody.OwnerTrack(custody.Owner{Kind: o.Kind, ID: o.ID}) && workflow.GetVersion(ctx, "btc-anchor-replace", workflow.DefaultVersion, 1) >= 1 {
+				// An anchor replacement uses up a replacement like a fee bump (the budget below, a refusal as too cheap not counted). Over it:
+				// alert and look again later; nothing is built.
+				if used := replacements - (n.FeeRefusals - refused0); used >= t.MaxReplacements {
+					alert("an input was spent by a transaction we did not make, and the replacements are exhausted: nothing more is built")
+					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
 				var g custody.GoneInputs
 				if err := call(ctx, buildOpts(ctx), &g, a.ReplaceGoneInputs, o, replacements+1); err != nil {
 					alert("an input was spent by a transaction we did not make, and its replacement could not be built: " + err.Error())
@@ -445,7 +454,7 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
 					continue
 				}
-				parkWhy = g.Park
+				parkWhy, drift = g.Park, g.Drift
 			}
 			// The chain's nonce is past ours and none of our attempts mined: a
 			// transaction we did not make used it, so the hot key signed something
@@ -462,9 +471,12 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 				_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
 			}
 			what, reason := "the hot wallet nonce was used by a transaction this system did not make; possible key compromise", "nonce consumed by an unknown transaction ("+where+")"
-			if parkWhy != "" {
+			switch {
+			case drift: // the anchor is unspent: inputs are gone from the books, not taken by a key
+				what, reason = where, where
+			case parkWhy != "":
 				what, reason = where+"; possible key compromise", where
-			} else if strings.HasPrefix(where, chain.ForeignSpend) {
+			case strings.HasPrefix(where, chain.ForeignSpend):
 				what, reason = where+"; possible key compromise or books vs chain drift", where
 			}
 			workflow.GetLogger(ctx).Error("ALERT: "+what, "owner", o.Kind+" "+o.ID, "where", where)

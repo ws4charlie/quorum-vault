@@ -80,6 +80,46 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 					t.Errorf("%s: allowed", q)
 				}
 			}
+			// signed_digests and signed_parents (VB3-fix1): a digest's fees, payload and identity never change; reserved_at only while unsigned,
+			// the signature once, fees once over NULL. A parent record is written once.
+			for _, q := range []string{
+				`INSERT INTO signed_digests (digest, intent_id, fees, payload_hash, reserved_at) VALUES ('\xd1', 'w1', NULL, '\xaa', now())`,
+				`INSERT INTO signed_digests (digest, intent_id, fees, payload_hash, signature, reserved_at, signed_at) VALUES ('\xd2', 'w1', '{10}', '\xbb', '\x51', now(), now())`,
+				`INSERT INTO signed_parents (chain, txid, intent_id, partition_id, vsize, fee, change_vout, change_value) VALUES ('btc', 't1', 'w1', 'p', 100, 10, 1, 5)`,
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE signed_digests SET fees = '{11}' WHERE digest = '\xd2'`,
+				`UPDATE signed_digests SET payload_hash = '\xcc' WHERE digest = '\xd1'`,
+				`UPDATE signed_digests SET intent_id = 'b1' WHERE digest = '\xd1'`,
+				`UPDATE signed_digests SET signature = '\x52' WHERE digest = '\xd2'`,
+				`UPDATE signed_digests SET signature = NULL, signed_at = NULL WHERE digest = '\xd2'`,
+				`UPDATE signed_digests SET reserved_at = now() + interval '1 hour' WHERE digest = '\xd2'`,
+				`DELETE FROM signed_digests WHERE digest = '\xd1'`,
+				`TRUNCATE signed_digests`,
+				`UPDATE signed_parents SET fee = 11`,
+				`DELETE FROM signed_parents`,
+				`TRUNCATE signed_parents`,
+			} {
+				if _, err := p.Exec(ctx, q); err == nil {
+					t.Errorf("%s: allowed", q)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE signed_digests SET reserved_at = now() + interval '1 hour' WHERE digest = '\xd1'`, // a stale reservation refreshed
+				`UPDATE signed_digests SET fees = '{7}' WHERE digest = '\xd1'`,                            // fees once over NULL
+				`UPDATE signed_digests SET signature = '\x53', signed_at = now() WHERE digest = '\xd1'`,   // the signature once
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Errorf("%s: %v", q, err)
+				}
+			}
+			if _, err := p.Exec(ctx, `UPDATE signed_digests SET fees = '{8}' WHERE digest = '\xd1'`); err == nil {
+				t.Error("fees rewritten after the write over NULL")
+			}
 			if _, err := OpenGuard(ctx, p); err != nil { // a restart re-applies the schema over the triggers
 				t.Fatalf("second OpenGuard: %v", err)
 			}

@@ -15,24 +15,36 @@ A cancel of an anchored payment must spend the anchor, and its inputs must be a 
 | Kind | Records an anchor | Later versions |
 |:---|:---|:---|
 | Withdrawal, hot-to-cold move, batch | yes | may swap inputs (anchor kept, fee higher) |
-| Drain | yes | may swap inputs of equal total (its amount is the sum of its inputs) |
+| Batch that pays members of a cancelled batch again | yes: the cancel's output, or no rule | the cancel's output stays input 0 |
+| Drain | yes | the zone allows a swap of equal total (its amount is the sum of its inputs); the worker does not build one |
 | Sweep, consolidation | yes | same inputs; a gone input means a cancel that leaves it out, then a new sweep or consolidation |
 | Cancel, child (CPFP) | no | unchanged |
 
-The anchor is the input with the most confirmations, at least `anchor_min_confirmations` (default and minimum `spend_confirmations`, 2). If its own transaction were reorganized out, every version of the payment would be invalid; a deeper anchor makes that less likely. If no input is deep enough, the payment is built without the rule (the core logs `no input is deep enough to anchor`).
+The anchor is the input with the most confirmations, at least `anchor_min_confirmations` (default and minimum `spend_confirmations`, 2). If its own transaction were reorganized out, every version of the payment would be invalid; a deeper anchor makes that less likely. If no input is deep enough, the payment is built without the rule (the core logs `no input that may be the anchor is deep enough`).
+
+A batch that pays members of a cancelled batch again must spend that cancel's output: only then can the old batch and the new one not both confirm. The zone checks it at the batch's first version. Since later versions keep only the anchor, the zone signs such a batch under the rule only if its anchor **is** the cancel's output (`replay_anchor` otherwise), and the worker builds it that way. A batch that pays the members of two cancelled batches, or whose cancel output is not deep enough, is built without the rule.
+
+While a generation is draining, a later version of a payment signed under it may still be signed, but takes no free output (`keyset`): those are the drain's to move.
 
 ## What the worker does
 When the outcome of a withdrawal, move or batch is *consumed* (an input of its newest version was spent by a transaction we did not make):
 - **The anchor is unspent:** the gone inputs are quarantined with a diff record ([books vs chain](btc-books-vs-chain.md)), free outputs of the same shard take their place, and a new version is signed and broadcast under the same intent with a higher fee. The core log says `ALERT: BTC books vs chain drift: <outpoint> (...): ...; replaced under the anchor rule`. That is drift, not a compromise. Every good input is kept.
 - **The anchor is spent:** the payment is parked with `ALERT: ... foreign_spend: <outpoint>: the anchor of the transaction was spent ...; possible key compromise`. Follow [stolen hot key](stolen-hot-key.md).
 - **No free output, or the fee cap:** the workflow ALERTs and tries again a minute later; nothing is quarantined until a version can be built.
+- **A sweep, consolidation or drain** (its amount is the sum of its inputs), **or a gone input that is the output of a cancel we signed:** not rebuilt. Parked with `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent; not replaced: ...`, without "possible key compromise". Resolve the drift by hand ([books vs chain](btc-books-vs-chain.md)). Cancelling a sweep or consolidation without the gone input, then planning it again, is not built yet.
 
-Each new version counts against `max_replacements`.
+Each new version counts against `max_replacements`. Once that is used up, the workflow ALERTs `the replacements are exhausted` and builds nothing more; it keeps looking, and an operator decides.
 
 ## Rollout
 The payload of an anchored payment carries `anchor_rule`. A zone party of the version before decodes payloads strictly and refuses that field, so a zone of mixed versions refuses anchored payments (they stay unsigned, then are cancelled and retried as usual) and never signs them under the old rule.
 
-1. Upgrade the gateway and both cosigners (B and C). Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make `signed_intents` and `exclusive_claims` immutable (the only updates allowed: the batch of a withdrawal row, claims once over NULL, a cancel taking a claim).
+1. Upgrade the gateway and both cosigners (B and C). Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make the guard records immutable:
+   - `signed_intents`: only the batch of a withdrawal row, and claims once over NULL;
+   - `exclusive_claims`: only a cancel taking a claim from a payment;
+   - `signed_digests`: only `reserved_at` while unsigned, the signature once, fees once over NULL;
+   - `signed_parents`: never changed.
+
+   These triggers catch a bug in the guard's own code. They do not stop someone who controls a party's guard role: that role owns its tables and can drop a trigger. What protects the zone then is that the other parties keep their own records.
 2. Check that every party runs the new version.
 3. Set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
 

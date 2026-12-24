@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 
@@ -23,12 +24,20 @@ import (
 
 // anchorFirst moves the deepest input of p to input 0 and sets anchor_rule, when anchor mode is on and that input has at least AnchorMinConfirmations.
 // It reads each input's depth from the node (gettxout, blocks only).
-func (a *Adapter) anchorFirst(ctx context.Context, p *Payload) error {
+func (a *Adapter) anchorFirst(ctx context.Context, p *Payload) error { return a.anchorAmong(ctx, p, nil) }
+
+// anchorAmong is anchorFirst with the anchor chosen among the outpoints of only, when only is not nil (an empty only: no input may be the anchor, so
+// the transaction is built without the rule). A batch that pays members of a cancelled batch again must be anchored at the cancel's output: the zone
+// checks at the first digest that the batch spends it, and under the anchor rule every later digest keeps only the anchor (VB3-fix1).
+func (a *Adapter) anchorAmong(ctx context.Context, p *Payload, only []string) error {
 	if !a.cfg.AnchorMode || len(p.Inputs) == 0 {
 		return nil
 	}
 	best, depth := -1, int64(-1)
 	for n, in := range p.Inputs {
+		if only != nil && !slices.Contains(only, fmt.Sprintf("%s:%d", in.TxID, in.Vout)) {
+			continue
+		}
 		c, err := a.outputDepth(ctx, in.TxID, in.Vout)
 		if err != nil {
 			return err
@@ -38,7 +47,7 @@ func (a *Adapter) anchorFirst(ctx context.Context, p *Payload) error {
 		}
 	}
 	if depth < int64(a.cfg.AnchorMinConfirmations) {
-		slog.Warn("btc: no input is deep enough to anchor the transaction: built without the anchor rule", "deepest", depth, "need", a.cfg.AnchorMinConfirmations)
+		slog.Warn("btc: no input that may be the anchor is deep enough: built without the anchor rule", "deepest", depth, "need", a.cfg.AnchorMinConfirmations)
 		return nil
 	}
 	p.Inputs[0], p.Inputs[best] = p.Inputs[best], p.Inputs[0]
@@ -72,16 +81,14 @@ var _ chain.InputReplacer = (*Adapter)(nil)
 // the inputs again hold the payments, the fee and the fee-bump reserve (reserve.go); the fee is the next fee over every earlier attempt and every fee the
 // node refused (escalate), within the caps. The payments are kept as they are, and the change takes the rest.
 func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (chain.UnsignedTx, []chain.MissingInput, error) {
-	if ownerKind != "withdrawal" && ownerKind != "to-cold" && ownerKind != OwnerKindBatch {
+	swaps := ownerKind == "withdrawal" || ownerKind == "to-cold" || ownerKind == OwnerKindBatch
+	if !swaps && ownerKind != "sweep" && ownerKind != OwnerKindConsolidate && ownerKind != OwnerKindDrain {
 		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
 	}
 	if cancelling, err := a.isCancelling(ctx, tx, ownerKind, ownerID); err != nil {
 		return chain.UnsignedTx{}, nil, err
 	} else if cancelling {
 		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
-	}
-	if err := a.refreshCaps(ctx); err != nil {
-		return chain.UnsignedTx{}, nil, err
 	}
 	p, oldFee, err := a.lastSend(ctx, tx, ownerKind, ownerID)
 	if err != nil {
@@ -90,9 +97,9 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 	if !p.AnchorRule || len(p.Outputs) < 2 {
 		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
 	}
-	sh, ok := a.hotByAddr(ctx, tx, p.Outputs[len(p.Outputs)-1].Address)
-	if !ok {
-		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
+	// Only now the caps: a send without the rule parks at once, even when the fee caps cannot be read.
+	if err := a.refreshCaps(ctx); err != nil {
+		return chain.UnsignedTx{}, nil, err
 	}
 	anchor := p.Inputs[0]
 	if why, err := a.goneFor(ctx, anchor); err != nil {
@@ -111,10 +118,28 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 			kept = append(kept, in)
 			continue
 		}
-		gone = append(gone, chain.MissingInput{Outpoint: fmt.Sprintf("%s:%d", in.TxID, in.Vout), Why: why})
+		m := chain.MissingInput{Outpoint: fmt.Sprintf("%s:%d", in.TxID, in.Vout), Why: why}
+		// The output of a cancel we signed is never swapped out: in a batch it is what keeps the batch from paying its members a second time
+		// beside their cancelled batch (the zone checks it at the first digest only). A batch built under this version has it as the anchor; one
+		// signed before that keeps it, and parks.
+		if c, err := a.isCancelOutput(ctx, tx, in); err != nil {
+			return chain.UnsignedTx{}, nil, err
+		} else if c {
+			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: []chain.MissingInput{m},
+				Why: "it is the output of a cancel this system signed, which is never swapped out (it keeps a batch from paying its members twice)"}
+		}
+		gone = append(gone, m)
 	}
 	if len(gone) == 0 {
 		return chain.UnsignedTx{}, nil, chain.ErrNothingGone
+	}
+	if !swaps {
+		return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: gone,
+			Why: "a " + ownerKind + "'s amount is the sum of its inputs, so it is not rebuilt around a gone input (a cancel without it, then a new intent: VB3b)"}
+	}
+	sh, ok := a.hotByAddr(ctx, tx, p.Outputs[len(p.Outputs)-1].Address)
+	if !ok {
+		return chain.UnsignedTx{}, nil, chain.ErrNotAnchored
 	}
 	for _, m := range gone {
 		held, holder, err := a.QuarantineInput(ctx, tx, m, ownerKind, ownerID)
@@ -204,4 +229,11 @@ func (a *Adapter) goneFor(ctx context.Context, in PayloadInput) (string, error) 
 		return "", nil
 	}
 	return "spent", nil
+}
+
+// isCancelOutput reports whether in is an output of a cancel this cell signed (a 'cancel' attempt).
+func (a *Adapter) isCancelOutput(ctx context.Context, tx pgx.Tx, in PayloadInput) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND txid=$2 AND kind='cancel')`, a.cfg.Chain, in.TxID).Scan(&ok)
+	return ok, err
 }

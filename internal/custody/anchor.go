@@ -21,6 +21,9 @@ type GoneInputs struct {
 	Park string
 	// Wait: no input is gone for good (an input of a transaction still in the mempool reads as consumed): the caller looks again.
 	Wait bool
+	// Drift: Park is set, and the anchor is unspent: inputs are gone (books vs chain drift), but the owner is not rebuilt around them
+	// (chain.GoneNotReplacedError). The ALERT says drift, not a possible compromise.
+	Drift bool
 }
 
 // ReplaceGoneInputs is the worker side of the anchor rule (VB3, docs/runbooks/btc-anchor-rule.md), for an owner whose outcome is consumed. It enqueues
@@ -62,11 +65,21 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int) (GoneIn
 			return built{u, gone}, err
 		}, func(b built) chain.UnsignedTx { return b.u })
 		var spent *chain.AnchorSpentError
+		var kept *chain.GoneNotReplacedError
 		switch {
 		case errors.Is(err, chain.ErrNotAnchored):
 			return nil
 		case errors.Is(err, chain.ErrNothingGone):
 			res.Wait = true
+			return nil
+		case errors.As(err, &kept):
+			var ops []string
+			for _, m := range kept.Gone {
+				s.alertDrift(o, m, "; not replaced: "+kept.Why)
+				ops = append(ops, m.Outpoint+" ("+m.Why+")")
+			}
+			res.Park = fmt.Sprintf("books vs chain drift: %s gone, the anchor unspent; not replaced: %s", strings.Join(ops, ", "), kept.Why)
+			res.Drift = true
 			return nil
 		case errors.As(err, &spent):
 			res.Park = fmt.Sprintf("%s: %s: the anchor of the transaction was spent by a transaction this system did not make", chain.ForeignSpend, spent.Outpoint)

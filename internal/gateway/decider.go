@@ -21,6 +21,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
 
@@ -341,7 +342,7 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 		}
 
 		// 5. Replay guard.
-		rel := Release{GenState: genState, GenRef: genRef, IntentID: intent.ID, IntentHash: hash[:], Kind: intent.Kind, Asset: intent.Asset, Amount: amount,
+		rel := Release{GenState: genState, GenRef: genRef, Draining: genRef != "" && genState == partition.StateDraining, IntentID: intent.ID, IntentHash: hash[:], Kind: intent.Kind, Asset: intent.Asset, Amount: amount,
 			Sender: info.Sender, PartitionID: intent.PartitionID, Claims: info.Claims, Pins: info.Pins, Identity: info.Identity, Digest: guardKey, Fees: info.Fees, PayloadHash: payloadHash(job.Payload), At: now}
 		if intent.Kind == "withdrawal" || intent.Kind == "to-cold" {
 			rel.Parent = info.Parent // kinds that keep a change: a child may pull them in later
@@ -788,6 +789,9 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 			switch cl := claims[c]; {
 			case cl != nil && cl.IntentID == i.ID:
 			case cl == nil && prior == nil && rec.Anchor != "" && anchorReplaces[rec.Kind]:
+				if rel.Draining {
+					return nil, reject(ReasonKeyset, "%s is free and the inputs are under a draining generation: a replacement of its known intent %s takes no new output (the drain moves them)", c, i.ID)
+				}
 				rel.NewClaims = append(rel.NewClaims, c) // a free input joins the anchored intent
 			case cl != nil && cl.Kind != "cancel" && rec.Anchor != "" && anchorReplaces[rec.Kind]:
 				return nil, reject(ReasonNonceTaken, "%s of %s already signed for intent %s", c, rel.Sender, cl.IntentID)
