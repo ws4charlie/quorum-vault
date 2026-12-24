@@ -58,7 +58,7 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 	for q, want := range map[string]string{
 		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '00000000-0000-0000-0000-0000000000a2', 'writeoff:bcd-r', 'btc-r', 'aa:0', 5, 'hot:r')`: "btc_writeoffs_pkey",
 		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-s', '00000000-0000-0000-0000-0000000000a1', 'writeoff:bcd-s', 'btc-r', 'bb:0', 5, 'hot:r')`: "btc_writeoffs_change_id_key",
-		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-t', '00000000-0000-0000-0000-0000000000a2', 'other:bcd-t', 'btc-r', 'cc:0', 5, 'hot:r')`: "btc_writeoffs_check",
+		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-t', '00000000-0000-0000-0000-0000000000a2', 'other:bcd-t', 'btc-r', 'cc:0', 5, 'hot:r')`:    "btc_writeoffs_check",
 		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-s', '00000000-0000-0000-0000-0000000000a2', 'writeoff:bcd-s', 'btc-r', 'bb:0', 0, 'hot:r')`: "btc_writeoffs_value_check",
 	} {
 		if _, err := c.Exec(ctx, q); err == nil || !strings.Contains(err.Error(), want) {

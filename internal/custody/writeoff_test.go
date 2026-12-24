@@ -186,7 +186,6 @@ func (e *woEnv) count(q string, args ...any) int {
 	return n
 }
 
-
 // POST /v2/btc/writeoffs: an admin, a person, with a fresh passkey login; a resolved spent record with a spent row, no write-off and none awaiting
 // approval; reason, incident and an Idempotency-Key required; the client gives no amount.
 func TestWriteoffRequestRefusals(t *testing.T) {
@@ -214,12 +213,12 @@ func TestWriteoffRequestRefusals(t *testing.T) {
 		body any
 		want int
 	}{
-		"no incident":        {map[string]any{"record": rec, "reason": "r"}, 400},
-		"no reason":          {map[string]any{"record": rec, "incident": "INC-1"}, 400},
-		"an amount given":    {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "value_sats": "1"}, 400},
-		"an account given":   {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "account": "cust:c1:btc-reg:BTC"}, 400},
-		"no such record":     {map[string]any{"record": "bcd-none", "reason": "r", "incident": "INC-1"}, 404},
-		"a reason too long":  {map[string]any{"record": rec, "reason": strings.Repeat("x", change.MaxWriteoffReason+1), "incident": "INC-1"}, 400},
+		"no incident":       {map[string]any{"record": rec, "reason": "r"}, 400},
+		"no reason":         {map[string]any{"record": rec, "incident": "INC-1"}, 400},
+		"an amount given":   {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "value_sats": "1"}, 400},
+		"an account given":  {map[string]any{"record": rec, "reason": "r", "incident": "INC-1", "account": "cust:c1:btc-reg:BTC"}, 400},
+		"no such record":    {map[string]any{"record": "bcd-none", "reason": "r", "incident": "INC-1"}, 404},
+		"a reason too long": {map[string]any{"record": rec, "reason": strings.Repeat("x", change.MaxWriteoffReason+1), "incident": "INC-1"}, 400},
 	} {
 		if w := e.do(admin(), "POST", "/v2/btc/writeoffs", c.body); w.Code != c.want {
 			t.Errorf("%s: %d %s, want %d", name, w.Code, w.Body, c.want)

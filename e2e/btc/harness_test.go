@@ -405,6 +405,7 @@ type system struct {
 
 	workerFailpoint string
 	lease           string
+	coreEnv         []string // extra environment of qv-core (opts.console)
 }
 
 type opts struct {
@@ -418,6 +419,8 @@ type opts struct {
 	conf       uint64 // default 6
 	// withdraw starts the whole withdrawal path: the signing gateway and party B's cosigner, one hot shard, approvers and the automated key.
 	withdraw bool
+	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one).
+	console bool
 	// failpoint arms the first worker ("withdrawal.after_build", ...): it exits there, and the test restarts it without.
 	failpoint string
 	// maxFeeRate is the builder's fee rate ceiling in sat/vB (default 50, withdrawals only): the fee cap of a transaction is that times its size (a valid
@@ -702,6 +705,10 @@ func newSystem(t *testing.T, o opts) *system {
 		s.startGateway()
 	}
 	s.workerFailpoint = o.failpoint
+	if o.console {
+		s.coreEnv = []string{"QV_CONSOLE=1", "QV_CONSOLE_ORG=e2e-org", "QV_CONSOLE_ORIGINS=http://127.0.0.1:9", "QV_APPROVAL_PAGE_ORIGIN=http://127.0.0.1:8",
+			"QV_CONSOLE_RECONCILE_INTERVAL=0"}
+	}
 	s.startWorker()
 	s.startCore()
 	tm.Phase("spawn")
@@ -746,7 +753,7 @@ func (s *system) waitExit(p *proc, what string) {
 func (s *system) startCore() {
 	addr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
 	maddr := fmt.Sprintf("127.0.0.1:%d", freePort(s.t))
-	s.core = s.spawn("qv-core", append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue, "-metrics-listen", maddr}, pkitest.CoreArgs()...)...)
+	s.core = s.spawnEnv("qv-core", s.coreEnv, append([]string{"-config", s.cfgPath, "-dsn", s.bizDSN, "-addr", addr, "-task-queue", s.queue, "-metrics-listen", maddr}, pkitest.CoreArgs()...)...)
 	s.coreMetrics = "http://" + maddr + "/metrics"
 	s.apiURL = "https://" + addr
 	s.waitFor(30*time.Second, "qv-core listening", func() bool {

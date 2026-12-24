@@ -3,11 +3,18 @@ package btce2e
 import (
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+	"github.com/ws4charlie/quorum-vault/internal/ledger"
 )
 
 // coreMetric reads one sample of the core's metrics (-1 when it is not there).
@@ -40,8 +47,10 @@ func (s *system) coreLogHas(sub string) bool { return fileContains(s.core.log, s
 // Reconcile and quarantined by a later one across a new block, with an ALERT and the metric above 0; a withdrawal is still paid, from the other outputs; restore is
 // refused while the chain lacks the output, and resolve spent closes it and brings the metric back to 0. The output is made with a books row for an
 // output of the node's own wallet, which the wallet then spends. Before VB2 the row stayed available after any number of Reconcile runs.
+// VW1: the output is booked to the hot partition too, so after resolve spent the ledger still holds it: Reconcile names it (awaiting_writeoff, not Clean)
+// until an admin requests the write-off and two other people approve it; the core applies it at once and Reconcile is Clean.
 func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *testing.T) {
-	s := withdrawalSystem(t, opts{}, 20_000_000, 20_000_000)
+	s := withdrawalSystem(t, opts{console: true}, 20_000_000, 20_000_000)
 	own := s.node.fresh()
 	ftx := s.node.pay(map[string]string{own: btcAmount(30_000_000)})
 	s.node.mine(1, "")
@@ -72,6 +81,12 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	}
 	if _, err := s.pool.Exec(s.ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, created_at) VALUES ($1,$2,$3,30000000,$4,$5, now() - interval '1 day')`,
 		s.chain, ftx, vout, part, path); err != nil {
+		t.Fatal(err)
+	}
+	// and in the ledger, as the operator's own money put into the hot partition (the books hold it like any hot output)
+	if err := custody.InTx(s.ctx, s.pool, func(tx pgx.Tx) error {
+		return ledger.New().Transfer(s.ctx, tx, ledger.TransferReq{ID: "e2e-own-" + op, From: custody.HotAccount(part), To: "opfund:" + s.chain + ":BTC", Amount: big.NewInt(30_000_000)})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	var unsigned, sent string
@@ -164,6 +179,56 @@ func TestWithdrawalBooksVsChainReconcileQuarantinesAndResolveSpentClearsIt(t *te
 	s.reconcileRun()
 	if v := s.coreMetric("qv_btc_books_chain_diffs", gone); v != 0 {
 		t.Fatalf("qv_btc_books_chain_diffs{%s} = %v after resolve spent, want 0", gone, v)
+	}
+
+	// VW1: the ledger still holds the output. Reconcile names it and is not Clean; hot and hot_outputs compare what is left.
+	var rec string
+	if err := s.pool.QueryRow(s.ctx, `SELECT id FROM btc_books_chain_diffs WHERE chain=$1 AND outpoint=$2 AND status='resolved' AND resolution='spent'`, s.chain, op).Scan(&rec); err != nil {
+		t.Fatal(err)
+	}
+	r := s.reconcile()
+	if r.Clean || len(r.failed()) != 1 || r.failed()[0].Name != "awaiting_writeoff" || !strings.Contains(r.failed()[0].Detail, rec) {
+		t.Fatalf("after resolve spent: clean %v, failed %+v", r.Clean, r.failed())
+	}
+	pend := fmt.Sprintf(`chain=%q`, s.chain)
+	if v := s.coreMetric("qv_btc_writeoff_pending", pend); v != 1 {
+		t.Fatalf("qv_btc_writeoff_pending{%s} = %v, want 1", pend, v)
+	}
+	hotBefore := s.posted(custody.HotAccount(part)).Int64()
+	// An admin requests it (the core builds the payload); the requester cannot approve; alice and bob do, and the core applies it.
+	code, out := s.callWith("POST", "/v2/btc/writeoffs", map[string]string{"X-Actor": "ops", "Idempotency-Key": "wo-" + rec},
+		map[string]any{"record": rec, "reason": "spent outside the system (e2e)", "incident": "INC-E2E"})
+	if code != 201 {
+		t.Fatalf("request the write-off: %d %v", code, out)
+	}
+	id, _ := out["change"].(string)
+	if p, _ := out["payload"].(map[string]any); p["value_sats"] != "30000000" || p["account"] != custody.HotAccount(part) || p["outpoint"] != op {
+		t.Fatalf("payload %v", out["payload"])
+	}
+	approve := func(who string) (int, map[string]any) {
+		return s.callWith("POST", "/v2/changes/"+id+"/approvals", map[string]string{"X-Actor": who}, map[string]any{"actor": who, "signature": strings.Repeat("00", 64)})
+	}
+	if code, out := approve("ops"); code != 403 {
+		t.Fatalf("the requester's approval: %d %v", code, out)
+	}
+	if code, out := approve("alice"); code != 200 || out["status"] != "pending" {
+		t.Fatalf("alice: %d %v", code, out)
+	}
+	if code, out := approve("bob"); code != 200 || out["status"] != "applied" {
+		t.Fatalf("bob: %d %v", code, out)
+	}
+	if got := s.posted(custody.HotAccount(part)).Int64(); got != hotBefore+30_000_000 {
+		t.Fatalf("hot posted %d after the write-off, want %d", got, hotBefore+30_000_000)
+	}
+	if got := s.posted("loss:" + s.chain + ":BTC").Int64(); got != -30_000_000 {
+		t.Fatalf("loss posted %d, want -30000000", got)
+	}
+	if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='btc_output.written_off' AND payload->>'id'=$1`, op).Scan(&audited); err != nil || audited != 1 {
+		t.Fatalf("written_off audit rows %d %v, want 1", audited, err)
+	}
+	s.reconcileClean()
+	if v := s.coreMetric("qv_btc_writeoff_pending", pend); v != 0 {
+		t.Fatalf("qv_btc_writeoff_pending{%s} = %v after the write-off, want 0", pend, v)
 	}
 }
 
