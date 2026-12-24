@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/domain"
@@ -115,7 +117,9 @@ func (c *Config) VerifyWriteoff(env GateEnvelope, now time.Time) ([]byte, []stri
 			sigs = append(sigs, s)
 		}
 	}
-	ops, err := c.Operators.VerifyHash(hash[:], sigs, VerifyOptions{RequestedBy: f.RequestedBy, Stream: StreamWriteoff, Seq: f.CreatedAt.Unix()})
+	// A retired operator counts only for a change created at or before its retired_after.writeoff, and only while the zone's own clock is not past it
+	// either (VW1-fix3 P3-2): the later of the two is the bound's sequence, so a backdated created_at cannot stretch the window.
+	ops, err := c.Operators.VerifyHash(hash[:], sigs, VerifyOptions{RequestedBy: f.RequestedBy, Stream: StreamWriteoff, Seq: max(f.CreatedAt.Unix(), now.Unix())})
 	if err != nil {
 		return refuse("%s", err.Error())
 	}
@@ -141,6 +145,14 @@ func (v *VerdictSigner) Fingerprint() string {
 func LoadVerdictKey(cfg *Config) (*VerdictSigner, error) {
 	if cfg.WriteoffVerdict == nil {
 		return nil, nil
+	}
+	fi, err := os.Stat(cfg.WriteoffVerdict.PrivateKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %w", err)
+	}
+	// like the HSM PIN file: no world bit and no group write bit (the chart mounts it 0440, group = fsGroup); the e2e and kind keys are 0600
+	if m := fi.Mode().Perm(); m&0o027 != 0 {
+		return nil, fmt.Errorf("gateway: writeoff_verdict_key: %s has mode %04o: refused (a group write bit or any world bit); use 0600 or 0440", cfg.WriteoffVerdict.PrivateKeyFile, m)
 	}
 	b, err := os.ReadFile(cfg.WriteoffVerdict.PrivateKeyFile)
 	if err != nil {
@@ -256,6 +268,24 @@ func (g *Guard) RecordWriteoffVerdict(ctx context.Context, changeID string, hash
 	return tx.Commit(ctx)
 }
 
+// PriorWriteoffVerdict is the last verdict this zone recorded for the change with this hash: whether it verified, and its verify time.
+func (g *Guard) PriorWriteoffVerdict(ctx context.Context, changeID string, hash []byte) (ok bool, at time.Time, found bool, err error) {
+	var typ, ts string
+	err = g.pool.QueryRow(ctx, `SELECT type, payload->>'verified_at' FROM audit_log WHERE type IN ($1, $2) AND payload->>'change_id' = $3 AND payload->>'change_hash' = $4
+		ORDER BY seq DESC LIMIT 1`, EventWriteoffVerified, EventWriteoffRefused, changeID, hex.EncodeToString(hash)).Scan(&typ, &ts)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, time.Time{}, false, nil
+	}
+	if err != nil {
+		return false, time.Time{}, false, err
+	}
+	at, err = time.Parse(time.RFC3339, ts)
+	if err != nil {
+		return false, time.Time{}, false, fmt.Errorf("gateway: the recorded verdict of %s has verified_at %q: %w", changeID, ts, err)
+	}
+	return typ == EventWriteoffVerified, at, true, nil
+}
+
 // VerifyPendingWriteoffs does one round: each pending write-off is verified, the verdict signed with the verdict key, recorded in the zone's audit chain,
 // then marked. The record comes first, so every mark has one (a mark that fails is verified and recorded again next round). It returns how many it marked.
 func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, cfg *Config, signer *VerdictSigner, now time.Time, log *slog.Logger) (int, error) {
@@ -292,14 +322,27 @@ func VerifyPendingWriteoffs(ctx context.Context, src WriteoffSource, g *Guard, c
 		if verr == nil {
 			ids = cfg.identities(ops)
 		}
-		v := change.Verdict{Org: cfg.ChangeOrg, ChangeID: p.ID, ChangeHash: hash, OK: verr == nil, Operators: ids, VerifiedAt: now}
-		if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, reason, now, signer.Kid); err != nil {
+		// A change this zone already recorded the same verdict for (its mark failed, or another replica's did) is marked with that record's time, and
+		// not recorded again (VW1-fix3 P3-1): one record per verdict, however many rounds the mark takes. The signature is deterministic (Ed25519), so the
+		// mark is the one the record describes. A different verdict (the window ended since) is recorded once more.
+		at := now
+		prevOK, prevAt, found, err := g.PriorWriteoffVerdict(ctx, p.ID, hash)
+		if err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)
 			}
 			continue
 		}
-		ok, err := src.MarkWriteoff(ctx, p.ID, WriteoffMark{OK: verr == nil, Reason: reason, VerifiedAt: now, Operators: ids, Kid: signer.Kid, Signature: v.Sign(signer.Key)})
+		if found && prevOK == (verr == nil) {
+			at = prevAt
+		} else if err := g.RecordWriteoffVerdict(ctx, p.ID, hash, ops, reason, now, signer.Kid); err != nil {
+			if first == nil {
+				first = fmt.Errorf("change %s: %w", p.ID, err)
+			}
+			continue
+		}
+		v := change.Verdict{Org: cfg.ChangeOrg, ChangeID: p.ID, ChangeHash: hash, OK: verr == nil, Operators: ids, VerifiedAt: at}
+		ok, err := src.MarkWriteoff(ctx, p.ID, WriteoffMark{OK: verr == nil, Reason: reason, VerifiedAt: at, Operators: ids, Kid: signer.Kid, Signature: v.Sign(signer.Key)})
 		if err != nil {
 			if first == nil {
 				first = fmt.Errorf("change %s: %w", p.ID, err)

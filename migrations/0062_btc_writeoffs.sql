@@ -46,6 +46,55 @@ ALTER TABLE change_requests
     ADD COLUMN zone_verdict_kid text,
     ADD COLUMN zone_verdict_sig bytea;
 
+-- VW1-fix3 P1 (c): a row is written only for the change it names, while that change is an approved btc_writeoff the zone marked verified (and signed), with
+-- the payload's chain, record, outpoint, value and account equal to the row, and only after the ledger transaction writeoff:<record> moved exactly the value
+-- from loss:<chain>:<asset> to the account. A role that can insert (qv_core) can no longer point a row at an unrelated change or at another record's
+-- verified change. The signature itself is checked by the core (custody/writeoff.go), at the apply and on every Reconcile run.
+CREATE FUNCTION btc_writeoffs_insert_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE c record; loss text; n int; ok int;
+BEGIN
+    SELECT kind, status, payload, zone_applied_at, apply_error, zone_verdict_sig INTO c FROM change_requests WHERE id = NEW.change_id;
+    IF NOT FOUND OR c.kind <> 'btc_writeoff' THEN
+        RAISE EXCEPTION 'btc_writeoffs: change % is not a btc_writeoff change', NEW.change_id;
+    END IF;
+    IF c.status <> 'approved' OR c.zone_applied_at IS NULL OR c.apply_error IS NOT NULL OR c.zone_verdict_sig IS NULL THEN
+        RAISE EXCEPTION 'btc_writeoffs: change % is not approved and verified by the zone', NEW.change_id;
+    END IF;
+    IF c.payload ->> 'chain' IS DISTINCT FROM NEW.chain OR c.payload ->> 'record' IS DISTINCT FROM NEW.record_id
+       OR c.payload ->> 'outpoint' IS DISTINCT FROM NEW.outpoint OR c.payload ->> 'value_sats' IS DISTINCT FROM NEW.value::text
+       OR c.payload ->> 'account' IS DISTINCT FROM NEW.account THEN
+        RAISE EXCEPTION 'btc_writeoffs: the row does not say what change % says', NEW.change_id;
+    END IF;
+    loss := 'loss:' || NEW.chain || ':' || (c.payload ->> 'asset');
+    SELECT count(*), count(*) FILTER (WHERE (account_id = loss AND amount = -NEW.value) OR (account_id = NEW.account AND amount = NEW.value))
+      INTO n, ok FROM ledger_entries WHERE txn_id = NEW.ledger_txn;
+    IF n <> 2 OR ok <> 2 THEN
+        RAISE EXCEPTION 'btc_writeoffs: ledger transaction % does not move % from % to %', NEW.ledger_txn, NEW.value, loss, NEW.account;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER btc_writeoffs_insert_guard BEFORE INSERT ON btc_writeoffs FOR EACH ROW EXECUTE FUNCTION btc_writeoffs_insert_guard();
+
+-- VW1-fix3 P3-1: a change starts with no signed zone verdict either (the insert guard of 0049, with the verdict columns of this migration added).
+CREATE OR REPLACE FUNCTION change_requests_insert_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE f text[];
+BEGIN
+    IF NEW.status <> 'pending' OR NEW.approvals <> '[]'::jsonb OR NEW.zone_applied_at IS NOT NULL OR NEW.apply_error IS NOT NULL OR NEW.zone_result IS NOT NULL
+       OR NEW.zone_verdict_at IS NOT NULL OR NEW.zone_verdict_operators IS NOT NULL OR NEW.zone_verdict_kid IS NOT NULL OR NEW.zone_verdict_sig IS NOT NULL THEN
+        RAISE EXCEPTION 'change_requests: a change starts pending, with no approvals and no zone markers';
+    END IF;
+    IF NEW.hash <> sha256(NEW.canonical) THEN
+        RAISE EXCEPTION 'change_requests: hash is not the SHA-256 of canonical';
+    END IF;
+    f := change_canonical_fields(NEW.canonical);
+    IF f[1] <> NEW.id::text OR f[2] <> NEW.org OR f[3] <> NEW.kind OR f[4] <> NEW.requested_by
+       OR f[5] <> extract(epoch FROM NEW.created_at)::bigint::text OR f[6] <> extract(epoch FROM NEW.expires_at)::bigint::text
+       OR f[7]::jsonb <> NEW.payload THEN
+        RAISE EXCEPTION 'change_requests: the row does not say what its canonical bytes say';
+    END IF;
+    RETURN NEW;
+END $$;
+
 CREATE OR REPLACE FUNCTION change_requests_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org IS DISTINCT FROM OLD.org OR NEW.kind IS DISTINCT FROM OLD.kind

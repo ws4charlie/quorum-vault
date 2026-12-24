@@ -986,10 +986,11 @@ func TestWriteoffVerdictMissingAndAppliedTampered(t *testing.T) {
 		t.Fatalf("an applied write-off with a valid verdict: %+v", ck)
 	}
 	bypass(`UPDATE change_requests SET zone_verdict_operators = ARRAY['alice','carol'] WHERE id = $1`, id2)
-	if ck := writeoffVerdictsCheck(t, e.reconcile()); ck.OK || !strings.Contains(ck.Detail, id2+" (applied)") {
+	if ck := writeoffVerdictsCheck(t, e.reconcile()); ck.OK || !strings.Contains(ck.Detail, "(change "+id2+"): the zone verdict") {
 		t.Fatalf("an applied write-off with a changed verdict: %+v", ck)
 	}
-	if g := verdictInvalidMetric(t); g != "1" {
+	// two failures: the row's verdict (writeoff_verdicts) and the loss it books, no longer explained by a verified row (loss_account)
+	if g := verdictInvalidMetric(t); g != "2" {
 		t.Fatalf("qv_btc_writeoff_verdict_invalid %s", g)
 	}
 }
@@ -1041,5 +1042,148 @@ func TestWriteoffRefusedWithoutVerdictKeys(t *testing.T) {
 	code, out := e.request(rec, "k1")
 	if code != 503 || out["error"] != "writeoff_verdict_keys_off" {
 		t.Fatalf("%d %v", code, out)
+	}
+}
+
+// asCore runs q in a transaction under the real qv_core role (SET LOCAL ROLE): what someone with only the core's database rights can do.
+func (e *woEnv) asCore(q string, args ...any) error {
+	return InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(e.ctx, `SET LOCAL ROLE qv_core`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(e.ctx, q, args...)
+		return err
+	})
+}
+
+// pastTriggers runs q with triggers off (a database superuser's session_replication_role = replica).
+func (e *woEnv) pastTriggers(q string, args ...any) {
+	e.t.Helper()
+	if err := e.pastTriggersErr(q, args...); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *woEnv) pastTriggersErr(q string, args ...any) error {
+	return InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(e.ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+			return err
+		}
+		_, err := tx.Exec(e.ctx, q, args...)
+		return err
+	})
+}
+
+func checkNamed(t *testing.T, rep Report, name string) Check {
+	t.Helper()
+	for _, c := range rep.Checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no %s check in %+v", name, rep.Checks)
+	return Check{}
+}
+
+// VW1-fix3 P1 and fix3a: the forge paths of a role with only qv_core's rights. A bare ledger post writeoff:<record> (loss -> hot), which qv_core may write,
+// turns Reconcile red (loss_account) and pages; the row that would hide it is refused by the insert guard, whether it names an unrelated change or another
+// record's verified change. And should a row get past the guard (a superuser), writeoff_verdicts, driven from btc_writeoffs, turns red on it.
+func TestWriteoffForgeAsCoreTurnsReconcileRed(t *testing.T) {
+	e := newWoEnv(t)
+	hot := HotAccount(e.part)
+	loss := LossAccount("btc-reg", "BTC")
+	rec, op := e.lost(change.HoldingHot, 40_000)
+	// another record, written off properly: its change is applied and verified
+	rec2, _ := e.lost(change.HoldingHot, 50_000)
+	_, out := e.request(rec2, "k2")
+	id2 := out["change"].(string)
+	e.approve(id2, "alice", "cred-a")
+	e.approve(id2, "bob", "cred-b")
+	e.zone(id2, true, "")
+	if st := e.tick(id2); st != ChangeApplied {
+		t.Fatalf("the honest write-off: %s", st)
+	}
+	if ck := checkNamed(t, e.reconcile(), "loss_account"); !ck.OK || ck.Ledger != "-50000" {
+		t.Fatalf("loss_account after the honest write-off: %+v", ck)
+	}
+	// a gate_setting-like unrelated change id, and an approved but unverified write-off of rec
+	_, out = e.request(rec, "k1")
+	idOwn := out["change"].(string)
+
+	// 1. the bare post, as qv_core
+	txn := "writeoff:" + rec
+	if err := e.asCore(`INSERT INTO ledger_txns (id, kind) VALUES ($1, 'transfer')`, txn); err != nil {
+		t.Fatalf("qv_core ledger txn: %v", err)
+	}
+	if err := e.asCore(`INSERT INTO ledger_entries (txn_id, account_id, amount) VALUES ($1, $2, -40000), ($1, $3, 40000)`, txn, loss, hot); err != nil {
+		t.Fatalf("qv_core ledger entries: %v", err)
+	}
+	rep := e.reconcile()
+	if ck := checkNamed(t, rep, "loss_account"); ck.OK || !strings.Contains(ck.Detail, txn) || rep.Clean {
+		t.Fatalf("a bare ledger post: %+v clean=%v", ck, rep.Clean)
+	}
+	if g := verdictInvalidMetric(t); g == "0" {
+		t.Fatal("a bare ledger post does not page")
+	}
+	// 2. the row that would hide it, as qv_core: refused by the insert guard in every variant
+	ins := `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ($1, $2::uuid, $3, 'btc-reg', $4, 40000, $5)`
+	for name, tc := range map[string]struct{ change, want string }{
+		"an unrelated change id":           {"00000000-0000-0000-0000-00000000abcd", "is not a btc_writeoff change"},
+		"another record's verified change": {id2, "is not approved and verified by the zone"}, // applied already; still approved: TestBTCWriteoffsForgePathsAsCore
+		"its own change, not verified":     {idOwn, "is not approved and verified by the zone"},
+	} {
+		if err := e.asCore(ins, rec, tc.change, txn, op, hot); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want the insert guard's %q", name, err, tc.want)
+		}
+	}
+	// 3. past the guard (a superuser): another record's verified change is refused by btc_writeoffs' UNIQUE (change_id), it already has its row; the
+	// others reach the table, and writeoff_verdicts is red on the row while the loss account stays red
+	if err := e.pastTriggersErr(ins, rec, id2, txn, op, hot); err == nil || !strings.Contains(err.Error(), "btc_writeoffs_change_id_key") {
+		t.Errorf("another record's verified change, past the guard: err = %v, want the UNIQUE (change_id)", err)
+	}
+	for name, change := range map[string]string{"an unrelated change id": "00000000-0000-0000-0000-00000000abcd", "its own change, not verified": idOwn} {
+		t.Run(name, func(t *testing.T) {
+			if err := e.pastTriggersErr(ins, rec, change, txn, op, hot); err != nil {
+				t.Fatal(err)
+			}
+			rep := e.reconcile()
+			if ck := checkNamed(t, rep, "writeoff_verdicts"); ck.OK || !strings.Contains(ck.Detail, rec+" (change "+change+")") {
+				t.Fatalf("writeoff_verdicts: %+v", ck)
+			}
+			if ck := checkNamed(t, rep, "loss_account"); ck.OK {
+				t.Fatalf("loss_account: %+v", ck)
+			}
+			if rep.Clean {
+				t.Fatal("Reconcile is clean")
+			}
+			if err := e.pastTriggersErr(`DELETE FROM btc_writeoffs WHERE record_id = $1`, rec); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// VW1-fix3 P3-3: the zone refuses a change because it verified after the window ended (its signed time is past expires_at): the change is cancelled as
+// writeoff_unverified_expired, not writeoff_zone_refused. A refusal within the window stays writeoff_zone_refused (TestWriteoffZoneRefusalEndsCancelled).
+func TestWriteoffZoneRefusalAfterTheWindowIsUnverifiedExpired(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	c, err := e.s.GetChange(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := c.ExpiresAt.Add(time.Second).UTC()
+	e.zoneMark(id, false, "the approval window ended at "+c.ExpiresAt.UTC().Format(time.RFC3339), func(signed, stored *change.Verdict, _ *string, _ *[]byte) {
+		signed.VerifiedAt, stored.VerifiedAt = late, late
+	})
+	if st := e.tick(id); st != ChangeCancelled {
+		t.Fatalf("status %s", st)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_unverified_expired'`, id) != 1 {
+		t.Fatal("no change.cancelled with writeoff_unverified_expired")
 	}
 }

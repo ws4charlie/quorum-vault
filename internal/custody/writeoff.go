@@ -58,8 +58,8 @@ const (
 	// WriteoffVerdictInvalid: the stored verdict's signature does not verify (missing, forged, an unknown kid, or a field changed since the zone signed):
 	// nothing booked, an ALERT, Reconcile red. Tried again next tick; at the window's end the change is cancelled (writeoff_verdict_invalid).
 	WriteoffVerdictInvalid = "verdict_invalid"
-	WriteoffNotApproved  = "not_approved"  // still pending, or rejected, expired or cancelled
-	WriteoffOtherChain   = "other_chain"   // the core of another chain applies it
+	WriteoffNotApproved    = "not_approved" // still pending, or rejected, expired or cancelled
+	WriteoffOtherChain     = "other_chain"  // the core of another chain applies it
 )
 
 // WriteoffRequest is a request for a write-off: the record, and why. Everything else comes from the core's tables.
@@ -263,6 +263,9 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 			}
 			switch {
 			case why != "":
+			case zoneErr != nil && v.at != nil && v.at.After(c.ExpiresAt):
+				// the zone refused because it verified after the window ended (its signed time says so): the change expired unverified (VW1-fix3 P3-3)
+				reason, why = "writeoff_unverified_expired", "the zone did not verify the approvals by "+c.ExpiresAt.UTC().Format(time.RFC3339)+": "+*zoneErr
 			case zoneErr != nil:
 				reason, why = "writeoff_zone_refused", "the zone refused the approvals: "+*zoneErr
 			case zoneAt == nil && !s.Now().Before(c.ExpiresAt):
@@ -385,31 +388,74 @@ func (s *Service) checkVerdict(c Change, v storedVerdict) error {
 	return nil
 }
 
-// writeoffVerdictCheck is Reconcile's check of the zone verdicts (VW1-fix2a), on every run: every applied btc_writeoff of this chain, and every approved
-// one the zone has marked, must carry a verdict whose signature verifies under a key in writeoff_verdict_keys. A failure is a real difference (red, an
-// ALERT, qv_btc_writeoff_verdict_invalid above 0, which pages): a booked loss the zone never signed for, or a mark written without the zone's key.
+// writeoffVerdictCheck is Reconcile's check of the write-offs (VW1-fix2a, fix3), on every run, in two checks; any failure is a real difference (red, an
+// ALERT, qv_btc_writeoff_verdict_invalid above 0, which pages):
+//   - writeoff_verdicts, driven from btc_writeoffs (what is booked), not from change_requests: each row's change is an applied btc_writeoff whose payload
+//     says the row's chain, record, outpoint, value and account, its ledger transaction writeoff:<record> moved exactly that value from the loss account
+//     to that account, and its zone verdict verifies (checkVerdict). Approved changes the zone has marked are checked for their verdict too.
+//   - loss_account: per asset, the loss account's posted balance is minus the sum of the rows that passed, and every entry on it belongs to the
+//     writeoff:<record> transaction of a row that passed. A loss posted with no row, or with a row that fails, is named here.
 func (s *Service) writeoffVerdictCheck(ctx context.Context, rep *Report) error {
-	rows, err := s.Pool.Query(ctx, `SELECT id::text FROM change_requests WHERE kind = $1 AND payload->>'chain' = $2
-		AND (status = 'applied' OR (status = 'approved' AND (zone_applied_at IS NOT NULL OR apply_error IS NOT NULL OR zone_verdict_sig IS NOT NULL))) ORDER BY created_at, id`,
-		change.KindBTCWriteoff, s.Cfg.Chain)
+	type woRow struct {
+		record, change, txn, outpoint, account string
+		value                                  int64
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT record_id, change_id::text, ledger_txn, outpoint, account, value FROM btc_writeoffs WHERE chain = $1 ORDER BY record_id`, s.Cfg.Chain)
 	if err != nil {
 		return err
 	}
-	var ids []string
+	var wos []woRow
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var r woRow
+		if err := rows.Scan(&r.record, &r.change, &r.txn, &r.outpoint, &r.account, &r.value); err != nil {
 			rows.Close()
 			return err
 		}
-		ids = append(ids, id)
+		wos = append(wos, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
 	var bad []string
-	for _, id := range ids {
+	good := map[string]bool{}        // ledger txn ids of the rows that passed
+	goodSum := map[string]*big.Int{} // per loss account
+	for _, r := range wos {
+		why, asset, err := s.checkWriteoffRow(ctx, r.record, r.change, r.txn, r.outpoint, r.account, r.value)
+		if err != nil {
+			return err
+		}
+		if why != "" {
+			bad = append(bad, r.record+" (change "+r.change+"): "+why)
+			continue
+		}
+		good[r.txn] = true
+		la := lossAcct(s.Cfg.Chain, asset)
+		if goodSum[la] == nil {
+			goodSum[la] = new(big.Int)
+		}
+		goodSum[la].Add(goodSum[la], big.NewInt(r.value))
+	}
+	// approved changes with a mark: a verdict written without the zone's key pages before anything is booked on it
+	var marked []string
+	mrows, err := s.Pool.Query(ctx, `SELECT id::text FROM change_requests WHERE kind = $1 AND payload->>'chain' = $2 AND status = 'approved'
+		AND (zone_applied_at IS NOT NULL OR apply_error IS NOT NULL OR zone_verdict_sig IS NOT NULL) ORDER BY created_at, id`, change.KindBTCWriteoff, s.Cfg.Chain)
+	if err != nil {
+		return err
+	}
+	for mrows.Next() {
+		var id string
+		if err := mrows.Scan(&id); err != nil {
+			mrows.Close()
+			return err
+		}
+		marked = append(marked, id)
+	}
+	mrows.Close()
+	if err := mrows.Err(); err != nil {
+		return err
+	}
+	for _, id := range marked {
 		c, err := s.GetChange(ctx, id)
 		if err != nil {
 			return err
@@ -419,21 +465,135 @@ func (s *Service) writeoffVerdictCheck(ctx context.Context, rep *Report) error {
 			return err
 		}
 		if verr := s.checkVerdict(c, v); verr != nil {
-			bad = append(bad, id+" ("+c.Status+"): "+verr.Error())
+			bad = append(bad, "change "+id+" (approved): "+verr.Error())
 		}
 	}
-	setWriteoffVerdictInvalid(s.Cfg.Chain, len(bad))
-	ck := Check{Name: "writeoff_verdicts", Asset: s.Cfg.Native, Ledger: fmt.Sprint(len(ids)), Chain: fmt.Sprint(len(ids) - len(bad)), OK: len(bad) == 0,
-		Detail: fmt.Sprintf("%d write-off verdicts verify under the zone's verdict keys", len(ids))}
+	n := len(wos) + len(marked)
+	ck := Check{Name: "writeoff_verdicts", Asset: s.Cfg.Native, Ledger: fmt.Sprint(n), Chain: fmt.Sprint(n - len(bad)), OK: len(bad) == 0,
+		Detail: fmt.Sprintf("%d write-offs and %d marked changes: each row matches its applied change and its ledger transaction, and every zone verdict verifies", len(wos), len(marked))}
 	if len(bad) > 0 {
-		if len(bad) > 10 {
-			bad = append(bad[:10], fmt.Sprintf("and %d more", len(bad)-10))
-		}
-		ck.Detail = fmt.Sprintf("%d of %d write-off verdicts do not verify under the zone's verdict keys (written without the zone's key, changed since, or a kid no longer configured): %s",
-			len(bad), len(ids), strings.Join(bad, "; "))
+		ck.Detail = fmt.Sprintf("%d of %d write-offs or marked changes fail (a row not backed by its verified change, a ledger transaction that does not match, or a verdict written without the zone's key, changed since, or under a kid no longer configured): %s",
+			len(bad), n, strings.Join(firstN(bad, 10), "; "))
 	}
 	rep.add(ck)
+
+	// the loss accounts: only verified write-offs explain them
+	lossBad := 0
+	for _, sym := range s.Cfg.AssetList {
+		if sym != s.Cfg.Native {
+			continue
+		}
+		la := lossAcct(s.Cfg.Chain, sym)
+		posted, err := s.posted(ctx, la)
+		if err != nil {
+			return err
+		}
+		want := new(big.Int)
+		if goodSum[la] != nil {
+			want.Neg(goodSum[la])
+		}
+		// the entries too, not only the posted column: a post written straight into ledger_entries does not move posted
+		var entrySum string
+		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount), 0)::text FROM ledger_entries WHERE account_id = $1`, la).Scan(&entrySum); err != nil {
+			return err
+		}
+		erows, err := s.Pool.Query(ctx, `SELECT DISTINCT txn_id FROM ledger_entries WHERE account_id = $1 ORDER BY txn_id`, la)
+		if err != nil {
+			return err
+		}
+		var stray []string
+		for erows.Next() {
+			var txn string
+			if err := erows.Scan(&txn); err != nil {
+				erows.Close()
+				return err
+			}
+			if !good[txn] {
+				stray = append(stray, txn)
+			}
+		}
+		erows.Close()
+		if err := erows.Err(); err != nil {
+			return err
+		}
+		lc := Check{Name: "loss_account", Asset: sym, Subject: la, Ledger: posted.String(), Chain: want.String(), OK: posted.Cmp(want) == 0 && parseBig(entrySum).Cmp(want) == 0 && len(stray) == 0,
+			Detail: "the loss account is the sum of the verified write-offs"}
+		if !lc.OK {
+			lossBad++
+			lc.Detail = fmt.Sprintf("the loss account holds %s (its entries sum to %s), the verified write-offs explain %s", posted, entrySum, want)
+			if len(stray) > 0 {
+				lc.Detail += fmt.Sprintf("; %d ledger transactions on it have no write-off row that passed writeoff_verdicts: %s", len(stray), strings.Join(firstN(stray, 10), ", "))
+			}
+		}
+		rep.add(lc)
+	}
+	setWriteoffVerdictInvalid(s.Cfg.Chain, len(bad)+lossBad)
 	return nil
+}
+
+func firstN(xs []string, n int) []string {
+	if len(xs) <= n {
+		return xs
+	}
+	return append(append([]string(nil), xs[:n]...), fmt.Sprintf("and %d more", len(xs)-n))
+}
+
+// checkWriteoffRow checks one btc_writeoffs row against its change, its ledger transaction and the zone's verdict: the reason it fails, or "", and the
+// change's asset.
+func (s *Service) checkWriteoffRow(ctx context.Context, record, changeID, txn, outpoint, account string, value int64) (string, string, error) {
+	c, err := s.GetChange(ctx, changeID)
+	if errors.Is(err, ErrNotFound) {
+		return "the change does not exist", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if c.Kind != change.KindBTCWriteoff {
+		return "the change is a " + c.Kind + " change", "", nil
+	}
+	if c.Status != ChangeApplied {
+		return "the change is " + c.Status + ", not applied", "", nil
+	}
+	w, err := change.ParseBTCWriteoff(c.Payload)
+	if err != nil {
+		return "the change's payload does not read: " + err.Error(), "", nil
+	}
+	if w.Chain != s.Cfg.Chain || w.Record != record || w.Outpoint != outpoint || w.Value() != value || w.Account != account {
+		return fmt.Sprintf("the change says %s %s %s %d sats to %s", w.Chain, w.Record, w.Outpoint, w.Value(), w.Account), w.Asset, nil
+	}
+	if txn != "writeoff:"+record {
+		return "the ledger transaction is " + txn, w.Asset, nil
+	}
+	erows, err := s.Pool.Query(ctx, `SELECT account_id, amount::text FROM ledger_entries WHERE txn_id = $1`, txn)
+	if err != nil {
+		return "", "", err
+	}
+	entries := map[string]string{}
+	n := 0
+	for erows.Next() {
+		var a, amt string
+		if err := erows.Scan(&a, &amt); err != nil {
+			erows.Close()
+			return "", "", err
+		}
+		entries[a], n = amt, n+1
+	}
+	erows.Close()
+	if err := erows.Err(); err != nil {
+		return "", "", err
+	}
+	la := lossAcct(w.Chain, w.Asset)
+	if n != 2 || entries[la] != fmt.Sprint(-value) || entries[account] != fmt.Sprint(value) {
+		return fmt.Sprintf("ledger transaction %s does not move %d from %s to %s", txn, value, la, account), w.Asset, nil
+	}
+	v, err := readVerdict(ctx, s.Pool, changeID)
+	if err != nil {
+		return "", "", err
+	}
+	if verr := s.checkVerdict(c, v); verr != nil {
+		return "the zone verdict: " + verr.Error(), w.Asset, nil
+	}
+	return "", w.Asset, nil
 }
 
 // writeoffRecheck checks the payload against the tables again, under the record's lock: the reason it can no longer be applied, or "".

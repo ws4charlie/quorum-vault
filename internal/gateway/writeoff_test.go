@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -173,6 +174,16 @@ func TestWriteoffRetiredAndRotatedOperators(t *testing.T) {
 		!strings.Contains(err.Error(), "1 valid signatures") {
 		t.Errorf("a retired operator past its bound: %v", err)
 	}
+	// VW1-fix3 P3-2: the change was created before the bound, but the zone verifies after it: the retired key no longer counts (a backdated created_at
+	// cannot stretch its window)
+	build(created + 60)
+	if _, _, err := r.cfg.VerifyWriteoff(r.signed(e, r.pkApproval(e, old, "alice", webauthntest.Options{}), r.edApproval(e)), now.Add(2*time.Minute)); err == nil ||
+		!strings.Contains(err.Error(), "1 valid signatures") {
+		t.Errorf("a retired operator, the zone's clock past its bound: %v", err)
+	}
+	if _, _, err := r.cfg.VerifyWriteoff(r.signed(e, r.pkApproval(e, old, "alice", webauthntest.Options{}), r.edApproval(e)), now); err != nil {
+		t.Errorf("a retired operator, the zone's clock within its bound: %v", err)
+	}
 }
 
 type fakeWoSource struct {
@@ -288,6 +299,17 @@ func TestLoadVerdictKey(t *testing.T) {
 	if err != nil || v.Kid != "zone-1" || !v.Key.Equal(own) || !strings.HasPrefix(v.Fingerprint(), "SHA256:") {
 		t.Fatalf("own key: %v %v", v, err)
 	}
+	// VW1-fix3 P3-4: like the HSM PIN file, no group write bit and no world bit (0440 and 0600 pass)
+	for mode, ok := range map[os.FileMode]bool{0o600: true, 0o400: true, 0o440: true, 0o640: true, 0o660: false, 0o604: false, 0o644: false, 0o666: false} {
+		p := write(fmt.Sprintf("mode-%o.key", mode), own.Seed())
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: p}
+		if _, err := LoadVerdictKey(&cfg); (err == nil) != ok || (err != nil && !strings.Contains(err.Error(), "mode")) {
+			t.Errorf("mode %04o: %v", mode, err)
+		}
+	}
 	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: write("op.key", r.edPriv.Seed())}
 	if _, err := LoadVerdictKey(&cfg); err == nil || !strings.Contains(err.Error(), "operator") {
 		t.Fatalf("an operator's key: %v", err)
@@ -302,5 +324,50 @@ func TestLoadVerdictKey(t *testing.T) {
 	cfg.WriteoffVerdict = &VerdictKeyFile{Kid: "zone-1", PrivateKeyFile: filepath.Join(dir, "bad.key")}
 	if _, err := LoadVerdictKey(&cfg); err == nil {
 		t.Fatal("a file that is not a seed")
+	}
+}
+
+// flakyMark fails the first n marks (the database was away): the verifier verifies again next round.
+type flakyMark struct {
+	*fakeWoSource
+	fail int
+}
+
+func (f *flakyMark) MarkWriteoff(ctx context.Context, id string, m WriteoffMark) (bool, error) {
+	if f.fail > 0 {
+		f.fail--
+		return false, errors.New("the business database is away")
+	}
+	return f.fakeWoSource.MarkWriteoff(ctx, id, m)
+}
+
+// VW1-fix3 P3-1: a change whose mark keeps failing is recorded once, not every round, and the mark that finally takes carries the recorded time (so the
+// signed verdict is the one the zone's audit chain describes). A different verdict later (the window ended since) is recorded once more.
+func TestWriteoffVerifierRecordsAVerdictOnce(t *testing.T) {
+	r := newEnvRig(t)
+	good := r.woGood()
+	id := woID(t, good)
+	src := &flakyMark{fakeWoSource: &fakeWoSource{pending: []PendingChange{{ID: id, Envelope: good}}, marks: map[string]string{}}, fail: 3}
+	signer := testVerdictSigner(t)
+	t0 := r.clock()
+	for i := 0; i < 4; i++ {
+		_, _ = VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, signer, t0.Add(time.Duration(i)*5*time.Second), slog.Default())
+	}
+	var n int
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE type = $1 AND payload->>'change_id' = $2`, EventWriteoffVerified, id).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("writeoff.verified records: %d %v, want 1", n, err)
+	}
+	m := src.signed[id]
+	if src.marks[id] != "ok" || !m.VerifiedAt.Equal(t0.UTC().Truncate(time.Second)) {
+		t.Fatalf("the mark: %v at %v, want the first round's time %v", src.marks[id], m.VerifiedAt, t0.UTC().Truncate(time.Second))
+	}
+	// past the window the verdict is a refusal: recorded once more, then not again
+	late := &flakyMark{fakeWoSource: &fakeWoSource{pending: []PendingChange{{ID: id, Envelope: good}}, marks: map[string]string{}}, fail: 1}
+	f, _ := change.Parse(good.Canonical)
+	for i := 0; i < 2; i++ {
+		_, _ = VerifyPendingWriteoffs(context.Background(), late, r.guard, r.cfg, signer, f.ExpiresAt.Add(time.Minute+time.Duration(i)*5*time.Second), slog.Default())
+	}
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT count(*) FROM audit_log WHERE type = $1 AND payload->>'change_id' = $2`, EventWriteoffRefused, id).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("writeoff.refused records: %d %v, want 1", n, err)
 	}
 }

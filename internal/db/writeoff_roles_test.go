@@ -2,8 +2,11 @@ package db_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/db/dbtest"
 )
@@ -18,12 +21,14 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 		`INSERT INTO assets (chain, symbol, decimals, min_deposit) VALUES ('btc-r', 'BTC', 8, 1000)`,
 		`INSERT INTO ledger_accounts (id, kind, chain, asset, allow_negative) VALUES ('hot:r', 'hot', 'btc-r', 'BTC', true), ('loss:btc-r:BTC', 'loss', 'btc-r', 'BTC', true)`,
 		`INSERT INTO ledger_txns (id, kind) VALUES ('writeoff:bcd-r', 'transfer'), ('writeoff:bcd-s', 'transfer'), ('other:bcd-t', 'transfer')`,
+		`INSERT INTO ledger_entries (txn_id, account_id, amount) VALUES ('writeoff:bcd-r', 'loss:btc-r:BTC', -5), ('writeoff:bcd-r', 'hot:r', 5),
+		 ('writeoff:bcd-s', 'loss:btc-r:BTC', -5), ('writeoff:bcd-s', 'hot:r', 5)`,
 		`INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, resolution, resolved_by, reason, resolved_at)
 		 VALUES ('bcd-r', 'btc-r', 'aa:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now()),
 		        ('bcd-s', 'btc-r', 'bb:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now()),
 		        ('bcd-t', 'btc-r', 'cc:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now())`,
-		changeInsertSQL("00000000-0000-0000-0000-0000000000a1", "btc_writeoff", `{}`, nil),
-		changeInsertSQL("00000000-0000-0000-0000-0000000000a2", "btc_writeoff", `{}`, nil),
+		changeInsertSQL("00000000-0000-0000-0000-0000000000a1", "btc_writeoff", woPayload("bcd-r", "aa:0", 5), nil),
+		changeInsertSQL("00000000-0000-0000-0000-0000000000a2", "btc_writeoff", woPayload("bcd-s", "bb:0", 5), nil),
 		changeInsertSQL("00000000-0000-0000-0000-0000000000a3", "noop", `{}`, nil),
 		`UPDATE change_requests SET status = 'approved'`,
 	} {
@@ -47,9 +52,17 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 	refused(`UPDATE change_requests SET status = 'rejected' `+a1, "may not move from approved to rejected")
 
 	c := as(t, pool, core)
-	allowed(t, c, core.role, `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '00000000-0000-0000-0000-0000000000a1', 'writeoff:bcd-r', 'btc-r', 'aa:0', 5, 'hot:r')`)
+	rowA1 := `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '00000000-0000-0000-0000-0000000000a1', 'writeoff:bcd-r', 'btc-r', 'aa:0', 5, 'hot:r')`
+	// VW1-fix3 P1 (c): no row before the zone has verified the change
+	if _, err := c.Exec(ctx, rowA1); err == nil || !strings.Contains(err.Error(), "is not approved and verified by the zone") {
+		t.Fatalf("a row before the zone's mark: %v", err)
+	}
+	// the change's own rule still holds on its own: a row written past the insert guard (by the owner, triggers off) does not let it become applied unverified
+	ownerBypass(t, pool, rowA1)
 	refused(`UPDATE change_requests SET status = 'applied' `+a1, "applied only after the zone verified")
+	ownerBypass(t, pool, `DELETE FROM btc_writeoffs`)
 	allowed(t, as(t, pool, gateway), gateway.role, `SELECT zone_writeoff_mark('00000000-0000-0000-0000-0000000000a1', true, NULL, now(), ARRAY['alice','bob'], 'zone-1', decode(repeat('ab', 64), 'hex'))`)
+	allowed(t, c, core.role, rowA1)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'applied' `+a1)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'cancelled' WHERE id = '00000000-0000-0000-0000-0000000000a2'`)
 	allowed(t, c, core.role, `SELECT count(*) FROM btc_writeoffs`)
@@ -63,8 +76,8 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-t', '00000000-0000-0000-0000-0000000000a2', 'other:bcd-t', 'btc-r', 'cc:0', 5, 'hot:r')`:    "btc_writeoffs_check",
 		`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-s', '00000000-0000-0000-0000-0000000000a2', 'writeoff:bcd-s', 'btc-r', 'bb:0', 0, 'hot:r')`: "btc_writeoffs_value_check",
 	} {
-		if _, err := c.Exec(ctx, q); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("core: %s: err = %v, want %q", q, err, want)
+		if err := ownerBypassErr(pool, q); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("past the guard: %s: err = %v, want %q", q, err, want)
 		}
 	}
 	refused(`UPDATE btc_writeoffs SET value = 6`, "btc_writeoffs is append-only")
@@ -297,5 +310,107 @@ func TestZoneWriteoffVerdictColumns(t *testing.T) {
 			t.Errorf("%s rewritten under the flag: %v", col, err)
 		}
 		_ = tx.Rollback(ctx)
+	}
+}
+
+// woPayload is a btc_writeoff payload with the fields the btc_writeoffs insert guard compares (chain btc-r, account hot:r, asset BTC).
+func woPayload(record, outpoint string, value int) string {
+	return fmt.Sprintf(`{"account":"hot:r","asset":"BTC","chain":"btc-r","outpoint":"%s","record":"%s","value_sats":"%d"}`, outpoint, record, value)
+}
+
+// ownerBypassErr runs q as the owner with triggers off (session_replication_role = replica, a superuser's right): what a database superuser could write.
+// Constraints still hold.
+func ownerBypassErr(pool *pgxpool.Pool, q string) error {
+	ctx := context.Background()
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SET LOCAL session_replication_role = replica`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, q); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func ownerBypass(t *testing.T, pool *pgxpool.Pool, q string) {
+	t.Helper()
+	if err := ownerBypassErr(pool, q); err != nil {
+		t.Fatalf("%s: %v", q, err)
+	}
+}
+
+// VW1-fix3 P1 and fix3a 2: the forge paths of a role with only qv_core's rights, run as the real qv_core login. The insert guard refuses a row that names
+// an unrelated change, another record's verified change, a change the zone has not verified, a payload or ledger transaction that does not match. A bare
+// ledger post writeoff:<record> with no row is not refused by the database (qv_core may post): custody's Reconcile turns red on it
+// (TestWriteoffForgeAsCoreTurnsReconcileRed).
+func TestBTCWriteoffsForgePathsAsCore(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	const (
+		unrelated = "00000000-0000-0000-0000-0000000000d1" // a gate_setting change, approved
+		woR2      = "00000000-0000-0000-0000-0000000000d2" // record bcd-r2's write-off, verified by the zone
+		woUnmark  = "00000000-0000-0000-0000-0000000000d3" // record bcd-r's write-off, approved, not verified
+	)
+	for _, q := range []string{
+		`INSERT INTO assets (chain, symbol, decimals, min_deposit) VALUES ('btc-r', 'BTC', 8, 1000)`,
+		`INSERT INTO ledger_accounts (id, kind, chain, asset, allow_negative) VALUES ('hot:r', 'hot', 'btc-r', 'BTC', true), ('loss:btc-r:BTC', 'loss', 'btc-r', 'BTC', true)`,
+		`INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, resolution, resolved_by, reason, resolved_at)
+		 VALUES ('bcd-r', 'btc-r', 'aa:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now()),
+		        ('bcd-r2', 'btc-r', 'bb:0', 'row_gone_no_attempt', 'reconcile', 'resolved', 'spent', 'a', 'r', now())`,
+		changeInsertSQL(unrelated, "gate_setting", `{}`, nil),
+		changeInsertSQL(woR2, "btc_writeoff", woPayload("bcd-r2", "bb:0", 7), nil),
+		changeInsertSQL(woUnmark, "btc_writeoff", woPayload("bcd-r", "aa:0", 5), nil),
+		`UPDATE change_requests SET status = 'approved'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := as(t, pool, gateway).Exec(ctx, `SELECT zone_writeoff_mark('`+woR2+`', true, NULL`+verdictArgs+`)`); err != nil {
+		t.Fatal(err)
+	}
+	c := as(t, pool, core)
+	// step 1 of the attack, as qv_core: post writeoff:bcd-r loss -> hot. The database allows it (qv_core books); Reconcile is what catches a post alone.
+	for _, q := range []string{
+		`INSERT INTO ledger_txns (id, kind) VALUES ('writeoff:bcd-r', 'transfer')`,
+		`INSERT INTO ledger_entries (txn_id, account_id, amount) VALUES ('writeoff:bcd-r', 'loss:btc-r:BTC', -5), ('writeoff:bcd-r', 'hot:r', 5)`,
+	} {
+		if _, err := c.Exec(ctx, q); err != nil {
+			t.Fatalf("qv_core: %s: %v (the ledger post itself is the core's right; Reconcile catches it)", q, err)
+		}
+	}
+	row := func(change string, value int, outpoint string) string {
+		return fmt.Sprintf(`INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '%s', 'writeoff:bcd-r', 'btc-r', '%s', %d, 'hot:r')`,
+			change, outpoint, value)
+	}
+	// step 2, every variant refused by the insert guard
+	for name, tc := range map[string]struct{ q, want string }{
+		"an unrelated change id":               {row(unrelated, 5, "aa:0"), "is not a btc_writeoff change"},
+		"a change id that does not exist":      {row("00000000-0000-0000-0000-0000000000ff", 5, "aa:0"), "is not a btc_writeoff change"},
+		"another record's verified change":     {row(woR2, 5, "aa:0"), "does not say what change"},
+		"another record's change, its numbers": {row(woR2, 7, "bb:0"), "does not say what change"},
+		"its own change, not verified":         {row(woUnmark, 5, "aa:0"), "is not approved and verified by the zone"},
+	} {
+		if _, err := c.Exec(ctx, tc.q); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want the insert guard's %q", name, err, tc.want)
+		}
+	}
+	// its own change once verified, but a ledger transaction that moved another amount: refused too
+	if _, err := as(t, pool, gateway).Exec(ctx, `SELECT zone_writeoff_mark('`+woUnmark+`', true, NULL`+verdictArgs+`)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, `INSERT INTO ledger_entries (txn_id, account_id, amount) VALUES ('writeoff:bcd-r', 'loss:btc-r:BTC', -1), ('writeoff:bcd-r', 'hot:r', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, row(woUnmark, 5, "aa:0")); err == nil || !strings.Contains(err.Error(), "does not move 5") {
+		t.Errorf("a ledger transaction that does not match: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM btc_writeoffs`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("rows written: %d %v", n, err)
 	}
 }
