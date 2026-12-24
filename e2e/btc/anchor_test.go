@@ -204,7 +204,7 @@ func (d *anchorDrift) disjointRefused() string {
 	var status, reason string
 	s.waitFor(60*time.Second, "the zone decides the disjoint transaction", func() bool {
 		return s.pool.QueryRow(s.ctx, `SELECT status, COALESCE(reject_reason,'') FROM sign_jobs WHERE id=$1`, j.ID).Scan(&status, &reason) == nil &&
-			status != "pending" && status != "claimed"
+			(status == signjob.StatusDone || status == signjob.StatusRejected || status == signjob.StatusFailed)
 	})
 	if status != "rejected" {
 		s.t.Fatalf("the disjoint transaction is %s (%s)", status, reason)
