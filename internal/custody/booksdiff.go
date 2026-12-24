@@ -122,6 +122,8 @@ func setBooksChainDiffs(chainName string, counts map[string]int, at time.Time) {
 type writeoffPending struct {
 	n    int
 	sats int64
+	// unverifiedSecs is the age of the oldest approved write-off the zone has not verified yet (0: none): the zone is down or behind (VW2).
+	unverifiedSecs float64
 }
 
 var writeoffGauge = struct {
@@ -193,6 +195,11 @@ func writeWriteoffMetrics(w io.Writer) {
 	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_pending_sats gauge")
 	for _, c := range chains {
 		fmt.Fprintf(w, "qv_btc_writeoff_pending_sats{chain=%q} %d\n", c, writeoffGauge.byChain[c].sats)
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_writeoff_unverified_seconds How long the oldest approved Bitcoin write-off has waited for the zone to verify its approvals (0: none waits).")
+	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_unverified_seconds gauge")
+	for _, c := range chains {
+		fmt.Fprintf(w, "qv_btc_writeoff_unverified_seconds{chain=%q} %g\n", c, writeoffGauge.byChain[c].unverifiedSecs)
 	}
 }
 

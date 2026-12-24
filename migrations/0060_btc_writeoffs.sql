@@ -34,7 +34,8 @@ GRANT SELECT, INSERT ON btc_writeoffs TO qv_core;
 -- The change state machine, extended for btc_writeoff:
 --   approved -> cancelled: the core's apply found the record, the row or the value changed since the request (or the output already written off), so
 --     the change ends there with the reason audited (change.cancelled); it never stays approved;
---   approved -> applied: only together with its btc_writeoffs row (the same transaction writes both).
+--   approved -> applied: only together with its btc_writeoffs row (the same transaction writes both), and only after the zone verified it (below);
+--   the zone markers (zone_applied_at for verified, apply_error for refused) only through zone_writeoff_mark.
 CREATE OR REPLACE FUNCTION change_requests_immutable() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
     IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org IS DISTINCT FROM OLD.org OR NEW.kind IS DISTINCT FROM OLD.kind
@@ -45,8 +46,12 @@ BEGIN
         RAISE EXCEPTION 'change_requests: only status, approvals and updated_at may change (the zone markers have their own rule)';
     END IF;
     IF (NEW.zone_applied_at IS DISTINCT FROM OLD.zone_applied_at OR NEW.apply_error IS DISTINCT FROM OLD.apply_error OR NEW.zone_result IS DISTINCT FROM OLD.zone_result) THEN
-        IF OLD.kind NOT IN ('gate_setting', 'dkg_authorization', 'shard_activation') OR OLD.status <> 'approved' OR OLD.zone_applied_at IS NOT NULL OR OLD.apply_error IS NOT NULL OR OLD.zone_result IS NOT NULL THEN
-            RAISE EXCEPTION 'change_requests: the zone markers are written once, on an approved gate_setting, dkg_authorization or shard_activation change';
+        IF OLD.kind NOT IN ('gate_setting', 'dkg_authorization', 'shard_activation', 'btc_writeoff') OR OLD.status <> 'approved' OR OLD.zone_applied_at IS NOT NULL OR OLD.apply_error IS NOT NULL OR OLD.zone_result IS NOT NULL THEN
+            RAISE EXCEPTION 'change_requests: the zone markers are written once, on an approved gate_setting, dkg_authorization, shard_activation or btc_writeoff change';
+        END IF;
+        -- a write-off's zone verdict is written by zone_writeoff_mark only (the gateway's function), never by an UPDATE of the columns
+        IF OLD.kind = 'btc_writeoff' AND (NEW.zone_result IS NOT NULL OR current_setting('qv.zone_writeoff_mark', true) IS DISTINCT FROM OLD.id::text) THEN
+            RAISE EXCEPTION 'change_requests: the zone verdict of a btc_writeoff is written only by zone_writeoff_mark';
         END IF;
     END IF;
     IF NEW.status IS DISTINCT FROM OLD.status AND NOT (
@@ -74,6 +79,9 @@ BEGIN
         IF NOT EXISTS (SELECT 1 FROM btc_writeoffs WHERE change_id = OLD.id) THEN
             RAISE EXCEPTION 'change_requests: a btc_writeoff change is applied only together with its write-off (btc_writeoffs)';
         END IF;
+        IF OLD.zone_applied_at IS NULL OR OLD.apply_error IS NOT NULL THEN
+            RAISE EXCEPTION 'change_requests: a btc_writeoff change is applied only after the zone verified its approvals (zone_writeoff_mark)';
+        END IF;
     END IF;
     IF NEW.approvals IS DISTINCT FROM OLD.approvals THEN
         IF OLD.status <> 'pending' THEN
@@ -90,3 +98,33 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
+
+-- VW2: the zone verifies a write-off's approvals at the signature level, independently of the core (internal/gateway/writeoff.go). The gateway reads the approved,
+-- unmarked write-offs through this view and records its verdict with zone_writeoff_mark; the core books a write-off only after a mark that verified. Only the
+-- gateway's role may call the function, and the trigger above refuses the markers of a btc_writeoff written any other way.
+CREATE VIEW zone_writeoff_changes WITH (security_barrier) AS
+    SELECT id, org, canonical, hash, approvals, expires_at
+    FROM change_requests
+    WHERE kind = 'btc_writeoff' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
+
+CREATE FUNCTION zone_writeoff_mark(p_id uuid, p_ok boolean, p_error text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+DECLARE n int;
+BEGIN
+    IF p_ok AND p_error IS NOT NULL THEN
+        RAISE EXCEPTION 'a write-off is either verified or refused';
+    END IF;
+    IF NOT p_ok AND (p_error IS NULL OR p_error = '') THEN
+        RAISE EXCEPTION 'a refusal needs its reason';
+    END IF;
+    PERFORM set_config('qv.zone_writeoff_mark', p_id::text, true);
+    UPDATE change_requests
+       SET zone_applied_at = CASE WHEN p_ok THEN now() END, apply_error = CASE WHEN p_ok THEN NULL ELSE left(p_error, 512) END, updated_at = now()
+     WHERE id = p_id AND kind = 'btc_writeoff' AND status = 'approved' AND zone_applied_at IS NULL AND apply_error IS NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    PERFORM set_config('qv.zone_writeoff_mark', '', true);
+    RETURN n = 1;
+END $$;
+REVOKE ALL ON FUNCTION zone_writeoff_mark(uuid, boolean, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION zone_writeoff_mark(uuid, boolean, text) TO qv_gateway;
+GRANT SELECT ON zone_writeoff_changes TO qv_gateway;

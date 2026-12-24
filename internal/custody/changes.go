@@ -324,9 +324,6 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 		if ap.Actor == c.RequestedBy {
 			return ErrSelfApproval
 		}
-		if err := sameIdentityRule(c, ap); err != nil {
-			return err
-		}
 		if late, err = s.expireIfLate(ctx, tx, &c); err != nil || late {
 			out = c
 			return err
@@ -391,9 +388,6 @@ func (s *Service) AddChangeApproval(ctx context.Context, id string, ap ChangeApp
 	}
 	if err == nil && superseded {
 		return out, ErrGateChangeSuperseded
-	}
-	if err == nil {
-		out = s.afterWriteoffApproval(ctx, out) // a btc_writeoff at its quorum is applied now, by the core of its chain (writeoff.go)
 	}
 	return out, err
 }

@@ -120,3 +120,18 @@ tests:
               summary: "A Bitcoin output resolved spent has awaited its write-off for 24 hours"
               description: "1 resolved spent outputs are still in the ledger, so Reconcile is not Clean (awaiting_writeoff lists them). Request a write-off of each with POST /v2/btc/writeoffs and have two other people approve it (docs/runbooks/btc-books-vs-chain.md)."
       - {eval_time: 25h30m, alertname: QVBtcWriteoffPending, exp_alerts: []}
+  - interval: 5m
+    input_series:
+      # the zone has not verified a write-off: the age grows 300 s per sample for 2 h, then a verdict
+      - series: 'qv_btc_writeoff_unverified_seconds{job="qv-core",chain="btc"}'
+        values: '0+300x24 0x12'
+    alert_rule_test:
+      - {eval_time: 1h, alertname: QVBtcWriteoffUnverified, exp_alerts: []}
+      - eval_time: 1h15m
+        alertname: QVBtcWriteoffUnverified
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "An approved Bitcoin write-off has waited more than an hour for the zone to verify it"
+              description: "The oldest approved write-off has waited 1h 15m 0s for the signing zone's verdict, so nothing is booked. Check that qv-gateway runs with an operators section and a change_org, and its log for the write-off verifier (docs/runbooks/btc-books-vs-chain.md)."
+      - {eval_time: 2h30m, alertname: QVBtcWriteoffUnverified, exp_alerts: []}

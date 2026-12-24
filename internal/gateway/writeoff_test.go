@@ -1,0 +1,218 @@
+package gateway
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn"
+	"github.com/ws4charlie/quorum-vault/internal/webauthn/webauthntest"
+)
+
+// SIMULATED passkeys (webauthntest). VW2: the zone verifies a btc_writeoff change's approvals at the signature level, on its own operators, and records its verdict.
+
+type woOpt struct {
+	org, kind, requester, payloadRequester string
+	expires                                time.Time
+}
+
+// woEnvelope builds the canonical bytes of a btc_writeoff change (no approvals yet).
+func (r *envRig) woEnvelope(o woOpt) GateEnvelope {
+	r.t.Helper()
+	if o.org == "" {
+		o.org = envOrg
+	}
+	if o.kind == "" {
+		o.kind = ChangeKindBTCWriteoff
+	}
+	if o.requester == "" {
+		o.requester = "ops"
+	}
+	if o.payloadRequester == "" {
+		o.payloadRequester = o.requester
+	}
+	now := r.clock().UTC().Truncate(time.Second)
+	if o.expires.IsZero() {
+		o.expires = now.Add(24 * time.Hour)
+	}
+	w := change.BTCWriteoff{Chain: "btc", Record: "bcd-1", Outpoint: strings.Repeat("ab", 32) + ":0", ValueSats: "30000000", Asset: "BTC", Partition: "p1",
+		Holding: change.HoldingHot, Reason: "spent outside", Incident: "INC-1", RequestedBy: o.payloadRequester}
+	w.Account = change.HoldingAccount(w.Holding, w.Chain, w.Asset, w.Partition)
+	pj, err := json.Marshal(w)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	canon, err := change.Canonical(change.Header{ID: uuid.NewString(), Org: o.org, Kind: o.kind, RequestedBy: o.requester, CreatedAt: now, ExpiresAt: o.expires}, pj)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return GateEnvelope{Canonical: canon}
+}
+
+func (r *envRig) woGood() GateEnvelope {
+	env := r.woEnvelope(woOpt{})
+	return r.signed(env, r.edApproval(env), r.pkApproval(env, r.pk, "alice", webauthntest.Options{}))
+}
+
+func TestWriteoffVerifyAndRefusals(t *testing.T) {
+	r := newEnvRig(t)
+	now := r.clock()
+	hash, ops, err := r.cfg.VerifyWriteoff(r.woGood(), now)
+	if err != nil || strings.Join(ops, ",") != "op-ed,op-pk" || len(hash) != 32 {
+		t.Fatalf("a valid quorum (an Ed25519 operator and a passkey operator): %v %v", ops, err)
+	}
+	other := r.woEnvelope(woOpt{})
+	cases := map[string]struct {
+		env  func() GateEnvelope
+		want string
+	}{
+		"a forged Ed25519 signature (over other bytes)": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(other), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
+		}, "1 valid signatures"},
+		"a passkey assertion with a wrong challenge": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(other, r.pk, "alice", webauthntest.Options{}))
+		}, "1 valid signatures"},
+		"a wrong origin": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{Origin: "https://evil.example"}))
+		}, "1 valid signatures"},
+		"a wrong RP ID": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{RPID: "evil.example"}))
+		}, "1 valid signatures"},
+		"no user verification": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{NoUV: true}))
+		}, "1 valid signatures"},
+		"a signature by the requester": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{requester: "eve"})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
+		}, "is the requester"},
+		"one operator twice": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
+		}, "1 valid signatures"},
+		"an approver who is not a zone operator": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}), r.pkApproval(e, r.pk, "zed", webauthntest.Options{}))
+		}, "approver zed not a zone operator"},
+		"no approvals": {func() GateEnvelope { return r.woEnvelope(woOpt{}) }, "no approvals"},
+		"another kind": {func() GateEnvelope { e := r.good(envOpt{}); return e }, "not btc_writeoff"},
+		"another org":  {func() GateEnvelope { e := r.woEnvelope(woOpt{org: "org-2"}); return r.signed(e, r.edApproval(e)) }, "not this zone's"},
+		"a window too long": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{expires: now.Add(8 * 24 * time.Hour)})
+			return r.signed(e, r.edApproval(e))
+		}, "longer than"},
+		"a payload naming another requester": {func() GateEnvelope {
+			e := r.woEnvelope(woOpt{payloadRequester: "the-cfo"})
+			return r.signed(e, r.edApproval(e), r.pkApproval(e, r.pk, "alice", webauthntest.Options{}))
+		}, `names requester "the-cfo"`},
+	}
+	for name, c := range cases {
+		_, ops, err := r.cfg.VerifyWriteoff(c.env(), now)
+		if !errors.Is(err, ErrWriteoffRefused) || !strings.Contains(err.Error(), c.want) || ops != nil {
+			t.Errorf("%s: %v %v, want a refusal with %q", name, ops, err, c.want)
+		}
+	}
+	// the approval window ended
+	if _, _, err := r.cfg.VerifyWriteoff(r.woGood(), now.Add(25*time.Hour)); !errors.Is(err, ErrWriteoffRefused) || !strings.Contains(err.Error(), "window ended") {
+		t.Errorf("after the window: %v", err)
+	}
+	// the quorum is never below two, whatever min_operators says
+	r.cfg.Operators.Min = 1
+	e := r.woEnvelope(woOpt{})
+	if _, _, err := r.cfg.VerifyWriteoff(r.signed(e, r.edApproval(e)), now); !errors.Is(err, ErrWriteoffRefused) || !strings.Contains(err.Error(), "at least 2") {
+		t.Errorf("one operator with min_operators 1: %v", err)
+	}
+}
+
+// One person with two credentials (a retired passkey and its replacement) counts once; a retired operator's approval counts only for a write-off created at
+// or before its retired_after.writeoff.
+func TestWriteoffRetiredAndRotatedOperators(t *testing.T) {
+	r := newEnvRig(t)
+	now := r.clock()
+	old := webauthntest.New(t, webauthn.ES256, waRP, waOrigin)
+	edPub := r.edPriv.Public().(ed25519.PublicKey)
+	build := func(bound int64) {
+		t.Helper()
+		retired := passkeyFile(old, "alice")
+		retired.RetiredAfter = &RetiredAfter{Writeoff: bound}
+		oc, err := (&OperatorsFile{Keys: map[string]OperatorFile{"a-old": retired, "op-pk": passkeyFile(r.pk, "alice"), "op-ed": edFile(edPub, "eve"),
+			"op-3": passkeyFile(r.third, "carol")}, MinOperators: 2}).build(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.cfg.Operators = oc
+	}
+	created := now.UTC().Truncate(time.Second).Unix()
+	build(created + 3600) // the old passkey still counts for this change
+	e := r.woEnvelope(woOpt{})
+	if _, _, err := r.cfg.VerifyWriteoff(r.signed(e, r.pkApproval(e, old, "alice", webauthntest.Options{}), r.pkApproval(e, r.pk, "alice", webauthntest.Options{})), now); err == nil ||
+		!strings.Contains(err.Error(), "1 valid signatures") {
+		t.Errorf("one person, two credentials: %v", err)
+	}
+	if _, ops, err := r.cfg.VerifyWriteoff(r.signed(e, r.pkApproval(e, old, "alice", webauthntest.Options{}), r.edApproval(e)), now); err != nil || strings.Join(ops, ",") != "a-old,op-ed" {
+		t.Errorf("a retired operator within its bound: %v %v", ops, err)
+	}
+	build(created - 1) // retired before the change was created
+	if _, _, err := r.cfg.VerifyWriteoff(r.signed(e, r.pkApproval(e, old, "alice", webauthntest.Options{}), r.edApproval(e)), now); err == nil ||
+		!strings.Contains(err.Error(), "1 valid signatures") {
+		t.Errorf("a retired operator past its bound: %v", err)
+	}
+}
+
+type fakeWoSource struct {
+	pending []PendingChange
+	marks   map[string]string // id -> "ok" or the reason
+}
+
+func (f *fakeWoSource) PendingWriteoffs(context.Context) ([]PendingChange, error) {
+	return f.pending, nil
+}
+func (f *fakeWoSource) MarkWriteoff(_ context.Context, id string, ok bool, reason string) (bool, error) {
+	if ok {
+		reason = "ok"
+	}
+	f.marks[id] = reason
+	return true, nil
+}
+
+// A round: each pending write-off gets its verdict recorded in the zone's own audit chain (writeoff.verified with the change hash and the operators, or
+// writeoff.refused with the reason), then the mark.
+func TestWriteoffVerifierRecordsThenMarks(t *testing.T) {
+	r := newEnvRig(t)
+	good := r.woGood()
+	bad := r.woEnvelope(woOpt{})
+	bad = r.signed(bad, r.edApproval(bad), r.pkApproval(bad, r.pk, "zed", webauthntest.Options{}))
+	src := &fakeWoSource{pending: []PendingChange{{ID: "c-good", Envelope: good}, {ID: "c-bad", Envelope: bad}}, marks: map[string]string{}}
+	n, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, r.clock(), slog.Default())
+	if err != nil || n != 2 {
+		t.Fatalf("round: %d %v", n, err)
+	}
+	if src.marks["c-good"] != "ok" || src.marks["c-bad"] != "approver zed not a zone operator" {
+		t.Fatalf("marks %v", src.marks)
+	}
+	h := sha256.Sum256(good.Canonical)
+	var ops string
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'operators' FROM audit_log WHERE type = $1 AND payload->>'change_id' = 'c-good' AND payload->>'change_hash' = $2`,
+		EventWriteoffVerified, hex.EncodeToString(h[:])).Scan(&ops); err != nil || ops != `["op-ed", "op-pk"]` {
+		t.Fatalf("writeoff.verified: %q %v", ops, err)
+	}
+	var reason string
+	if err := r.guard.Querier().QueryRow(context.Background(), `SELECT payload->>'reason' FROM audit_log WHERE type = $1 AND payload->>'change_id' = 'c-bad'`, EventWriteoffRefused).Scan(&reason); err != nil ||
+		reason != "approver zed not a zone operator" {
+		t.Fatalf("writeoff.refused: %q %v", reason, err)
+	}
+}

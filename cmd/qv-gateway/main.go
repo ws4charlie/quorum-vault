@@ -206,6 +206,12 @@ func run(log *slog.Logger) error {
 		return err
 	}
 
+	// The zone's verification of btc_writeoff changes (internal/gateway/writeoff.go, VW2): approved write-offs pulled from the business database, their approvals
+	// verified against this zone's operators, the verdict recorded in this guard database and marked on the change. The core books a write-off only after a
+	// mark that verified. Nothing is forwarded, so it runs without Kafka.
+	if cfg.Operators != nil && cfg.ChangeOrg != "" {
+		go gateway.RunWriteoffVerifier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, 5*time.Second, log)
+	}
 	if *brokers == "" {
 		log.Error("ALERT no -brokers: this zone's audit chain heads are not published, so a truncated or rewritten chain cannot be detected from outside the database")
 	}

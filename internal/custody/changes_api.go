@@ -51,8 +51,6 @@ func (a *API) failChange(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, ErrSelfApproval):
 		status, code, msg = http.StatusForbidden, "self_approval", "the requester of a change cannot approve it"
-	case errors.Is(err, ErrSameIdentity):
-		status, code, msg = http.StatusForbidden, "same_identity", err.Error()
 	case errors.Is(err, ErrChangeExpired):
 		status, code, msg = http.StatusConflict, "expired", "the change request has expired"
 	case errors.Is(err, ErrGateChangeSuperseded):

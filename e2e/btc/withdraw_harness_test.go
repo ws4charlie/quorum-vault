@@ -130,6 +130,18 @@ func (s *system) setupWithdrawals(o opts) {
 			Assets: map[string]gateway.AssetFile{"BTC": asset}}},
 	}
 	s.feeCapsZone(&gf, o)
+	if o.console { // VW2: the zone verifies write-off approvals by alice and bob
+		if gf.Operators == nil {
+			gf.Operators = &gateway.OperatorsFile{Keys: map[string]gateway.OperatorFile{}, MinOperators: 2}
+		}
+		s.woKeys = map[string]ed25519.PrivateKey{}
+		for _, who := range []string{"alice", "bob"} {
+			pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+			s.woKeys[who] = priv
+			gf.Operators.Keys["wo-"+who] = gateway.OperatorFile{PublicKey: hex.EncodeToString(pub), Identity: who}
+		}
+		gf.ChangeOrg = "e2e-org"
+	}
 	s.gwFile = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")
 	writeJSONFile(t, s.gwPath, gf)

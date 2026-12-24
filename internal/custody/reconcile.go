@@ -444,6 +444,7 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 	for _, p := range pendW {
 		val := big.NewInt(p.value)
 		wp.sats += p.value
+		wp.unverifiedSecs = max(wp.unverifiedSecs, p.unverifiedSecs)
 		switch {
 		case p.deposit:
 			depW.Add(depW, val)
@@ -612,7 +613,16 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 				recs = append(recs, fmt.Sprintf("and %d more", wp.n-10))
 				break
 			}
-			recs = append(recs, p.record+" ("+p.outpoint+", "+fmt.Sprint(p.value)+" sats)")
+			st := ""
+			switch p.zone {
+			case "unverified":
+				st = fmt.Sprintf(", awaiting zone verification for %.0fs", p.unverifiedSecs)
+			case "verified":
+				st = ", verified by the zone, applied at the next tick"
+			case "refused":
+				st = ", refused by the zone, cancelled at the next tick"
+			}
+			recs = append(recs, p.record+" ("+p.outpoint+", "+fmt.Sprint(p.value)+" sats"+st+")")
 		}
 		aw.Detail = fmt.Sprintf("%d resolved spent outputs, %d sats, are still in the ledger: request a write-off of each with POST /v2/btc/writeoffs (docs/runbooks/btc-books-vs-chain.md): %s",
 			wp.n, wp.sats, strings.Join(recs, ", "))

@@ -1,7 +1,6 @@
 package custody
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +8,7 @@ import (
 	"log/slog"
 	"math/big"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -45,17 +45,16 @@ var (
 	// ErrWriteoffNoTimer is returned when this core's Reconcile timer is off (reconcile.interval: off): nothing would retry a write-off left approved by a
 	// core that stopped between the last approval and the apply.
 	ErrWriteoffNoTimer = errors.New("custody: write-offs need the core's Reconcile timer (reconcile.interval is off): it applies a write-off left approved")
-	// ErrSameIdentity is returned when a passkey that approved a change for one person approves it for another: one person counts once.
-	ErrSameIdentity = errors.New("custody: this passkey already approved the change for another person; one person counts once")
 )
 
 // Write-off apply outcomes.
 const (
-	WriteoffApplied     = "applied"      // this call posted it
-	WriteoffAlready     = "already"      // applied before: nothing to do
-	WriteoffCancelled   = "cancelled"    // the re-check failed: the change is cancelled, the reason audited
-	WriteoffNotApproved = "not_approved" // still pending, or rejected, expired or cancelled
-	WriteoffOtherChain  = "other_chain"  // the core of another chain applies it
+	WriteoffApplied      = "applied"       // this call posted it
+	WriteoffAlready      = "already"       // applied before: nothing to do
+	WriteoffCancelled    = "cancelled"     // the zone refused it, its window ended unverified, or the re-check failed: cancelled, the reason audited
+	WriteoffAwaitingZone = "awaiting_zone" // approved, the zone has not verified it yet: nothing booked, tried again next tick
+	WriteoffNotApproved  = "not_approved"  // still pending, or rejected, expired or cancelled
+	WriteoffOtherChain   = "other_chain"   // the core of another chain applies it
 )
 
 // WriteoffRequest is a request for a write-off: the record, and why. Everything else comes from the core's tables.
@@ -202,39 +201,11 @@ func (s *Service) RequestBTCWriteoff(ctx context.Context, r WriteoffRequest) (Ch
 		}})
 }
 
-// sameIdentityRule refuses, for a btc_writeoff change, an approval whose passkey already approved it for another person: approvals count distinct people
-// (the token's subject), and one credential is one person, so it cannot be a second approval under another name.
-func sameIdentityRule(c Change, ap ChangeApproval) error {
-	if c.Kind != change.KindBTCWriteoff || ap.WebAuthn == nil {
-		return nil
-	}
-	for _, a := range c.Approvals {
-		if a.Actor != ap.Actor && a.WebAuthn != nil && bytes.Equal(a.WebAuthn.CredentialID, ap.WebAuthn.CredentialID) {
-			return ErrSameIdentity
-		}
-	}
-	return nil
-}
-
-// afterWriteoffApproval applies a btc_writeoff change that an approval just moved to approved, when this core serves its chain, and returns the change as
-// stored after it. An error is logged and the change returned as it was: it stays approved and the Reconcile timer applies it (ApplyApprovedWriteoffs).
-func (s *Service) afterWriteoffApproval(ctx context.Context, c Change) Change {
-	if c.Kind != change.KindBTCWriteoff || c.Status != ChangeApproved || s.Cfg.Family != FamilyBTC {
-		return c
-	}
-	if _, err := s.ApplyBTCWriteoff(ctx, c.ID); err != nil {
-		slog.Error("btc write-off: the apply after the last approval failed; the Reconcile timer applies it", "chain", s.Cfg.Chain, "change", c.ID, "error", err.Error())
-		return c
-	}
-	if got, err := s.GetChange(ctx, c.ID); err == nil {
-		return got
-	}
-	return c
-}
-
 // ApplyBTCWriteoff applies an approved btc_writeoff change of this core's chain in one transaction: the re-check, the ledger Transfer, the btc_writeoffs row,
-// the change to applied, and the audit events (btc_output.written_off, change.applied). A failed re-check cancels the change instead (change.cancelled with
-// the reason). It returns the outcome; a change that is applied already, not approved, or of another chain changes nothing.
+// the change to applied, and the audit events (btc_output.written_off, change.applied). It runs only on the zone's word (VW2): the zone's verdict, read under
+// the change's row lock, must say verified. A zone refusal, an approval window that ended with no verdict, or a failed re-check cancels the change instead
+// (change.cancelled with the reason). No verdict yet changes nothing (WriteoffAwaitingZone). A change that is applied already, not approved, or of another
+// chain changes nothing either.
 func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, error) {
 	var outcome, why string
 	var w change.BTCWriteoff
@@ -261,8 +232,29 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 		} else if w.Chain != s.Cfg.Chain {
 			outcome = WriteoffOtherChain
 			return nil
-		} else if why, err = s.writeoffRecheck(ctx, tx, w, c.RequestedBy); err != nil {
-			return err
+		}
+		reason := "writeoff_recheck_failed"
+		var zoneAt *time.Time
+		var zoneErr *string
+		if why == "" {
+			// the zone's verdict, under the row lock lockChange took: only zone_writeoff_mark (the gateway's) writes it
+			if err := tx.QueryRow(ctx, `SELECT zone_applied_at, apply_error FROM change_requests WHERE id = $1`, id).Scan(&zoneAt, &zoneErr); err != nil {
+				return err
+			}
+			switch {
+			case zoneErr != nil:
+				reason, why = "writeoff_zone_refused", "the zone refused the approvals: "+*zoneErr
+			case zoneAt == nil && !s.Now().Before(c.ExpiresAt):
+				reason, why = "writeoff_unverified_expired", "the zone did not verify the approvals by "+c.ExpiresAt.UTC().Format(time.RFC3339)
+			case zoneAt == nil:
+				outcome = WriteoffAwaitingZone
+				return nil
+			}
+		}
+		if why == "" {
+			if why, err = s.writeoffRecheck(ctx, tx, w, c.RequestedBy); err != nil {
+				return err
+			}
 		}
 		if why != "" {
 			if _, err := tx.Exec(ctx, `UPDATE change_requests SET status = 'cancelled', updated_at = now() WHERE id = $1 AND status = 'approved'`, id); err != nil {
@@ -270,7 +262,7 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 			}
 			outcome = WriteoffCancelled
 			return auditEvent(ctx, tx, id, "change.cancelled", map[string]any{"actor": "system", "change": id, "change_id": id, "kind": c.Kind, "requested_by": c.RequestedBy,
-				"reason": "writeoff_recheck_failed", "detail": why, "record": w.Record})
+				"reason": reason, "detail": why, "record": w.Record})
 		}
 		txn := "writeoff:" + w.Record
 		if err := s.Led.Transfer(ctx, tx, ledger.TransferReq{ID: txn, From: lossAcct(w.Chain, w.Asset), To: w.Account, Amount: big.NewInt(w.Value()),
@@ -290,7 +282,7 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 		}
 		if err := auditEvent(ctx, tx, w.Outpoint, "btc_output.written_off", map[string]any{"chain": w.Chain, "record": w.Record, "change": id, "ledger_txn": txn,
 			"value": w.ValueSats, "account": w.Account, "loss_account": lossAcct(w.Chain, w.Asset), "incident": w.Incident, "reason": w.Reason,
-			"requested_by": c.RequestedBy, "approvers": approvers}); err != nil {
+			"requested_by": c.RequestedBy, "approvers": approvers, "zone_verified_at": zoneAt.UTC().Format(time.RFC3339)}); err != nil {
 			return err
 		}
 		outcome = WriteoffApplied
@@ -303,7 +295,7 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 	case WriteoffApplied:
 		slog.Info("btc output written off", "chain", w.Chain, "outpoint", w.Outpoint, "value", w.ValueSats, "account", w.Account, "change", id, "record", w.Record)
 	case WriteoffCancelled:
-		slog.Warn("btc write-off cancelled: the apply re-check failed", "chain", s.Cfg.Chain, "change", id, "record", w.Record, "reason", why)
+		slog.Warn("btc write-off cancelled (zone refusal, no zone verdict by expiry, or the apply re-check)", "chain", s.Cfg.Chain, "change", id, "record", w.Record, "reason", why)
 	}
 	return outcome, nil
 }
@@ -389,13 +381,21 @@ type pendingWriteoff struct {
 	record, outpoint, partition, address string
 	value                                int64
 	deposit, cold                        bool
+	// zone is the state of the record's approved write-off change, if any: "" none, "unverified" (the zone has not verified it yet), "verified"
+	// (the next tick applies it), "refused" (the next tick cancels it); unverifiedSecs is how long it has been approved without a verdict.
+	zone           string
+	unverifiedSecs float64
 }
 
 // pendingWriteoffs lists this chain's resolved spent records whose output is spent and not written off.
 func (s *Service) pendingWriteoffs(ctx context.Context) ([]pendingWriteoff, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT d.id, d.outpoint, u.partition_id, COALESCE(u.address, ''), u.value, u.deposit, u.cold
+	rows, err := s.Pool.Query(ctx, `SELECT d.id, d.outpoint, u.partition_id, COALESCE(u.address, ''), u.value, u.deposit, u.cold,
+		  CASE WHEN c.id IS NULL THEN '' WHEN c.apply_error IS NOT NULL THEN 'refused' WHEN c.zone_applied_at IS NOT NULL THEN 'verified' ELSE 'unverified' END,
+		  CASE WHEN c.id IS NOT NULL AND c.zone_applied_at IS NULL AND c.apply_error IS NULL THEN GREATEST(EXTRACT(EPOCH FROM now() - c.updated_at), 0) ELSE 0 END::float8
 		FROM btc_books_chain_diffs d
 		JOIN btc_utxos u ON u.chain = d.chain AND u.txid = split_part(d.outpoint, ':', 1) AND u.vout::text = split_part(d.outpoint, ':', 2)
+		LEFT JOIN LATERAL (SELECT id, zone_applied_at, apply_error, updated_at FROM change_requests
+		  WHERE kind = 'btc_writeoff' AND status = 'approved' AND payload ->> 'record' = d.id AND payload ->> 'chain' = d.chain ORDER BY created_at DESC LIMIT 1) c ON true
 		WHERE d.chain = $1 AND d.status = 'resolved' AND d.resolution = 'spent' AND u.status = 'spent'
 		  AND NOT EXISTS (SELECT 1 FROM btc_writeoffs w WHERE w.record_id = d.id)
 		ORDER BY d.id`, s.Cfg.Chain)
@@ -406,7 +406,7 @@ func (s *Service) pendingWriteoffs(ctx context.Context) ([]pendingWriteoff, erro
 	var out []pendingWriteoff
 	for rows.Next() {
 		var p pendingWriteoff
-		if err := rows.Scan(&p.record, &p.outpoint, &p.partition, &p.address, &p.value, &p.deposit, &p.cold); err != nil {
+		if err := rows.Scan(&p.record, &p.outpoint, &p.partition, &p.address, &p.value, &p.deposit, &p.cold, &p.zone, &p.unverifiedSecs); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

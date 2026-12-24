@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +170,32 @@ func (e *woEnv) approve(id, who, cred string) (int, map[string]any) {
 	return w.Code, out
 }
 
+// zone records the zone's verdict on the change as the gateway does (zone_writeoff_mark; the test pool owns the function).
+func (e *woEnv) zone(id string, ok bool, reason string) {
+	e.t.Helper()
+	var r *string
+	if !ok {
+		r = &reason
+	}
+	var marked bool
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, id, ok, r).Scan(&marked); err != nil || !marked {
+		e.t.Fatalf("zone mark of %s: %v %v", id, marked, err)
+	}
+}
+
+// tick is the Reconcile timer's apply step; status is the change's status after it.
+func (e *woEnv) tick(id string) string {
+	e.t.Helper()
+	if _, err := e.s.ApplyApprovedWriteoffs(e.ctx); err != nil {
+		e.t.Fatal(err)
+	}
+	c, err := e.s.GetChange(e.ctx, id)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c.Status
+}
+
 func (e *woEnv) reconcile() Report {
 	e.t.Helper()
 	rep, err := e.s.Reconcile(e.ctx)
@@ -270,6 +298,14 @@ func TestWriteoffRequestRefusals(t *testing.T) {
 	id := out["change"].(string)
 	e.approve(id, "alice", "cred-alice")
 	e.approve(id, "bob", "cred-bob")
+	// approved, awaiting the zone: still a live change
+	if code, dup := e.request(rec, "k4"); code != 409 || !strings.Contains(fmt.Sprint(dup), "awaiting approval") {
+		t.Fatalf("while awaiting the zone: %d %v", code, dup)
+	}
+	e.zone(id, true, "")
+	if st := e.tick(id); st != ChangeApplied {
+		t.Fatalf("tick: %s", st)
+	}
 	if code, again := e.request(rec, "k3"); code != 409 || !strings.Contains(fmt.Sprint(again), "already written off") {
 		t.Fatalf("after the write-off: %d %v", code, again)
 	}
@@ -321,8 +357,9 @@ func TestWriteoffPayloadIsBuiltServerSide(t *testing.T) {
 	}
 }
 
-// The quorum: two distinct people, never the requester; one person counts once whatever passkey they use, and one passkey is one person. At the
-// quorum the core applies it: the Transfer, the row, applied, audited; the ledger invariants hold and the customer is untouched. A repeat apply changes nothing.
+// The quorum: two distinct people, never the requester; one person counts once whatever passkey they use. At the quorum the change is approved and
+// nothing is booked until the zone verified it (VW2; one passkey for two people is the zone's check now). After the zone's mark, the timer's tick applies
+// it: the Transfer, the row, applied, audited; the ledger invariants hold and the customer is untouched. A repeat apply changes nothing.
 func TestWriteoffQuorumApplyAndRepeat(t *testing.T) {
 	e := newWoEnv(t)
 	rec, op := e.lost(change.HoldingHot, 10_000_000)
@@ -339,10 +376,6 @@ func TestWriteoffQuorumApplyAndRepeat(t *testing.T) {
 	if code, r := e.approve(id, "alice", "cred-alice-2"); code != 200 || r["status"] != "pending" {
 		t.Fatalf("alice's second passkey: %d %v", code, r)
 	}
-	// alice's passkey under another name: refused
-	if code, r := e.approve(id, "mallory", "cred-alice-2"); code != 403 || r["error"] != "same_identity" {
-		t.Fatalf("one passkey for two people: %d %v", code, r)
-	}
 	c, _ := e.s.GetChange(e.ctx, id)
 	if len(c.Approvals) != 1 || c.Status != ChangePending {
 		t.Fatalf("after alice: %+v", c)
@@ -351,8 +384,19 @@ func TestWriteoffQuorumApplyAndRepeat(t *testing.T) {
 		t.Fatal("one approval of two booked something")
 	}
 	code, r := e.approve(id, "bob", "cred-bob")
-	if code != 200 || r["status"] != "applied" {
+	if code != 200 || r["status"] != "approved" {
 		t.Fatalf("bob: %d %v", code, r)
+	}
+	// approved, not verified by the zone: the tick books nothing
+	if st := e.tick(id); st != ChangeApproved || e.posted(HotAccount(e.part)) != -10_000_000 || e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 {
+		t.Fatalf("applied without the zone's mark: %s", st)
+	}
+	if o, err := e.s.ApplyBTCWriteoff(e.ctx, id); err != nil || o != WriteoffAwaitingZone {
+		t.Fatalf("apply before the mark: %s %v", o, err)
+	}
+	e.zone(id, true, "")
+	if st := e.tick(id); st != ChangeApplied {
+		t.Fatalf("after the zone's mark: %s", st)
 	}
 	if got := e.posted(HotAccount(e.part)); got != 0 {
 		t.Fatalf("hot posted %d after the write-off, want 0", got)
@@ -423,8 +467,16 @@ func TestWriteoffReconcileRedThenClean(t *testing.T) {
 			_, out := e.request(rec, "k1")
 			id := out["change"].(string)
 			e.approve(id, "alice", "cred-a")
-			if code, r := e.approve(id, "bob", "cred-b"); code != 200 || r["status"] != "applied" {
+			if code, r := e.approve(id, "bob", "cred-b"); code != 200 || r["status"] != "approved" {
 				t.Fatalf("bob: %d %v", code, r)
+			}
+			// approved, awaiting the zone: still red, and the detail says so
+			if aw := checkOf(e.reconcile(), "awaiting_writeoff"); aw.OK || !strings.Contains(aw.Detail, "awaiting zone verification") {
+				t.Fatalf("awaiting the zone: %+v", aw)
+			}
+			e.zone(id, true, "")
+			if st := e.tick(id); st != ChangeApplied {
+				t.Fatalf("tick: %s", st)
 			}
 			rep = e.reconcile()
 			if !rep.Clean {
@@ -471,8 +523,10 @@ func TestWriteoffRecheckFailureEndsCancelled(t *testing.T) {
 	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_utxos SET status='reserved' WHERE owner_id=$1`, rec); err != nil {
 		t.Fatal(err)
 	}
-	if code, r := e.approve(id, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
-		t.Fatalf("bob: %d %v", code, r)
+	e.approve(id, "bob", "cred-b")
+	e.zone(id, true, "")
+	if st := e.tick(id); st != ChangeCancelled {
+		t.Fatalf("tick: %s", st)
 	}
 	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_recheck_failed'
 		AND payload->>'detail' LIKE '%reserved, not spent%'`, id) != 1 {
@@ -497,8 +551,14 @@ func TestWriteoffRecheckFailureEndsCancelled(t *testing.T) {
 	e.approve(first, "alice", "cred-a")
 	e.approve(first, "bob", "cred-b")
 	e.approve(second.ID, "alice", "cred-a")
-	if code, r := e.approve(second.ID, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
-		t.Fatalf("the second change: %d %v", code, r)
+	e.approve(second.ID, "bob", "cred-b")
+	e.zone(first, true, "")
+	if st := e.tick(first); st != ChangeApplied {
+		t.Fatalf("the first change: %s", st)
+	}
+	e.zone(second.ID, true, "")
+	if st := e.tick(second.ID); st != ChangeCancelled {
+		t.Fatalf("the second change: %s", st)
 	}
 	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'detail' LIKE '%already written off by change '||$2::text`, second.ID, first) != 1 {
 		t.Fatal("the second change's reason is not audited")
@@ -508,7 +568,7 @@ func TestWriteoffRecheckFailureEndsCancelled(t *testing.T) {
 	}
 }
 
-// A core that stops between the approval's commit and the apply leaves the change approved: the Reconcile timer applies it at its next tick (and only once).
+// A core that stops between the zone's mark and the apply leaves the change approved and verified: the Reconcile timer applies it at its next tick (and only once).
 func TestWriteoffApprovedButNotAppliedIsAppliedByTheTimer(t *testing.T) {
 	e := newWoEnv(t)
 	rec, _ := e.lost(change.HoldingDeposit, 31_000)
@@ -523,6 +583,7 @@ func TestWriteoffApprovedButNotAppliedIsAppliedByTheTimer(t *testing.T) {
 	if rep := e.reconcile(); rep.Clean { // Reconcile itself only reads
 		t.Fatal("Clean before the apply")
 	}
+	e.zone(id, true, "")
 	if ran, err := e.s.reconcileOnce(e.ctx); err != nil || !ran {
 		t.Fatalf("timer tick: %v %v", ran, err)
 	}
@@ -610,8 +671,10 @@ func TestWriteoffRecheckCoversEveryField(t *testing.T) {
 			}
 			before := e.posted(change.HoldingAccount(tc.holding, e.s.Cfg.Chain, btc.Native, e.part))
 			e.approve(forged.ID, "alice", "cred-a")
-			if code, r := e.approve(forged.ID, "bob", "cred-b"); code != 200 || r["status"] != "cancelled" {
-				t.Fatalf("bob: %d %v", code, r)
+			e.approve(forged.ID, "bob", "cred-b")
+			e.zone(forged.ID, true, "") // the zone verified the signatures; the core's re-check is what stops the payload
+			if st := e.tick(forged.ID); st != ChangeCancelled {
+				t.Fatalf("tick: %s", st)
 			}
 			if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1
 				AND payload->>'reason'='writeoff_recheck_failed' AND strpos(payload->>'detail', $2) > 0`, forged.ID, tc.detail) != 1 {
@@ -643,4 +706,78 @@ func TestWriteoffRefusedWhileTheReconcileTimerIsOff(t *testing.T) {
 	if code, out := e.request(rec, "k1"); code != 201 {
 		t.Fatalf("timer on: %d %v", code, out)
 	}
+}
+
+// VW2: the zone refuses the approvals (apply_error set by zone_writeoff_mark): the next tick cancels the change with writeoff_zone_refused and the zone's
+// reason, nothing is booked, and the record awaits a new request.
+func TestWriteoffZoneRefusalEndsCancelled(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	e.zone(id, false, "approver bob not a zone operator")
+	if aw := checkOf(e.reconcile(), "awaiting_writeoff"); !strings.Contains(aw.Detail, "refused by the zone") {
+		t.Fatalf("detail: %s", aw.Detail)
+	}
+	if st := e.tick(id); st != ChangeCancelled {
+		t.Fatalf("tick: %s", st)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_zone_refused'
+		AND payload->>'detail' LIKE '%approver bob not a zone operator%'`, id) != 1 {
+		t.Fatal("no change.cancelled with writeoff_zone_refused")
+	}
+	if e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 || e.posted(HotAccount(e.part)) != -40_000 {
+		t.Fatal("a refused write-off booked something")
+	}
+	if code, r := e.request(rec, "k2"); code != 201 {
+		t.Fatalf("a new request after the refusal: %d %v", code, r)
+	}
+}
+
+// VW2 (b): an approved write-off the zone has not marked by its expiry is cancelled at the next tick with writeoff_unverified_expired; before the expiry it
+// waits, and the metric shows how long it has waited.
+func TestWriteoffUnverifiedPastExpiryEndsCancelled(t *testing.T) {
+	e := newWoEnv(t)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE change_requests SET updated_at = now() - interval '2 hours' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.tick(id); st != ChangeApproved {
+		t.Fatalf("before the expiry: %s", st)
+	}
+	e.reconcile()
+	var m bytes.Buffer
+	WriteBooksChainMetrics(&m)
+	re := regexp.MustCompile(`qv_btc_writeoff_unverified_seconds\{chain="btc-reg"\} (\d+)`)
+	if g := re.FindStringSubmatch(m.String()); g == nil || atoi(g[1]) < 7200 || atoi(g[1]) > 7500 {
+		t.Fatalf("unverified seconds:\n%s", m.String())
+	}
+	c, _ := e.s.GetChange(e.ctx, id)
+	e.s.Now = func() time.Time { return c.ExpiresAt.Add(time.Second) }
+	if st := e.tick(id); st != ChangeCancelled {
+		t.Fatalf("after the expiry: %s", st)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_unverified_expired'`, id) != 1 {
+		t.Fatal("no change.cancelled with writeoff_unverified_expired")
+	}
+	if e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 {
+		t.Fatal("booked")
+	}
+	e.reconcile()
+	m.Reset()
+	WriteBooksChainMetrics(&m)
+	if !strings.Contains(m.String(), `qv_btc_writeoff_unverified_seconds{chain="btc-reg"} 0`) {
+		t.Fatalf("unverified seconds after:\n%s", m.String())
+	}
+}
+
+func atoi(s string) int {
+	n, _ := strconv.Atoi(s)
+	return n
 }

@@ -195,6 +195,9 @@ func ApplyPending(ctx context.Context, src ApplierSource, g *Guard, cfg *Config,
 		return merr
 	}
 	for _, p := range pending {
+		if kindOf(p.Envelope) == ChangeKindBTCWriteoff { // verified by VerifyPendingWriteoffs, never applied in the zone nor forwarded
+			continue
+		}
 		// What the cosigners could not take is refused before the gateway holds it: an envelope too large to forward would leave the gateway on a version the
 		// cosigners can never get.
 		payload, merr := json.Marshal(p.Envelope)

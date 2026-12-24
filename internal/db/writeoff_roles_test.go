@@ -48,6 +48,8 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 
 	c := as(t, pool, core)
 	allowed(t, c, core.role, `INSERT INTO btc_writeoffs (record_id, change_id, ledger_txn, chain, outpoint, value, account) VALUES ('bcd-r', '00000000-0000-0000-0000-0000000000a1', 'writeoff:bcd-r', 'btc-r', 'aa:0', 5, 'hot:r')`)
+	refused(`UPDATE change_requests SET status = 'applied' `+a1, "applied only after the zone verified")
+	allowed(t, as(t, pool, gateway), gateway.role, `SELECT zone_writeoff_mark('00000000-0000-0000-0000-0000000000a1', true, NULL)`)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'applied' `+a1)
 	allowed(t, c, core.role, `UPDATE change_requests SET status = 'cancelled' WHERE id = '00000000-0000-0000-0000-0000000000a2'`)
 	allowed(t, c, core.role, `SELECT count(*) FROM btc_writeoffs`)
@@ -79,7 +81,7 @@ func TestBTCWriteoffsGrantsAndChangeRules(t *testing.T) {
 // change_requests_immutable would otherwise have reset any setting it had.
 func TestBTCWriteoffTriggerFunctionsPinSearchPath(t *testing.T) {
 	pool := dbtest.New(t)
-	for _, fn := range []string{"btc_writeoffs_append_only", "change_requests_immutable"} {
+	for _, fn := range []string{"btc_writeoffs_append_only", "change_requests_immutable", "zone_writeoff_mark"} {
 		var cfg string
 		if err := pool.QueryRow(context.Background(), `SELECT COALESCE(array_to_string(proconfig, ';'), '') FROM pg_proc WHERE proname = $1`, fn).Scan(&cfg); err != nil {
 			t.Fatal(fn, err)
@@ -88,4 +90,121 @@ func TestBTCWriteoffTriggerFunctionsPinSearchPath(t *testing.T) {
 			t.Errorf("%s: proconfig %q", fn, cfg)
 		}
 	}
+}
+
+// VW2 and condition (d): the zone's verdict on a btc_writeoff is written only by zone_writeoff_mark, which only the gateway's role may call. The core and the
+// worker cannot call it nor write the columns; even the owner's plain UPDATE of the columns is refused by the trigger. The view lists only approved, unmarked
+// btc_writeoff changes, and only the gateway reads it. A mark is written once.
+func TestZoneWriteoffMarkRules(t *testing.T) {
+	pool := dbtest.New(t)
+	ctx := context.Background()
+	ids := map[string]string{"wo1": "00000000-0000-0000-0000-0000000000b1", "wo2": "00000000-0000-0000-0000-0000000000b2", "wo3": "00000000-0000-0000-0000-0000000000b3",
+		"pending": "00000000-0000-0000-0000-0000000000b4", "gate": "00000000-0000-0000-0000-0000000000b5"}
+	for _, q := range []string{
+		changeInsertSQL(ids["wo1"], "btc_writeoff", `{}`, nil),
+		changeInsertSQL(ids["wo2"], "btc_writeoff", `{}`, nil),
+		changeInsertSQL(ids["wo3"], "btc_writeoff", `{}`, nil),
+		changeInsertSQL(ids["pending"], "btc_writeoff", `{}`, nil),
+		changeInsertSQL(ids["gate"], "gate_setting", `{}`, nil),
+		`UPDATE change_requests SET status = 'approved' WHERE id <> '` + ids["pending"] + `'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	listed := func() []string {
+		t.Helper()
+		rows, err := as(t, pool, gateway).Query(ctx, `SELECT id::text FROM zone_writeoff_changes ORDER BY id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var id string
+			_ = rows.Scan(&id)
+			out = append(out, id)
+		}
+		return out
+	}
+	if got := strings.Join(listed(), ","); got != ids["wo1"]+","+ids["wo2"]+","+ids["wo3"] {
+		t.Fatalf("view lists %s", got)
+	}
+	// (d) the generic write paths: the core and the worker cannot write the columns nor call the function
+	for _, s := range []service{core, worker} {
+		c := as(t, pool, s)
+		denied(t, c, s.role, `UPDATE change_requests SET zone_applied_at = now() WHERE id = '`+ids["wo1"]+`'`)
+		denied(t, c, s.role, `UPDATE change_requests SET apply_error = 'x' WHERE id = '`+ids["wo1"]+`'`)
+		denied(t, c, s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL)`)
+		denied(t, c, s.role, `SELECT count(*) FROM zone_writeoff_changes`)
+	}
+	for _, s := range []service{relay, archive} {
+		denied(t, as(t, pool, s), s.role, `SELECT zone_writeoff_mark('`+ids["wo1"]+`', true, NULL)`)
+	}
+	// even the owner (who holds every column privilege) cannot write the verdict of a btc_writeoff with an UPDATE, nor by setting the function's flag for another change
+	for _, q := range []string{
+		`UPDATE change_requests SET zone_applied_at = now() WHERE id = '` + ids["wo1"] + `'`,
+		`UPDATE change_requests SET apply_error = 'forged' WHERE id = '` + ids["wo1"] + `'`,
+		`UPDATE change_requests SET zone_result = '{}'::jsonb WHERE id = '` + ids["wo1"] + `'`,
+	} {
+		if _, err := pool.Exec(ctx, q); err == nil || !strings.Contains(err.Error(), "written only by zone_writeoff_mark") {
+			t.Errorf("owner: %s: %v", q, err)
+		}
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('qv.zone_writeoff_mark', $1, true)`, ids["wo2"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE change_requests SET zone_applied_at = now() WHERE id = '`+ids["wo1"]+`'`); err == nil || !strings.Contains(err.Error(), "written only by zone_writeoff_mark") {
+		t.Errorf("the flag of another change: %v", err)
+	}
+	_ = tx.Rollback(ctx)
+	// the gateway marks: verified, refused (the reason kept, at most 512 chars), once
+	g := as(t, pool, gateway)
+	mark := func(id string, ok bool, reason *string) bool {
+		t.Helper()
+		var marked bool
+		if err := g.QueryRow(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, id, ok, reason).Scan(&marked); err != nil {
+			t.Fatalf("mark %s: %v", id, err)
+		}
+		return marked
+	}
+	long := strings.Repeat("r", 600)
+	if !mark(ids["wo1"], true, nil) || !mark(ids["wo2"], false, &long) {
+		t.Fatal("the first marks did not take")
+	}
+	if mark(ids["wo1"], false, &long) || mark(ids["wo2"], true, nil) || mark(ids["pending"], true, nil) || mark(ids["gate"], true, nil) {
+		t.Fatal("a second mark, a pending change or another kind was marked")
+	}
+	for _, args := range []struct {
+		ok     bool
+		reason *string
+		want   string
+	}{{true, &long, "either verified or refused"}, {false, nil, "needs its reason"}} {
+		if _, err := g.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, $2, $3)`, ids["wo3"], args.ok, args.reason); err == nil || !strings.Contains(err.Error(), args.want) {
+			t.Errorf("mark(%v): %v", args.ok, err)
+		}
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM change_requests WHERE id = $1 AND zone_applied_at IS NOT NULL AND apply_error IS NULL`, ids["wo1"]).Scan(&n); err != nil || n != 1 {
+		t.Errorf("wo1 verified: %d %v", n, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT length(apply_error) FROM change_requests WHERE id = $1 AND zone_applied_at IS NULL`, ids["wo2"]).Scan(&n); err != nil || n != 512 {
+		t.Errorf("wo2 refused: %d %v", n, err)
+	}
+	if got := strings.Join(listed(), ","); got != ids["wo3"] {
+		t.Fatalf("view after the marks lists %s", got)
+	}
+	// a marked change cannot be changed afterwards, not even in the transaction of its mark
+	tx, _ = pool.Begin(ctx)
+	if _, err := tx.Exec(ctx, `SELECT zone_writeoff_mark($1::uuid, true, NULL)`, ids["wo3"]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE change_requests SET apply_error = 'x' WHERE id = '`+ids["wo3"]+`'`); err == nil {
+		t.Error("an UPDATE after the mark in its transaction was allowed")
+	}
+	_ = tx.Rollback(ctx)
 }
