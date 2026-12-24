@@ -262,6 +262,10 @@ func (s *Service) SettleConsolidation(ctx context.Context, id, txHash string) er
 	if err != nil {
 		return err
 	}
+	facts, err := s.prepareSettle(ctx, OwnerKindConsolidate, id, txHash)
+	if err != nil {
+		return err
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		m, err := scanConsolidation(tx.QueryRow(ctx, `SELECT `+consolCols+` FROM consolidations WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -271,7 +275,7 @@ func (s *Service) SettleConsolidation(ctx context.Context, id, txHash string) er
 			return nil
 		}
 		if st, ok := s.Chain.(chain.Settler); ok {
-			if err := st.Settle(ctx, tx, OwnerKindConsolidate, id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, OwnerKindConsolidate, id, txHash, facts); err != nil {
 				return err
 			}
 		}

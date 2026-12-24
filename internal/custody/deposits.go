@@ -58,6 +58,9 @@ func (s *Service) ApplyScan(ctx context.Context, from uint64, res chain.ScanResu
 	n := 0
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		n = 0
+		if _, err := tx.Exec(ctx, scanLock, c.Chain); err != nil { // one at a time with a reorg rollback of the chain (reorg.go)
+			return err
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO chain_cursors (chain, next_height) VALUES ($1,$2) ON CONFLICT DO NOTHING`, c.Chain, int64(from)); err != nil {
 			return err
 		}
@@ -90,12 +93,24 @@ func (s *Service) ApplyScan(ctx context.Context, from uint64, res chain.ScanResu
 				continue // seen before: booked before
 			}
 			key := fmt.Sprintf("%s:%s:%d", f.Chain, f.TxHash, f.Vout)
+			// A funding a reorg rollback reversed (reorg.go) is booked again under the next generation of its id.
+			hotID, coldID := "hot-fund:"+key, "cold-fund:"+key
+			if n, err := reversals(ctx, tx, hotID); err != nil {
+				return err
+			} else {
+				hotID = genID(hotID, n)
+			}
+			if n, err := reversals(ctx, tx, coldID); err != nil {
+				return err
+			} else {
+				coldID = genID(coldID, n)
+			}
 			if f.Cold {
 				// The operator put its own money on a cold address: the cold account falls by the amount (cold holds minus its balance).
-				if err := s.transfer(ctx, tx, "cold-fund:"+key, coldAcct(f.PartitionID), opFundAcct(c.Chain, f.Asset), f.Amount, map[string]any{"tx": f.TxHash, "vout": f.Vout, "kind": "cold_funding"}); err != nil {
+				if err := s.transfer(ctx, tx, coldID, coldAcct(f.PartitionID), opFundAcct(c.Chain, f.Asset), f.Amount, map[string]any{"tx": f.TxHash, "vout": f.Vout, "kind": "cold_funding"}); err != nil {
 					return err
 				}
-				if err := emit(ctx, tx, outbox.TopicDeposits, "cold-fund:"+key, "cold.funded", map[string]any{"chain": f.Chain, "asset": f.Asset, "partition": f.PartitionID,
+				if err := emit(ctx, tx, outbox.TopicDeposits, coldID, "cold.funded", map[string]any{"chain": f.Chain, "asset": f.Asset, "partition": f.PartitionID,
 					"address": f.Address, "amount": f.Amount.String(), "tx": f.TxHash, "vout": f.Vout, "height": f.BlockHeight}); err != nil {
 					return err
 				}
@@ -103,10 +118,10 @@ func (s *Service) ApplyScan(ctx context.Context, from uint64, res chain.ScanResu
 				continue
 			}
 			// The operator put its own money on a hot address: the hot mirror falls by the amount, the operator's account rises.
-			if err := s.transfer(ctx, tx, "hot-fund:"+key, hotAcct(f.PartitionID), opFundAcct(c.Chain, f.Asset), f.Amount, map[string]any{"tx": f.TxHash, "vout": f.Vout, "kind": "hot_funding"}); err != nil {
+			if err := s.transfer(ctx, tx, hotID, hotAcct(f.PartitionID), opFundAcct(c.Chain, f.Asset), f.Amount, map[string]any{"tx": f.TxHash, "vout": f.Vout, "kind": "hot_funding"}); err != nil {
 				return err
 			}
-			if err := emit(ctx, tx, outbox.TopicDeposits, "hot-fund:"+key, "hot.funded", map[string]any{"chain": f.Chain, "asset": f.Asset, "partition": f.PartitionID,
+			if err := emit(ctx, tx, outbox.TopicDeposits, hotID, "hot.funded", map[string]any{"chain": f.Chain, "asset": f.Asset, "partition": f.PartitionID,
 				"address": f.Address, "amount": f.Amount.String(), "tx": f.TxHash, "vout": f.Vout, "height": f.BlockHeight}); err != nil {
 				return err
 			}
@@ -188,7 +203,13 @@ func (s *Service) creditDeposit(ctx context.Context, tx pgx.Tx, d chain.Observed
 	if err != nil && !isNoRows(err) {
 		return false, err
 	}
-	id := "dep:" + d.DedupKey
+	// A deposit a reorg rollback reversed (reorg.go) keeps its row under its old id: the same output seen again in the new chain is a new
+	// row under the next generation of the id, and so a new ledger credit.
+	n, err := reversals(ctx, tx, "dep:"+d.DedupKey)
+	if err != nil {
+		return false, err
+	}
+	id := genID("dep:"+d.DedupKey, n)
 	status := "credited"
 	if customer == nil || d.Amount.Cmp(a.MinDeposit) < 0 {
 		status = "suspense"

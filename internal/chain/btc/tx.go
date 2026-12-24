@@ -249,26 +249,6 @@ func (a *Adapter) TxBlock(ctx context.Context, txid string) (uint64, error) {
 	return h.Height, nil
 }
 
-// blockOf is the height of the block a confirmed transaction is in: the tip less its depth, the tip read after the depth (a block found in between
-// makes it one higher, never lower). A transaction the node has in no block gives the tip: an upper bound.
-func (a *Adapter) blockOf(ctx context.Context, txid string) (uint64, error) {
-	n, err := a.confirmations(ctx, txid)
-	if err != nil {
-		return 0, err
-	}
-	tip, err := a.rpc.BlockCount(ctx)
-	if err != nil {
-		return 0, err
-	}
-	if tip < 0 {
-		return 0, fmt.Errorf("btc: getblockcount %d", tip)
-	}
-	if n >= 1 && n <= tip+1 {
-		return uint64(tip + 1 - n), nil
-	}
-	return uint64(tip), nil
-}
-
 // SettledHeight is the highest block of a settled transaction of ours (0: none).
 func (a *Adapter) SettledHeight(ctx context.Context) (uint64, error) {
 	var h int64
@@ -504,7 +484,9 @@ func (a *Adapter) Reservation(ctx context.Context, q chain.Querier, ownerKind, o
 }
 
 // Settle runs in the settlement's transaction: the outputs the transaction spent become spent, and its change becomes an available output of the shard.
-func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txid string) error {
+// It records the block of the transaction (and of a CPFP child that confirmed) from f, which PrepareSettle read before the transaction opened: no node
+// call is made here, while the settlement's row locks are held.
+func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txid string, f chain.SettleFacts) error {
 	var raw []byte
 	err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$2 AND owner_kind=$3 AND owner_id=$4`, a.cfg.Chain, txid, ownerKind, ownerID).Scan(&raw)
 	if err != nil {
@@ -514,11 +496,7 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 	if err != nil {
 		return err
 	}
-	h, err := a.blockOf(ctx, txid)
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()), settled_height = COALESCE(settled_height, $3) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, txid, int64(h)); err != nil {
+	if err := a.markSettled(ctx, tx, txid, f); err != nil {
 		return err
 	}
 	if err := a.forgetRefusals(ctx, tx, ownerKind, ownerID); err != nil {
@@ -541,7 +519,7 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 	}
 	// A CPFP child that confirmed spent the change of this send: the change never becomes a coin, the child's output does (it is the child that is the
 	// hot coin once confirmed). The child's fee was booked with this send's (TxFee).
-	child, err := a.confirmedChild(ctx, tx, txid)
+	child, err := a.settledChild(ctx, tx, txid, f.Child)
 	if err != nil {
 		return err
 	}
@@ -569,11 +547,7 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 		}
 	}
 	if child != nil {
-		ch, err := a.blockOf(ctx, child.txid)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE btc_attempts SET settled_at = COALESCE(settled_at, now()), settled_height = COALESCE(settled_height, $3) WHERE chain=$1 AND txid=$2`, a.cfg.Chain, child.txid, int64(ch)); err != nil {
+		if err := a.markSettled(ctx, tx, child.txid, f); err != nil {
 			return err
 		}
 		for n, o := range child.p.Outputs {
@@ -642,16 +616,16 @@ func (a *Adapter) RecordFunding(ctx context.Context, tx pgx.Tx, f chain.FundingO
 		if _, ok := a.cold[f.Address]; !ok {
 			return false, fmt.Errorf("btc: %s is not a cold address of this cell", f.Address)
 		}
-		tag, err := tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, cold, address) VALUES ($1,$2,$3,$4,'','',true,$5) ON CONFLICT DO NOTHING`,
-			a.cfg.Chain, f.TxHash, int64(f.Vout), f.Amount.Int64(), f.Address)
+		tag, err := tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, cold, address, block_height) VALUES ($1,$2,$3,$4,'','',true,$5,$6) ON CONFLICT DO NOTHING`,
+			a.cfg.Chain, f.TxHash, int64(f.Vout), f.Amount.Int64(), f.Address, int64(f.BlockHeight))
 		return err == nil && tag.RowsAffected() == 1, err
 	}
 	sh, ok := a.hotByAddr(ctx, tx, f.Address)
 	if !ok {
 		return false, fmt.Errorf("btc: %s is not a hot address of this cell", f.Address)
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
-		a.cfg.Chain, f.TxHash, int64(f.Vout), f.Amount.Int64(), sh.partition, sh.keyPath())
+	tag, err := tx.Exec(ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, block_height) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
+		a.cfg.Chain, f.TxHash, int64(f.Vout), f.Amount.Int64(), sh.partition, sh.keyPath(), int64(f.BlockHeight))
 	if err != nil {
 		return false, err
 	}

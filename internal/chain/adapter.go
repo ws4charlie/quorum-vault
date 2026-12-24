@@ -341,9 +341,147 @@ type ColdRefiller interface {
 
 // Settler is implemented by a chain cell that must update its own books when a transaction of an owner settles, in the settlement's database
 // transaction (Bitcoin: its inputs become spent and its change becomes an available output).
+//
+// PrepareSettle reads from the node, before the settlement's database transaction opens, what Settle records (the block of each transaction it books),
+// so no node call is made while that transaction holds its row locks. Settle makes no node call.
 type Settler interface {
-	Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txHash string) error
+	PrepareSettle(ctx context.Context, ownerKind, ownerID, txHash string) (SettleFacts, error)
+	Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txHash string, f SettleFacts) error
 }
+
+// BlockRef names a block by height and hash.
+type BlockRef struct {
+	Height uint64 `json:"height"`
+	Hash   string `json:"hash"`
+}
+
+// SettleFacts is what PrepareSettle read from the node for one settlement.
+type SettleFacts struct {
+	// Blocks: the block of each transaction Settle books, by txid. A transaction not in a block yet has the node's tip height and no hash.
+	Blocks map[string]BlockRef
+	// Child (Bitcoin): the CPFP child of the settled transaction that confirmed at the spend depth, "" if none. Settle books its output instead of
+	// the change it spent.
+	Child string
+}
+
+// ReorgRoller is implemented by a chain cell that can undo what its books took from blocks the chain no longer has (Bitcoin; docs/runbooks/btc-deep-reorg.md).
+// The node is read by ForkPoint and ReorgSettles, before the rollback's database transaction; the rest works in it and makes no node call.
+type ReorgRoller interface {
+	// ForkPoint walks the scanned blocks down from the highest, comparing each with the node's block at that height, to the highest one both have.
+	// ErrForkTooDeep: no match within maxDepth blocks of the highest scanned block. ErrNodeNotReady: the node is in initial block download, has
+	// headers it has not got the blocks of, or its tip is below the highest scanned block (a node restored from a snapshot, or resyncing).
+	ForkPoint(ctx context.Context, maxDepth int) (ForkPoint, error)
+	// ReorgSettles lists the settled transactions of ours whose recorded block the chain no longer has (by hash; by height alone for a row that has
+	// no hash), each with where the node has it now. It looks above min(fork, node tip - maxDepth), not only above the scan's fork: a settle at the
+	// spend depth can be orphaned by a reorganization shallower than the scan depth, which never halts the scanner.
+	ReorgSettles(ctx context.Context, fp ForkPoint, maxDepth int) ([]ReorgSettle, error)
+	// RollbackSettles undoes, in tx, what Settle booked for each orphaned settle (its outputs, its inputs, its block) and marks it re-confirming; a
+	// settle the node has in a block of the new chain only moves to that block. Each row is checked again under its lock: one that is no longer
+	// settled in the block the plan saw is skipped (Action skipped).
+	RollbackSettles(ctx context.Context, tx pgx.Tx, rollbackID string, settles []ReorgSettle) ([]SettleRollback, error)
+	// DropOutput removes, in tx, an output recorded from an orphaned block (a deposit or a funding) if it is available or quarantined (closing its diff
+	// record as rolled_back): DropRemoved (DropMissing when there is no row). One reserved or spent by an owner in reDriven ("<kind>/<id>": an owner
+	// whose settle this rollback re-drives) stays (DropKept): that transaction spends it again, or turns out double spent. Any other stays as it is
+	// (DropFlagged: the money may be gone; a person looks). holder is the row's status and owner.
+	DropOutput(ctx context.Context, tx pgx.Tx, txid string, vout uint32, rollbackID string, reDriven map[string]bool) (action, holder string, err error)
+	// FundingsAbove lists the outputs recorded as funding (from outside, not a deposit) from blocks above the fork.
+	FundingsAbove(ctx context.Context, tx pgx.Tx, fork uint64) ([]FundingRef, error)
+	// Reconfirming lists the attempts a rollback marked re-confirming, oldest block first.
+	Reconfirming(ctx context.Context) ([]ReorgAttempt, error)
+	// Reconfirm looks at one on the node: confirmed at the spend depth (the caller settles it again), pending (sent again if the node forgot it),
+	// replaced (another attempt of the same owner that spends the same inputs, a fee bump or a cancel, is in the new chain at the spend depth: the
+	// caller settles that one), or double spent (an input of it is spent by a transaction not of ours: the caller raises a loss incident).
+	Reconfirm(ctx context.Context, a ReorgAttempt) (Reconfirmation, error)
+	// MarkDoubleSpent records, in tx, that the attempt can no longer confirm.
+	MarkDoubleSpent(ctx context.Context, tx pgx.Tx, a ReorgAttempt) error
+	// MarkReplaced records, in tx, that the attempt was replaced by the owner's attempt replacement, which the caller settled in the same tx.
+	MarkReplaced(ctx context.Context, tx pgx.Tx, a ReorgAttempt, replacement string) error
+	// MarkReconfirmAlerted records that the "still not re-confirmed" ALERT was given for the attempt; true the first time.
+	MarkReconfirmAlerted(ctx context.Context, a ReorgAttempt) (bool, error)
+}
+
+// ErrForkTooDeep is returned by ForkPoint when no scanned block within the cap matches the node.
+var ErrForkTooDeep = errors.New("chain: the fork point is deeper than the rollback may go")
+
+// ErrNodeNotReady is returned by ForkPoint when the node cannot be trusted to show the chain (behind the books, or still syncing).
+var ErrNodeNotReady = errors.New("chain: the node is behind or still syncing")
+
+// ForkPoint is where the books and the node agree again.
+type ForkPoint struct {
+	Fork    uint64 `json:"fork_height"` // the highest scanned block the node still has (blocks above it are orphaned)
+	Top     uint64 `json:"top_height"`  // the highest scanned block
+	Hash    string `json:"fork_hash"`
+	NodeTip uint64 `json:"node_tip"`
+	Scanned bool   `json:"scanned"` // false: nothing was scanned yet (Fork is the cursor's block below)
+}
+
+// ReorgSettle is a settled transaction of ours in a block the chain no longer has.
+type ReorgSettle struct {
+	OwnerKind      string    `json:"owner_kind"`
+	OwnerID        string    `json:"owner_id"`
+	TxID           string    `json:"txid"`
+	Height         uint64    `json:"height"`
+	Hash           string    `json:"hash,omitempty"`
+	HeightFallback bool      `json:"height_fallback,omitempty"` // settled before the hash was recorded: orphaned by height alone
+	Now            *BlockRef `json:"now,omitempty"`             // where the node has it now (nil: in no block)
+}
+
+// SettleRollback is what RollbackSettles did with one settle.
+type SettleRollback struct {
+	ReorgSettle
+	Action         string   `json:"action"`                    // rolled_back, moved (the node has it in a block of the new chain), or skipped
+	Detail         string   `json:"detail,omitempty"`          // why it was skipped
+	OutputsRemoved []string `json:"outputs_removed,omitempty"` // available or quarantined outputs Settle had recorded
+	OutputsKept    []string `json:"outputs_kept,omitempty"`    // reserved or spent by an attempt this rollback re-drives: it spends them again
+	OutputsFlagged []string `json:"outputs_flagged,omitempty"` // reserved or spent by something else: a person looks
+	InputsReserved []string `json:"inputs_reserved,omitempty"` // back to reserved for the owner
+	InputsFlagged  []string `json:"inputs_flagged,omitempty"`  // not spent by this owner any more: a person looks
+	RecordsClosed  []string `json:"records_closed,omitempty"`  // diff records closed as rolled_back
+}
+
+// FundingRef is an output recorded as funding from an orphaned block.
+type FundingRef struct {
+	TxID   string `json:"txid"`
+	Vout   uint32 `json:"vout"`
+	Value  int64  `json:"value"`
+	Cold   bool   `json:"cold"`
+	Height uint64 `json:"height"`
+}
+
+// ReorgAttempt is an attempt a rollback marked re-confirming.
+type ReorgAttempt struct {
+	OwnerKind, OwnerID, TxID string
+	ReorgedAt                time.Time // when the rollback marked it
+	Alerted                  bool      // the "still not re-confirmed" ALERT was given
+}
+
+// Reconfirmation is what Reconfirm found.
+type Reconfirmation struct {
+	State  ReconfirmState
+	Detail string
+	// Replaced: the owner's attempt in the new chain, its kind (send, cancel, cpfp), and its fee minus this attempt's (the ledger booked this one's).
+	Replacement     string
+	ReplacementKind string
+	FeeDelta        int64
+}
+
+// What DropOutput did.
+const (
+	DropRemoved = "removed"
+	DropMissing = "missing"
+	DropKept    = "kept"
+	DropFlagged = "flagged"
+)
+
+// ReconfirmState is what Reconfirm found.
+type ReconfirmState string
+
+const (
+	ReconfirmConfirmed   ReconfirmState = "confirmed"
+	ReconfirmPending     ReconfirmState = "pending"
+	ReconfirmDoubleSpent ReconfirmState = "double_spent"
+	ReconfirmReplaced    ReconfirmState = "replaced"
+)
 
 // InputChecker is implemented by a chain cell whose transactions spend outputs the books select (Bitcoin). Before an attempt is signed the core
 // asks which of its inputs the chain no longer has (books vs chain drift: missing, or spent by a transaction the books do not know), takes those out

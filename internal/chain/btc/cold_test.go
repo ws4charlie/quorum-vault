@@ -88,7 +88,7 @@ func TestToColdBuildBumpAndCancel(t *testing.T) {
 	if len(cp.Inputs) != 1 || len(cp.Outputs) != 1 || cp.Outputs[0].Address != e.hot {
 		t.Fatalf("cancel %+v", cp)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, "to-cold", "m1", bc.TxID) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, "to-cold", "m1", bc.TxID) }); err != nil {
 		t.Fatal(err)
 	}
 	if e.count("spent") != 1 || e.count("available") != 1 || e.count("reserved") != 0 {

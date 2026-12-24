@@ -198,7 +198,7 @@ func TestBuildCancelAndSettle(t *testing.T) {
 		t.Fatalf("reservation %+v", r)
 	}
 	tx, _ := e.a.pool.Begin(context.Background())
-	if err := e.a.Settle(context.Background(), tx, "withdrawal", "w1", bc.TxID); err != nil {
+	if err := settle(context.Background(), e.a, tx, "withdrawal", "w1", bc.TxID); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit(context.Background())
@@ -511,7 +511,7 @@ func TestRefusedReplacementLeavesNoTraceAndTheOriginalSettles(t *testing.T) {
 	if err != nil || o.State != chain.OutcomeConfirmed || o.Hash != orig {
 		t.Fatalf("the original settles: %+v %v", o, err)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, "withdrawal", "w1", orig) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, "withdrawal", "w1", orig) }); err != nil {
 		t.Fatal(err)
 	}
 

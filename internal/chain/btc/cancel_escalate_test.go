@@ -84,7 +84,7 @@ func TestRefusedCancelEscalatesAcrossARestart(t *testing.T) {
 
 	// The send confirms instead: the withdrawal settles and both rows go.
 	e.node.txs[orig] = 2
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, "withdrawal", "w1", orig) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, "withdrawal", "w1", orig) }); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, rows := e.cancelRow(); rows != 0 {

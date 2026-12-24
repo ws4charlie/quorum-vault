@@ -218,7 +218,7 @@ func TestCPFPOutcomeFeeAndSettle(t *testing.T) {
 		t.Fatalf("the child alone paid %d, want %d", fee.Uint64(), cf)
 	}
 	tx, _ := e.a.pool.Begin(ctx)
-	if err := e.a.Settle(ctx, tx, "withdrawal", "w1", pb.TxID); err != nil {
+	if err := settle(ctx, e.a, tx, "withdrawal", "w1", pb.TxID); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit(ctx)
@@ -263,7 +263,7 @@ func TestCPFPCancelWinsAndChildBooksNothing(t *testing.T) {
 		t.Fatalf("the cancel's cost includes a child that never mined: %d", fee.Uint64())
 	}
 	tx, _ := e.a.pool.Begin(ctx)
-	if err := e.a.Settle(ctx, tx, "withdrawal", "w1", cc.TxID); err != nil {
+	if err := settle(ctx, e.a, tx, "withdrawal", "w1", cc.TxID); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit(ctx)
