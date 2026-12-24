@@ -14,7 +14,6 @@
 #   getflow FLOW / stepst NAME / await_step FLOW NAME STATUS [TRIES] / gf_failed_why
 #   gf_reconcile STATEFILE        when the core's record of the gate setting is behind the zone (gate.sh applies its setting outside the console), one gate_setting
 #                                 flow that the operators approve brings it up to date; nothing when the base is confirmed or there is no setting
-#   gf_bootstrap_setting KID PUBKEY   a zone with no gate setting gets its first one (audience, this Gate's key, no wallet) through a console change; nothing otherwise
 #   gf_params OUTFILE SLUG KID PUBFILE CSRFILE SEALPUB FUND
 #   gf_start PARAMSFILE IDEMKEY   POST /flows (gate_onboarding): sets FLOW; the same key and params give back the same flow
 #   gf_dkg_sign FLOW              the two dev admin keys sign the DKG's party request offline and upload the signatures (a second upload counts once)
@@ -168,24 +167,7 @@ gf_recon_next() {
   printf '%s\n%s\n' "$base" "$((n + 1))" > "$st"; echo "gate-flow: reconcile key $key was used with another setting and no gate_setting flow is live: retrying as $base-r$((n + 1))" >&2; echo next
 }
 
-# ---- the zone's first gate setting: the onboarding flow's setting is the setting in force plus its Gate's key and wallet, and its audience, skew and TTL come from
-# that setting only; a zone with no setting yet (no gate.sh, no earlier flow) gets one first, through the console as every later one: the audience (the core's gate
-# section's) and the Gate's own key, no wallet (a setting needs one key at least). bob and carol approve it. Nothing when a setting is in force.
-gf_bootstrap_setting() { # KID GATE_PUBKEY_STRING
-  local i code aud rf s
-  for i in $(seq 1 40); do code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"; [ "$code" = 200 ] && break; sleep 3; gf_adminlogin; done
-  [ "$code" = 200 ] || { echo "gate-flow: GET gate-settings/draft: $code $(head -c 300 "$d/draft.json")" >&2; return 1; }
-  jq -e '.version == 0' "$d/draft.json" > /dev/null || return 0
-  aud="$(kn "$NS_BIZ" get secret qv-custody-config -o jsonpath='{.data.config\.json}' | base64 -d | jq -r '.gate.audience // empty')"
-  [ -n "$aud" ] || { echo "gate-flow: the core's config has no gate audience" >&2; return 1; }
-  echo "gate-flow: the zone has no gate setting yet: the first one (audience $aud, key $1, no wallet) through a console gate_setting change" >&2
-  jq -nc --arg a "$aud" --arg kid "$1" --arg pk "$2" '{kind:"gate_setting", params:{setting:{audience:$a, skew_seconds:30, max_ttl_seconds:600, keys:[{kid:$kid, public_key:$pk}], wallets:[]}}}' > "$d/boot.json"
-  code="$(con -o "$d/bf.json" -w '%{http_code}' -H "Idempotency-Key: kind-gate-first-setting-$1" -H 'Content-Type: application/json' -d @"$d/boot.json" "$API/flows")"
-  { [ "$code" = 201 ] || [ "$code" = 200 ]; } || { echo "gate-flow: the first gate_setting flow: $code $(head -c 400 "$d/bf.json")" >&2; return 1; }
-  rf="$(jq -r .id "$d/bf.json")"
-  gf_settle_setting_flow "$rf" && return 0
-  echo "gate-flow: the first gate_setting flow $rf did not succeed ($(jq -r .status "$d/rf.json")): cancel it if it runs, then run again with another KID" >&2; return 1
-}
+# gf_settle_setting_flow: the console flow of a gate_setting change that the lane approves itself (used by gf_reconcile).
 gf_settle_setting_flow() { # FLOW of kind gate_setting: bob and carol approve its change; waits until it succeeded. 2: the flow is failed or cancelled
   local rf="$1" rchg="" i s
   for i in $(seq 1 40); do
@@ -275,7 +257,11 @@ gf_setting_approve() {
   chg="$(stepres setting_await_approval change_id)"
   if [ -z "$chg" ]; then
     # a note without a change (waiting_for the zone's setting) means the first change is cancelled and the re-proposal is not made yet: approving setting_propose's change would be the dead one
-    [ -z "$(stepres setting_await_approval reason)" ] || { echo "gate-flow: the zone's gate setting is not settled yet ($(stepres setting_await_approval reason)): no live change to approve" >&2; return 1; }
+    local why; why="$(stepres setting_await_approval reason)"
+    if [ -n "$why" ]; then # said once per reason, not on every round
+      [ "$why" = "${GF_SETTLE_WHY:-}" ] || echo "gate-flow: the zone's gate setting is not settled yet ($why): no live change to approve" >&2
+      GF_SETTLE_WHY="$why"; return 1
+    fi
     chg="$(stepres setting_propose change_id)"
   fi
   [ -n "$chg" ] || { echo "gate-flow: setting_propose has no change" >&2; return 1; }
