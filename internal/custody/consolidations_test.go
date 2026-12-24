@@ -42,7 +42,14 @@ func (f *fakeConsolidator) BuildConsolidation(_ context.Context, _ pgx.Tx, c cha
 func (f *fakeConsolidator) TxFee(context.Context, string) (*big.Int, error) {
 	return big.NewInt(f.fee), nil
 }
-func (f *fakeConsolidator) Settle(_ context.Context, _ pgx.Tx, kind, id, txid string) error {
+
+// The fake must stay a chain.Settler: a stale signature compiles but is never called (VB5 changed it once without a failing build).
+var _ chain.Settler = (*fakeConsolidator)(nil)
+
+func (f *fakeConsolidator) PrepareSettle(context.Context, string, string, string) (chain.SettleFacts, error) {
+	return chain.SettleFacts{}, nil
+}
+func (f *fakeConsolidator) Settle(_ context.Context, _ pgx.Tx, kind, id, txid string, _ chain.SettleFacts) error {
 	f.settled = append(f.settled, kind+":"+id+":"+txid)
 	return nil
 }

@@ -95,7 +95,7 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		res = map[string]any{"hash": hash, "height": h, "confirmations": len(n.blocks) - h}
+		res = map[string]any{"hash": hash, "height": max(h, 0), "confirmations": len(n.blocks) - h} // a made-up block deeper than the chain: height 0
 	case "gettxout":
 		var id string
 		var vout int

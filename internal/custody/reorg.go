@@ -412,7 +412,7 @@ func (s *Service) rollbackInTx(ctx context.Context, tx pgx.Tx, rr chain.ReorgRol
 			return err
 		}
 	}
-	p.Changed = len(p.Settles) > 0 || len(p.Deposits) > 0 || len(p.Fundings) > 0 || p.Deferred > 0 || blocks > 0 || p.Halt != "" || p.CursorTo != p.CursorFrom
+	p.Changed = len(p.Settles) > 0 || reversedAny(p.Deposits) || reversedAny(p.Fundings) || p.Deferred > 0 || blocks > 0 || p.Halt != "" || p.CursorTo != p.CursorFrom
 	return nil
 }
 
@@ -582,4 +582,14 @@ func (s *Service) clearReorged(ctx context.Context, tx pgx.Tx, a chain.ReorgAtte
 		}
 	}
 	return nil
+}
+
+// reversedAny: a credit kept or flagged is left as it is, so only a reversal is a change (a second apply that finds only flags changes nothing).
+func reversedAny(cs []ReorgCredit) bool {
+	for _, c := range cs {
+		if c.Action == "reversed" {
+			return true
+		}
+	}
+	return false
 }

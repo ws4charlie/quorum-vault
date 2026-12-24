@@ -288,7 +288,7 @@ func TestReconfirmDoubleSpent(t *testing.T) {
 	ctx := context.Background()
 	fund := e.fund(100_000)
 	t1, _ := e.settledTo("w1", 40_000)
-	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET reorg_state='reconfirming', settled_at=NULL WHERE txid=$1`, t1); err != nil {
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET reorg_state='reconfirming', settled_at=NULL, last_sent_at=NULL WHERE txid=$1`, t1); err != nil {
 		t.Fatal(err)
 	}
 	e.forget(t1)

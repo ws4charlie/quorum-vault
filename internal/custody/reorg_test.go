@@ -36,7 +36,9 @@ type rollbackChain struct {
 	double    []string
 }
 
-func (r *rollbackChain) ForkPoint(context.Context, int) (chain.ForkPoint, error) { return r.fork, r.forkErr }
+func (r *rollbackChain) ForkPoint(context.Context, int) (chain.ForkPoint, error) {
+	return r.fork, r.forkErr
+}
 func (r *rollbackChain) ReorgSettles(context.Context, uint64) ([]chain.ReorgSettle, error) {
 	return r.settles, nil
 }
@@ -81,6 +83,12 @@ func (r *rollbackChain) MarkDoubleSpent(_ context.Context, _ pgx.Tx, a chain.Reo
 	delete(r.reconfirm, a.TxID)
 	return nil
 }
+
+var (
+	_ chain.Settler     = (*rollbackChain)(nil)
+	_ chain.ReorgRoller = (*rollbackChain)(nil)
+)
+
 func (r *rollbackChain) PrepareSettle(_ context.Context, _, _, txid string) (chain.SettleFacts, error) {
 	return chain.SettleFacts{Blocks: map[string]chain.BlockRef{txid: {Height: 9, Hash: "n9"}}}, nil
 }
