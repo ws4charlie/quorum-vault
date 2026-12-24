@@ -465,7 +465,7 @@ func TestSettleClosesTheRecordOfAQuarantinedInput(t *testing.T) {
 	if h, err := e.a.SettledHeight(ctx); err != nil || h != 0 {
 		t.Fatalf("settled height before: %d %v", h, err)
 	}
-	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error { return e.a.Settle(ctx, tx, "withdrawal", "w1", built.TxID) }); err != nil {
+	if err := e.inTx(e.a.pool, func(tx pgx.Tx) error { return settle(ctx, e.a, tx, "withdrawal", "w1", built.TxID) }); err != nil {
 		t.Fatal(err)
 	}
 	// Settle records the block the transaction is in: Reconcile takes a node below it as behind the books (VB2-fix2).

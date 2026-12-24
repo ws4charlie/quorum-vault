@@ -472,6 +472,20 @@ func (s *Service) SettleRefill(ctx context.Context, id string, reverted bool) er
 			return err
 		}
 	}
+	// The block of the attempt that confirmed (it may be a replacement), read before the transaction opens (chain.Settler).
+	var facts chain.SettleFacts
+	if s.Cfg.Family == FamilyBTC && !reverted {
+		oc, err := s.Chain.Outcome(ctx, "refill", id)
+		if err != nil {
+			return err
+		}
+		if oc.State != chain.OutcomeConfirmed {
+			return fmt.Errorf("custody: refill %s has no confirmed attempt yet", id)
+		}
+		if facts, err = s.prepareSettle(ctx, "refill", id, oc.Hash); err != nil {
+			return err
+		}
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		r, err := scanRefill(tx.QueryRow(ctx, `SELECT `+refillCols+` FROM refills WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -505,7 +519,7 @@ func (s *Service) SettleRefill(ctx context.Context, id string, reverted bool) er
 			}
 		}
 		if st, ok := s.Chain.(chain.Settler); ok && !reverted { // the cell's own books: the cold inputs spent, the hot output and the cold change recorded
-			if err := st.Settle(ctx, tx, "refill", id, r.TxHash); err != nil {
+			if err := st.Settle(ctx, tx, "refill", id, r.TxHash, facts); err != nil {
 				return err
 			}
 		}

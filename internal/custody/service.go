@@ -277,6 +277,16 @@ func (s *Service) transfer(ctx context.Context, tx pgx.Tx, id, from, to string, 
 	return s.Led.Transfer(ctx, tx, ledger.TransferReq{ID: id, From: from, To: to, Amount: amt, Metadata: meta})
 }
 
+// prepareSettle reads from the node, before the settlement's database transaction opens, what the cell's Settle records (chain.Settler): no node call
+// is made while that transaction holds its row locks. A cell without its own books needs nothing.
+func (s *Service) prepareSettle(ctx context.Context, ownerKind, ownerID, txHash string) (chain.SettleFacts, error) {
+	st, ok := s.Chain.(chain.Settler)
+	if !ok || txHash == "" {
+		return chain.SettleFacts{}, nil
+	}
+	return st.PrepareSettle(ctx, ownerKind, ownerID, txHash)
+}
+
 // recordFee books a network fee paid by a hot wallet: fee -> hot (native asset).
 func (s *Service) recordFee(ctx context.Context, tx pgx.Tx, txHash string, shardPartition string, fee *big.Int) error {
 	if fee == nil || fee.Sign() == 0 {

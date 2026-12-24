@@ -62,6 +62,7 @@ spec:
             - -fallbackfee=0.0002
             - -txindex=1
             - -persistmempool=0
+            # the wallet stays on (a production node runs -disablewallet=1, docs/runbooks/btc-node-requirements.md): kindwd mines with it
           ports: [{ containerPort: 18443 }]
           readinessProbe: { exec: { command: ["/bin/sh", "-c", "bitcoin-cli -regtest -rpcport=18443 -rpcuser=$BTC_RPC_USER -rpcpassword=$BTC_RPC_PASSWORD getblockcount"] }, periodSeconds: 3, failureThreshold: 40 }
           resources: { requests: { cpu: 50m, memory: 128Mi }, limits: { memory: 512Mi } }

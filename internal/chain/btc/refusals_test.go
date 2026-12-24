@@ -103,7 +103,7 @@ func TestFeeRefusalRaisesTheNextReplacementAcrossARestart(t *testing.T) {
 
 	// Taken at last: the settled owner's row goes with it.
 	e.node.txs[orig] = 2
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, "withdrawal", "w1", orig) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, "withdrawal", "w1", orig) }); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, rows := e.refusalRow(); rows != 0 {

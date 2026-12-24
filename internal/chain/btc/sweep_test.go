@@ -202,7 +202,7 @@ func TestSweepMovedAssetsAndSettle(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ { // twice: settlement is repeatable
 		tx, _ := e.a.pool.Begin(context.Background())
-		if err := e.a.Settle(context.Background(), tx, "sweep", "s1", built.TxID); err != nil {
+		if err := settle(context.Background(), e.a, tx, "sweep", "s1", built.TxID); err != nil {
 			t.Fatal(err)
 		}
 		tx.Commit(context.Background())
@@ -385,7 +385,7 @@ func TestSweepCancelAndItsSettlement(t *testing.T) {
 	if err != nil || len(moved) != 1 || moved[0].Amount.Int64() != 700_000 || moved[0].Address != addr {
 		t.Fatalf("moved %v %v", moved, err)
 	}
-	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(context.Background(), tx, "sweep", "s1", bc.TxID) }); err != nil {
+	if err := e.commit(func(tx pgx.Tx) error { return settle(context.Background(), e.a, tx, "sweep", "s1", bc.TxID) }); err != nil {
 		t.Fatal(err)
 	}
 	if e.count("spent") != 2 || e.count("available") != 1 || e.count("reserved") != 0 {

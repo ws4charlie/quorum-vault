@@ -178,6 +178,41 @@ type rowsQuerier interface {
 
 // confirmedChild is the CPFP child of the parent txid that confirmed at the spend depth, or nil. At most one can: children of one parent conflict.
 func (a *Adapter) confirmedChild(ctx context.Context, q rowsQuerier, parentTxid string) (*childAtt, error) {
+	all, err := a.cpfpChildren(ctx, q, parentTxid)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		n, err := a.confirmations(ctx, all[i].txid)
+		if err != nil {
+			return nil, err
+		}
+		if n >= int64(a.cfg.SpendConfirmations) {
+			return &all[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// settledChild is the broadcast CPFP child txid of the parent, read from q alone (no node call); nil when txid is "". PrepareSettle chose it on the node.
+func (a *Adapter) settledChild(ctx context.Context, q rowsQuerier, parentTxid, txid string) (*childAtt, error) {
+	if txid == "" {
+		return nil, nil
+	}
+	all, err := a.cpfpChildren(ctx, q, parentTxid)
+	if err != nil {
+		return nil, err
+	}
+	for i := range all {
+		if all[i].txid == txid {
+			return &all[i], nil
+		}
+	}
+	return nil, fmt.Errorf("btc: %s is not a broadcast CPFP child of %s", txid, parentTxid)
+}
+
+// cpfpChildren lists the broadcast CPFP children of the parent txid, oldest first.
+func (a *Adapter) cpfpChildren(ctx context.Context, q rowsQuerier, parentTxid string) ([]childAtt, error) {
 	rows, err := q.Query(ctx, `SELECT txid, fee, payload FROM btc_attempts WHERE chain=$1 AND kind='cpfp' AND broadcast_at IS NOT NULL AND payload->'inputs'->0->>'txid' = $2 ORDER BY created_at, txid`,
 		a.cfg.Chain, parentTxid)
 	if err != nil {
@@ -200,17 +235,5 @@ func (a *Adapter) confirmedChild(ctx context.Context, q rowsQuerier, parentTxid 
 		all = append(all, c)
 	}
 	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i := range all {
-		n, err := a.confirmations(ctx, all[i].txid)
-		if err != nil {
-			return nil, err
-		}
-		if n >= int64(a.cfg.SpendConfirmations) {
-			return &all[i], nil
-		}
-	}
-	return nil, nil
+	return all, rows.Err()
 }

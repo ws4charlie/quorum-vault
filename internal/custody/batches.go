@@ -634,6 +634,10 @@ func (s *Service) SettleBatch(ctx context.Context, id, txHash string) error {
 	if !ok {
 		return fmt.Errorf("custody: chain %s cannot batch", s.Cfg.Chain)
 	}
+	facts, err := s.prepareSettle(ctx, OwnerKindBatch, id, txHash)
+	if err != nil {
+		return err
+	}
 	c := s.Cfg
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		b, err := scanBatch(tx.QueryRow(ctx, `SELECT `+batchCols+` FROM btc_batches WHERE id=$1 FOR UPDATE`, id))
@@ -686,7 +690,7 @@ func (s *Service) SettleBatch(ctx context.Context, id, txHash string) error {
 			return err
 		}
 		if st, ok := s.Chain.(chain.Settler); ok {
-			if err := st.Settle(ctx, tx, OwnerKindBatch, id, txHash); err != nil {
+			if err := st.Settle(ctx, tx, OwnerKindBatch, id, txHash, facts); err != nil {
 				return err
 			}
 		}
@@ -709,6 +713,10 @@ func (s *Service) SettleBatchCancel(ctx context.Context, id, cancelTx string) er
 	if !ok {
 		return fmt.Errorf("custody: chain %s cannot batch", s.Cfg.Chain)
 	}
+	facts, err := s.prepareSettle(ctx, OwnerKindBatch, id, cancelTx)
+	if err != nil {
+		return err
+	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		b, err := scanBatch(tx.QueryRow(ctx, `SELECT `+batchCols+` FROM btc_batches WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -718,7 +726,7 @@ func (s *Service) SettleBatchCancel(ctx context.Context, id, cancelTx string) er
 			return nil
 		}
 		if st, ok := s.Chain.(chain.Settler); ok {
-			if err := st.Settle(ctx, tx, OwnerKindBatch, id, cancelTx); err != nil {
+			if err := st.Settle(ctx, tx, OwnerKindBatch, id, cancelTx, facts); err != nil {
 				return err
 			}
 		}
