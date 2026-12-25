@@ -119,7 +119,9 @@ func TestParkedRenewalZone(t *testing.T) {
 		r.mark(r.guard, r.cos)
 		// EnqueueCancel's first cancel of a send that was signed: not_after 0, so with the successor not active the gateway refuses it as expired
 		k1 := r.k("cancel:withdrawal:w0:a1", "cancel:withdrawal:w0", 0)
-		r.rejects(k1[:1], ReasonKeyset)
+		if why := r.rejects(k1[:1], ReasonKeyset); !strings.Contains(why, "and the intent has expired") {
+			t.Fatalf("K1: %q", why)
+		}
 		ka := r.k("cancel:withdrawal:w0:n2:a1", "cancel:withdrawal:w0:n2:a1", r.clock().Add(24*time.Hour).Unix())
 		if d := r.run(ka[0]); d.Outcome != OutcomeRetry {
 			t.Fatalf("case a before the successor is active: %s %q, want a wait", d.Outcome, d.Reason)
@@ -133,7 +135,9 @@ func TestParkedRenewalZone(t *testing.T) {
 		r.compromisedActive(r.guard)
 		r.cos2Claimless(t)
 		k := r.k("cancel:withdrawal:w1:a1", "cancel:withdrawal:w1", r.clock().Add(24*time.Hour).Unix())
-		r.reservedThenCosignerRefuses(k[0])
+		if why := r.reservedThenCosignerRefuses(k[0]); !strings.HasPrefix(why, ReasonCancelClaims+":") || !strings.Contains(why, "is not claimed by any signed intent") {
+			t.Fatalf("the claimless cosigner refused with %q", why) // the reason the core sees after "signer_refused: ..." (custody parked_renew_test)
+		}
 		r.compromisedActive(r.cos)
 		kb := renewed(k, "cancel:withdrawal:w1:n2:a1")
 		// the gateway's reservation for the digest has no signature: inside the sign timeout it is another worker's; after it, signed again
@@ -219,11 +223,13 @@ func TestParkedRenewalZone(t *testing.T) {
 		r.compromisedActive(r.guard)
 		r.cos2Claimless(t)
 		k := r.k("cancel:withdrawal:w1:a1", "cancel:withdrawal:w1", r.clock().Add(24*time.Hour).Unix())
-		r.reservedThenCosignerRefuses(k[0])
+		if why := r.reservedThenCosignerRefuses(k[0]); !strings.Contains(why, "is not claimed by any signed intent") {
+			t.Fatalf("the claimless cosigner refused with %q", why)
+		}
 		// a new intent at the same coins: the gateway holds them for attempt 1's intent
 		k2 := r.k("cancel:withdrawal:w1:n2:a1", "cancel:withdrawal:w1:n2:a1", r.clock().Add(24*time.Hour).Unix())
-		if d := r.run(k2[0]); d.Outcome != OutcomeRejected {
-			t.Fatalf("a second intent at the cancel's coins: %s %q", d.Outcome, d.Reason)
+		if d := r.run(k2[0]); d.Outcome != OutcomeRejected || !strings.HasPrefix(d.Reason, zoneSecondIntentReason) {
+			t.Fatalf("a second intent at the cancel's coins: %s %q, want %q", d.Outcome, d.Reason, zoneSecondIntentReason)
 		}
 		r.compromisedActive(r.cos)
 		r.advance(r.cfg.SignTimeout + time.Second)
@@ -239,12 +245,33 @@ func (r *renewRig) cos2Claimless(t *testing.T) {
 	r.cd = NewDecider(r.cfg, r.gw.codecs, r.cos, ModeCosigner, r.clock)
 }
 
+// cosignerRefuses requires the cosigner to refuse the job as the keyset lag past not_after.
 func (r *renewRig) cosignerRefuses(t *testing.T, j signjob.Job) {
 	t.Helper()
 	if _, err := r.cd.Decide(context.Background(), j, r.pub); err == nil {
 		t.Fatalf("the cosigner admitted %s", j.ID)
-	} else if _, rej := IsRejection(err); !rej {
-		t.Fatalf("the cosigner on %s: %v, want a refusal", j.ID, err)
+	} else if why, rej := IsRejection(err); !rej || !strings.HasPrefix(why, ReasonKeyset+":") || !strings.Contains(why, "and the intent has expired") {
+		t.Fatalf("the cosigner on %s: %v, want the keyset lag past not_after", j.ID, err)
+	}
+}
+
+// zoneSecondIntentReason is how the gateway refuses a new cancel intent at coins an earlier cancel intent holds (the reason custody's tests use).
+const zoneSecondIntentReason = "replay_intent_conflict: digest was signed for intent "
+
+// A compromised key's cancel of coins a drain claimed is refused for good (the reason custody's tests use for "never renewed").
+func TestParkedRenewalZoneDrainClaimIsPermanent(t *testing.T) {
+	r := newBTCGenRig(t)
+	ins := coins100(1)
+	r.signs(r.wd1("w0", ins), 1)
+	r.compromisedActive()
+	r.signs(r.drainOf("d0", coins100(2)), 1)
+	why := r.rejects(r.cancelOf("n0", coins100(2), r.hot0), ReasonKeyset)
+	if !strings.Contains(why, "is claimed by a drain") {
+		t.Fatalf("%q", why)
+	}
+	r.advance(48 * time.Hour)
+	if why2 := r.rejects(r.cancelOf("n1", coins100(2), r.hot0), ReasonKeyset); !strings.Contains(why2, "is claimed by a drain") {
+		t.Fatalf("later: %q", why2)
 	}
 }
 

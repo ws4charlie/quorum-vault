@@ -1,6 +1,7 @@
 package custody
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -46,9 +47,13 @@ func (e *rnEnv) put(t *testing.T, jobs ...rnJob) {
 	}
 }
 
-func (e *rnEnv) renew(t *testing.T) ResolutionCancel {
+// renew is the renewal loop's call; start is the one real try of a ParkedResolve start (first).
+func (e *rnEnv) renew(t *testing.T) ResolutionCancel { t.Helper(); return e.ask(t, false) }
+func (e *rnEnv) start(t *testing.T) ResolutionCancel { t.Helper(); return e.ask(t, true) }
+
+func (e *rnEnv) ask(t *testing.T, first bool) ResolutionCancel {
 	t.Helper()
-	rc, err := e.s.EnqueueResolutionCancel(e.ctx, e.o)
+	rc, err := e.s.EnqueueResolutionCancel(e.ctx, e.o, first)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,9 +88,13 @@ func (e *rnEnv) copied(t *testing.T, rc ResolutionCancel, src string, inputs int
 	return in
 }
 
+// The zone's own words (internal/gateway/parked_renew_test.go asserts each of them on the real decider).
 const (
-	gwRefused  = "keyset_state: generation 1 is compromised: no active successor, and the intent has expired"
-	cosRefused = "signer_refused: party B: authorizer on B refused: keyset_state: generation 1 of the account key is compromised, and the intent has expired"
+	gwRefused      = "keyset_state: generation 1 is compromised and its successor is not active, and the intent has expired" // keysetLag in the gateway
+	cosRefused     = "signer_refused: party B: authorizer on B refused: keyset_state: generation 1 is compromised and its successor is not active, and the intent has expired"
+	cosClaimless   = "signer_refused: party B: authorizer on B refused: replay_cancel_claims: aa:0 is not claimed by any signed intent: a cancel only spends what an attempt claimed"
+	gwSecondIntent = "replay_intent_conflict: digest was signed for intent " + rnTrack + " [claims held]"
+	gwDrainClaim   = "keyset_state: aa:0 is claimed by a drain: a compromised key's cancel does not take over a drain"
 )
 
 func TestParkedRenewalCases(t *testing.T) {
@@ -139,10 +148,13 @@ func TestParkedRenewalCases(t *testing.T) {
 		// attempt 2 under a new intent, refused by the gateway (the claims are the cancel's: replay_nonce_cancelled)
 		in2, _ := json.Marshal(signjob.Intent{Kind: "cancel", ID: rnTrack + ":n2:a1", PartitionID: e.part, Chain: e.s.Cfg.Chain, Asset: "BTC", To: "bcrt1qx", Amount: "0", NotAfter: 1})
 		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status, reject_reason)
-			VALUES ($1,$2,'k',$3,$4::jsonb,'d2','{"tx":"K"}'::jsonb,'rejected','keyset_state: x, and the intent has expired')`, rnTrack+":n2:a1", e.part, e.s.Cfg.Chain, string(in2)); err != nil {
+			VALUES ($1,$2,'k',$3,$4::jsonb,'d2','{"tx":"K"}'::jsonb,'rejected',$5)`, rnTrack+":n2:a1", e.part, e.s.Cfg.Chain, string(in2), gwSecondIntent); err != nil {
 			t.Fatal(err)
 		}
-		rc := e.renew(t)
+		if rc := e.renew(t); rc.Final != gwSecondIntent {
+			t.Fatalf("the loop renewed a refusal that is not the lag: %+v", rc)
+		}
+		rc := e.start(t)
 		if rc.Case != RenewB || rc.Job != rnTrack+":n3:a1" {
 			t.Fatalf("%+v", rc)
 		}
@@ -187,4 +199,83 @@ func TestParkedRenewalCases(t *testing.T) {
 			t.Fatalf("%+v", rc)
 		}
 	})
+	t.Run("(i) a claimless cosigner refused (replay_cancel_claims): the loop does not renew; the next start's real try is case b", func(t *testing.T) {
+		e := newRnEnv(t)
+		e.put(t, rnJob{a1, "rejected", cosClaimless})
+		if rc := e.renew(t); rc.Final != cosClaimless {
+			t.Fatalf("loop: %+v", rc)
+		}
+		rc := e.start(t)
+		if rc.Case != RenewB || rc.Job != rnTrack+":n2:a1" {
+			t.Fatalf("start: %+v", rc)
+		}
+		e.copied(t, rc, a1, 1)
+	})
+	t.Run("(ii) a1 gateway-expired, n2 signer_refused, a restart: case b with n2's intent, no :a3", func(t *testing.T) {
+		e := newRnEnv(t)
+		e.put(t, rnJob{a1, "rejected", gwRefused})
+		n2 := rnTrack + ":n2:a1"
+		in2, _ := json.Marshal(signjob.Intent{Kind: "cancel", ID: n2, PartitionID: e.part, Chain: e.s.Cfg.Chain, Asset: "BTC", To: "bcrt1qx", Amount: "0", NotAfter: time.Now().Add(time.Hour).Unix()})
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status, reject_reason)
+			VALUES ($1,$2,'k',$3,$4::jsonb,'d2','{"tx":"K"}'::jsonb,'rejected',$5)`, n2, e.part, e.s.Cfg.Chain, string(in2), cosClaimless); err != nil {
+			t.Fatal(err)
+		}
+		rc := e.start(t)
+		if rc.Case != RenewB || rc.Job != rnTrack+":n3:a1" {
+			t.Fatalf("%+v", rc)
+		}
+		if in := e.copied(t, rc, n2, 1); in.ID != n2 {
+			t.Fatalf("the renewal carries intent %q, want n2's", in.ID)
+		}
+		if n := e.count(`SELECT count(*) FROM sign_jobs WHERE id = $1`, rnTrack+":a3"); n != 0 {
+			t.Fatal("an :a3 attempt was built")
+		}
+	})
+	t.Run("claimed by a drain: never renewed by the loop", func(t *testing.T) {
+		e := newRnEnv(t)
+		e.put(t, rnJob{a1, "rejected", gwDrainClaim})
+		if rc := e.renew(t); rc.Final != gwDrainClaim {
+			t.Fatalf("%+v", rc)
+		}
+	})
+	t.Run("two rejected inputs, one the lag and one not: no renewal by the loop", func(t *testing.T) {
+		e := newRnEnv(t)
+		e.put(t, rnJob{a1, "rejected", gwRefused}, rnJob{a1 + ".1", "rejected", gwDrainClaim})
+		if rc := e.renew(t); rc.Final != gwDrainClaim {
+			t.Fatalf("%+v", rc)
+		}
+	})
+	t.Run("an empty cancel track at the start: EnqueueCancel", func(t *testing.T) {
+		e := newRnEnv(t)
+		if rc := e.start(t); !rc.NoTrack {
+			t.Fatalf("%+v", rc)
+		}
+	})
+}
+
+// EVM: a nonce handed over to the drain while the resolution waited is nothing to free; no cancel is asked for (it would be refused as claimed by a drain).
+func TestParkedRenewalEVMHandedOver(t *testing.T) {
+	ctx := context.Background()
+	s, _, put := compromisedWorld(t)
+	// the owner's transfer refused by a rule (nothing claimed), its cancel refused by the gateway as the lag: no signature can exist
+	put("sweep", "sw1", 3, "allocated", "own=rejected", "cancel=rejected")
+	s.Pool.Exec(ctx, `UPDATE sign_jobs SET reject_reason='keyset_state: compromised' WHERE id='sweep:sw1:a1'`)
+	s.Pool.Exec(ctx, `UPDATE sign_jobs SET reject_reason=$1 WHERE id='cancel:sweep:sw1:a1'`, gwRefused)
+	o := Owner{Kind: "sweep", ID: "sw1", PartitionID: s.Cfg.PartitionKey("ETH", 0).String()}
+	for _, first := range []bool{false, true} {
+		rc, err := s.EnqueueResolutionCancel(ctx, o, first)
+		if err != nil || !rc.Handed || rc.Job != "" {
+			t.Fatalf("first=%v: %+v %v", first, rc, err)
+		}
+	}
+	var kind string
+	s.Pool.QueryRow(ctx, `SELECT owner_kind FROM evm_nonce_allocations WHERE nonce=3`).Scan(&kind)
+	if kind != "hole" {
+		t.Fatalf("nonce 3 is %s, want a hole for the drain", kind)
+	}
+	var n int
+	s.Pool.QueryRow(ctx, `SELECT count(*) FROM sign_jobs WHERE starts_with(id, 'cancel:sweep:sw1:n')`).Scan(&n)
+	if n != 0 {
+		t.Fatalf("%d cancel renewals asked for", n)
+	}
 }

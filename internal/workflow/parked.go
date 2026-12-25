@@ -64,6 +64,15 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 	o := OwnerArg{Kind: st.OwnerKind, ID: st.OwnerID, Part: st.Part}
 	// PC1-fix1 item 3: nobody watched the owner's send while it was parked, so a version may have settled (or be mined below depth) by now. Before the
 	// cancel is built and before any refused end, look: a settled send settles as paid; a mined one is waited for; a cancel of ours that settled is released.
+	// PC1-fix2: a resolution waiting for the successor loops (every renewal and every look is history); after about 100 it continues as new, and the
+	// new run starts with its one real try, which follows, waits for or renews the cancel exactly where this one left it.
+	turns := 0
+	turn := func() error {
+		if turns++; turns >= maxResolveTurns {
+			return workflow.NewContinueAsNewError(ctx, ParkedResolveWorkflow, in)
+		}
+		return nil
+	}
 	decided := func() (bool, error) {
 		for {
 			var l OwnerLook
@@ -80,6 +89,9 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 				r = txResult{Kind: txCancelled, Hash: l.Hash}
 			default:
 				if l.Mined {
+					if err := turn(); err != nil {
+						return false, err
+					}
 					if err := workflow.Sleep(ctx, lookEvery(ctx)); err != nil {
 						return false, err
 					}
@@ -117,28 +129,53 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		}
 	}
 
-	var cj string
-	if err := call(ctx, opts(ctx), &cj, a.EnqueueCancel, o); err != nil {
-		if isType(err, errCannotBump) {
-			// still cannot be built: the owner stays parked and a new change may be proposed once the cause is fixed
-			return refused(custody.ParkedReasonCannotBuildCancel + appMessage(err))
-		}
-		return err
-	}
-	var r txResult
-	if cj == "" {
-		var fr FreeResult
-		if err := call(ctx, opts(ctx), &fr, a.NothingToFree, o); err != nil {
+	// PC1-fix2: every start makes one real try. A cancel track with jobs goes through EnqueueResolutionCancel with first (follow / wait / case a / case b;
+	// the old refusal is no bar: the operator fixed the cause and proposed again), never back through EnqueueCancel, whose cancelAttempt only knows the
+	// ":a" attempts. An empty track (and Solana) takes EnqueueCancel as before.
+	var rc custody.ResolutionCancel
+	for {
+		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, true); err != nil {
 			return err
 		}
-		if !fr.Free {
-			return refused("the chain has no cancel and something may still confirm: " + fr.Why)
+		if !rc.Wait {
+			break
 		}
-		r = txResult{Kind: txCancelled}
-	} else {
-		var err error
+		if err := turn(); err != nil {
+			return err
+		}
+		if err := workflow.Sleep(ctx, renewEvery(ctx)); err != nil {
+			return err
+		}
+		if done, err := decided(); done || err != nil {
+			return err
+		}
+	}
+	if rc.NoTrack {
+		var cj string
+		if err := call(ctx, opts(ctx), &cj, a.EnqueueCancel, o); err != nil {
+			if isType(err, errCannotBump) {
+				// still cannot be built: the owner stays parked and a new change may be proposed once the cause is fixed
+				return refused(custody.ParkedReasonCannotBuildCancel + appMessage(err))
+			}
+			return err
+		}
 		ow := custody.Owner{Kind: o.Kind, ID: o.ID, PartitionID: o.Part}
-		if r, err = driveTx(ctx, t, o, custody.CancelTrack(ow), cj, false, false); err != nil {
+		rc = custody.ResolutionCancel{Job: cj, Track: string(custody.CancelTrack(ow)), Handed: cj == ""}
+	}
+	// drive is one cancel attempt to its end; "" (nothing to free: no cancel on this chain, or an EVM nonce handed to the drain) is the release check.
+	drive := func(rc custody.ResolutionCancel) (txResult, bool, error) {
+		if rc.Handed {
+			var fr FreeResult
+			if err := call(ctx, opts(ctx), &fr, a.NothingToFree, o); err != nil {
+				return txResult{}, false, err
+			}
+			if !fr.Free {
+				return txResult{}, true, refused("the chain has no cancel and something may still confirm: " + fr.Why)
+			}
+			return txResult{Kind: txCancelled}, false, nil
+		}
+		r, err := driveTx(ctx, t, o, custody.Track(rc.Track), rc.Job, false, false)
+		if err != nil {
 			var ae *temporal.ApplicationError
 			if errors.As(err, &ae) && ae.NonRetryable() {
 				// driveTx stopped where it would have parked the owner: the park was recorded on the resolution (custody.park)
@@ -147,24 +184,31 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 				if lerr := call(ctx, opts(ctx), &now, a.LoadResolution, cid); lerr == nil && now.LastParkWhy != "" {
 					why = now.LastParkWhy
 				}
-				return refused("the cancel stopped: " + why)
+				return txResult{}, true, refused("the cancel stopped: " + why)
 			}
-			return err
+			return txResult{}, false, err
 		}
+		return r, false, nil
 	}
-	// PC1-fix1a: a refusal a renewal can get past (the keyset state, an expired intent, signing failed twice) is renewed under the resolution, never a
-	// dead end: custody.EnqueueResolutionCancel reads every job of every cancel attempt and follows, waits, or enqueues the same payload again (case a: a
-	// new intent; case b: the intent that holds the zone's claims). Every look first checks whether the owner's send or our cancel settled meanwhile.
+	r, ended, err := drive(rc)
+	if ended || err != nil {
+		return err
+	}
+	// the renewal loop: only the keyset lag past not_after, or signing failed twice, is renewed by itself (custody.RenewableCancelRefusal; every rejected
+	// job's reason must be one); EnqueueResolutionCancel reads every job of every attempt and follows, waits, or enqueues the same payload again (case a:
+	// a new intent; case b: the intent that holds the zone's claims). Every look first checks whether the owner's send or our cancel settled meanwhile.
 	for r.Kind == txRefused && custody.RenewableCancelRefusal(r.Reason) {
 		workflow.GetLogger(ctx).Warn("parked resolution: the cancel was refused, renewing", "change", cid, "reason", r.Reason)
+		if err := turn(); err != nil {
+			return err
+		}
 		if err := workflow.Sleep(ctx, renewEvery(ctx)); err != nil {
 			return err
 		}
 		if done, err := decided(); done || err != nil {
 			return err
 		}
-		var rc custody.ResolutionCancel
-		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o); err != nil {
+		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, false); err != nil {
 			return err
 		}
 		if rc.Wait {
@@ -173,12 +217,7 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		if rc.Final != "" {
 			return refused("the gateway refused the cancel: " + rc.Final)
 		}
-		var err error
-		if r, err = driveTx(ctx, t, o, custody.Track(rc.Track), rc.Job, false, false); err != nil {
-			var ae *temporal.ApplicationError
-			if errors.As(err, &ae) && ae.NonRetryable() {
-				return refused("the cancel stopped: " + appMessage(err))
-			}
+		if r, ended, err = drive(rc); ended || err != nil {
 			return err
 		}
 	}
@@ -201,6 +240,9 @@ func lookEvery(ctx workflow.Context) time.Duration {
 	}
 	return time.Minute
 }
+
+// maxResolveTurns is how many renewals and looks a ParkedResolve run makes before it continues as new (Temporal's history limit).
+const maxResolveTurns = 100
 
 // renewEvery is how long a resolution waits after a refusal before it looks at the cancel again (and renews it if nothing is in flight).
 func renewEvery(ctx workflow.Context) time.Duration {
@@ -338,8 +380,8 @@ func (a *Activities) OwnerOutcome(ctx context.Context, o OwnerArg) (OwnerLook, e
 }
 
 // EnqueueResolutionCancel follows, waits for, or renews the owner's refused cancel under its resolution (PC1-fix1a).
-func (a *Activities) EnqueueResolutionCancel(ctx context.Context, o OwnerArg) (custody.ResolutionCancel, error) {
-	return a.D.Svc.EnqueueResolutionCancel(ctx, o.owner())
+func (a *Activities) EnqueueResolutionCancel(ctx context.Context, o OwnerArg, first bool) (custody.ResolutionCancel, error) {
+	return a.D.Svc.EnqueueResolutionCancel(ctx, o.owner(), first)
 }
 
 // EndResolution ends a parked resolution (once).

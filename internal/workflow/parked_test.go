@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 )
@@ -26,7 +27,8 @@ type pkRun struct {
 	job       string                     // the cancel job: "done", "rejected"
 	looks     []string                   // what WaitNonce answers, in order (the last repeats)
 	owner     []string                   // what OwnerOutcome answers, in order (the last repeats): "pending" (default), "mined" (below depth), "send_settled", "cancel_settled"
-	renew     []custody.ResolutionCancel // what EnqueueResolutionCancel answers, in order (the last repeats); none: final (the refusal is not renewed)
+	renew     []custody.ResolutionCancel // what EnqueueResolutionCancel answers in the renewal loop, in order (the last repeats); none: final
+	first     []custody.ResolutionCancel // what it answers to the start's one real try, in order (the last repeats); none: NoTrack (EnqueueCancel)
 	jobs      map[string]string          // WaitJob's answer per job ("done", "rejected", "gateway"), else job
 }
 
@@ -84,7 +86,27 @@ func (o pkRun) run(t *testing.T) pkResult {
 		return FreeResult{Free: o.free, Why: "an attempt was broadcast"}, nil
 	})
 	nr := 0
-	reg("EnqueueResolutionCancel", func(_ context.Context, _ OwnerArg) (custody.ResolutionCancel, error) {
+	nf := 0
+	reg("EnqueueResolutionCancel", func(_ context.Context, _ OwnerArg, first bool) (custody.ResolutionCancel, error) {
+		if first {
+			if len(o.first) == 0 {
+				return custody.ResolutionCancel{NoTrack: true}, nil
+			}
+			mu.Lock()
+			k := min(nf, len(o.first)-1)
+			nf++
+			mu.Unlock()
+			rc := o.first[k]
+			switch {
+			case rc.Wait:
+				rec("First:wait")
+			case rc.Handed:
+				rec("First:handed")
+			default:
+				rec("First:" + rc.Case + ":" + rc.Job)
+			}
+			return rc, nil
+		}
 		if len(o.renew) == 0 {
 			rec("Renew:final")
 			return custody.ResolutionCancel{Final: "signer_refused: keyset_state: no successor"}, nil // custody gives the refusal itself
@@ -95,6 +117,8 @@ func (o pkRun) run(t *testing.T) pkResult {
 		mu.Unlock()
 		rc := o.renew[k]
 		switch {
+		case rc.Handed:
+			rec("Renew:handed")
 		case rc.Wait:
 			rec("Renew:wait")
 		case rc.Final != "":
@@ -108,12 +132,14 @@ func (o pkRun) run(t *testing.T) pkResult {
 		switch o.jobs[job] {
 		case "done":
 			return JobResult{Status: custody.JobDone}, nil
-		case "rejected":
-			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: party B: keyset_state: the successor is not active"}, nil
-		case "gateway":
-			return JobResult{Status: custody.JobRejected, Reason: "keyset_state: generation 1 is compromised: no active successor, and the intent has expired"}, nil
+		case "rejected": // the cosigner: the keyset lag past not_after
+			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: party B: authorizer on B refused: keyset_state: generation 1 is compromised and its successor is not active, and the intent has expired"}, nil
+		case "gateway": // the gateway: the same lag
+			return JobResult{Status: custody.JobRejected, Reason: "keyset_state: generation 1 is compromised and its successor is not active, and the intent has expired"}, nil
 		case "final":
-			return JobResult{Status: custody.JobRejected, Reason: "replay_cancel_claims: not the claims"}, nil
+			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: party B: authorizer on B refused: replay_cancel_claims: x:0 is not claimed by any signed intent: a cancel only spends what an attempt claimed"}, nil
+		case "drain":
+			return JobResult{Status: custody.JobRejected, Reason: "keyset_state: x:0 is claimed by a drain: a compromised key's cancel does not take over a drain"}, nil
 		}
 		if o.job == "rejected" {
 			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: keyset_state: no successor"}, nil
@@ -364,8 +390,8 @@ func TestParkedResolveOurEarlierCancelSettled(t *testing.T) {
 	}
 }
 
-// PC1-fix1a: a renewable refusal of the cancel is renewed under the resolution (custody.EnqueueResolutionCancel decides follow / wait / a / b), and the
-// renewal is driven to its settle; a refusal it cannot get past, or a send that settles meanwhile, ends as before.
+// PC1-fix1a and fix2: the start's one real try (EnqueueResolutionCancel with first) and the renewal loop, which renews by itself only the keyset lag past
+// not_after (custody.RenewableCancelRefusal); custody decides follow / wait / a / b / handed, and the renewal is driven to its settle.
 func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 	const a1, n2, n3 = "cancel:withdrawal:o1:a1", "cancel:withdrawal:o1:n2:a1", "cancel:withdrawal:o1:n3:a1"
 	rc := func(c, job string) custody.ResolutionCancel {
@@ -375,21 +401,38 @@ func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 		name   string
 		run    pkRun
 		status string
-		calls  []string // in order, among the Renew and Broadcast calls
+		calls  []string // in order, among the First, Renew and Broadcast calls
 	}{
-		{"gateway refusal, case a, settles", pkRun{jobs: map[string]string{a1: "gateway", n2: "done"}, renew: []custody.ResolutionCancel{rc(custody.RenewA, n2)}},
+		{"gateway lag, case a, settles", pkRun{jobs: map[string]string{a1: "gateway", n2: "done"}, renew: []custody.ResolutionCancel{rc(custody.RenewA, n2)}},
 			custody.ResolutionSettled, []string{"Renew:a:" + n2, "Broadcast:" + n2}},
-		{"signer_refused, a sibling in flight, then case b, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"},
+		{"cosigner lag, a sibling in flight, then case b, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"},
 			renew: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewB, n2)}},
 			custody.ResolutionSettled, []string{"Renew:wait", "Renew:b:" + n2, "Broadcast:" + n2}},
-		{"refused again (the successor not active yet), renewed again, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "rejected", n3: "done"},
+		{"the lag again (the successor not active yet), renewed again, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "rejected", n3: "done"},
 			renew: []custody.ResolutionCancel{rc(custody.RenewB, n2), rc(custody.RenewB, n3)}},
 			custody.ResolutionSettled, []string{"Renew:b:" + n2, "Renew:b:" + n3, "Broadcast:" + n3}},
+		{"(i) a claimless cosigner refused (replay_cancel_claims): refused at once, no loop", pkRun{jobs: map[string]string{a1: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},
+			custody.ResolutionRefused, nil},
+		{"(i) the second proposal: the start's real try is case b, settles", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n2)}, jobs: map[string]string{n2: "done"}},
+			custody.ResolutionSettled, []string{"First:b:" + n2, "Broadcast:" + n2}},
+		{"(ii) a restart after a1 expired and n2 signer_refused: b with n2's intent", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n3)}, jobs: map[string]string{n3: "done"}},
+			custody.ResolutionSettled, []string{"First:b:" + n3, "Broadcast:" + n3}},
+		{"the start waits for a job with the gateway, then follows it", pkRun{first: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewFollow, n2)}, jobs: map[string]string{n2: "done"}},
+			custody.ResolutionSettled, []string{"First:wait", "First:follow:" + n2, "Broadcast:" + n2}},
+		{"the start's real try refused for good: refused, no loop", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n2)}, jobs: map[string]string{n2: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n3)}},
+			custody.ResolutionRefused, []string{"First:b:" + n2}},
+		{"claimed by a drain: refused, no loop", pkRun{jobs: map[string]string{a1: "drain"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},
+			custody.ResolutionRefused, nil},
+		{"two rejected inputs, one not the lag: custody says final", pkRun{jobs: map[string]string{a1: "rejected"}},
+			custody.ResolutionRefused, []string{"Renew:final"}},
+		{"EVM: handed over to the drain during the wait: nothing to free, released", pkRun{jobs: map[string]string{a1: "rejected"}, free: true, renew: []custody.ResolutionCancel{{Handed: true}}},
+			custody.ResolutionSettled, []string{"Renew:handed"}},
+		{"EVM: handed over before the start: nothing to free", pkRun{first: []custody.ResolutionCancel{{Handed: true}}, free: true},
+			custody.ResolutionSettled, []string{"First:handed"}},
 		{"all done: followed", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"}, renew: []custody.ResolutionCancel{rc(custody.RenewFollow, n2)}},
 			custody.ResolutionSettled, []string{"Renew:follow:" + n2, "Broadcast:" + n2}},
 		{"the renewal is refused for good", pkRun{jobs: map[string]string{a1: "rejected", n2: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},
 			custody.ResolutionRefused, []string{"Renew:b:" + n2}},
-		{"a refusal that is not renewable ends refused at once", pkRun{jobs: map[string]string{a1: "final"}}, custody.ResolutionRefused, nil},
 		{"the send settles while the cancel waits for its renewal", pkRun{jobs: map[string]string{a1: "rejected"}, owner: []string{"pending", "send_settled"}},
 			custody.ResolutionSettledAsPaid, nil},
 	}
@@ -403,7 +446,7 @@ func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 			}
 			var got []string
 			for _, k := range res.calls {
-				if strings.HasPrefix(k, "Renew:") || strings.HasPrefix(k, "Broadcast:") {
+				if strings.HasPrefix(k, "Renew:") || strings.HasPrefix(k, "First:") || strings.HasPrefix(k, "Broadcast:") {
 					got = append(got, k)
 				}
 			}
@@ -426,5 +469,24 @@ func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// PC1-fix2 (P3): a resolution that keeps waiting (the successor not active for a long time) continues as new after maxResolveTurns renewals and looks,
+// so its history stays bounded; the new run starts with its one real try.
+func TestParkedResolveContinuesAsNew(t *testing.T) {
+	res := pkRun{kind: "withdrawal", cancel: "job", looks: []string{"pending"}, jobs: map[string]string{"cancel:withdrawal:o1:a1": "rejected"},
+		renew: []custody.ResolutionCancel{{Wait: true}}}.run(t)
+	if !workflow.IsContinueAsNewError(res.err) {
+		t.Fatalf("err %v, want continue-as-new", res.err)
+	}
+	n := 0
+	for _, c := range res.calls {
+		if c == "Renew:wait" {
+			n++
+		}
+	}
+	if n != maxResolveTurns-1 || res.status != "" {
+		t.Fatalf("%d looks before continue-as-new, end %q", n, res.status)
 	}
 }

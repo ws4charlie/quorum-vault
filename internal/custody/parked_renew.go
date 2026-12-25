@@ -29,6 +29,10 @@ import (
 //   - case a: no job of any attempt got past the gateway. Nothing is reserved for the old intent, and a new intent is the only one the gateway takes (a
 //     known intent keeps its hash). The renewal carries the newest attempt's intent with ID = the new attempt and NotAfter = now + CancelWindow.
 //
+// When (PC1-fix2): every start of ParkedResolve makes one real try (first), whatever the old refusal was; within a run the loop renews by itself only the
+// keyset lag past not_after and signing that failed twice, every rejected job's reason being one (RenewableCancelRefusal). On EVM the drain hand-over
+// (handOverUnsigned, handedOverBefore) is checked before every renewal.
+//
 // A cancel's not_after is read only by keysetLag (the successor not active in this guard yet), so there is no dead end after it: once the successor is
 // active in the gateway and every cosigner, an expired intent is still admitted; while it is not, an expired one is refused at once and can be renewed
 // again.
@@ -38,11 +42,13 @@ import (
 
 // ResolutionCancel is what EnqueueResolutionCancel decided.
 type ResolutionCancel struct {
-	Job   string // the attempt to drive (with driveTx on Track); empty when Wait or Final
-	Track string
-	Case  string // "follow", "a" or "b"
-	Wait  bool   // a job of the cancel track is still with the gateway: look again later, renew nothing
-	Final string // the refusal cannot be renewed: why
+	Job     string // the attempt to drive (with driveTx on Track); empty when Wait or Final
+	Track   string
+	Case    string // "follow", "a" or "b"
+	Wait    bool   // a job of the cancel track is still with the gateway: look again later, renew nothing
+	Final   string // the refusal cannot be renewed: why
+	NoTrack bool   // first try only: the cancel track has no job yet (or the chain is Solana): use EnqueueCancel
+	Handed  bool   // EVM: the nonce was handed over to the drain (or was before): nothing to free, as EnqueueCancel answers ""
 }
 
 // Renewal cases.
@@ -58,12 +64,12 @@ var (
 	subTrackNum    = regexp.MustCompile(`:n([0-9]+):[ar][0-9]+$`)
 )
 
-// RenewableCancelRefusal says whether a refusal of a cancel is one a renewal can get past: the keyset state (a compromised generation's successor not
-// active in some guard yet, or the mark not there yet) and an expired intent. Every other refusal (the transaction's shape, the claims, the policy) would
-// be refused again for the same payload: the resolution ends refused as before.
+// RenewableCancelRefusal says whether the resolution renews a refused cancel by itself (PC1-fix2): only the keyset lag (keysetLag: a compromised
+// generation's successor not active in some guard yet, past the intent's not_after; the only expiry a cancel gets) and signing that failed twice clear by
+// waiting. Every other refusal, keyset_state ones included ("claimed by a drain", "retired", "no successor named", the shape), would be refused again: the
+// resolution ends refused, the operator fixes the cause and proposes again, and that start makes a real new try (EnqueueResolutionCancel with first).
 func RenewableCancelRefusal(reason string) bool {
-	return strings.Contains(reason, "keyset_state") || strings.Contains(reason, "intent_expired") || strings.Contains(reason, "intent has expired") ||
-		strings.HasPrefix(reason, "signing failed twice")
+	return strings.Contains(reason, "and the intent has expired") || strings.HasPrefix(reason, "signing failed twice")
 }
 
 type renewAttempt struct {
@@ -71,21 +77,24 @@ type renewAttempt struct {
 	n                        int // jobs
 	done, inflight, rejected int
 	failed, pastGateway      int
-	why                      string // the first refusal (or failure) reason
+	why                      string   // the first refusal (or failure) reason
+	whys                     []string // every refusal and failure reason
 }
 
-// EnqueueResolutionCancel follows, waits for, or renews the owner's cancel after a refusal, under a parked resolution (see above).
-func (s *Service) EnqueueResolutionCancel(ctx context.Context, o Owner) (ResolutionCancel, error) {
+// EnqueueResolutionCancel follows, waits for, or renews the owner's cancel under a parked resolution (see above). first is the start of a ParkedResolve
+// run (PC1-fix2): one real try whatever the old refusal was (the operator fixed the cause and proposed again), so a cancel track never reaches a dead end;
+// without first (the renewal loop) only a refusal every rejected job of which is the lag (RenewableCancelRefusal) is renewed.
+func (s *Service) EnqueueResolutionCancel(ctx context.Context, o Owner, first bool) (ResolutionCancel, error) {
 	var out ResolutionCancel
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		var err error
-		out, err = s.resolutionCancelTx(ctx, tx, o)
+		out, err = s.resolutionCancelTx(ctx, tx, o, first)
 		return err
 	})
 	return out, err
 }
 
-func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner) (ResolutionCancel, error) {
+func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner, first bool) (ResolutionCancel, error) {
 	t := CancelTrack(o)
 	rows, err := tx.Query(ctx, `SELECT id, status, COALESCE(reject_reason, '') FROM sign_jobs WHERE starts_with(id, $1) ORDER BY created_at, id FOR UPDATE`, string(t)+":")
 	if err != nil {
@@ -128,8 +137,14 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner) (R
 		default: // pending, signing
 			a.inflight++
 		}
-		if (st == signjob.StatusRejected || st == signjob.StatusFailed) && a.why == "" {
-			a.why = why
+		if st == signjob.StatusRejected || st == signjob.StatusFailed {
+			if a.why == "" {
+				a.why = why
+			}
+			if st == signjob.StatusFailed {
+				why = "signing failed twice: " + why // a failure counts as the lag once today's retry is exhausted (only then is it renewed)
+			}
+			a.whys = append(a.whys, why)
 		}
 	}
 	rows.Close()
@@ -137,7 +152,13 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner) (R
 		return ResolutionCancel{}, err
 	}
 	if len(order) == 0 {
+		if first {
+			return ResolutionCancel{NoTrack: true}, nil
+		}
 		return ResolutionCancel{}, fmt.Errorf("custody: %s %s has no cancel attempt to renew", o.Kind, o.ID)
+	}
+	if first && s.Cfg.Family == FamilySOL {
+		return ResolutionCancel{NoTrack: true}, nil // Solana: EnqueueCancel's own rules, as before (its cancels are never renewed)
 	}
 	// an attempt with ALL inputs signed is followed, never renewed
 	for i := len(order) - 1; i >= 0; i-- {
@@ -169,8 +190,22 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner) (R
 	if s.Cfg.Family == FamilySOL {
 		return ResolutionCancel{Final: "a Solana cancel is not renewed (its nonce account rules): " + newest.why}, nil
 	}
-	if !RenewableCancelRefusal(newest.why) && newest.failed == 0 {
-		return ResolutionCancel{Final: newest.why}, nil
+	if !first {
+		for _, why := range newest.whys {
+			if !RenewableCancelRefusal(why) {
+				return ResolutionCancel{Final: why}, nil
+			}
+		}
+	}
+	// EVM: a nonce whose attempts can no longer be signed is handed over to the drain (or was before): nothing to free, as EnqueueCancel answers. Checked
+	// before every renewal, so a cancel is never asked for a nonce the drain owns ("claimed by a drain").
+	if s.evmFamily() {
+		if ok, err := s.handOverUnsigned(ctx, tx, o); err != nil || ok {
+			return ResolutionCancel{Handed: ok}, err
+		}
+		if ok, err := s.handedOverBefore(ctx, tx, o); err != nil || ok {
+			return ResolutionCancel{Handed: ok}, err
+		}
 	}
 	var src *renewAttempt
 	for _, id := range order {

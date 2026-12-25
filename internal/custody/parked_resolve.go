@@ -83,7 +83,9 @@ var ownerSpecs = map[string]ownerSpec{
 }
 
 // ownerTerminal says the owner's status is one its kind ends in.
-func ownerTerminal(kind, status string) bool { return slices.Contains(ownerSpecs[kind].terminal, status) }
+func ownerTerminal(kind, status string) bool {
+	return slices.Contains(ownerSpecs[kind].terminal, status)
+}
 
 // loadParkedOwner reads the owner (with its row lock when lock); ErrNotFound for an unknown kind, no such owner, or another chain's.
 func (s *Service) loadParkedOwner(ctx context.Context, q interface {
@@ -97,7 +99,7 @@ func (s *Service) loadParkedOwner(ctx context.Context, q interface {
 	if kind == "withdrawal" {
 		queued = "queued_at IS NOT NULL"
 	}
-	sql := `SELECT chain, `+ownerSpecs[kind].partCol+`, status, COALESCE(` + col + `,''), (` + open + `), ` + queued + ` FROM ` + table + ` WHERE id=$1`
+	sql := `SELECT chain, ` + ownerSpecs[kind].partCol + `, status, COALESCE(` + col + `,''), (` + open + `), ` + queued + ` FROM ` + table + ` WHERE id=$1`
 	if lock {
 		sql += ` FOR UPDATE`
 	}
