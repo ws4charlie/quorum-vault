@@ -1,0 +1,33 @@
+# The zone chain check (VB4, docs/runbooks/btc-zone-chain-check.md): before a signing party claims a Bitcoin outpoint it asks its OWN wallet-free bitcoind
+# (gettxout, blocks only) whether the output exists with the pinned value and script and enough confirmations. Each party (gateway, cosigner-b, cosigner-c)
+# has its own node. Series (internal/gateway/chaincheck/observe.go), every one written at 0 from process start:
+#
+#   qv_zone_chain_check_mode{party, mode="off"|"observe"}                 1 for the configured mode
+#   qv_zone_chain_check_total{party, result}                              checks by outcome: ok, exempt, missing, value_mismatch, script_mismatch,
+#                                                                         too_few_confirmations, chain_unavailable
+#   qv_zone_chain_check_mismatch_total{party, reason}                     the outcomes where the pin and the chain disagree (missing, value_mismatch,
+#                                                                         script_mismatch, too_few_confirmations): what enforce will refuse
+#   qv_zone_chain_check_unavailable{party}                                1 while the party's node cannot answer (down, timeout, error, initial block download)
+#
+# The gateway writes them to its textfile (<mpc-metrics-file>-chaincheck.prom), the cosigner serves them on its metrics port. A party in mode off has only the mode
+# series, so neither alert can fire for it.
+# VB4a ships mode observe only: the check logs and counts and never refuses, so both alerts are tickets. With enforce (VB4b) a node that is down pauses that party's
+# signing (retryable chain_unavailable) and the node alert becomes a page for a party in enforce.
+# The mismatch rule uses the first-event form of monitoring/drain.rules.yml (reports/D10-r1.md): increase() for a series that existed a window ago, the value
+# itself for one that did not, so a mismatch before the first scrape of a new pod is not lost.
+groups:
+  - name: qv-zone-chain-check
+    rules:
+      - alert: QVZoneChainCheckNodeUnavailable
+        expr: max by (party) (qv_zone_chain_check_unavailable) == 1
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "The zone chain check of {{ $labels.party }} cannot reach its own bitcoind"
+          description: "The party's node is down, slow, refusing its credentials or in initial block download. Observe mode: signing goes on, unchecked. Restore the node before any party moves to enforce (it would pause that party's signing). Runbook: docs/runbooks/btc-zone-chain-check.md"
+      - alert: QVZoneChainCheckMismatch
+        expr: sum by (party, reason) ((increase(qv_zone_chain_check_mismatch_total[15m]) unless (qv_zone_chain_check_mismatch_total unless qv_zone_chain_check_mismatch_total offset 15m)) or (qv_zone_chain_check_mismatch_total unless qv_zone_chain_check_mismatch_total offset 15m)) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "The zone chain check of {{ $labels.party }} found {{ $labels.reason }}"
+          description: "A pinned input and {{ $labels.party }}'s own node disagree. Observe mode: the signing was not refused; enforce would refuse it. The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"

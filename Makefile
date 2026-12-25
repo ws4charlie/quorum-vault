@@ -192,7 +192,7 @@ btc-up:
 	docker compose --profile btc up -d --wait bitcoind
 
 btc-down:
-	docker compose --profile btc rm -sfv bitcoind
+	docker compose --profile btc rm -sfv bitcoind bitcoind-gateway bitcoind-cosigner-b
 
 # ---- Solana cell (P8). Deposits run on real mpc-party (2-party HD Ed25519 derivation) and solana-test-validator. Jobs are named e2e-sol-<group>.
 # Needs `make sol-up infra-up softhsm mpc-build`, Postgres, and the validator on QV_SOL_RPC (default http://127.0.0.1:18899).
