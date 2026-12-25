@@ -31,3 +31,8 @@ BEGIN
     END CASE;
     RETURN COALESCE(r, '');
 END $$;
+
+-- EVM: the allocation of an abandoned owner. Its nonce n was used by S (a transaction that is none of the owner's versions): "abandoned" counts as used
+-- (the counter never goes back, and no reader treats it as open). Only the owner's own row changes; a hole (owner_kind 'hole') is never touched.
+ALTER TABLE evm_nonce_allocations DROP CONSTRAINT evm_nonce_allocations_status_check;
+ALTER TABLE evm_nonce_allocations ADD CONSTRAINT evm_nonce_allocations_status_check CHECK (status IN ('allocated', 'broadcast', 'confirmed', 'replaced', 'cancelled', 'abandoned'));

@@ -521,8 +521,8 @@ func (a *Adapter) recordBroadcast(ctx context.Context, from common.Address, t *t
 		return fmt.Errorf("evm: record attempt: %w", err)
 	}
 	ct, err := tx.Exec(ctx, `UPDATE evm_nonce_allocations SET
-		status = CASE WHEN status IN ('confirmed','cancelled') THEN status ELSE 'broadcast' END,
-		tx_hash = CASE WHEN status IN ('confirmed','cancelled') THEN tx_hash ELSE $4 END,
+		status = CASE WHEN status IN ('confirmed','cancelled','abandoned') THEN status ELSE 'broadcast' END, -- PC2: abandoned stays (its nonce is used)
+		tx_hash = CASE WHEN status IN ('confirmed','cancelled','abandoned') THEN tx_hash ELSE $4 END,
 		max_priority_fee_per_gas = $5, max_fee_per_gas = $6, updated_at = now()
 		WHERE chain=$1 AND address=$2 AND nonce=$3`,
 		a.cfg.Chain, from.Hex(), int64(t.Nonce()), h, t.GasTipCap().String(), t.GasFeeCap().String())

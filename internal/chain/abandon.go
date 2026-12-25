@@ -70,6 +70,9 @@ type AbandonPlan struct {
 //   - PlanAbandonReservation reads the chain for the release; ApplyAbandonReservation writes it in the release's transaction: the owner's reservation is
 //     closed as used (Bitcoin per input; EVM and Solana: the allocation abandoned, so the nonce or value is never handed out again).
 //
+// AbandonByAuthorization is AbandonEvidence.By when an EIP-7702 authorization of the sender used the nonce (change.ParkedProofByAuthorization).
+const AbandonByAuthorization = "authorization"
+
 // Errors: ErrNodeUnavailable (wait; 503 at the route), ErrAbandonWait (wait: S below depth, a bounded scan to resume), ErrAbandonRefused (final),
 // ErrAbandonCancel (final for an abandon: cancel instead), *AbandonOursError (S, or a transaction found, is a version of this owner: settle as it).
 type AbandonProver interface {
