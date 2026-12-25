@@ -1,8 +1,15 @@
 package evm
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -158,26 +165,36 @@ func TestAbandonProofEVM(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
-	t.Run("S with no signature of the sender (anvil impersonation): found by the node's from, re-checked", func(t *testing.T) {
+	for _, id := range []uint64{11155111, 84532} { // the test node's chain, and Base Sepolia's (anvil_setChainId; the adapter configured for it)
+		t.Run(fmt.Sprintf("an impersonated S (no signature of the hot key) is refused on chain %d", id), func(t *testing.T) { impersonatedRefused(t, id) })
+	}
+	t.Run("a node that answers a false from (S signed by another key) is refused, in prove and in recheck", func(t *testing.T) {
 		e := newEnv(t)
 		_, n := e.abBuild()
-		if err := e.rpc.CallContext(e.ctx, nil, "anvil_impersonateAccount", e.hot); err != nil {
+		x, _ := crypto.GenerateKey()
+		xa := crypto.PubkeyToAddress(x.PublicKey)
+		if err := e.rpc.CallContext(e.ctx, nil, "anvil_setBalance", xa, "0xde0b6b3a7640000"); err != nil {
 			t.Fatal(err)
 		}
-		defer e.rpc.CallContext(e.ctx, nil, "anvil_stopImpersonatingAccount", e.hot)
-		var h common.Hash
-		if err := e.rpc.CallContext(e.ctx, &h, "eth_sendTransaction", map[string]any{"from": e.hot, "to": e.dest, "value": "0x1", "gas": "0x5208",
-			"nonce": "0x" + new(big.Int).SetUint64(n).Text(16)}); err != nil {
+		if err := e.rpc.CallContext(e.ctx, nil, "anvil_setNonce", xa, "0x"+new(big.Int).SetUint64(n).Text(16)); err != nil {
 			t.Fatal(err)
 		}
-		e.receipt(h)
+		sx := e.sendRaw(x, &e.dest, big.NewInt(1), nil, 21000) // X's transaction at nonce n: not the hot key's
+		r := e.receipt(sx.Hash())
 		e.mine(e.cfg.Confirmations)
-		ev, err := e.ad.ProveAbandon(e.ctx, e.abQuery())
-		if err != nil || ev.Spender != h.Hex() || ev.By != "" {
-			t.Fatalf("%+v %v", ev, err)
-		}
-		if err := e.ad.RecheckAbandon(e.ctx, e.abQuery(), ev); err != nil {
+		// the lying node: the hot address's nonce passed n in X's block, and X's transaction is "from" the hot address
+		lie := liar(t, e.url, e.hot, n, r.BlockNumber.Uint64(), sx.Hash())
+		ec, err := ethclient.Dial(lie)
+		if err != nil {
 			t.Fatal(err)
+		}
+		a := &Adapter{cfg: e.ad.cfg, pool: e.ad.pool, ec: ec}
+		if ev, err := a.ProveAbandon(e.ctx, e.abQuery()); !errors.Is(err, chain.ErrAbandonRefused) {
+			t.Errorf("a false from was believed: %+v %v", ev, err)
+		}
+		ev := chain.AbandonEvidence{Spender: sx.Hash().Hex(), Block: r.BlockHash.Hex(), Height: r.BlockNumber.Uint64(), Consumed: e.hot.Hex() + ":" + itoa(n)}
+		if err := a.RecheckAbandon(e.ctx, e.abQuery(), ev); !errors.Is(err, chain.ErrAbandonRefused) {
+			t.Fatalf("the re-check believed a false from: %v", err)
 		}
 	})
 	t.Run("the node cannot answer: never refused", func(t *testing.T) {
@@ -195,3 +212,100 @@ func TestAbandonProofEVM(t *testing.T) {
 }
 
 func itoa(n uint64) string { return new(big.Int).SetUint64(n).String() }
+
+// liar is a node in front of url that lies for one address: its nonce is n+1 from block b on (n before), and the transaction tx is "from" it.
+func liar(t *testing.T, url string, addr common.Address, n, b uint64, tx common.Hash) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     json.RawMessage   `json:"id"`
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if req.Method == "eth_getTransactionCount" && len(req.Params) == 2 {
+			var who common.Address
+			var tag string
+			_ = json.Unmarshal(req.Params[0], &who)
+			_ = json.Unmarshal(req.Params[1], &tag)
+			if who == addr {
+				at := ^uint64(0)
+				if strings.HasPrefix(tag, "0x") {
+					v, _ := new(big.Int).SetString(tag[2:], 16)
+					at = v.Uint64()
+				}
+				nonce := n
+				if at >= b {
+					nonce = n + 1
+				}
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":"0x%x"}`, req.ID, nonce)
+				return
+			}
+		}
+		resp, err := http.Post(url, "application/json", bytes.NewReader(body))
+		if err != nil {
+			http.Error(w, err.Error(), 502)
+			return
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		if strings.HasPrefix(req.Method, "eth_getBlockBy") || req.Method == "eth_getTransactionByHash" {
+			var m map[string]any
+			if json.Unmarshal(out, &m) == nil {
+				rewriteFrom(m["result"], tx, addr)
+				out, _ = json.Marshal(m)
+			}
+		}
+		w.Write(out)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+func rewriteFrom(v any, tx common.Hash, addr common.Address) {
+	switch x := v.(type) {
+	case map[string]any:
+		if h, ok := x["hash"].(string); ok && strings.EqualFold(h, tx.Hex()) {
+			x["from"] = addr.Hex()
+		}
+		for _, c := range x {
+			rewriteFrom(c, tx, addr)
+		}
+	case []any:
+		for _, c := range x {
+			rewriteFrom(c, tx, addr)
+		}
+	}
+}
+
+func impersonatedRefused(t *testing.T, chainID uint64) {
+	e := newEnv(t)
+	_, n := e.abBuild()
+	if chainID != e.cfg.ChainID {
+		if err := e.rpc.CallContext(e.ctx, nil, "anvil_setChainId", chainID); err != nil {
+			t.Fatal(err)
+		}
+		back := e.cfg.ChainID
+		t.Cleanup(func() { _ = e.rpc.CallContext(context.Background(), nil, "anvil_setChainId", back) }) // the node is shared: the next test checks 11155111
+		e.ad.cfg.ChainID = chainID
+	}
+	if err := e.rpc.CallContext(e.ctx, nil, "anvil_impersonateAccount", e.hot); err != nil {
+		t.Fatal(err)
+	}
+	defer e.rpc.CallContext(e.ctx, nil, "anvil_stopImpersonatingAccount", e.hot)
+	var h common.Hash
+	if err := e.rpc.CallContext(e.ctx, &h, "eth_sendTransaction", map[string]any{"from": e.hot, "to": e.dest, "value": "0x1", "gas": "0x5208",
+		"nonce": "0x" + new(big.Int).SetUint64(n).Text(16)}); err != nil {
+		t.Fatal(err)
+	}
+	r := e.receipt(h)
+	e.mine(e.cfg.Confirmations)
+	if ev, err := e.ad.ProveAbandon(e.ctx, e.abQuery()); !errors.Is(err, chain.ErrAbandonRefused) {
+		t.Errorf("chain %d: an impersonated S was accepted: %+v %v", chainID, ev, err)
+	}
+	ev := chain.AbandonEvidence{Spender: h.Hex(), Block: r.BlockHash.Hex(), Height: r.BlockNumber.Uint64(), Consumed: e.hot.Hex() + ":" + itoa(n)}
+	if err := e.ad.RecheckAbandon(e.ctx, e.abQuery(), ev); !errors.Is(err, chain.ErrAbandonRefused) {
+		t.Fatalf("chain %d: the re-check accepted an impersonated S: %v", chainID, err)
+	}
+}

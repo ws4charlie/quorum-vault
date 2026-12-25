@@ -33,7 +33,8 @@ import (
 )
 
 // PC2 integration (Gate lead): a BTC abandon through the REAL prover, outside the e2e harness. A real bitcoind in regtest (QV_BTC_RPC, e.g.
-// http://user:pass@127.0.0.1:18943; skipped without it unless QV_REQUIRE_CHAIN=1) and real Postgres. The hot key is the test's own (the account of
+// http://user:pass@127.0.0.1:18943, or the URL alone with bitcoind's cookie in QV_BTC_COOKIE_FILE; skipped without it unless QV_REQUIRE_CHAIN=1, which CI's
+// chain-nodes job sets) and real Postgres. The hot key is the test's own (the account of
 // xpubFor's zero seed), so S is signed here: the signing zone is NOT involved and not covered by this test (there is no full e2e of abandon on BTC:
 // the e2e stack's MPC key signs only what the zone guard allows). The withdrawal w1's version spends the funding output F; S, a transaction of no
 // version, spends F too. S one block deep (below depth 3): the proposal is refused "not yet" and nothing changes. At depth: the real evidence goes
@@ -56,11 +57,21 @@ func newBTCNode(t *testing.T) *btcNode {
 		t.Skip("btc: QV_BTC_RPC is not set")
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.User == nil {
-		t.Fatalf("QV_BTC_RPC must be http://user:pass@host:port")
+	if err != nil {
+		t.Fatalf("QV_BTC_RPC: %v", err)
 	}
-	p, _ := u.User.Password()
-	n := &btcNode{t: t, user: u.User.Username(), pass: p}
+	n := &btcNode{t: t}
+	if u.User != nil {
+		n.user = u.User.Username()
+		n.pass, _ = u.User.Password()
+	} else { // bitcoind's cookie, as the e2e reads it (CI: the job copies it out of the container)
+		c, err := os.ReadFile(os.Getenv("QV_BTC_COOKIE_FILE"))
+		user, pass, ok := strings.Cut(strings.TrimSpace(string(c)), ":")
+		if err != nil || !ok {
+			t.Fatalf("QV_BTC_RPC has no user:password and QV_BTC_COOKIE_FILE gives none (%v)", err)
+		}
+		n.user, n.pass = user, pass
+	}
 	u.User = nil
 	n.base = u.String()
 	return n

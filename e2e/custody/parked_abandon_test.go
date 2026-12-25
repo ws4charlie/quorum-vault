@@ -10,17 +10,22 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/ws4charlie/quorum-vault/internal/hsm/hsmtest"
+	qvsigner "github.com/ws4charlie/quorum-vault/internal/signer"
 )
 
-// PC2: abandon of a parked EVM withdrawal. The withdrawal's transaction is dropped and a transaction this system never made (anvil impersonates the
-// hot address: what a stolen key does) uses its nonce n, so the withdrawal parks with one key-compromise alert and its hold kept. Then an admin's
+// PC2: abandon of a parked EVM withdrawal. The withdrawal's transaction is dropped and a transaction this system never made uses its nonce n: signed
+// by the hot key itself, in the HSM token, outside the zone (what a stolen key does; opts.hsm keeps this test's hot key in SoftHSM even in the mpc lane,
+// so S carries a real signature and the prover's signature check is exercised, never an impersonation), so the withdrawal parks with one key-compromise alert and its hold kept. Then an admin's
 // POST /v2/parked/withdrawal/{id}/abandon: the core proves S (the sender's transaction at nonce n) and puts it in the change; two zone operators approve,
 // the zone verifies, the core applies with the proof checked again, and ParkedResolve releases: the withdrawal is voided with its hold released once,
 // the nonce allocation is "abandoned" (used, never handed out again), and the resolution ends "abandoned". The worker is restarted while the
 // resolution runs; nothing happens twice. A next withdrawal takes a nonce above n and confirms.
 func TestParkedAbandonEVM(t *testing.T) {
-	s, _ := funded(t, opts{stuckAfter: "300s", parked: true}, "c-abandon", 5)
+	s, _ := funded(t, opts{stuckAfter: "300s", parked: true, hsm: true}, "c-abandon", 5)
 	dest := randAddr()
 	s.automine(false)
 	t.Cleanup(func() { s.automine(true) })
@@ -30,20 +35,11 @@ func TestParkedAbandonEVM(t *testing.T) {
 		t.Fatal(err)
 	}
 	hot := s.shardAddr[0]
-	if err := s.rc.CallContext(s.ctx, nil, "anvil_impersonateAccount", hot); err != nil {
-		t.Fatal(err)
-	}
 	n, err := s.ec.NonceAt(s.ctx, hot, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stx string
-	if err := s.rc.CallContext(s.ctx, &stx, "eth_sendTransaction", map[string]any{
-		"from": hot, "to": randAddr(), "value": hexutil.EncodeBig(big.NewInt(1)), "nonce": hexutil.EncodeUint64(n), "gas": "0x5208",
-	}); err != nil {
-		t.Fatalf("impersonated send: %v", err)
-	}
-	_ = s.rc.CallContext(s.ctx, nil, "anvil_stopImpersonatingAccount", hot)
+	stx := s.signAsHot(0, n, randAddr(), big.NewInt(1)).Hex()
 	s.automine(true)
 	s.mine()
 	s.waitFor(60*time.Second, "the withdrawal to be parked", func() bool { return strings.HasPrefix(s.getWd(w.ID).Reason, "parked:") })
@@ -140,4 +136,53 @@ func (s *system) parkedState(id string) string {
 	q("sign jobs", `SELECT id, status, COALESCE(reject_reason,'') FROM sign_jobs WHERE id LIKE '%' || $1 || '%' ORDER BY created_at`)
 	fmt.Fprintf(&b, "worker log tail:\n%s\n", tailStr(readFile(s.worker.log), 4000))
 	return b.String()
+}
+
+// signAsHot signs, with hot shard i's key in the HSM token (outside the zone), a transfer of value to to at nonce n, sends it and returns its hash.
+func (s *system) signAsHot(i int, n uint64, to common.Address, value *big.Int) common.Hash {
+	s.t.Helper()
+	if len(s.hsmKeys) <= i {
+		s.t.Fatal("signAsHot needs HSM hot keys (opts.hsm)")
+	}
+	id, _ := hex.DecodeString(s.hsmKeys[i])
+	tip, err := s.ec.SuggestGasTipCap(s.ctx)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	head, err := s.ec.HeaderByNumber(s.ctx, nil)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	feeCap := new(big.Int).Add(new(big.Int).Mul(head.BaseFee, big.NewInt(2)), tip)
+	chainID, err := s.ec.ChainID(s.ctx)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	signer := types.LatestSignerForChainID(chainID)
+	tx := types.NewTx(&types.DynamicFeeTx{ChainID: chainID, Nonce: n, GasTipCap: tip, GasFeeCap: feeCap, Gas: 21000, To: &to, Value: value})
+	digest := signer.Hash(tx)
+	tok := hsmtest.Token(s.t, "quorumvault")
+	r, sv, err := tok.SignECDSA(s.ctx, id, digest)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	sig := qvsigner.NormalizeLowS(qvsigner.Signature{R: r, S: sv})
+	raw := make([]byte, 65)
+	sig.R.FillBytes(raw[:32])
+	sig.S.FillBytes(raw[32:64])
+	for v := byte(0); v < 2; v++ {
+		raw[64] = v
+		if pub, err := crypto.SigToPub(digest[:], raw); err == nil && crypto.PubkeyToAddress(*pub) == s.shardAddr[i] {
+			signed, err := tx.WithSignature(signer, raw)
+			if err != nil {
+				s.t.Fatal(err)
+			}
+			if err := s.ec.SendTransaction(s.ctx, signed); err != nil {
+				s.t.Fatalf("send S: %v", err)
+			}
+			return signed.Hash()
+		}
+	}
+	s.t.Fatal("the HSM signature does not recover to the hot address")
+	return common.Hash{}
 }

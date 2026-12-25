@@ -21,6 +21,7 @@ nobuild mpc-party-core
 nobuild mpc-party-2
 nobuild mpc-party-3
 nobuild checks
+nobuild chain-nodes
 always test
 
 # the required check: go vet and go test -short of every package of the root module
@@ -43,6 +44,9 @@ job e2e-sol-1 .:./e2e/sol/... @mains
 job e2e-sol-2 .:./e2e/sol/... @mains
 job e2e-sol-3 .:./e2e/sol/... @mains
 job e2e-sol-4 .:./e2e/sol/... .:./e2e/solsign/... @mains
+
+# PC2: the abandon provers on a real bitcoind, solana-test-validator and anvil, outside the e2e harness (internal/custody's node tests, the SOL and EVM prover tests)
+job chain-nodes .:./internal/custody .:./internal/chain/sol .:./internal/chain/btc .:./internal/chain/evm
 
 # e2e/custody (and its load-test generator), x402 in three packages, the MPC signing path
 job e2e-evm-1 .:./e2e/custody/... .:./loadtest/cmd/qv-load @mains

@@ -82,6 +82,9 @@ func kafkaBrokers() string {
 // mpcMode reports whether the hot keys are two-party MPC keys (QV_CUSTODY_SIGNER=mpc) instead of HSM keys (hsm, the default).
 func mpcMode() bool { return os.Getenv("QV_CUSTODY_SIGNER") == "mpc" }
 
+// useMPC says whether this system's hot keys are MPC keys: mpcMode, unless the test asks for HSM keys (opts.hsm).
+func useMPC(o opts) bool { return mpcMode() && !o.hsm }
+
 // teeMode reports whether the three parties run in the SIMULATED enclave run mode (QV_CUSTODY_TEE=sim, with QV_CUSTODY_SIGNER=mpc): parties built
 // with -tags teesim on the attested sealer, one broker each (e2e/mpcstack/tee.go, docs/runbooks/tee-broker.md). Any mpc test runs in it.
 func teeMode() bool { return mpcMode() && os.Getenv("QV_CUSTODY_TEE") == "sim" }
@@ -191,6 +194,9 @@ type opts struct {
 	// parked (PC2) turns on the core's console (org e2e-org) and parked_resolution (POST /v2/parked/..., the ParkedResolve workflow), and makes alice and
 	// bob Ed25519 zone operators (change_org e2e-org, s.woKeys) whose approvals the zone verifies, as the Bitcoin suite's console option does.
 	parked bool
+	// hsm keeps the hot keys in SoftHSM (the hsm backend) even when QV_CUSTODY_SIGNER=mpc, and records their HSM key ids (s.hsmKeys): a test that must
+	// sign a transaction of the hot key itself (PC2's abandon: S, "what a stolen key does") does it with a real signature, never an impersonation.
+	hsm bool
 }
 
 // routeOpts are the health rules of the mpc_route section (zero: the gateway's defaults).
@@ -306,6 +312,7 @@ type system struct {
 	approv  map[string]ed25519.PrivateKey
 	ops     map[string]ed25519.PrivateKey          // the zone operators (opts.keysets)
 	woKeys  map[string]ed25519.PrivateKey          // opts.parked: the zone operators alice and bob
+	hsmKeys []string                               // the hot keys' HSM key ids, hex (HSM mode)
 	coreEnv []string                               // opts.parked: the core's console environment
 	wa      map[string]*webauthntest.Authenticator // SIMULATED WebAuthn approvers (software authenticators)
 
@@ -438,7 +445,7 @@ func newSystem(t *testing.T, o opts) *system {
 		s.base = evmtest.Anvil(t, evmtest.BaseSepoliaChainID)
 	}
 
-	if mpcMode() { // the two parties take about a second to boot: they start now, while the databases and the chain are set up, and are waited for below
+	if useMPC(o) { // the two parties take about a second to boot: they start now, while the databases and the chain are set up, and are waited for below
 		s.mpc = mpcstack.Start3(t, filepath.Join(dir, "mpc"), mpcBin, mpcstack.Opts{Proxy: o.mpcProxy, TEE: teeOptsFor(o)})
 		s.tm.Phase("mpc-start")
 	}
@@ -485,7 +492,7 @@ func newSystem(t *testing.T, o opts) *system {
 	signers := map[string]gateway.SignerFile{}
 	var keys []struct{ id, pub string }
 	var mpcShards []mpcstack.Shard
-	if mpcMode() {
+	if useMPC(o) {
 		s.mpc.WaitReady(60 * time.Second)
 		s.tm.Phase("mpc-wait")
 		s.mpc.DKG()
@@ -508,6 +515,7 @@ func newSystem(t *testing.T, o opts) *system {
 			t.Cleanup(func() { tok.DestroyPrivateKey(context.Background(), id) })
 			s.shardAddr = append(s.shardAddr, common.HexToAddress(k.Address))
 			keys = append(keys, struct{ id, pub string }{hex.EncodeToString(k.HSMKeyID), hex.EncodeToString(k.PublicKey)})
+			s.hsmKeys = append(s.hsmKeys, hex.EncodeToString(k.HSMKeyID))
 			s.fundETH(s.shardAddr[i], eth(0)) // exists, empty; funded below with the ledger entry
 		}
 	}
@@ -631,7 +639,7 @@ func newSystem(t *testing.T, o opts) *system {
 		for i := range s.shardAddr {
 			p := s.cfg.PartitionKey(sym, i).String()
 			hot[p] = s.shardAddr[i].Hex()
-			if mpcMode() {
+			if useMPC(o) {
 				signers[p] = s.mpc.GatewaySigner(mpcShards[i])
 			} else {
 				signers[p] = gateway.SignerFile{Token: "quorumvault", KeyID: keys[i].id, PublicKey: keys[i].pub}
@@ -677,7 +685,7 @@ func newSystem(t *testing.T, o opts) *system {
 		}
 		gf.Chains[s.chainName] = c
 	}
-	if mpcMode() && o.route != nil {
+	if useMPC(o) && o.route != nil {
 		gf.MPCRoute = s.mpc.RouteFile(o.route.interval, o.route.failCount, o.route.window, o.route.recoverCount)
 	}
 	if o.approvalWeb {
@@ -717,7 +725,7 @@ func newSystem(t *testing.T, o opts) *system {
 	s.gf = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")
 	writeJSON(t, s.gwPath, gf)
-	if mpcMode() {
+	if useMPC(o) {
 		// The cosigner (party B's authorizer) has its own copy of the signing-zone rules, without any signer entries, and
 		// its own replay-guard database. It also reads the gateway's guard to see what the gateway reserved.
 		cf2 := gf
@@ -823,7 +831,7 @@ func signTimeout(o opts) string {
 	if o.signTimeout != "" {
 		return o.signTimeout
 	}
-	if mpcMode() {
+	if useMPC(o) {
 		return sd(5 * time.Second)
 	}
 	return "3s"
