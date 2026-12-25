@@ -81,7 +81,10 @@ refuses "after another kind-gate"
 kn "$NS_SIGN" rollout restart deploy/qv-signing-core-gateway > /dev/null || bad "restart the gateway"
 kn "$NS_B" rollout restart statefulset/qv-party-b > /dev/null || bad "restart party B and its cosigner"
 kn "$NS_C" rollout restart statefulset/qv-party-c > /dev/null || bad "restart party C and its cosigner"
-for ns in $NS_SIGN $NS_B $NS_C; do kn "$ns" delete pod -l cnpg.io/cluster=qv-guard --wait=true --timeout=120s > /dev/null || bad "restart the guard database in $ns"; done
+# 60 s to stop, all three at once: a cosigner that reconnects first holds a clean stop for the cluster's smartShutdownTimeout, 180 s
+pids=()
+for ns in $NS_SIGN $NS_B $NS_C; do kn "$ns" delete pod -l cnpg.io/cluster=qv-guard --grace-period=60 --wait=true --timeout=120s > /dev/null & pids+=("$!"); done
+for p in "${pids[@]}"; do wait "$p" || bad "restart the guard databases"; done
 for ns in $NS_SIGN $NS_B $NS_C; do
   for _ in $(seq 60); do [ -n "$(kn "$ns" get pod -l cnpg.io/cluster=qv-guard -o name)" ] && break; sleep 2; done
   kn "$ns" wait --for=condition=Ready pod -l cnpg.io/cluster=qv-guard --timeout=180s > /dev/null || bad "the guard database in $ns is not back"
