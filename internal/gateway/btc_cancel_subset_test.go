@@ -23,7 +23,7 @@ type zoneSide struct {
 }
 
 func newZoneSide(t *testing.T, name string) *zoneSide {
-	b := newBTCHarness(t)
+	b := newBTCHarnessSoft(t)
 	z := &zoneSide{b: b, name: name, sign: b.mustSignAll, refuse: b.mustRefuse}
 	pool := b.guardDB
 	z.fail = func(js []signjob.Job) {

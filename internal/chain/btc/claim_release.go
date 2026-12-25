@@ -46,18 +46,25 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	if err := a.refreshCaps(ctx); err != nil {
 		return ClaimRelease{}, err
 	}
-	var raw []byte
+	// VB3b-fix2 P2-3: the owner's settled transaction may be its send or its cancel (a restore after a cancel settled holds what an earlier cancel
+	// version spends). The anchor is input 0 of the owner's anchored sends, all of them (the anchor rule).
 	var height *int64
 	var ownerKind string
-	err := tx.QueryRow(ctx, `SELECT payload, settled_height, owner_kind FROM btc_attempts WHERE chain=$1 AND owner_id=$2 AND kind='send' AND settled_at IS NOT NULL AND (payload->>'anchor_rule')::boolean
-		ORDER BY settled_at DESC, txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&raw, &height, &ownerKind)
+	err := tx.QueryRow(ctx, `SELECT t.settled_height, t.owner_kind FROM btc_attempts t WHERE t.chain=$1 AND t.owner_id=$2 AND t.kind IN ('send','cancel') AND t.settled_at IS NOT NULL
+		AND EXISTS (SELECT 1 FROM btc_attempts s WHERE s.chain=$1 AND s.owner_kind=t.owner_kind AND s.owner_id=t.owner_id AND s.kind='send' AND (s.payload->>'anchor_rule')::boolean)
+		ORDER BY t.settled_at DESC, t.txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&height, &ownerKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimRelease{}, ErrNoSettledVersion
 	}
 	if err != nil {
 		return ClaimRelease{}, err
 	}
-	// VB3b-fix0 3: only once the settled send is at the scanner's safe depth (a settle recorded without its height, before VB5, is not accepted).
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='send' AND (payload->>'anchor_rule')::boolean
+		ORDER BY created_at DESC, txid LIMIT 1`, a.cfg.Chain, ownerKind, intentID).Scan(&raw); err != nil {
+		return ClaimRelease{}, err
+	}
+	// VB3b-fix0 3: only once the settled transaction is at the scanner's safe depth (a settle recorded without its height, before VB5, is not accepted).
 	tip, err := a.rpc.BlockCount(ctx)
 	if err != nil {
 		return ClaimRelease{}, err
@@ -76,9 +83,10 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	if len(held) == 0 {
 		return ClaimRelease{}, ErrNothingHeld
 	}
-	// A cancel version of the intent, signed or not (the gateway takes the anchor for it at its decision): a new cancel of the intent spending the
-	// anchor would be refused there (the anchor is consumed by that cancel), so the caller enqueues this one under that cancel's own intent.
-	_, spends, err := a.cancelInputs(ctx, tx, ownerKind, intentID)
+	// A cancel version of the intent, signed or not, refused or with its attempt deleted (VB3b-fix2 P2-1: the cancel track's jobs count): the zone
+	// may hold the anchor for it, so a new cancel of the intent could be refused there. The caller enqueues this one under that cancel's own intent;
+	// if the zone never recorded that cancel, this is simply its first version and takes the anchor from the intent.
+	r, err := a.claimRuleOf(ctx, tx, ownerKind, intentID)
 	if err != nil {
 		return ClaimRelease{}, err
 	}
@@ -87,11 +95,7 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 		return ClaimRelease{}, err
 	}
 	anchor := p.Inputs[0]
-	var part string
-	if err := tx.QueryRow(ctx, `SELECT partition_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, anchor.TxID, anchor.Vout).Scan(&part); err != nil {
-		return ClaimRelease{}, fmt.Errorf("btc: partition of the anchor %s:%d: %w", anchor.TxID, anchor.Vout, err)
-	}
-	sh, err := a.shardOfGen(part, int(genOf(anchor.Gen)))
+	sh, err := a.cancelShard(ctx, tx, ownerKind, anchor)
 	if err != nil {
 		return ClaimRelease{}, err
 	}
@@ -110,7 +114,7 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 		return ClaimRelease{}, err
 	}
 	return ClaimRelease{Unsigned: unsignedOf(a.cfg.Chain, built, cr, sh.partition, c), PartitionID: sh.partition, To: sh.address, Held: held, TxID: built.TxID,
-		OwnerKind: ownerKind, CancelVersion: len(spends) > 0}, nil
+		OwnerKind: ownerKind, CancelVersion: r.versions > 0}, nil
 }
 
 // ReleaseClaimed makes the outputs held as claimed by the intent available, and returns them. Call it only once the intent's release cancel (or any

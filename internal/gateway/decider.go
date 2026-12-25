@@ -799,7 +799,15 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 				return nil, reject(ReasonAnchor, "intent %s is anchored at %s of %s: every digest spends it as input 0, this one spends %s of %s first", i.ID, rec.Anchor, rec.Sender, first, rel.Sender)
 			}
 		case sameSet(rec.Claims, rel.Claims) && rec.Sender == rel.Sender:
-			// A replacement that consumes the same things (each must still be the intent's: the loop below).
+			// A replacement that consumes the same things (each must still be the intent's: the loop below). VB3b-fix2 P2-2: a cancel that spends
+			// the anchor alone (K = {A}) and a version of it that does too is the release cancel's case: the anchor alone needs no fee raise.
+			if rec.Kind == "cancel" && len(rel.Claims) == 1 {
+				ok, err := d.cancelSubset(ctx, gt, i, rec, rel, claims)
+				if err != nil {
+					return nil, err
+				}
+				rel.Subset = ok
+			}
 		default:
 			// VB3b Z3: a cancel that holds an anchored intent's anchor may sign a version spending a subset of what it holds now (exclusive_claims,
 			// never the union of signed_intents.claims: a released claim is no longer its), the anchor first, under the same sender. Every version of

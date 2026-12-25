@@ -589,73 +589,59 @@ func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, own
 			a.cfg.Chain, ownerKind, ownerID)
 		return err
 	}
-	signed, cancelSpends, err := a.cancelInputs(ctx, tx, ownerKind, ownerID)
+	r, err := a.claimRuleOf(ctx, tx, ownerKind, ownerID)
 	if err != nil {
 		return err
 	}
-	released := signed || settledKind == "cancel"
-	if released {
-		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
-			WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND NOT (txid || ':' || vout::text = ANY($4))`,
-			a.cfg.Chain, ownerKind, ownerID, cancelSpends); err != nil {
-			return err
+	r.released = r.released || settledKind == "cancel"
+	return a.applyClaimRule(ctx, tx, r, ownerKind, ownerID, settledKind)
+}
+
+// applyClaimRule moves each output still reserved for the anchored owner by the rule (claimRule): available, or held as claimed by the intent with
+// an ALERT that names it and the route that frees it.
+func (a *Adapter) applyClaimRule(ctx context.Context, tx pgx.Tx, r claimRule, ownerKind, ownerID, settledKind string) error {
+	rows, err := tx.Query(ctx, `SELECT txid || ':' || vout::text FROM btc_utxos WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' FOR UPDATE`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil {
+		return err
+	}
+	ops, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var free, held []string
+	for _, op := range ops {
+		if r.available(op) {
+			free = append(free, op)
+		} else {
+			held = append(held, op)
 		}
 	}
-	rows, err := tx.Query(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'
-		RETURNING txid || ':' || vout::text`, a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed)
-	if err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
+		WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND txid || ':' || vout::text = ANY($4)`, a.cfg.Chain, ownerKind, ownerID, free); err != nil {
 		return err
 	}
-	held, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now()
+		WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND txid || ':' || vout::text = ANY($5)`, a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed, held); err != nil {
 		return err
 	}
 	if len(held) > 0 {
-		why := "the signing zone may still hold them for the intent"
-		if released {
-			why = "a cancel version of the intent spends them, so the signing zone holds them for that cancel"
-		}
-		slog.Error("ALERT: a settled payment left coins held as claimed ("+why+"); no payment selects them: an operator frees them with POST /v2/btc/claims/"+ownerID+"/release once the payment is at the safe depth (docs/runbooks/btc-anchor-rule.md)",
-			"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "settled", settledKind, "outpoints", held)
+		a.alertHeld(r, ownerKind, ownerID, settledKind, held)
 	}
 	return nil
 }
 
-// cancelInputs reports whether a cancel version of the owner is fully signed (every digest of it has a done sign job: the gateway stored every
-// signature, so the zone ran Z1), and the outpoints every cancel version of the owner spends, signed or not.
-func (a *Adapter) cancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, []string, error) {
-	rows, err := tx.Query(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='cancel'`, a.cfg.Chain, ownerKind, ownerID)
-	if err != nil {
-		return false, nil, err
+// alertHeld names coins held as claimed, why, and the route that frees them (it works in every state the rule holds a coin in: VB3b-fix2).
+func (a *Adapter) alertHeld(r claimRule, ownerKind, ownerID, settledKind string, held []string) {
+	why := "nothing of the intent is known to be signed by the zone after it, so the zone may still hold them for the intent"
+	if r.released {
+		why = "a cancel version of the intent spends them, so the zone holds them for that cancel"
 	}
-	payloads, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
-	if err != nil {
-		return false, nil, err
+	route := "a release cancel of the intent"
+	if r.versions > 0 {
+		route = "a version of the intent's cancel spending the anchor alone"
 	}
-	signed := false
-	var spends []string
-	for _, raw := range payloads {
-		p, err := DecodePayload(raw)
-		if err != nil {
-			return false, nil, err
-		}
-		for _, in := range p.Inputs {
-			spends = append(spends, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
-		}
-		if signed {
-			continue
-		}
-		built, err := BuildUnsigned(p, a.acct)
-		if err != nil {
-			return false, nil, err
-		}
-		var done int
-		if err := tx.QueryRow(ctx, `SELECT count(DISTINCT digest) FROM sign_jobs WHERE chain=$1 AND status='done' AND digest = ANY($2)`, a.cfg.Chain, built.Digests).Scan(&done); err != nil {
-			return false, nil, err
-		}
-		signed = done >= len(built.Digests)
-	}
-	return signed, spends, nil
+	slog.Error("ALERT: a settled payment left coins held as claimed ("+why+"); no payment selects them: an operator frees them with POST /v2/btc/claims/"+ownerID+"/release ("+route+") once the payment is at the safe depth (docs/runbooks/btc-anchor-rule.md)",
+		"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "settled", settledKind, "outpoints", held)
 }
 
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no

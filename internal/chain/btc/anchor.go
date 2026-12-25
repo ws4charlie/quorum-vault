@@ -315,7 +315,7 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 }
 
 // ownCancelOfAnchor returns the txid of a signed cancel of ours that spends anchor alone (a release cancel, or a cancel's subset version: never an
-// attempt, never broadcast by the core) and whose output the node has, or "" when there is none.
+// attempt, never broadcast by the core) and that the node has in a block, or "" when there is none.
 func (a *Adapter) ownCancelOfAnchor(ctx context.Context, tx pgx.Tx, anchor PayloadInput) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT DISTINCT payload FROM sign_jobs WHERE chain=$1 AND status='done' AND intent->>'Kind'='cancel'
 		AND jsonb_array_length(payload->'inputs') = 1 AND payload->'inputs'->0->>'txid' = $2 AND (payload->'inputs'->0->>'vout')::bigint = $3`,
@@ -336,9 +336,10 @@ func (a *Adapter) ownCancelOfAnchor(ctx context.Context, tx pgx.Tx, anchor Paylo
 		if err != nil {
 			return "", err
 		}
-		if on, err := a.OutputOnChain(ctx, built.TxID+":0"); err != nil {
+		// By the release's own confirmations (VB3b-fix2 P3), not its output: someone may already have spent that.
+		if n, err := a.confirmations(ctx, built.TxID); err != nil {
 			return "", err
-		} else if on {
+		} else if n >= 1 {
 			return built.TxID, nil
 		}
 	}

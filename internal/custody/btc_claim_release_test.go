@@ -198,3 +198,10 @@ func mustJSONc(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+// VB3b-fix2: chain/btc reads these tracks by the literal prefixes its TestTrackPrefixes pins.
+func TestTrackPrefixesMatchTheChain(t *testing.T) {
+	if string(CancelTrack(Owner{Kind: "withdrawal", ID: "w1"}))+":" != "cancel:withdrawal:w1:" || string(ClaimReleaseTrack("w1"))+":" != "claim-release:w1:" {
+		t.Fatal("a track prefix changed: update chain/btc claim_rule.go")
+	}
+}

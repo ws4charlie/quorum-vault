@@ -170,7 +170,7 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 	}
 	if unknown > 0 {
 		parts = append(parts, fmt.Sprintf("%d coins held as claimed by intent %s in the signing zone (a drain refused replay_nonce_taken, or a payment of the intent settled and left them): "+
-			"an operator frees them with POST /v2/btc/claims/{intent}/release for each intent, docs/runbooks/btc-anchor-rule.md", unknown, strings.Join(claimedBy, ", ")))
+			"an operator frees them with POST /v2/btc/claims/{intent}/release for each intent once its settled transaction is at the safe depth (a release cancel, or a version of its cancel spending the anchor alone), docs/runbooks/btc-anchor-rule.md", unknown, strings.Join(claimedBy, ", ")))
 	}
 	if drift > 0 {
 		parts = append(parts, fmt.Sprintf("%d coins quarantined as books vs chain drift (the chain does not have them; resolve each with POST /v2/btc/utxos/{outpoint}/resolve, docs/runbooks/btc-books-vs-chain.md)", drift))

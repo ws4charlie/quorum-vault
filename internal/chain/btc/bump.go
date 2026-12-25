@@ -220,16 +220,8 @@ func (a *Adapter) buildCancel(ctx context.Context, tx pgx.Tx, ownerKind, ownerID
 		return chain.UnsignedTx{}, err
 	}
 	top = max(top, pair)
-	var part string
-	if err := tx.QueryRow(ctx, `SELECT partition_id FROM btc_utxos WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, p.Inputs[0].TxID, p.Inputs[0].Vout).Scan(&part); err != nil {
-		return chain.UnsignedTx{}, fmt.Errorf("btc: partition of the attempt's inputs: %w", err)
-	}
 	// A cancel pays the partition's shard under the generation its inputs are under (the zone's rule), whichever generation is active now.
-	inGen := int(genOf(p.Inputs[0].Gen))
-	sh, err := a.shardOfGen(part, inGen)
-	if err != nil && ownerKind == "sweep" && len(a.shards) > 0 {
-		sh, err = a.shardOfGen(a.sinkPartition(), inGen) // a deposit-only cell recorded the output without a partition: the sweep pays the sink shard
-	}
+	sh, err := a.cancelShard(ctx, tx, ownerKind, p.Inputs[0])
 	if err != nil {
 		return chain.UnsignedTx{}, err
 	}

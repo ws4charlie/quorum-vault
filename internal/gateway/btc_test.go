@@ -110,7 +110,15 @@ func newBTCHarness(t *testing.T) *btcH { return newBTCHarnessWith(t, nil) }
 // newBTCHarnessWith is newBTCHarness with a change to the chain's config (the zone's caps, ceilings and policy) before it is built.
 func newBTCHarnessWith(t *testing.T, tweak func(cf *ChainFile, b *btcH)) *btcH {
 	t.Helper()
-	h := newHarness(t)
+	return newBTCHarnessOn(t, newHarness(t), tweak)
+}
+
+// newBTCHarnessSoft is newBTCHarness without an HSM token (the BTC keys are the soft tree either way): SoftHSM refuses logins after about so many
+// harnesses in one process, so tests that make many take this.
+func newBTCHarnessSoft(t *testing.T) *btcH { return newBTCHarnessOn(t, newHarnessSoft(t), nil) }
+
+func newBTCHarnessOn(t *testing.T, h *harness, tweak func(cf *ChainFile, b *btcH)) *btcH {
+	t.Helper()
 	ctx := context.Background()
 	m, err := hdkeychain.NewMaster(bytes.Repeat([]byte{3}, 32), &chaincfg.RegressionNetParams)
 	if err != nil {

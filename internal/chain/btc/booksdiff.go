@@ -292,16 +292,32 @@ func (a *Adapter) ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, a
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(held_for_resend,'') FROM btc_books_chain_diffs WHERE id=$1 FOR UPDATE`, oid).Scan(&heldFor); err != nil {
 		return chain.Resolution{}, fmt.Errorf("btc: the diff record %s of %s: %w", oid, outpoint, err)
 	}
-	// VB3b-fix1a row 4: an output an attempt of an anchored owner spends (a version or a cancel version) may still be claimed in the signing zone for
-	// that intent, or held there by its cancel: restored, it is held as claimed by the intent (the release cancel frees it), never offered.
-	var claimedBy string
+	// VB3b-fix1a row 4, fix2: an output an attempt of an anchored owner spends (the newest attempt that spends it decides: a newer owner without the
+	// anchor rule gives it back as before) may still be claimed in the zone. Its owner open: it goes back to the owner, whose settle decides. Its
+	// owner settled: the one rule of settleLeftovers (claimRule) decides, available or held as claimed by the intent.
+	var claimedBy, backTo string
 	if action == chain.ResolveRestore && heldFor == "" {
-		err := tx.QueryRow(ctx, `SELECT t.owner_id FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
-			WHERE t.chain=$1 AND i->>'txid' = $2 AND (i->>'vout')::bigint = $3 AND EXISTS (
-				SELECT 1 FROM btc_attempts x WHERE x.chain=$1 AND x.owner_kind=t.owner_kind AND x.owner_id=t.owner_id AND (x.payload->>'anchor_rule')::boolean)
-			ORDER BY t.created_at DESC LIMIT 1`, a.cfg.Chain, txid, int64(vout)).Scan(&claimedBy)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		kind, id, anchored, err := a.newestSpender(ctx, tx, txid, uint32(vout))
+		if err != nil {
 			return chain.Resolution{}, err
+		}
+		if anchored {
+			var settled bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND settled_at IS NOT NULL)`, a.cfg.Chain, kind, id).Scan(&settled); err != nil {
+				return chain.Resolution{}, err
+			}
+			if !settled {
+				backTo = kind + "/" + id
+				_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, txid, vout, kind, id)
+				if err != nil {
+					return chain.Resolution{}, err
+				}
+			} else if r, err := a.claimRuleOf(ctx, tx, kind, id); err != nil {
+				return chain.Resolution{}, err
+			} else if !r.available(outpoint) {
+				claimedBy = id
+				a.alertHeld(r, kind, id, "restore", []string{outpoint})
+			}
 		}
 	}
 	var after string
@@ -309,6 +325,8 @@ func (a *Adapter) ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, a
 	case action == chain.ResolveSpent:
 		_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='spent', updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, txid, vout)
 		after = "spent " + okind + "/" + oid
+	case backTo != "":
+		after = "reserved " + backTo
 	case heldFor != "":
 		_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
 			a.cfg.Chain, txid, vout, ownerKindResend, heldFor)

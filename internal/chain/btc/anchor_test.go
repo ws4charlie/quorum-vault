@@ -900,7 +900,7 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 // Every write of btc_utxos was reviewed for that; a new one changes a count here and must be reviewed, then counted.
 func TestBTCUTXOWritesReviewedForTheSpareInvariant(t *testing.T) {
 	want := map[string]int{
-		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 6, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
+		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 7, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
 		"drain.go": 1, "reorg.go": 2, "sweep.go": 1, "tx.go": 5, "undo.go": 1, "withdraw.go": 1,
 	}
 	files, err := filepath.Glob("*.go")
@@ -1043,13 +1043,65 @@ func TestAnchorSpentByOurOwnReleaseCancelIsNoForeignSpend(t *testing.T) {
 	}
 	raw, _ := json.Marshal(rel)
 	e.markSigned(chain.UnsignedTx{Digest: built.Digests[0], Payload: raw})
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &spent) {
+		t.Fatalf("our release signed, not mined: %v, want AnchorSpentError", err)
+	}
+	e.node.txs[built.TxID] = 2
 	var drift *chain.GoneNotReplacedError
 	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &drift) || !drift.Anchor || !strings.Contains(drift.Why, "our own release cancel "+built.TxID) {
 		t.Fatalf("our own release on chain: %v, want drift naming it", err)
 	}
-	// The node does not have the release's output: the spender is unknown again.
+	// Its output spent since (someone booked or moved K':0): still ours, by the release's own confirmations.
 	e.node.spent[built.TxID+":0"] = true
-	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &spent) {
-		t.Fatalf("release not on chain: %v, want AnchorSpentError", err)
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &drift) {
+		t.Fatalf("release mined, its output spent: %v, want drift", err)
+	}
+}
+
+// VB3b-fix2: the chain package reads the core's cancel and release tracks by prefix; custody's TestTrackPrefixesMatchTheChain pins the same strings.
+func TestTrackPrefixes(t *testing.T) {
+	if cancelJobPrefix("withdrawal", "w1") != "cancel:withdrawal:w1:" || releaseJobPrefix("w1") != "claim-release:w1:" {
+		t.Fatal(cancelJobPrefix("withdrawal", "w1"), releaseJobPrefix("w1"))
+	}
+}
+
+// VB3b-fix2 P3: the restore of a quarantined output asks the newest attempt that spends it. An older anchored payment w1 (settled, with a cancel
+// version that spends the output: by the rule it would be held as claimed) does not decide when a newer payment y1 without the anchor rule spent it
+// later: the output comes back available, as for any owner without the anchor rule. With y1 gone, w1 decides: held as claimed by w1.
+func TestRestoreAsksTheNewestSpender(t *testing.T) {
+	ctx := context.Background()
+	for _, newer := range []bool{true, false} {
+		e := anchorEnv(t)
+		q := e.fund(100_000)
+		in := PayloadInput{TxID: q, Vout: 0, Value: 100_000, Path: []uint32{1, 0}, Sequence: SequenceRBF}
+		anc := PayloadInput{TxID: e.fund(100_000), Vout: 0, Value: 100_000, Path: []uint32{1, 0}, Sequence: SequenceRBF}
+		ins := func(owner, kind, txid string, rule bool, created string, inputs ...PayloadInput) {
+			raw, _ := json.Marshal(Payload{Version: PayloadVersion, AnchorRule: rule, Inputs: inputs, Outputs: []PayloadOutput{{Address: e.hot, Value: 1_000}}})
+			if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee, created_at, settled_at, settled_height) VALUES ($1,$2,'withdrawal',$3,$4,$5::jsonb,1000,$6::timestamptz,
+				CASE WHEN $4='send' AND $3='w1' THEN now() END, CASE WHEN $4='send' AND $3='w1' THEN 1 END)`, e.a.cfg.Chain, txid, owner, kind, raw, created); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ins("w1", "send", "aa01", true, "2026-01-01", anc)
+		ins("w1", "cancel", "aa02", false, "2026-01-02", anc, in)
+		if newer {
+			ins("y1", "send", "aa03", false, "2026-01-03", in)
+		}
+		if err := e.commit(func(tx pgx.Tx) error {
+			if ok, why, err := e.a.QuarantineInput(ctx, tx, chain.MissingInput{Outpoint: q + ":0", Why: "missing"}, "withdrawal", "x"); err != nil || !ok {
+				return fmt.Errorf("quarantine %v %s", err, why)
+			}
+			_, err := e.a.ResolveQuarantined(ctx, tx, q+":0", chain.ResolveRestore, "op", "back", true)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := OwnerKindClaimed + " w1"
+		if newer {
+			want = ""
+		}
+		if e.ownerOf(q) != want {
+			t.Fatalf("newer %v: restored to %q, want %q", newer, e.ownerOf(q), want)
+		}
 	}
 }
