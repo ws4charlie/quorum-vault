@@ -549,13 +549,30 @@ func (s *Service) buildWithdrawalTx(ctx context.Context, tx pgx.Tx, w Withdrawal
 // IsFeeCapsRefusal reports whether a sign job's refusal reason is the zone's "built under another fee-cap change" (btc.FeeCapsSeqNote).
 func IsFeeCapsRefusal(reason string) bool { return strings.Contains(reason, btc.FeeCapsSeqNote) }
 
+// allFeeCapsRefusals reports whether every rejected job of an attempt's group was refused only for another fee-cap change (by the gateway, or by a
+// cosigner: signer_refused with the same note). groupStatus names only the first refusal; an input refused for any other reason (VB4b-fix4: a
+// cosigner's refusal under a compromised generation, whose coins the zone holds claimed) must not be lost by a rebuild.
+func allFeeCapsRefusals(jobs []signjob.Job) bool {
+	n := 0
+	for _, j := range jobs {
+		if j.Status != signjob.StatusRejected {
+			continue
+		}
+		if !IsFeeCapsRefusal(j.RejectReason) {
+			return false
+		}
+		n++
+	}
+	return n > 0
+}
+
 // unsentUndoer is implemented by a chain cell that can forget a build of an owner that was never broadcast (Bitcoin).
 type unsentUndoer interface {
 	UndoUnsent(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error
 }
 
 // RebuildWithdrawalJob rebuilds a withdrawal whose first send the zone refused only because the core and the zone were on different fee-cap
-// changes: nothing was signed or broadcast, so it forgets the unsent build and its refused jobs and builds again under the caps in force now, in one
+// changes (every refused input, not only the first: allFeeCapsRefusals): nothing was signed or broadcast, so it forgets the unsent build and its refused jobs and builds again under the caps in force now, in one
 // transaction, with the same job id. It returns false, changing nothing, for anything else (another refusal, a broadcast transaction, a chain that
 // cannot undo a build, or a job of the withdrawal that may hold a signature). Bitcoin: while another input's job is still signing it returns
 // ErrSiblingSigning and changes nothing. When the build cannot be made now (too few outputs, an expired approval) the transaction rolls back and the error says why.
@@ -591,8 +608,8 @@ func (s *Service) RebuildWithdrawalJob(ctx context.Context, id string) (bool, er
 			return err
 		}
 		st, reason, _ := groupStatus(jobs)
-		if st != signjob.StatusRejected || !IsFeeCapsRefusal(reason) {
-			return nil
+		if st != signjob.StatusRejected || !allFeeCapsRefusals(jobs) {
+			return nil // another refusal of an input (a cosigner's of a compromised generation keeps the coins claimed): the cancel path decides
 		}
 		refusal = reason
 		if err := un.UndoUnsent(ctx, tx, "withdrawal", id); err != nil {

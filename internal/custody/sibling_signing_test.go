@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
@@ -215,5 +216,98 @@ func TestReleaseIfUnsignedWaitsAndAlertsFromTheRefusal(t *testing.T) {
 		if _, alerted := s.siblingAlerted.Load(string(OwnerTrack(o))); alerted != c.alert {
 			t.Fatalf("refused %s ago: ALERT %v, want %v", c.ago, alerted, c.alert)
 		}
+	}
+}
+
+// rebuildCancelChain can rebuild an unsent build, release an unsigned one, tell the coins' generation, and build a cancel.
+type rebuildCancelChain struct {
+	*rebuildChain
+	cancels  int
+	released int
+}
+
+func (c *rebuildCancelChain) BuildCancel(context.Context, pgx.Tx, string, string) (chain.UnsignedTx, error) {
+	c.cancels++
+	return chain.UnsignedTx{Chain: testChain, Digest: []byte{9, 9}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{Path: "1/0"}}, nil
+}
+func (c *rebuildCancelChain) Reservation(context.Context, chain.Querier, string, string) (chain.Reservation, error) {
+	return chain.Reservation{Open: true, Account: "shard"}, nil
+}
+func (c *rebuildCancelChain) ReleaseUnsigned(context.Context, pgx.Tx, string, string) (bool, error) {
+	c.released++
+	return true, nil
+}
+func (c *rebuildCancelChain) OwnerGen(context.Context, pgx.Tx, string, string) (int, error) {
+	return 1, nil
+}
+
+// VB4b-fix4: the fee-cap rebuild reads every refused input, not only the first (groupStatus). An input refused by a cosigner under a compromised
+// generation keeps its coins claimed in the zone: no rebuild, nothing undone, both job rows kept, and the cancel is built. Either input order. An input
+// refused by the gateway for another reason (NoClaim): no rebuild; it goes to release. Both refused for fee caps: rebuilt.
+func TestRebuildWithdrawalJobOnlyWhenEveryRefusalIsFeeCaps(t *testing.T) {
+	ctx := context.Background()
+	feeCaps := "tx_mismatch: " + btc.FeeCapsSeqNote
+	compromised := "signer_refused: cosigner-b: keyset_state: generation 1 of the tree is compromised"
+	other := "zone_chain_check: value_mismatch: x"
+	for _, c := range []struct {
+		name          string
+		in0, in1      string
+		rebuilt       bool
+		cancel, freed bool
+	}{
+		{"fee caps then compromised", feeCaps, compromised, false, true, false},
+		{"compromised then fee caps", compromised, feeCaps, false, true, false},
+		{"fee caps then another gateway refusal", feeCaps, other, false, false, true},
+		{"both fee caps", feeCaps, feeCaps, true, false, false},
+		{"a cosigner's fee-cap refusal counts as fee caps", feeCaps, "signer_refused: cosigner-b: " + feeCaps, true, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, fc := newSvc(t)
+			rc := &rebuildCancelChain{rebuildChain: &rebuildChain{fakeChain: fc}}
+			s.Chain = rc
+			if _, _, err := s.CreateCustomer(ctx, "ops", "c1", ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+				return s.transfer(ctx, tx, "pre", depAcct(testChain, "ETH"), custAcct("c1", testChain, "ETH"), big.NewInt(1000), nil)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			to := common.HexToAddress("0x52908400098527886E0F7030069857D2E4169EE7").Hex()
+			w, _, err := s.RequestWithdrawal(ctx, WithdrawalRequest{Actor: "ini", IdempotencyKey: "k1", Customer: "c1", Asset: "ETH", To: to, Amount: big.NewInt(300)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rc.partsOf = func(string) string { return w.PartitionID }
+			jobID, err := s.BuildWithdrawalJob(ctx, w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Cfg.Family = FamilyBTC
+			addSibling(t, s, jobID, "pending")
+			setSibJob(t, s, jobID, "rejected", c.in0)
+			setSibJob(t, s, jobID+".1", "rejected", c.in1)
+			ok, err := s.RebuildWithdrawalJob(ctx, w.ID)
+			if err != nil || ok != c.rebuilt {
+				t.Fatalf("rebuilt %v %v, want %v", ok, err, c.rebuilt)
+			}
+			if c.rebuilt {
+				return
+			}
+			var rows int
+			s.Pool.QueryRow(ctx, `SELECT count(*) FROM sign_jobs WHERE id = ANY($1)`, []string{jobID, jobID + ".1"}).Scan(&rows)
+			if rc.undone != 0 || rc.builds != 1 || rows != 2 {
+				t.Fatalf("undone %d, builds %d, job rows %d: want nothing changed", rc.undone, rc.builds, rows)
+			}
+			id, err := s.EnqueueCancel(ctx, Owner{Kind: "withdrawal", ID: w.ID, PartitionID: w.PartitionID})
+			if err != nil || (id != "") != c.cancel || (rc.cancels == 1) != c.cancel {
+				t.Fatalf("EnqueueCancel: %q %v (cancels %d), want a cancel %v", id, err, rc.cancels, c.cancel)
+			}
+			if c.freed {
+				if ok, err := s.ReleaseIfUnsigned(ctx, Owner{Kind: "withdrawal", ID: w.ID, PartitionID: w.PartitionID}); err != nil || !ok || rc.released != 1 {
+					t.Fatalf("release: %v %v (released %d)", ok, err, rc.released)
+				}
+			}
+		})
 	}
 }
