@@ -713,8 +713,7 @@ var _ = common.Address{}
 // ParkSweep records that the sweep needs a person (see ParkWithdrawal). The
 // open-sweep index keeps the planner from starting another one meanwhile.
 func (s *Service) ParkSweep(ctx context.Context, id, reason string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE sweeps SET failure_reason=$2, updated_at=now() WHERE id=$1 AND status NOT IN ('confirmed','failed')`, id, ParkedPrefix+" "+reason)
-	return err
+	return s.park(ctx, "sweep", id, reason) // never over a resolution (parked_resolve.go)
 }
 
 // observeFactory records what core has just learned about the forwarder factory: frozen (its destination is zero) or sweeping.

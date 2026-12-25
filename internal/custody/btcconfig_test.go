@@ -168,3 +168,21 @@ func TestBTCConfigBatching(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// PC1 item 8: parked_resolution is off by default and needs the zone's verdict keys (a parked release is applied only on the zone's signed verdict).
+func TestParkedResolutionConfig(t *testing.T) {
+	xpub := xpubFor(t, &chaincfg.RegressionNetParams)
+	f := btcFile("regtest", xpub)
+	c, err := f.Build()
+	if err != nil || c.ParkedResolution {
+		t.Fatalf("default: %v %v", c.ParkedResolution, err)
+	}
+	f.ParkedResolution = true
+	if _, err := f.Build(); err == nil || !strings.Contains(err.Error(), "parked_resolution needs writeoff_verdict_keys") {
+		t.Fatalf("no keys: %v", err)
+	}
+	f.WriteoffVerdictKeys = []VerdictKeyFile{{Kid: "zone-1", PublicKey: strings.Repeat("ab", 32)}}
+	if c, err := f.Build(); err != nil || !c.ParkedResolution {
+		t.Fatalf("with keys: %v %v", c, err)
+	}
+}

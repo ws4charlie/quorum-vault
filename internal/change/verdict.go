@@ -23,6 +23,10 @@ import (
 // VerdictPrefix separates the verdict's signed bytes from every other message signed anywhere.
 const VerdictPrefix = "qv-writeoff-verdict-v1"
 
+// ParkedVerdictPrefix is the prefix of the zone's verdict on a parked_release (PC1). Its signed bytes are those of a write-off verdict under this prefix,
+// with one more field at the end: the action (cancel or abandon). A verdict signed for one kind never verifies as the other's.
+const ParkedVerdictPrefix = "qv-parked-verdict-v1"
+
 // Verdict is what the zone signs.
 type Verdict struct {
 	Org        string
@@ -31,11 +35,22 @@ type Verdict struct {
 	OK         bool
 	Operators  []string // the counted operators' identities (empty on a refusal)
 	VerifiedAt time.Time
+	Prefix     string // "" is VerdictPrefix (a write-off); ParkedVerdictPrefix for a parked_release
+	Action     string // a parked_release's action, signed as the last field; empty (and not signed) for a write-off
+}
+
+// ParkedVerdict is the zone's verdict on a parked_release: the write-off verdict's fields under ParkedVerdictPrefix, and the action.
+func ParkedVerdict(org, id string, hash []byte, ok bool, operators []string, at time.Time, action string) Verdict {
+	return Verdict{Org: org, ChangeID: id, ChangeHash: hash, OK: ok, Operators: operators, VerifiedAt: at, Prefix: ParkedVerdictPrefix, Action: action}
 }
 
 // Bytes is the canonical signed form. The operators are sorted here, whatever order they came in.
 func (v Verdict) Bytes() []byte {
-	b := []byte(VerdictPrefix)
+	prefix := v.Prefix
+	if prefix == "" {
+		prefix = VerdictPrefix
+	}
+	b := []byte(prefix)
 	field := func(p []byte) {
 		b = binary.BigEndian.AppendUint32(b, uint32(len(p)))
 		b = append(b, p...)
@@ -55,6 +70,9 @@ func (v Verdict) Bytes() []byte {
 		field([]byte(o))
 	}
 	field([]byte(fmt.Sprint(v.VerifiedAt.Unix())))
+	if prefix != VerdictPrefix { // a parked_release verdict signs its action; a write-off's bytes are as they always were
+		field([]byte(v.Action))
+	}
 	return b
 }
 

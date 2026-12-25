@@ -529,6 +529,8 @@ const (
 
 // AttemptOutcome is the combined state of every attempt of an owner.
 type AttemptOutcome struct {
+	// Mined: pending, but an attempt is in a block below the safe depth (chain.Outcome.Mined; the parked resolution only).
+	Mined bool
 	State string
 	Hash  string // the attempt that decided it (mined, reverted, cancelled)
 	Kind  string
@@ -568,7 +570,7 @@ func (s *Service) AttemptState(ctx context.Context, o Owner) (AttemptOutcome, er
 	if oc.Attempts == 0 {
 		return AttemptOutcome{State: AttemptNone}, nil
 	}
-	return AttemptOutcome{State: AttemptPending, FeeRefusals: oc.FeeRefusals, Refusal: oc.Refusal, Child: oc.Child, ResentAt: oc.ResentAt, Forgotten: oc.Forgotten}, nil
+	return AttemptOutcome{State: AttemptPending, FeeRefusals: oc.FeeRefusals, Refusal: oc.Refusal, Child: oc.Child, ResentAt: oc.ResentAt, Forgotten: oc.Forgotten, Mined: oc.Mined}, nil
 }
 
 // ReservationOpen reports whether the owner still holds something on the chain side that is not final. While it

@@ -127,6 +127,14 @@ func scanChange(row pgx.Row) (Change, error) {
 	return c, nil
 }
 
+// changeTTLFor is the approval window of a change of the kind.
+func (s *Service) changeTTLFor(kind string) time.Duration {
+	if kind == change.KindParkedRelease {
+		return ParkedReleaseTTL
+	}
+	return s.changeTTL()
+}
+
 func (s *Service) changeTTL() time.Duration {
 	if s.ChangeCfg.TTL >= time.Minute {
 		return s.ChangeCfg.TTL.Truncate(time.Second)
@@ -155,7 +163,7 @@ func (s *Service) ChangeApprovalsRequired() int {
 }
 
 // ChangeApprovalsRequiredFor is the quorum of a change of the kind: the zone operators' minimum for a gate_setting change, that plus the withdrawal approvers' quorum for a shard_activation, at least
-// two for a btc_writeoff, else ChangeApprovalsRequired.
+// two for a btc_writeoff or a parked_release, else ChangeApprovalsRequired.
 func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	if kind == "gate_setting" {
 		return max(s.ChangeCfg.GateSettingApprovals, 2)
@@ -166,7 +174,7 @@ func (s *Service) ChangeApprovalsRequiredFor(kind string) int {
 	if kind == ceremony.ChangeKind { // party admins' signatures, not people's approvals: admin_threshold of the parties
 		return max(s.ChangeCfg.DKG.Threshold, 1)
 	}
-	if kind == change.KindBTCWriteoff { // a loss booked by the core itself: never fewer than two people besides the requester (writeoff.go)
+	if kind == change.KindBTCWriteoff || kind == change.KindParkedRelease { // a loss booked, or a hold released, by the core itself: never fewer than two people besides the requester
 		return max(s.ChangeApprovalsRequired(), 2)
 	}
 	return s.ChangeApprovalsRequired()
@@ -185,7 +193,13 @@ type ChangeRequest struct {
 	// payload is always the one the core built from the record, behind the write-off route's rule (admin, a person, step-up) and its guard; the generic
 	// routes (POST /console/v1/changes) cannot propose one with a payload of their own.
 	writeoff bool
+	// parked is set only by the parked route's proposal (PC1, parked.go): the same rule for parked_release, whose payload is the core's snapshot of the
+	// parked owner. A parked_release expires after ParkedReleaseTTL, whatever the configured change TTL.
+	parked bool
 }
+
+// ParkedReleaseTTL is the approval window of a parked_release change.
+const ParkedReleaseTTL = 24 * time.Hour
 
 // InvalidChange is a refusal of a proposal that names the field at fault ("kind" or "payload"). It unwraps to ErrInvalid.
 type InvalidChange struct{ Field, Msg string }
@@ -207,6 +221,9 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 	}
 	if r.Kind == change.KindBTCWriteoff && !r.writeoff {
 		return Change{}, false, &InvalidChange{"kind", change.KindBTCWriteoff + " is requested only through POST /v2/btc/writeoffs (the core builds its payload)"}
+	}
+	if r.Kind == change.KindParkedRelease && !r.parked {
+		return Change{}, false, &InvalidChange{"kind", change.KindParkedRelease + " is requested only through POST /v2/parked/{owner_kind}/{id}/{action} (the core builds its payload)"}
 	}
 	if _, err := s.ChangeRegistry().Validate(r.Kind, r.Payload); err != nil {
 		return Change{}, false, &InvalidChange{"payload", err.Error()}
@@ -246,7 +263,7 @@ func (s *Service) CreateChange(ctx context.Context, r ChangeRequest) (Change, bo
 			}
 		}
 		now := s.Now().UTC().Truncate(time.Second)
-		h := change.Header{ID: uuid.NewString(), Org: s.ChangeCfg.Org, Kind: r.Kind, RequestedBy: r.RequestedBy, CreatedAt: now, ExpiresAt: now.Add(s.changeTTL())}
+		h := change.Header{ID: uuid.NewString(), Org: s.ChangeCfg.Org, Kind: r.Kind, RequestedBy: r.RequestedBy, CreatedAt: now, ExpiresAt: now.Add(s.changeTTLFor(r.Kind))}
 		canon, err := change.Canonical(h, pj)
 		if err != nil {
 			return err

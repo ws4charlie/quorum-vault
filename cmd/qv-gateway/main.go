@@ -236,8 +236,10 @@ func run(log *slog.Logger) error {
 		log.Info("write-off verifier: on", "verdict_kid", verdictKey.Kid,
 			"verdict_key_fingerprint", verdictKey.Fingerprint())
 		go gateway.RunWriteoffVerifier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, verdictKey, 5*time.Second, log)
+		// PC1: parked_release changes, the same rule and the same verdict key under their own prefix (internal/gateway/parked.go).
+		go gateway.RunParkedVerifier(ctx, gateway.PGSource{Pool: jobs}, guard, cfg, verdictKey, 5*time.Second, log)
 	case cfg.Operators != nil && cfg.ChangeOrg != "":
-		log.Warn("write-off verifier: off (no writeoff_verdict_key): approved btc_writeoff changes are not verified and expire unbooked")
+		log.Warn("write-off and parked-release verifiers: off (no writeoff_verdict_key): approved btc_writeoff and parked_release changes are not verified and expire unapplied")
 	}
 	if *brokers == "" {
 		log.Error("ALERT no -brokers: this zone's audit chain heads are not published, so a truncated or rewritten chain cannot be detected from outside the database")

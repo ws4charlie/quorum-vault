@@ -72,6 +72,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /v2/btc/utxos/{outpoint}/resolve", a.resolveBTCOutput)
 	a.handle(mux, "POST /v2/btc/claims/{intent}/release", a.releaseBTCClaim)
 	a.handle(mux, "POST /v2/btc/writeoffs", a.requestBTCWriteoff)
+	a.handle(mux, "POST /v2/parked/{owner_kind}/{id}/{action}", a.requestParkedRelease)
 	a.handle(mux, "POST /v2/btc/reorg/rollback", a.rollbackReorg)
 	a.handle(mux, "GET /v2/refills", a.listRefills)
 	a.handle(mux, "GET /v2/refills/{id}", a.getRefill)
@@ -993,6 +994,49 @@ func (a *API) requestBTCWriteoff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	code := http.StatusOK
+	if created {
+		code = http.StatusCreated
+	}
+	writeJSON(w, code, map[string]any{"change": c.ID, "kind": c.Kind, "status": c.EffectiveStatus(a.svc.Now()), "hash": hex.EncodeToString(c.Hash[:]),
+		"payload": json.RawMessage(c.Payload), "summary": change.Summarize(c.Kind, c.Payload), "requested_by": c.RequestedBy, "expires_at": c.ExpiresAt.Format(time.RFC3339),
+		"approvals_required": a.svc.ChangeApprovalsRequiredFor(c.Kind), "approval": "/v2/changes/" + c.ID + "/approvals"})
+}
+
+// requestParkedRelease proposes the resolution of a parked owner (PC1): a parked_release change, built by the core from its own records. It only
+// proposes: nothing moves before two other people approve it, the zone verifies the approvals and the core applies it.
+func (a *API) requestParkedRelease(w http.ResponseWriter, r *http.Request) {
+	if !a.changeOrgOK(w, r) {
+		return
+	}
+	actor, ok := a.actor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Note string `json:"note"`
+	}
+	if err := decode(r, &body); err != nil {
+		a.fail(w, err)
+		return
+	}
+	req := ParkedReleaseRequest{OwnerKind: r.PathValue("owner_kind"), OwnerID: r.PathValue("id"), Action: r.PathValue("action"), Note: body.Note,
+		RequestedBy: actor, IdempotencyKey: r.Header.Get("Idempotency-Key")}
+	c, created, err := a.svc.RequestParkedRelease(r.Context(), req)
+	switch {
+	case errors.Is(err, ErrParkedOff):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "parked_resolution_off", "detail": err.Error()})
+		return
+	case errors.Is(err, ErrChangesOff):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		return
+	case errors.Is(err, ErrWriteoffNoVerdictKeys):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "writeoff_verdict_keys_off", "detail": err.Error()})
+		return
+	case err != nil:
 		a.fail(w, err)
 		return
 	}

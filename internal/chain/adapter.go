@@ -114,6 +114,9 @@ type Outcome struct {
 	// place at a higher fee. Absent (zero) in histories recorded before.
 	ResentAt  time.Time
 	Forgotten bool
+	// Mined: an attempt is in a block, below the safe depth (Bitcoin; false elsewhere). Read only by the parked resolution (PC1-fix1), which waits on
+	// such an owner instead of refusing; released workflows do not see it (NonceResult has no such field).
+	Mined bool
 }
 
 // Reservation is what an owner's transaction holds on the chain side.

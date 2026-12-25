@@ -210,6 +210,7 @@ func setWriteoffPending(chainName string, wp writeoffPending) {
 //	qv_writeoff_verdict_key_info{kid,fingerprint}  1 per configured zone verdict key
 func WriteBooksChainMetrics(w io.Writer) {
 	writeVerdictMetrics(w)
+	writeParkedMetrics(w) // PC1: parked and stalled owners (parked_metrics.go)
 	writeWriteoffMetrics(w)
 	booksChain.Lock()
 	defer booksChain.Unlock()

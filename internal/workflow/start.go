@@ -74,6 +74,7 @@ func NewWorker(c client.Client, d Deps) worker.Worker {
 	w.RegisterWorkflow(RefillWorkflow)
 	w.RegisterWorkflow(SweepWorkflow)
 	w.RegisterWorkflow(WithdrawalWorkflow)
+	w.RegisterWorkflow(ParkedResolveWorkflow) // PC1: a new type, started by the core's resolution sweep
 	w.RegisterActivity(&Activities{D: d})
 	return w
 }

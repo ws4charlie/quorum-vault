@@ -1,0 +1,32 @@
+# Parked owners (PC1, design §8; docs/runbooks/parked-resolution.md). Every Reconcile run of a cell (qv-core, internal/custody/parked_metrics.go) publishes:
+#
+#   qv_parked_owners{chain,kind,reason_class}      owners parked for an operator (every kind and class at 0 from the first run)
+#   qv_parked_oldest_seconds{chain}                how long the oldest parked owner has been parked (0 with none)
+#   qv_btc_reserved_outputs_of_parked{chain,kind}  Bitcoin outputs reserved to a parked owner, restored ones (ResolveQuarantined) included
+#   qv_owner_stalled{chain,kind}                   open owners, not parked, signing or broadcast, whose row has not changed for 6 hours
+#
+# A parked owner keeps the customer's hold and what the chain reserved for it until a person acts: a ticket after 1 hour, a page after 24 hours. A parked
+# owner whose reason is a cancel PC1 can run is resolved with POST /v2/parked/{owner_kind}/{id}/cancel and two approvals; the others are listed in the runbook.
+# An owner in flight that has not moved for 6 hours opens a ticket: its workflow may have stopped without parking it.
+groups:
+  - name: qv-parked
+    rules:
+      - alert: QVParkedOwner
+        expr: max by (chain) (qv_parked_oldest_seconds) >= 3600
+        labels: {severity: ticket}
+        annotations:
+          summary: "An owner has been parked for an operator for more than an hour"
+          description: "The oldest has been parked for {{ $value | humanizeDuration }}. Its hold and reserved outputs stay until someone resolves it (docs/runbooks/parked-resolution.md)."
+      - alert: QVParkedOwner
+        expr: max by (chain) (qv_parked_oldest_seconds) >= 86400
+        labels: {severity: page}
+        annotations:
+          summary: "An owner has been parked for an operator for more than a day"
+          description: "The oldest has been parked for {{ $value | humanizeDuration }}. Its hold and reserved outputs stay until someone resolves it (docs/runbooks/parked-resolution.md)."
+      - alert: QVOwnerStalled
+        expr: max by (chain, kind) (qv_owner_stalled) > 0
+        for: 30m
+        labels: {severity: ticket}
+        annotations:
+          summary: "An owner in flight ({{ $labels.kind }}) has not moved for 6 hours and is not parked"
+          description: "{{ $value }} owners are signing or broadcast with no change for 6 hours. Check that their workflow runs (docs/runbooks/parked-resolution.md)."

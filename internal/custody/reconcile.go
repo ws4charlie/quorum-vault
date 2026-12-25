@@ -98,6 +98,12 @@ func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 		if err := s.reconcileEVM(ctx, &rep); err != nil {
 			return rep, err
 		}
+		if err := s.parkedVerdictCheck(ctx, &rep); err != nil { // PC1: every family's resolutions and parked owners
+			return rep, err
+		}
+		if err := s.parkedMetrics(ctx); err != nil {
+			return rep, err
+		}
 		s.finishReconcile(ctx, &rep)
 		return rep, nil
 	}
@@ -120,6 +126,12 @@ func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 	}
 	s.ledgerInvariants(ctx, &rep)
 	if err := s.writeoffVerdictCheck(ctx, &rep); err != nil {
+		return rep, err
+	}
+	if err := s.parkedVerdictCheck(ctx, &rep); err != nil {
+		return rep, err
+	}
+	if err := s.parkedMetrics(ctx); err != nil {
 		return rep, err
 	}
 
