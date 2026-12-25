@@ -8,6 +8,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/auth"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/hsm"
 	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
@@ -129,6 +131,13 @@ func run(log *slog.Logger) error {
 		return 0, ""
 	})
 	go gateway.RunZoneStatus(ctx, jobs, guard, cfg, "gateway", 15*time.Second, log)
+	// The zone chain check against the gateway's own bitcoind (btc_chain_check; docs/runbooks/btc-zone-chain-check.md). VB4a: observe or off, and only the
+	// node probe and the metrics run here; the decider calls the check from VB4b on.
+	chainCheck, err := chaincheck.Open("gateway", cfg.ChainCheck, log)
+	if err != nil {
+		return err
+	}
+	go chainCheck.RunProbe(ctx, 30*time.Second)
 
 	// The routing of 2-of-3 signatures: the gateway's own health checks of the parties and the operators' signed preferred pair (mpc_route).
 	var router *mpcsigner.Router
@@ -155,7 +164,8 @@ func run(log *slog.Logger) error {
 	if *metricsFile != "" {
 		// the certificate metrics go to a sibling file of the same textfile directory, whether or not a route is configured
 		tlsFile := strings.TrimSuffix(*metricsFile, ".prom") + "-tls.prom"
-		drainFile := strings.TrimSuffix(*metricsFile, ".prom") + "-drain.prom" // qv_drain_refusals_total
+		drainFile := strings.TrimSuffix(*metricsFile, ".prom") + "-drain.prom"           // qv_drain_refusals_total
+		chainCheckFile := strings.TrimSuffix(*metricsFile, ".prom") + "-chaincheck.prom" // qv_zone_chain_check_*
 		go func() {
 			for {
 				if err := pki.WriteMetricsFile(tlsFile, tsrc, lsrc); err != nil {
@@ -163,6 +173,9 @@ func run(log *slog.Logger) error {
 				}
 				if err := writeDrainMetrics(drainFile, guard, cfg); err != nil {
 					log.Error("cannot write the drain metrics file", "error", err.Error())
+				}
+				if err := writeTextFile(chainCheckFile, chainCheck.WriteMetrics); err != nil {
+					log.Error("cannot write the chain check metrics file", "error", err.Error())
 				}
 				select {
 				case <-ctx.Done():
@@ -319,6 +332,17 @@ func writeMetrics(ctx context.Context, path string, r *mpcsigner.Router, m *mpcs
 func writeDrainMetrics(path string, g *gateway.Guard, cfg *gateway.Config) error {
 	var b bytes.Buffer
 	g.WriteDrainMetrics(&b, cfg, gateway.ModeGateway)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b.Bytes(), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// writeTextFile replaces a metrics file atomically with what write produces.
+func writeTextFile(path string, write func(io.Writer)) error {
+	var b bytes.Buffer
+	write(&b)
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, b.Bytes(), 0o644); err != nil {
 		return err

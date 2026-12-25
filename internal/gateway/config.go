@@ -30,6 +30,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
 	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/webauthn"
 	"github.com/ws4charlie/quorum-vault/internal/weborigin"
 )
@@ -63,6 +64,9 @@ type File struct {
 	// WriteoffVerdictKey is the zone's Ed25519 key that signs its verdict on a btc_writeoff (writeoff.go, VW1-fix2a): a key of its own, used for nothing
 	// else. Only the gateway reads the file (qv-gateway loads it at start); the core holds the public key by its kid. Absent: write-offs are not verified.
 	WriteoffVerdictKey *VerdictKeyFile `json:"writeoff_verdict_key,omitempty"`
+	// BTCChainCheck is this party's zone chain check (internal/gateway/chaincheck, VB4): its own wallet-free bitcoind and the mode. Each party's file
+	// names its own node; no node is shared. Absent: mode off.
+	BTCChainCheck *chaincheck.File `json:"btc_chain_check,omitempty"`
 }
 
 // VerdictKeyFile names the verdict key: its kid and the file with its 32-byte seed in hex.
@@ -379,6 +383,8 @@ type Config struct {
 	ChangeOrg string
 	// WriteoffVerdict: see File.WriteoffVerdictKey (nil: none). The key itself is loaded by LoadVerdictKey.
 	WriteoffVerdict *VerdictKeyFile
+	// ChainCheck: see File.BTCChainCheck (mode off without the section).
+	ChainCheck chaincheck.Config
 	// ShardUse maps a partition a shard record added to the record's use ("withdrawals" | "gate"). Nil in the config file's own Config; WithShards fills it on the effective one.
 	ShardUse map[string]string
 }
@@ -569,6 +575,12 @@ func (f File) build() (*Config, error) {
 			return nil, errors.New("gateway: config: writeoff_verdict_key: private_key_file is required")
 		}
 		c.WriteoffVerdict = v
+	}
+	{
+		var err error
+		if c.ChainCheck, err = f.BTCChainCheck.Build(); err != nil {
+			return nil, fmt.Errorf("gateway: config: %w", err)
+		}
 	}
 	if f.Operators != nil {
 		var err error
