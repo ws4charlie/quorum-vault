@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -33,6 +34,17 @@ func (s *system) readyz(addr string) int {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	return resp.StatusCode
+}
+
+const (
+	stoppingLine = "qv-worker stopping: not ready"
+	stoppedLine  = "qv-worker stopped"
+)
+
+// stoppedInOrder reports whether the worker's log says it was not ready before it says it stopped.
+func stoppedInOrder(log string) bool {
+	_, after, ok := strings.Cut(log, stoppingLine)
+	return ok && strings.Contains(after, stoppedLine) && !strings.Contains(log[:len(log)-len(after)], stoppedLine)
 }
 
 func TestWorkerRestartDuringWithdrawalSettlesOnce(t *testing.T) {
@@ -64,10 +76,21 @@ func TestWorkerRestartDuringWithdrawalSettlesOnce(t *testing.T) {
 	if err := w1.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	s.waitFor(5*time.Second, "readiness drops first", func() bool { return s.readyz(addr) == 503 || w1.exited() })
-	if w1.exited() {
-		t.Fatal("the worker exited before it reported not ready")
-	}
+	// Not ready comes first. The worker may be done within milliseconds, between two polls: once it has exited, its log (checked below, with the exit
+	// code) is the proof. While it is up, /readyz is: a worker that is still up and ready a second after it logged that it is not (the flip and the
+	// log line are two goroutines, so not at once) never flipped.
+	var said time.Time
+	s.waitFor(5*time.Second, "readiness drops first", func() bool {
+		if said.IsZero() && fileContains(w1.log, stoppingLine) {
+			said = time.Now()
+		}
+		polled := time.Now()
+		code := s.readyz(addr)
+		if code == 200 && !said.IsZero() && polled.Sub(said) > scaled(time.Second) {
+			t.Fatalf("/readyz still answers 200 %s after the worker logged %q", polled.Sub(said), stoppingLine)
+		}
+		return code == 503 || w1.exited()
+	})
 	code, ok := w1.exitCode(25 * time.Second)
 	if !ok || code != 0 {
 		t.Fatalf("worker after SIGTERM: exited=%v code=%d (want 0 inside the bound)", ok, code)
@@ -75,8 +98,8 @@ func TestWorkerRestartDuringWithdrawalSettlesOnce(t *testing.T) {
 	if d := time.Since(start); d > 20*time.Second {
 		t.Fatalf("the sign wait did not hand back at the stop: the worker took %s", d)
 	}
-	if !fileContains(w1.log, "qv-worker stopping") || !fileContains(w1.log, "qv-worker stopped") {
-		t.Fatalf("log lacks the stop lines")
+	if !stoppedInOrder(readFile(w1.log)) {
+		t.Fatalf("the log lacks %q followed by %q", stoppingLine, stoppedLine)
 	}
 	if got := s.getWd(w.ID).Status; got != "signing" {
 		t.Fatalf("withdrawal while no worker runs: %s", got)

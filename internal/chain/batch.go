@@ -54,17 +54,18 @@ type BatchBuilder interface {
 
 // BatchMemberError says one member of a batch cannot be paid at all (a destination that is not an address of the network, an amount below dust): the
 // batch is to be built again without that withdrawal. Group, when set, is every member to take out with it (ID among them): the members of a
-// cancelled batch whose held output is gone (ErrResendHoldGone), which can only be paid together, and only by spending that output.
+// cancelled batch whose output is not held any more (ErrResendHoldGone), which can only be paid together, and only by spending that output.
 type BatchMemberError struct {
 	ID    string
 	Group []string
 	Err   error
 }
 
-// ErrResendHoldGone: the output held for the members of a cancelled batch (the output of its cancel) is no longer in the books as held (quarantined
-// as books vs chain drift: the chain does not have it). They cannot be paid without it (a payment that does not conflict with the cancelled batch
-// could pay them twice, if that batch was paid after all), and it will not come back: an operator decides.
-var ErrResendHoldGone = errors.New("the output held for the resend of a cancelled batch is gone")
+// ErrResendHoldGone: no output is held (any more) for the members of a cancelled batch. Either the output of its cancel was quarantined (books vs chain
+// drift: the chain does not have it), or the hold ended normally: it was released while every member was parked, or a batch that paid the others spent
+// it, and a member was resumed later. The error that wraps it names the output and says which. They cannot be paid without it (a payment that does not
+// conflict with the cancelled batch could pay them twice, if that batch was paid after all): an operator decides.
+var ErrResendHoldGone = errors.New("no output is held for the resend of a cancelled batch")
 
 // Members is every member the error takes out of the batch.
 func (e *BatchMemberError) Members() []string {

@@ -572,12 +572,12 @@ func (s *Service) BuildBatchJob(ctx context.Context, id string) (string, error) 
 	return jobID, err
 }
 
-// removeBatchMember parks the withdrawals that cannot be paid (one, or a cancelled batch's whole group whose held output is gone) and takes them out
+// removeBatchMember parks the withdrawals that cannot be paid (one, or a cancelled batch's whole group that has no held output any more) and takes them out
 // of their sealed batch; a batch left with nobody is discarded.
 func (s *Service) removeBatchMember(ctx context.Context, batchID string, me *chain.BatchMemberError) error {
 	why := " destination check before signing: " + me.Err.Error()
 	if errors.Is(me.Err, chain.ErrResendHoldGone) {
-		why = " " + me.Err.Error() + "; the cancelled batch may have been paid after all: an operator checks the chain before resuming these withdrawals"
+		why = " " + me.Err.Error() + "; paid without that output they could be paid twice: an operator checks the chain for a payment by the cancelled batch before resuming or voiding these withdrawals (docs/runbooks/btc-books-vs-chain.md, Parked resend members)"
 	}
 	return InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		for _, id := range me.Members() {
