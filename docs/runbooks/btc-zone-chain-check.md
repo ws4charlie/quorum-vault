@@ -90,4 +90,10 @@ Both are tickets because observe never refuses. Under enforce (VB4b) a node that
 3. `too_few_confirmations` right after a block, on one party only, is usually that node a block behind. One occurrence is noise; repeats are a slow node.
 
 ## Test stack
-The BTC e2e stack has one regtest node per zone party: the compose services `bitcoind-gateway` and `bitcoind-cosigner-b`. Each is wallet-free and follows the lane's `bitcoind` over P2P only. The 2-party lane has no cosigner-c. `TestWithdrawalZoneChainCheckObserve` (`e2e/btc/zonecheck_test.go`) starts them, runs a withdrawal with both parties in observe, checks the real pins on both nodes (zero mismatches), and forces one value mismatch in a test-only call: it shows in the metric, and nothing is refused.
+The BTC e2e stack has one regtest node per zone party: the compose services `bitcoind-gateway` and `bitcoind-cosigner-b`. Each is wallet-free and follows the lane's `bitcoind` over P2P only. The 2-party lane has no cosigner-c. `TestWithdrawalZoneChainCheckObserve` (`e2e/btc/zonecheck_test.go`) starts them. No flow calls the check before VB4b, so the test calls it directly, per party, against that party's own node, with real outpoints of a withdrawal:
+- a good pin: `ok`;
+- the pin one sat off: `value_mismatch`;
+- a spent outpoint: `missing`;
+- that party's node stopped: `chain_unavailable` (and that party's process raises the probe ALERT; the other party's node still answers).
+
+It asserts each result and each party's metric. The whole-flow test, which also requires that each party ran more than zero checks, comes with VB4b.
