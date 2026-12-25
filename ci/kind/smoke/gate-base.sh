@@ -7,7 +7,7 @@
 #   3. kind-gate-pause: a complete, valid request is refused by the zone (kid_unknown); so it stays after the gateway's and the cosigners' pods and guard databases
 #      restart, and after another kind-gate; kind-gate-resume: the same request signs
 #   4. kind-gate-backup and -check of the kept key; a wrong passphrase and a damaged file are refused; a restore of the file gives the same key files, marked paused
-# Local proofs only (they need a second cluster or a node restart; README "What was proven, and how"): the pause over a node restart, the restore into a new cluster.
+# Not here (they need a node restart or a second cluster; done by hand): the pause over a node restart, the restore into a new cluster.
 . "$(dirname "${BASH_SOURCE[0]}")/wd-lib.sh"; set +e
 rc=0; bad() { echo "FAIL: $*"; rc=1; }
 GNS=agentgate POD=kind-gate-base img=nginx:1.27-alpine SIMNS=qv-base-sim REL=qv-business-base
@@ -29,7 +29,7 @@ sim() { "$d/kindgate" simchain -chain base -rpc "http://127.0.0.1:$P_SIM" "$@"; 
 "$d/kindgate" keygen -out "$d/key" || { bad "keygen"; exit 1; }
 KID="kind-base-$(date +%s)"
 gate() { ci/kind/gate.sh --chain base --pubkey "$d/key/gate.pub" --kid "$KID" --namespace "$GNS" --out "$d/out" --rpc-url-file "$d/rpc_url"; }
-if ! kn "$SIMNS" get cm token-made > /dev/null 2>&1; then
+if [ ! -e "$WORK/gate/hot-main-1.json" ] && ! kn "$SIMNS" get cm token-made > /dev/null 2>&1; then   # a fresh lane, as in CI
   gate > "$d/run0.log" 2>&1 && bad "gate.sh ran with no contract at the USDC address"
   grep -q "no contract at" "$d/run0.log" && [ ! -e "$WORK/gate/hot-main-1.json" ] || bad "no contract: not refused before a key: $(tail -2 "$d/run0.log")"
 fi
