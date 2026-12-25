@@ -335,7 +335,7 @@ func TestBuildBatchSpendsTheHeldOutputOfACancelledBatch(t *testing.T) {
 }
 
 // The refusal of a group with no held output says what became of the output of its cancel: spent by the batch that paid the others, released, or
-// nothing when the books know no such output; only a quarantine of the hold is called drift.
+// nothing when the books know no such output; only a quarantine of the hold is called drift, also once it is resolved spent.
 func TestAGoneHoldNamesTheCancelOutputAndWhereItIs(t *testing.T) {
 	e := newWEnvWith(t, func(c *Config) { c.MaxTxFeeSats = 100_000 })
 	ctx := context.Background()
@@ -369,5 +369,13 @@ func TestAGoneHoldNamesTheCancelOutputAndWhereItIs(t *testing.T) {
 		if got := refusal(); !strings.Contains(got, "its cancel's output "+cancel+":0 is not held for it any more "+tc.now) || strings.Contains(got, "quarantined") {
 			t.Fatalf("%s: %q", tc.now, got)
 		}
+	}
+	// A hold that was quarantined and resolved spent is still named as drift, by its record.
+	if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, held_for_resend, quarantined_at, resolution, resolved_by, reason, resolved_at)
+		VALUES ('bcd-1', 'btc-t', $1, 'presign_spent', 'presign', 'resolved', 'old', now(), 'spent', 'alice', 'r', now())`, cancel+":0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := refusal(); !strings.HasSuffix(got, ": held output "+cancel+":0 quarantined as books vs chain drift (record bcd-1), resolved spent") {
+		t.Fatalf("resolved spent: %q", got)
 	}
 }

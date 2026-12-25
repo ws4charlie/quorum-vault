@@ -236,7 +236,7 @@ func TestPlanBatchesWithTheBTCAdapterParksALoneMemberWhoseHoldWasReleased(t *tes
 		t.Fatalf("sealed %s", members)
 	}
 	reason := g.buildParks(batch, g.ids[:1])
-	if !strings.Contains(reason, "is not held for it any more (now available)") || !strings.Contains(reason, "no books vs chain drift is recorded") || strings.Contains(reason, "quarantined") {
+	if !strings.Contains(reason, "is not held for it any more (now available)") || strings.Contains(reason, "drift (record") {
 		t.Fatalf("reason %q: a normal release must not be blamed on drift", reason)
 	}
 	if n := g.str(`SELECT count(*)::text FROM btc_books_chain_diffs`); n != "0" {

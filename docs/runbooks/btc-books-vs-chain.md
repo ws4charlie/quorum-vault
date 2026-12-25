@@ -112,8 +112,8 @@ A quarantined output that a transaction of ours spends after all (it confirms an
 
 ## Parked resend members
 Members of a cancelled batch may only be paid by spending the output of that batch's cancel, which is held for them. When no output is held any more, they are parked ("no output is held for the resend of a cancelled batch"). The reason names the output and says what became of it:
-- `held output <txid>:<vout> quarantined as books vs chain drift (record <id>)`: the chain does not have it.
-- `its cancel's output <txid>:<vout> is not held for it any more (now ...)`: there is no drift. The hold was released while every member was parked, or a batch that paid the other members spent it, and this member was resumed afterwards.
+- `held output <txid>:<vout> quarantined as books vs chain drift (record <id>)`, with `, resolved spent` once the record is closed that way: the chain does not have it.
+- `its cancel's output <txid>:<vout> is not held for it any more (now ...)`: the hold ended normally. It was released while every member was parked, or a batch that paid the other members spent it, and this member was resumed afterwards.
 
 A resolve does not resume parked members. For each one:
 - Check on the chain whether the cancelled batch's transaction paid it.

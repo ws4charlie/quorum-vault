@@ -411,16 +411,18 @@ func (a *Adapter) BatchShares(ctx context.Context, q chain.Querier, batchID, txi
 }
 
 // goneHold says what became of the output held for the resend of oldBatchID, naming it:
-//   - quarantined while it was held (its diff record keeps the batch): ": held output <txid:vout> quarantined as books vs chain drift (record <id>)";
+//   - quarantined while it was held (its diff record keeps the batch): ": held output <txid:vout> quarantined as books vs chain drift (record <id>)",
+//     and ", resolved spent" when an operator closed the record that way;
 //   - otherwise the output of the batch's settled cancel, as the books have it now (released: available, or taken by another owner; or spent):
-//     ": its cancel's output <txid:vout> is not held for it any more (now <status> [<owner>]); no books vs chain drift is recorded for the hold";
+//     ": its cancel's output <txid:vout> is not held for it any more (now <status> [<owner>])";
 //   - empty when the books know no such output.
 func (a *Adapter) goneHold(ctx context.Context, tx pgx.Tx, oldBatchID string) (string, error) {
-	var op, id string
-	err := tx.QueryRow(ctx, `SELECT outpoint, id FROM btc_books_chain_diffs WHERE chain=$1 AND held_for_resend=$2 AND status='quarantined' ORDER BY quarantined_at DESC LIMIT 1`,
-		a.cfg.Chain, oldBatchID).Scan(&op, &id)
+	var op, id, resolved string
+	err := tx.QueryRow(ctx, `SELECT outpoint, id, CASE WHEN status='resolved' THEN ', resolved spent' ELSE '' END FROM btc_books_chain_diffs
+		WHERE chain=$1 AND held_for_resend=$2 AND (status='quarantined' OR resolution='spent') ORDER BY quarantined_at DESC NULLS LAST LIMIT 1`,
+		a.cfg.Chain, oldBatchID).Scan(&op, &id, &resolved)
 	if err == nil {
-		return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)", op, id), nil
+		return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)%s", op, id, resolved), nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
@@ -436,7 +438,7 @@ func (a *Adapter) goneHold(ctx context.Context, tx pgx.Tx, oldBatchID string) (s
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(": its cancel's output %s is not held for it any more (now %s); no books vs chain drift is recorded for the hold", op, now), nil
+	return fmt.Sprintf(": its cancel's output %s is not held for it any more (now %s)", op, now), nil
 }
 
 // forcedGroups is the cancelled batches whose members ms pay again, in order, each once.
