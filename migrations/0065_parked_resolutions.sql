@@ -25,17 +25,18 @@ CREATE UNIQUE INDEX parked_resolutions_one_open ON parked_resolutions (owner_kin
 CREATE INDEX parked_resolutions_open ON parked_resolutions (created_at) WHERE status = 'open';
 
 -- The parked reason of an owner, from its own table ('' when the owner does not exist).
-CREATE FUNCTION parked_owner_reason(p_kind text, p_id text) RETURNS text LANGUAGE plpgsql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
+CREATE FUNCTION parked_owner_reason(p_kind text, p_id text, p_chain text) RETURNS text LANGUAGE plpgsql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE r text;
 BEGIN
+    -- '' unless the owner is on p_chain and has not ended (PC1-fix0; the terminal statuses are custody's ownerSpecs)
     CASE p_kind
-        WHEN 'withdrawal'  THEN SELECT failure_reason INTO r FROM withdrawals WHERE id = p_id;
-        WHEN 'batch'       THEN SELECT reason INTO r FROM btc_batches WHERE id = p_id;
-        WHEN 'sweep'       THEN SELECT failure_reason INTO r FROM sweeps WHERE id = p_id;
-        WHEN 'to-cold'     THEN SELECT failure_reason INTO r FROM cold_moves WHERE id = p_id;
-        WHEN 'consolidate' THEN SELECT failure_reason INTO r FROM consolidations WHERE id = p_id;
-        WHEN 'drain'       THEN SELECT failure_reason INTO r FROM drain_moves WHERE id = p_id;
-        WHEN 'rebalance'   THEN SELECT failure_reason INTO r FROM rebalance_moves WHERE id = p_id;
+        WHEN 'withdrawal'  THEN SELECT failure_reason INTO r FROM withdrawals WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
+        WHEN 'batch'       THEN SELECT reason INTO r FROM btc_batches WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'cancelled', 'discarded');
+        WHEN 'sweep'       THEN SELECT failure_reason INTO r FROM sweeps WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
+        WHEN 'to-cold'     THEN SELECT failure_reason INTO r FROM cold_moves WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
+        WHEN 'consolidate' THEN SELECT failure_reason INTO r FROM consolidations WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
+        WHEN 'drain'       THEN SELECT failure_reason INTO r FROM drain_moves WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
+        WHEN 'rebalance'   THEN SELECT failure_reason INTO r FROM rebalance_moves WHERE id = p_id AND chain = p_chain AND status NOT IN ('confirmed', 'failed');
         ELSE r := NULL;
     END CASE;
     RETURN COALESCE(r, '');
@@ -67,8 +68,8 @@ BEGIN
        OR ARRAY(SELECT jsonb_array_elements_text(c.payload -> 'tracks')) IS DISTINCT FROM NEW.tracks THEN
         RAISE EXCEPTION 'parked_resolutions: the row does not say what change % says', NEW.change_id;
     END IF;
-    IF parked_owner_reason(NEW.owner_kind, NEW.owner_id) IS DISTINCT FROM NEW.reason THEN
-        RAISE EXCEPTION 'parked_resolutions: % % is no longer parked with the reason change % was approved for', NEW.owner_kind, NEW.owner_id, NEW.change_id;
+    IF parked_owner_reason(NEW.owner_kind, NEW.owner_id, NEW.chain) IS DISTINCT FROM NEW.reason THEN
+        RAISE EXCEPTION 'parked_resolutions: % % is not open on chain %, parked with the reason change % was approved for', NEW.owner_kind, NEW.owner_id, NEW.chain, NEW.change_id;
     END IF;
     RETURN NEW;
 END $$;

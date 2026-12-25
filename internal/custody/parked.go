@@ -43,16 +43,6 @@ type ParkedResolution struct {
 	Result    string
 }
 
-// parkedOwnerReason is the owner's reason column as stored (” when the owner does not exist): the database's own parked_owner_reason, so the core and
-// the insert guard read the same column.
-func parkedOwnerReason(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, kind, id string) (string, error) {
-	var r string
-	err := q.QueryRow(ctx, `SELECT parked_owner_reason($1, $2)`, kind, id).Scan(&r)
-	return r, err
-}
-
 // recordResolution writes the parked_resolutions row of an approved parked_release in tx, on the zone's word only: its stored verdict, read under the change's
 // row lock, must say verified and verify under a configured verdict key (checkVerdict, with the parked prefix and the action). The insert guard checks the
 // rest (the change approved and marked in its window, the row equal to the payload, the owner still parked with the snapshot).
@@ -84,6 +74,17 @@ func (s *Service) recordResolution(ctx context.Context, tx pgx.Tx, id string) (P
 	p, err := change.ParseParkedRelease(c.Payload)
 	if err != nil {
 		return r, fmt.Errorf("%w: change %s: payload: %v", ErrInvalid, id, err)
+	}
+	// PC1-fix0: only this core's chain, and an owner of that chain that has not ended (under its row lock): the insert guard says the same
+	if p.Chain != s.Cfg.Chain {
+		return r, fmt.Errorf("%w: change %s is for chain %s, this core is %s", ErrInvalid, id, p.Chain, s.Cfg.Chain)
+	}
+	o, err := s.loadParkedOwner(ctx, tx, p.OwnerKind, p.OwnerID, true)
+	if err != nil {
+		return r, err
+	}
+	if o.chain != p.Chain || !o.open || ownerTerminal(o.kind, o.status) {
+		return r, fmt.Errorf("%w: %s %s is %s on chain %s: nothing to resolve", ErrNotPending, o.kind, o.id, o.status, o.chain)
 	}
 	r = ParkedResolution{ChangeID: id, OwnerKind: p.OwnerKind, OwnerID: p.OwnerID, Chain: p.Chain, Action: p.Action, Reason: p.Reason, Tracks: p.Tracks, Status: ResolutionOpen}
 	_, err = tx.Exec(ctx, `INSERT INTO parked_resolutions (change_id, owner_kind, owner_id, chain, action, reason, tracks) VALUES ($1, $2, $3, $4, $5, $6, $7)`,

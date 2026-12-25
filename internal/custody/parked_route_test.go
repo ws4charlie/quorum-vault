@@ -393,3 +393,127 @@ func TestParkedBatchCancelReturnsEachMemberOnce(t *testing.T) {
 		t.Fatalf("held %v", bc.held)
 	}
 }
+
+// owner inserts an open owner of kind with reason (every kind's required columns).
+func (e *prEnv) owner(kind, id, status, reason string) {
+	e.t.Helper()
+	ch, p := e.s.Cfg.Chain, e.part
+	var err error
+	switch kind {
+	case "withdrawal":
+		e.withdrawal(id, status, reason, false)
+		return
+	case OwnerKindBatch:
+		e.batch(id, status, reason)
+		return
+	case "sweep":
+		_, err = e.s.Pool.Exec(e.ctx, `INSERT INTO sweeps (id, chain, asset, from_address, to_partition_id, amount, status, failure_reason) VALUES ($1,$2,'BTC','bcrt1qfrom',$3,1000,$4,$5)`, id, ch, p, status, reason)
+	case OwnerKindToCold:
+		_, err = e.s.Pool.Exec(e.ctx, `INSERT INTO cold_moves (id, chain, asset, partition_id, to_address, amount, status, failure_reason) VALUES ($1,$2,'BTC',$3,'bcrt1qcold',1000,$4,$5)`, id, ch, p, status, reason)
+	case OwnerKindConsolidate:
+		_, err = e.s.Pool.Exec(e.ctx, `INSERT INTO consolidations (id, chain, asset, partition_id, amount, status, failure_reason) VALUES ($1,$2,'BTC',$3,1000,$4,$5)`, id, ch, p, status, reason)
+	case OwnerKindDrain:
+		// the drain goes from the bootstrap keyset's generation 1 to a successor generation 101
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO keysets (shard_id, generation, address, state) SELECT shard_id, 101, 'xdrain', 'candidate' FROM keysets WHERE generation = 1 LIMIT 1
+			ON CONFLICT DO NOTHING`); err != nil {
+			e.t.Fatal(err)
+		}
+		_, err = e.s.Pool.Exec(e.ctx, `INSERT INTO drain_moves (id, chain, shard_id, from_generation, to_generation, from_address, to_address, asset, partition_id, amount, status, failure_reason)
+			SELECT $1,$2,shard_id,1,101,'bcrt1qa','bcrt1qb','BTC',$3,1000,$4,$5 FROM keysets WHERE generation = 1 LIMIT 1`, id, ch, p, status, reason)
+	case OwnerKindRebalance:
+		// to another hot partition of the same pool (shard 9)
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) SELECT id || '-9', entity, chain, asset, tier, pool, 9 FROM partitions WHERE id = $1
+			ON CONFLICT DO NOTHING`, p); err != nil {
+			e.t.Fatal(err)
+		}
+		_, err = e.s.Pool.Exec(e.ctx, `INSERT INTO rebalance_moves (id, chain, asset, partition_id, to_partition_id, to_address, amount, status, failure_reason) VALUES ($1,$2,'BTC',$3,$3 || '-9','bcrt1qto',1000,$4,$5)`, id, ch, p, status, reason)
+	default:
+		e.t.Fatalf("kind %s", kind)
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// PC1-fix0 (2): an owner that has ended is never resolved, for every kind. The route refuses it; an owner that ends between approval and apply cancels the
+// change at apply (under the owner's row lock); recordResolution and the migration's insert guard refuse it even when called past the apply.
+func TestParkedTerminalOwnerEveryKind(t *testing.T) {
+	ended := map[string]string{"withdrawal": "failed", OwnerKindBatch: "discarded", "sweep": "confirmed", OwnerKindToCold: "failed", OwnerKindConsolidate: "confirmed",
+		OwnerKindDrain: "failed", OwnerKindRebalance: "confirmed"}
+	for _, kind := range change.ParkedOwnerKinds {
+		t.Run(kind, func(t *testing.T) {
+			e := newPrEnv(t)
+			table, col, _, _ := ownerTable(kind)
+			// the route: a terminal owner still carrying a parked reason
+			e.owner(kind, "x1", ended[kind], reasonRow1)
+			if code, out := e.post(kind, "x1", "cancel", "k0", map[string]any{"note": "n"}); code != 409 || !strings.Contains(fmt.Sprint(out), "has ended") {
+				t.Fatalf("route on an ended owner: %d %v", code, out)
+			}
+			// apply: the owner ends after the approval
+			status := "broadcast"
+			if kind == OwnerKindBatch {
+				status = "signing"
+			}
+			e.owner(kind, "o1", status, reasonRow1)
+			cid := e.proposeApproved(kind, "o1", "k1")
+			if _, err := e.s.Pool.Exec(e.ctx, `UPDATE `+table+` SET status = $2 WHERE id = $1`, "o1", ended[kind]); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.s.inTxRecord(cid); err == nil || !strings.Contains(err.Error(), "nothing to resolve") {
+				t.Fatalf("recordResolution on an ended owner: %v", err)
+			}
+			if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO parked_resolutions (change_id, owner_kind, owner_id, chain, action, reason, tracks)
+				SELECT id, payload->>'owner_kind', payload->>'owner_id', payload->>'chain', payload->>'action', payload->>'reason', ARRAY(SELECT jsonb_array_elements_text(payload->'tracks'))
+				FROM change_requests WHERE id = $1`, cid); err == nil || !strings.Contains(err.Error(), "is not open on chain") {
+				t.Fatalf("the insert guard took an ended owner: %v", err)
+			}
+			if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedCancelled {
+				t.Fatalf("apply: %s %v", out, err)
+			}
+			if e.reasonOf(table, col, "o1") != reasonRow1 || e.count(`SELECT count(*) FROM parked_resolutions`) != 0 {
+				t.Fatal("an ended owner was resolved")
+			}
+		})
+	}
+}
+
+// PC1-fix0 (1): a parked_release for another chain is left alone by this core: the sweep does not pick it, the apply answers other_chain and changes
+// nothing, recordResolution refuses it, and the insert guard refuses a row whose chain is not the owner's.
+func TestParkedOtherChainLeftAlone(t *testing.T) {
+	e := newPrEnv(t)
+	e.batch("B1", "broadcast", reasonRow1)
+	p, _ := json.Marshal(change.ParkedRelease{OwnerKind: "batch", OwnerID: "B1", Chain: "btc-other", Action: change.ParkedActionCancel, Reason: reasonRow1,
+		Tracks: []string{"batch:B1", "cancel:batch:B1"}, Note: "n", RequestedBy: "alice"})
+	c, _, err := e.s.CreateChange(e.ctx, ChangeRequest{Kind: change.KindParkedRelease, Payload: p, RequestedBy: "alice", IdempotencyKey: "oc-1", parked: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := &pkEnv{woEnv: e.woEnv, change: c.ID}
+	pk.approve("bob", "carol")
+	pk.mark(true, []string{"bob", "carol"}, time.Now().UTC().Truncate(time.Second), e.vkey, pk.goodVerdict([]string{"bob", "carol"}))
+	if n, err := e.s.ApplyApprovedParked(e.ctx); err != nil || n != 0 {
+		t.Fatalf("the sweep took another chain's change: %d %v", n, err)
+	}
+	if out, err := e.s.ApplyParkedRelease(e.ctx, c.ID); err != nil || out != ParkedOtherChain {
+		t.Fatalf("apply: %s %v", out, err)
+	}
+	if err := e.s.inTxRecord(c.ID); err == nil || !strings.Contains(err.Error(), "is for chain btc-other") {
+		t.Fatalf("recordResolution: %v", err)
+	}
+	if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO parked_resolutions (change_id, owner_kind, owner_id, chain, action, reason, tracks) VALUES ($1,'batch','B1','btc-other','cancel',$2,ARRAY['batch:B1','cancel:batch:B1'])`,
+		c.ID, reasonRow1); err == nil || !strings.Contains(err.Error(), "is not open on chain") {
+		t.Fatalf("the insert guard: %v", err)
+	}
+	var st string
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT status FROM change_requests WHERE id = $1`, c.ID).Scan(&st); err != nil || st != "approved" {
+		t.Fatalf("status %q %v", st, err)
+	}
+	if e.reasonOf("btc_batches", "reason", "B1") != reasonRow1 || e.count(`SELECT count(*) FROM parked_resolutions`) != 0 {
+		t.Fatal("the owner was touched")
+	}
+}
+
+// inTxRecord runs recordResolution in its own transaction (rolled back on error).
+func (s *Service) inTxRecord(id string) error {
+	return InTx(context.Background(), s.Pool, func(tx pgx.Tx) error { _, err := s.recordResolution(context.Background(), tx, id); return err })
+}

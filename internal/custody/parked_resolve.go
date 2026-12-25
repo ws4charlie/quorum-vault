@@ -58,24 +58,32 @@ type parkedOwner struct {
 
 // ownerTable is where an owner kind keeps its row: the table, its reason column and its open condition.
 func ownerTable(kind string) (table, reasonCol, openCond string, ok bool) {
-	switch kind {
-	case "withdrawal":
-		return "withdrawals", "failure_reason", "status NOT IN ('confirmed','failed')", true
-	case OwnerKindBatch:
-		return "btc_batches", "reason", "status IN ('sealed','signing','broadcast')", true
-	case "sweep":
-		return "sweeps", "failure_reason", "status NOT IN ('confirmed','failed')", true
-	case OwnerKindToCold:
-		return "cold_moves", "failure_reason", "status NOT IN ('confirmed','failed')", true
-	case OwnerKindConsolidate:
-		return "consolidations", "failure_reason", "status NOT IN ('confirmed','failed')", true
-	case OwnerKindDrain:
-		return "drain_moves", "failure_reason", "status NOT IN ('confirmed','failed')", true
-	case OwnerKindRebalance:
-		return "rebalance_moves", "failure_reason", "status NOT IN ('confirmed','failed')", true
+	sp, ok := ownerSpecs[kind]
+	if !ok {
+		return "", "", "", false
 	}
-	return "", "", "", false
+	return sp.table, sp.reasonCol, "status NOT IN ('" + strings.Join(sp.terminal, "','") + "')", true
 }
+
+// ownerSpec: an owner kind's table, its reason and partition columns, and its terminal statuses (an owner in one has ended: nothing resolves it). The
+// open condition of ownerTable is derived from terminal, so the core's check and the migration's parked_owner_reason (0065) name the same statuses.
+type ownerSpec struct {
+	table, reasonCol, partCol string
+	terminal                  []string
+}
+
+var ownerSpecs = map[string]ownerSpec{
+	"withdrawal":         {"withdrawals", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
+	OwnerKindBatch:       {"btc_batches", "reason", "partition_id", []string{"confirmed", "cancelled", "discarded"}},
+	"sweep":              {"sweeps", "failure_reason", "to_partition_id", []string{"confirmed", "failed"}},
+	OwnerKindToCold:      {"cold_moves", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
+	OwnerKindConsolidate: {"consolidations", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
+	OwnerKindDrain:       {"drain_moves", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
+	OwnerKindRebalance:   {"rebalance_moves", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
+}
+
+// ownerTerminal says the owner's status is one its kind ends in.
+func ownerTerminal(kind, status string) bool { return slices.Contains(ownerSpecs[kind].terminal, status) }
 
 // loadParkedOwner reads the owner (with its row lock when lock); ErrNotFound for an unknown kind, no such owner, or another chain's.
 func (s *Service) loadParkedOwner(ctx context.Context, q interface {
@@ -89,7 +97,7 @@ func (s *Service) loadParkedOwner(ctx context.Context, q interface {
 	if kind == "withdrawal" {
 		queued = "queued_at IS NOT NULL"
 	}
-	sql := `SELECT chain, partition_id, status, COALESCE(` + col + `,''), (` + open + `), ` + queued + ` FROM ` + table + ` WHERE id=$1`
+	sql := `SELECT chain, `+ownerSpecs[kind].partCol+`, status, COALESCE(` + col + `,''), (` + open + `), ` + queued + ` FROM ` + table + ` WHERE id=$1`
 	if lock {
 		sql += ` FOR UPDATE`
 	}
@@ -106,8 +114,8 @@ func (o parkedOwner) owner() Owner { return Owner{Kind: o.kind, ID: o.id, Partit
 // cancelResolvable says whether PC1 may cancel the owner as it stands: nil, or an ErrNotPending that names why not.
 func (s *Service) cancelResolvable(o parkedOwner) error {
 	switch {
-	case !o.open:
-		return fmt.Errorf("%w: %s %s is %s", ErrNotPending, o.kind, o.id, o.status)
+	case !o.open || ownerTerminal(o.kind, o.status):
+		return fmt.Errorf("%w: %s %s is %s (it has ended)", ErrNotPending, o.kind, o.id, o.status)
 	case !strings.HasPrefix(o.reason, ParkedPrefix):
 		return fmt.Errorf("%w: %s %s is not parked", ErrNotPending, o.kind, o.id)
 	case strings.HasPrefix(o.reason, ParkedResolvingPrefix):

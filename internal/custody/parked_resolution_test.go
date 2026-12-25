@@ -204,7 +204,7 @@ func TestParkedResolutionOnlyOnTheZonesVerifiedWord(t *testing.T) {
 		if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_batches SET reason = reason || ' (again)' WHERE id='B1'`); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.record(); err == nil || !strings.Contains(err.Error(), "no longer parked with the reason") {
+		if err := e.record(); err == nil || !strings.Contains(err.Error(), "parked with the reason change") {
 			t.Fatalf("got %v", err)
 		}
 	})
