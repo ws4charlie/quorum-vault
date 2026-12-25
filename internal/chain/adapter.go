@@ -542,6 +542,9 @@ type GoneNotReplacedError struct {
 	Gone   []MissingInput
 	Why    string
 	Anchor bool
+	// Cancel (VB3b S1): the gone inputs are quarantined and the owner is to be cancelled without them (a sweep, a consolidation or a drain, whose
+	// amount is the sum of its inputs: the cancel spends the anchor and the good inputs back to the shard, and the planner starts a new intent).
+	Cancel bool
 }
 
 // Summary is what is gone and why it is not replaced, for an ALERT or a park reason.

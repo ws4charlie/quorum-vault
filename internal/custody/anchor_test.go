@@ -140,6 +140,32 @@ func TestReplaceGoneInputsOutcomes(t *testing.T) {
 	}
 }
 
+// VB3b S1. A sweep-like owner (the chain asks for a cancel without the gone input, chain.GoneNotReplacedError.Cancel): the gone input is quarantined in
+// the core's transaction (the build's savepoint is rolled back) and the result asks for the cancel, with the drift park text for an older caller.
+// An input another owner holds is not quarantined: no cancel, park as before.
+func TestReplaceGoneInputsCancelsASweepWithoutTheGoneInput(t *testing.T) {
+	o := Owner{Kind: "withdrawal", ID: "w1", PartitionID: "p"}
+	gone := &chain.GoneNotReplacedError{Cancel: true, Gone: []chain.MissingInput{{Outpoint: "b:0", Why: "spent"}}, Why: "a sweep's amount is the sum of its inputs"}
+	s, r := replaceEnv(t)
+	r.err = gone
+	g, err := s.ReplaceGoneInputs(context.Background(), o, 1, false)
+	if err != nil || !g.Cancel || !g.Drift || g.Job != "" || !strings.Contains(g.Park, "books vs chain drift: b:0") {
+		t.Fatalf("result %+v err %v", g, err)
+	}
+	if got, want := utxoRows(t, s), "a=reserved/withdrawal/w1 b=quarantined/quarantine/drift:spent:withdrawal w1 c=available//"; got != want {
+		t.Fatalf("outputs %s, want %s", got, want)
+	}
+	s, r = replaceEnv(t)
+	r.err = gone
+	if _, err := s.Pool.Exec(context.Background(), `UPDATE btc_utxos SET owner_id='w2' WHERE chain='dx' AND txid='b'`); err != nil {
+		t.Fatal(err)
+	}
+	g, err = s.ReplaceGoneInputs(context.Background(), o, 1, false)
+	if err != nil || g.Cancel || !g.Drift || !strings.Contains(g.Park, "could not be quarantined (held by withdrawal/w2)") {
+		t.Fatalf("held elsewhere: result %+v err %v", g, err)
+	}
+}
+
 // consumedChain reports every owner consumed and records what it is asked to broadcast.
 type consumedChain struct {
 	chain.Adapter

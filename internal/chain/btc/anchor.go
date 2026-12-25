@@ -154,8 +154,12 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		return chain.UnsignedTx{}, nil, chain.ErrNothingGone
 	}
 	if !swaps {
-		return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: gone,
-			Why: "a " + ownerKind + "'s amount is the sum of its inputs, so it is not rebuilt around a gone input (a cancel without it, then a new intent: VB3b)"}
+		// VB3b S1: a sweep's, a consolidation's or a drain's amount is the sum of its inputs, so it is not rebuilt around a gone input. It is cancelled
+		// without it: the caller quarantines the gone inputs (books vs chain drift; outside this build, which an error rolls back), and the cancel keeps
+		// the anchor and every good input (buildCancel leaves out what is quarantined), so it replaces every version, and its output comes back to the
+		// shard; the planner starts a new intent.
+		return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: gone, Cancel: true,
+			Why: "a " + ownerKind + "'s amount is the sum of its inputs, so it is not rebuilt around a gone input: it is cancelled without it (the anchor and the good inputs back to the shard), then planned again"}
 	}
 	sh, ok := a.hotByAddr(ctx, tx, p.Outputs[len(p.Outputs)-1].Address)
 	if !ok {

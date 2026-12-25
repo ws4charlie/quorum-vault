@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -355,9 +356,11 @@ func (e *wEnv) attemptRow(kind, txid, owner, akind, payload string) {
 	}
 }
 
-// VB3-fix1/fix2 (P2). A real anchored consolidation and a real anchored sweep (one output each) with a gone input and the anchor unspent are not
-// rebuilt (their amount is the sum of their inputs): a GoneNotReplacedError (drift) naming the input, nothing quarantined. The anchor gone: an
-// AnchorSpentError. And a real drain (BuildDrain, generation 1 draining).
+// VB3-fix1/fix2 (P2), VB3b S1. A real anchored consolidation and a real anchored sweep (one output each) with a gone input and the anchor unspent are
+// not rebuilt (their amount is the sum of their inputs): a GoneNotReplacedError (drift) naming the input, asking for a cancel, with the gone input
+// quarantined and no attempt built. The anchor gone: an AnchorSpentError. Otherwise the cancel spends the anchor and the good inputs, leaving out the
+// gone one, to one output back to a shard; it settles: the good inputs spent, the gone one still quarantined, the cancel's output available. And a
+// real drain (BuildDrain, generation 1 draining).
 func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 	check := func(t *testing.T, e *wEnv, kind, id string, u chain.UnsignedTx) {
 		t.Helper()
@@ -369,16 +372,37 @@ func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
 		rows := e.attemptRows()
 		e.node.spent[op(bad)] = true
 		var nr *chain.GoneNotReplacedError
-		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &nr) || nr.Anchor || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != op(bad) || !strings.Contains(nr.Why, "sum of its inputs") {
+		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &nr) || nr.Anchor || !nr.Cancel || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != op(bad) || !strings.Contains(nr.Why, "sum of its inputs") {
 			t.Fatalf("%s: err %v", kind, err)
 		}
 		if e.status(bad.TxID) != "reserved" || e.attemptRows() != rows {
-			t.Fatalf("%s: something changed: %s, %d attempts", kind, e.status(bad.TxID), e.attemptRows())
+			t.Fatalf("%s: %s, %d attempts", kind, e.status(bad.TxID), e.attemptRows())
+		}
+		// The caller (custody.ReplaceGoneInputs) quarantines the gone input.
+		if err := e.commit(func(tx pgx.Tx) error {
+			_, _, err := e.a.QuarantineInput(context.Background(), tx, nr.Gone[0], kind, id)
+			return err
+		}); err != nil || e.status(bad.TxID) != StatusQuarantined {
+			t.Fatalf("%s: quarantine: %v %s", kind, err, e.status(bad.TxID))
 		}
 		e.node.spent[op(anchor)] = true
 		var as *chain.AnchorSpentError
 		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &as) || as.Outpoint != op(anchor) {
 			t.Fatalf("%s: anchor gone: %v", kind, err)
+		}
+		delete(e.node.spent, op(anchor))
+		var cu chain.UnsignedTx
+		if err := e.commit(func(tx pgx.Tx) (err error) { cu, err = e.a.BuildCancel(context.Background(), tx, kind, id); return err }); err != nil {
+			t.Fatalf("%s: cancel: %v", kind, err)
+		}
+		cp := e.payload(cu)
+		if len(cp.Inputs) != len(p.Inputs)-1 || op(cp.Inputs[0]) != op(anchor) || len(cp.Outputs) != 1 || slices.ContainsFunc(cp.Inputs, func(in PayloadInput) bool { return op(in) == op(bad) }) {
+			t.Fatalf("%s: cancel inputs %v outputs %v", kind, cp.Inputs, cp.Outputs)
+		}
+		ct := mustTxID(t, e, cu)
+		e.settleAttempt(kind, id, ct)
+		if e.status(anchor.TxID) != "spent" || e.status(bad.TxID) != StatusQuarantined || e.status(ct) != "available" {
+			t.Fatalf("%s: after the cancel settled: anchor %s, bad %s, the cancel's output %s", kind, e.status(anchor.TxID), e.status(bad.TxID), e.status(ct))
 		}
 	}
 	{

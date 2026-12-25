@@ -24,6 +24,9 @@ type GoneInputs struct {
 	// Drift: Park is set, and the anchor is unspent: inputs are gone (books vs chain drift), but the owner is not rebuilt around them
 	// (chain.GoneNotReplacedError). The ALERT says drift, not a possible compromise.
 	Drift bool
+	// Cancel (VB3b S1): with Drift, the gone inputs are quarantined and the owner (a sweep, a consolidation or a drain) is to be cancelled without them,
+	// not parked: the caller runs its cancel, which settles like the owner, and the planner starts a new intent. A caller of the version before parks.
+	Cancel bool
 	// Exhausted: a replacement would have been built, but the replacement budget is used up: nothing was enqueued and the build was rolled back. A free
 	// output the pre-sign check found gone on the way stays quarantined (checkedBuild re-applies its quarantine after the rollback, presign.go): that is
 	// books vs chain drift found, whatever is built.
@@ -88,6 +91,11 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 			}
 			res.Park = "books vs chain drift: " + kept.Summary()
 			res.Drift = true
+			if kept.Cancel {
+				// VB3b S1: cancelled without the gone inputs, once each is quarantined (buildCancel leaves out what is quarantined). One that cannot
+				// be (another owner holds it) parks as before, naming the holder.
+				return s.quarantineForCancel(ctx, tx, o, kept.Gone, &res)
+			}
 			return nil
 		case errors.As(err, &spent):
 			res.Park = fmt.Sprintf("%s: %s: the anchor of the transaction was spent by a transaction this system did not make", chain.ForeignSpend, spent.Outpoint)
@@ -115,6 +123,26 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 		return GoneInputs{Exhausted: true}, nil
 	}
 	return res, err
+}
+
+// quarantineForCancel quarantines the gone inputs of an owner that is to be cancelled without them (VB3b S1) and sets res.Cancel when every one is.
+func (s *Service) quarantineForCancel(ctx context.Context, tx pgx.Tx, o Owner, gone []chain.MissingInput, res *GoneInputs) error {
+	ic, ok := s.Chain.(chain.InputChecker)
+	if !ok {
+		return nil
+	}
+	for _, m := range gone {
+		held, holder, err := ic.QuarantineInput(ctx, tx, m, o.Kind, o.ID)
+		if err != nil {
+			return fmt.Errorf("custody: quarantine %s: %w", m.Outpoint, err)
+		}
+		if !held {
+			res.Park += "; " + m.Outpoint + " could not be quarantined (held by " + holder + "), so it is not cancelled without it"
+			return nil
+		}
+	}
+	res.Cancel = true
+	return nil
 }
 
 // DropRefusedReplacement undoes an anchor replacement the signing zone refused (chain.InputReplacer.DropUnsentReplacement): its attempt goes, the

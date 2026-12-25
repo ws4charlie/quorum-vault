@@ -476,6 +476,13 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
 					continue
 				}
+				// VB3b S1: a sweep, a consolidation or a drain with a gone input (the anchor unspent) is cancelled without it: refused here, the
+				// caller's cancel spends the anchor and the good inputs back to the shard and settles like the owner; the planner plans again.
+				// Executions that started before this see DefaultVersion and park as before (replay-safe).
+				if g.Cancel && workflow.GetVersion(ctx, "btc-anchor-cancel-bad-input", workflow.DefaultVersion, 1) >= 1 {
+					workflow.GetLogger(ctx).Error("ALERT: "+g.Park+"; cancelling without it", "owner", o.Kind+" "+o.ID)
+					return txResult{Kind: txRefused, Reason: g.Park + "; cancelled without it"}, nil
+				}
 				parkWhy, drift = g.Park, g.Drift
 			}
 			// The chain's nonce is past ours and none of our attempts mined: a
