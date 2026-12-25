@@ -152,6 +152,36 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 			return err
 		}
 	}
+	// PC1-fix1a: a refusal a renewal can get past (the keyset state, an expired intent, signing failed twice) is renewed under the resolution, never a
+	// dead end: custody.EnqueueResolutionCancel reads every job of every cancel attempt and follows, waits, or enqueues the same payload again (case a: a
+	// new intent; case b: the intent that holds the zone's claims). Every look first checks whether the owner's send or our cancel settled meanwhile.
+	for r.Kind == txRefused && custody.RenewableCancelRefusal(r.Reason) {
+		workflow.GetLogger(ctx).Warn("parked resolution: the cancel was refused, renewing", "change", cid, "reason", r.Reason)
+		if err := workflow.Sleep(ctx, renewEvery(ctx)); err != nil {
+			return err
+		}
+		if done, err := decided(); done || err != nil {
+			return err
+		}
+		var rc custody.ResolutionCancel
+		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o); err != nil {
+			return err
+		}
+		if rc.Wait {
+			continue // a job is still with the gateway; r stays the refusal, so the loop looks again
+		}
+		if rc.Final != "" {
+			return refused("the gateway refused the cancel: " + rc.Final)
+		}
+		var err error
+		if r, err = driveTx(ctx, t, o, custody.Track(rc.Track), rc.Job, false, false); err != nil {
+			var ae *temporal.ApplicationError
+			if errors.As(err, &ae) && ae.NonRetryable() {
+				return refused("the cancel stopped: " + appMessage(err))
+			}
+			return err
+		}
+	}
 	if r.Kind == txRefused {
 		return refused("the gateway refused the cancel: " + r.Reason)
 	}
@@ -170,6 +200,14 @@ func lookEvery(ctx workflow.Context) time.Duration {
 		return 2 * time.Second
 	}
 	return time.Minute
+}
+
+// renewEvery is how long a resolution waits after a refusal before it looks at the cancel again (and renews it if nothing is in flight).
+func renewEvery(ctx workflow.Context) time.Duration {
+	if _, _, _, _, short := act(ctx); short {
+		return 2 * time.Second
+	}
+	return 5 * time.Minute
 }
 
 // appMessage is an activity's or workflow's application error message without its wrapping (the activity, the event ids), else the error's text.
@@ -297,6 +335,11 @@ type OwnerLook struct {
 func (a *Activities) OwnerOutcome(ctx context.Context, o OwnerArg) (OwnerLook, error) {
 	n, err := a.D.Svc.AttemptState(ctx, o.owner())
 	return OwnerLook{State: n.State, Hash: n.Hash, Mined: n.Mined}, err
+}
+
+// EnqueueResolutionCancel follows, waits for, or renews the owner's refused cancel under its resolution (PC1-fix1a).
+func (a *Activities) EnqueueResolutionCancel(ctx context.Context, o OwnerArg) (custody.ResolutionCancel, error) {
+	return a.D.Svc.EnqueueResolutionCancel(ctx, o.owner())
 }
 
 // EndResolution ends a parked resolution (once).

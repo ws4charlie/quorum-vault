@@ -23,6 +23,17 @@ import (
 // approvals: the zone verifies, the core applies, ParkedResolve drives the cancel K, which the zone signs under btcCompromisedCancel; K settles, the hold is
 // released once, and the drain moves K's output and the free input to the successor. Reconcile is clean.
 func TestRecoveryParkedCancelAfterTheCosignerRefusesTheAnchorReplacement(t *testing.T) {
+	parkedCancelRun(t, false)
+}
+
+// PC1-fix1a: the same, but the cancel is proposed and approved after the mark is everywhere and BEFORE the successor is active. The first cancel (not_after
+// 0, as EnqueueCancel builds it for a send that was signed) is refused by the gateway as expired (keyset_state); the resolution renews it as case a (a new
+// intent with a not_after), which the zone holds until the successor is active, then signs. It settles as above.
+func TestRecoveryParkedCancelProposedBeforeTheSuccessorIsActive(t *testing.T) {
+	parkedCancelRun(t, true)
+}
+
+func parkedCancelRun(t *testing.T, early bool) {
 	var dir, comp, act string
 	d := anchorDriftRunWith(t, opts{anchorMode: true, noEstimate: true, feeCaps: &feeCapsOpts{operators: 3}, console: true, parked: true}, func(d *anchorDrift) {
 		s := d.s
@@ -57,7 +68,9 @@ func TestRecoveryParkedCancelAfterTheCosignerRefusesTheAnchorReplacement(t *test
 
 	// the emergency order: the mark everywhere, then the successor active (its drain starts and moves every free coin; the parked owner's stay)
 	s.rekeyMust(dir, "drain-start", "-compromised", "-cap", "BTC=200000000", "-change", comp)
-	s.rekeyMust(dir, "activate", "-change", act)
+	if !early {
+		s.rekeyMust(dir, "activate", "-change", act)
+	}
 	stop := s.keepMining()
 	defer func() { stop() }()
 
@@ -87,6 +100,22 @@ func TestRecoveryParkedCancelAfterTheCosignerRefusesTheAnchorReplacement(t *test
 		return st
 	}
 	s.waitFor(90*time.Second, "the zone verifies the approvals and the core applies the parked release", func() bool { return resolution() != "" })
+	track := "cancel:withdrawal:" + d.w.ID
+	if early {
+		// the first cancel refused by the gateway (the successor not active, not_after 0), then a case a renewal: a new intent, held by the zone
+		s.waitFor(120*time.Second, "the first cancel is refused and renewed as case a", func() bool {
+			return s.count(`SELECT count(*) FROM sign_jobs WHERE id=$1 AND status='rejected' AND reject_reason LIKE 'keyset_state%expired%'`, track+":a1") == 1 &&
+				s.count(`SELECT count(*) FROM sign_jobs WHERE id=$1 AND intent->>'ID' = id AND (intent->>'NotAfter')::bigint > extract(epoch FROM now())`, track+":n2:a1") == 1
+		})
+		time.Sleep(5 * time.Second)
+		if st := resolution(); st != "open" {
+			t.Fatalf("the resolution ended %s before the successor is active", st)
+		}
+		if n := s.count(`SELECT count(*) FROM sign_jobs WHERE starts_with(id, $1) AND status='done'`, track+":"); n != 0 {
+			t.Fatalf("%d cancel jobs signed before the successor is active", n)
+		}
+		s.rekeyMust(dir, "activate", "-change", act)
+	}
 	s.waitFor(240*time.Second, "ParkedResolve drives the cancel to its settle", func() bool { st := resolution(); return st != "" && st != "open" })
 	var result string
 	_ = s.pool.QueryRow(s.ctx, `SELECT COALESCE(result,'') FROM parked_resolutions WHERE change_id = $1`, cid).Scan(&result)
@@ -99,6 +128,11 @@ func TestRecoveryParkedCancelAfterTheCosignerRefusesTheAnchorReplacement(t *test
 	}
 	if w := s.getWd(d.w.ID); w.Status != "failed" {
 		t.Fatalf("the withdrawal is %s (%s), want it voided", w.Status, w.Reason)
+	}
+	if early {
+		if n := s.count(`SELECT count(*) FROM sign_jobs WHERE starts_with(id, $1) AND status='done'`, track+":n2:"); n == 0 {
+			t.Fatalf("the renewal was not what got signed:\n%s", s.stranded())
+		}
 	}
 	if a := s.available("c1").Int64(); a != before+5_000_000 {
 		t.Fatalf("customer has %d, want %d: the hold of 5000000 is released once", a, before+5_000_000)

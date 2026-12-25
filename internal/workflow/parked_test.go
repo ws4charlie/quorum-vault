@@ -19,13 +19,15 @@ import (
 // pkRun is one ParkedResolve run against mocked activities.
 type pkRun struct {
 	kind      string
-	st        custody.ResolutionState // what LoadResolution answers (Open, Resolving and OwnerKind are filled in when zero)
-	discarded bool                    // DiscardBatch: the batch had nothing signed
-	cancel    string                  // EnqueueCancel: "job", "none" (no cancel on this chain), "cannot" (ErrCannotBump)
-	free      bool                    // NothingToFree with no cancel
-	job       string                  // the cancel job: "done", "rejected"
-	looks     []string                // what WaitNonce answers, in order (the last repeats)
-	owner     []string                // what OwnerOutcome answers, in order (the last repeats): "pending" (default), "mined" (below depth), "send_settled", "cancel_settled"
+	st        custody.ResolutionState    // what LoadResolution answers (Open, Resolving and OwnerKind are filled in when zero)
+	discarded bool                       // DiscardBatch: the batch had nothing signed
+	cancel    string                     // EnqueueCancel: "job", "none" (no cancel on this chain), "cannot" (ErrCannotBump)
+	free      bool                       // NothingToFree with no cancel
+	job       string                     // the cancel job: "done", "rejected"
+	looks     []string                   // what WaitNonce answers, in order (the last repeats)
+	owner     []string                   // what OwnerOutcome answers, in order (the last repeats): "pending" (default), "mined" (below depth), "send_settled", "cancel_settled"
+	renew     []custody.ResolutionCancel // what EnqueueResolutionCancel answers, in order (the last repeats); none: final (the refusal is not renewed)
+	jobs      map[string]string          // WaitJob's answer per job ("done", "rejected", "gateway"), else job
 }
 
 type pkResult struct {
@@ -81,7 +83,38 @@ func (o pkRun) run(t *testing.T) pkResult {
 		mu.Unlock()
 		return FreeResult{Free: o.free, Why: "an attempt was broadcast"}, nil
 	})
+	nr := 0
+	reg("EnqueueResolutionCancel", func(_ context.Context, _ OwnerArg) (custody.ResolutionCancel, error) {
+		if len(o.renew) == 0 {
+			rec("Renew:final")
+			return custody.ResolutionCancel{Final: "signer_refused: keyset_state: no successor"}, nil // custody gives the refusal itself
+		}
+		mu.Lock()
+		k := min(nr, len(o.renew)-1)
+		nr++
+		mu.Unlock()
+		rc := o.renew[k]
+		switch {
+		case rc.Wait:
+			rec("Renew:wait")
+		case rc.Final != "":
+			rec("Renew:final")
+		default:
+			rec("Renew:" + rc.Case + ":" + rc.Job)
+		}
+		return rc, nil
+	})
 	reg("WaitJob", func(_ context.Context, job string, _ time.Duration) (JobResult, error) {
+		switch o.jobs[job] {
+		case "done":
+			return JobResult{Status: custody.JobDone}, nil
+		case "rejected":
+			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: party B: keyset_state: the successor is not active"}, nil
+		case "gateway":
+			return JobResult{Status: custody.JobRejected, Reason: "keyset_state: generation 1 is compromised: no active successor, and the intent has expired"}, nil
+		case "final":
+			return JobResult{Status: custody.JobRejected, Reason: "replay_cancel_claims: not the claims"}, nil
+		}
 		if o.job == "rejected" {
 			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: keyset_state: no successor"}, nil
 		}
@@ -328,5 +361,70 @@ func TestParkedResolveOurEarlierCancelSettled(t *testing.T) {
 	res := pkRun{kind: "withdrawal", owner: []string{"cancel_settled"}, looks: []string{"pending"}}.run(t)
 	if res.status != custody.ResolutionSettled || has(res.calls, "EnqueueCancel") || !has(res.calls, "VoidWithdrawal:k0") {
 		t.Fatalf("%s %v", res.status, res.calls)
+	}
+}
+
+// PC1-fix1a: a renewable refusal of the cancel is renewed under the resolution (custody.EnqueueResolutionCancel decides follow / wait / a / b), and the
+// renewal is driven to its settle; a refusal it cannot get past, or a send that settles meanwhile, ends as before.
+func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
+	const a1, n2, n3 = "cancel:withdrawal:o1:a1", "cancel:withdrawal:o1:n2:a1", "cancel:withdrawal:o1:n3:a1"
+	rc := func(c, job string) custody.ResolutionCancel {
+		return custody.ResolutionCancel{Case: c, Job: job, Track: strings.TrimSuffix(job, ":a1")}
+	}
+	cases := []struct {
+		name   string
+		run    pkRun
+		status string
+		calls  []string // in order, among the Renew and Broadcast calls
+	}{
+		{"gateway refusal, case a, settles", pkRun{jobs: map[string]string{a1: "gateway", n2: "done"}, renew: []custody.ResolutionCancel{rc(custody.RenewA, n2)}},
+			custody.ResolutionSettled, []string{"Renew:a:" + n2, "Broadcast:" + n2}},
+		{"signer_refused, a sibling in flight, then case b, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"},
+			renew: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewB, n2)}},
+			custody.ResolutionSettled, []string{"Renew:wait", "Renew:b:" + n2, "Broadcast:" + n2}},
+		{"refused again (the successor not active yet), renewed again, settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "rejected", n3: "done"},
+			renew: []custody.ResolutionCancel{rc(custody.RenewB, n2), rc(custody.RenewB, n3)}},
+			custody.ResolutionSettled, []string{"Renew:b:" + n2, "Renew:b:" + n3, "Broadcast:" + n3}},
+		{"all done: followed", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"}, renew: []custody.ResolutionCancel{rc(custody.RenewFollow, n2)}},
+			custody.ResolutionSettled, []string{"Renew:follow:" + n2, "Broadcast:" + n2}},
+		{"the renewal is refused for good", pkRun{jobs: map[string]string{a1: "rejected", n2: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},
+			custody.ResolutionRefused, []string{"Renew:b:" + n2}},
+		{"a refusal that is not renewable ends refused at once", pkRun{jobs: map[string]string{a1: "final"}}, custody.ResolutionRefused, nil},
+		{"the send settles while the cancel waits for its renewal", pkRun{jobs: map[string]string{a1: "rejected"}, owner: []string{"pending", "send_settled"}},
+			custody.ResolutionSettledAsPaid, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.run.kind, c.run.cancel = "withdrawal", "job"
+			c.run.looks = []string{"pending", "cancel_settled"}
+			res := c.run.run(t)
+			if res.err != nil || res.status != c.status {
+				t.Fatalf("end %q (%s), err %v; calls %v", res.status, res.result, res.err, res.calls)
+			}
+			var got []string
+			for _, k := range res.calls {
+				if strings.HasPrefix(k, "Renew:") || strings.HasPrefix(k, "Broadcast:") {
+					got = append(got, k)
+				}
+			}
+			if fmt.Sprint(got) != fmt.Sprint(c.calls) {
+				t.Fatalf("calls %v, want %v", got, c.calls)
+			}
+			rel, capt := releases(res.calls), captures(res.calls)
+			switch c.status {
+			case custody.ResolutionSettled:
+				if len(rel) != 1 || len(capt) != 0 {
+					t.Fatalf("released %v captured %v, want one release", rel, capt)
+				}
+			case custody.ResolutionSettledAsPaid:
+				if len(rel) != 0 || len(capt) != 1 {
+					t.Fatalf("released %v captured %v, want one capture", rel, capt)
+				}
+			default:
+				if len(rel)+len(capt) != 0 {
+					t.Fatalf("released %v captured %v on a refused end", rel, capt)
+				}
+			}
+		})
 	}
 }
