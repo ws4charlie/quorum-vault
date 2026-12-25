@@ -190,6 +190,9 @@ func (a *Adapter) BuildDrain(ctx context.Context, tx pgx.Tx, d DrainRequest) (ch
 		p.Inputs = append(p.Inputs, PayloadInput{TxID: u.txid, Vout: u.vout, Value: u.value, Path: src.path, Sequence: SequenceRBF, Gen: src.payloadGen()})
 	}
 	p.Outputs = []PayloadOutput{{Address: dst.address, Value: sum - fee}}
+	if err := a.anchorFirst(ctx, &p); err != nil {
+		return chain.UnsignedTx{}, err
+	}
 	built, raw, err := a.record(ctx, tx, OwnerKindDrain, d.ID, "send", p, fee)
 	if err != nil {
 		return chain.UnsignedTx{}, err

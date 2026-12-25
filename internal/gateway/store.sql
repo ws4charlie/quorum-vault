@@ -96,6 +96,102 @@ BEGIN
 END
 $upgrade$;
 
+-- The anchor of an intent (Bitcoin, VB3): the claim of input 0 of its first digest, when that digest asked for the anchor rule (the payload's anchor_rule).
+-- A later digest of the intent must spend it as input 0 and may take claims nobody holds; a cancel of the intent must spend it and may leave out claims.
+-- NULL: an intent recorded before the upgrade, or one that did not ask: it keeps the same-set rule. Written once, with the row.
+ALTER TABLE signed_intents ADD COLUMN IF NOT EXISTS anchor text;
+
+-- What the zone signed is never rewritten (VB3). A signed_intents row may change in two ways only: a batch member moving to the batch that resends it
+-- (batch_id, on a withdrawal row), and claims written once over NULL (the upgrade of the nonce-only schema, above). An exclusive_claims row changes only
+-- when a cancel takes it from the intent that held it (intent_id and kind, to a cancel; once). No row of either is deleted or truncated.
+CREATE OR REPLACE FUNCTION signed_intents_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'UPDATE' THEN
+        RAISE EXCEPTION 'signed_intents is never deleted or truncated';
+    END IF;
+    IF (to_jsonb(NEW) - 'batch_id' - 'claims') IS DISTINCT FROM (to_jsonb(OLD) - 'batch_id' - 'claims')
+        OR (NEW.batch_id IS DISTINCT FROM OLD.batch_id AND OLD.kind <> 'withdrawal')
+        OR (NEW.claims IS DISTINCT FROM OLD.claims AND OLD.claims IS NOT NULL) THEN
+        RAISE EXCEPTION 'signed_intents %: a signed intent is not rewritten (only the batch of a withdrawal row, and claims once over NULL)', OLD.intent_id;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER signed_intents_no_rewrite
+    BEFORE UPDATE OR DELETE ON signed_intents
+    FOR EACH ROW EXECUTE FUNCTION signed_intents_immutable();
+
+CREATE OR REPLACE TRIGGER signed_intents_no_truncate
+    BEFORE TRUNCATE ON signed_intents
+    FOR EACH STATEMENT EXECUTE FUNCTION signed_intents_immutable();
+
+CREATE OR REPLACE FUNCTION exclusive_claims_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'UPDATE' THEN
+        RAISE EXCEPTION 'exclusive_claims is never deleted or truncated';
+    END IF;
+    IF (to_jsonb(NEW) - 'intent_id' - 'kind') IS DISTINCT FROM (to_jsonb(OLD) - 'intent_id' - 'kind')
+        OR NEW.kind <> 'cancel' OR OLD.kind = 'cancel' OR NEW.intent_id = OLD.intent_id THEN
+        RAISE EXCEPTION 'exclusive_claims %: the only change of a claim is a cancel taking it from the intent that holds it', OLD.claim;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER exclusive_claims_no_rewrite
+    BEFORE UPDATE OR DELETE ON exclusive_claims
+    FOR EACH ROW EXECUTE FUNCTION exclusive_claims_immutable();
+
+CREATE OR REPLACE TRIGGER exclusive_claims_no_truncate
+    BEFORE TRUNCATE ON exclusive_claims
+    FOR EACH STATEMENT EXECUTE FUNCTION exclusive_claims_immutable();
+
+-- A signed digest's facts never change: its intent, fees, payload hash and transaction identity are what later digests are judged against (the
+-- fee of every anchored replacement must be higher than every earlier one). The only updates: reserved_at refreshed while the digest is unsigned,
+-- the signature (and signed_at) written once, and fees written once over NULL (the nonce upgrade above). The parent record of a child (CPFP) is
+-- written once. These guard against a bug of this code; the guard role owns its tables, so they do not stop a party whose role is taken over.
+CREATE OR REPLACE FUNCTION signed_digests_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP <> 'UPDATE' THEN
+        RAISE EXCEPTION 'signed_digests is never deleted or truncated';
+    END IF;
+    IF (to_jsonb(NEW) - 'reserved_at' - 'signature' - 'signed_at' - 'fees') IS DISTINCT FROM (to_jsonb(OLD) - 'reserved_at' - 'signature' - 'signed_at' - 'fees')
+        OR (NEW.reserved_at IS DISTINCT FROM OLD.reserved_at AND OLD.signature IS NOT NULL)
+        OR ((NEW.signature IS DISTINCT FROM OLD.signature OR NEW.signed_at IS DISTINCT FROM OLD.signed_at) AND OLD.signature IS NOT NULL)
+        OR (NEW.fees IS DISTINCT FROM OLD.fees AND OLD.fees IS NOT NULL) THEN
+        RAISE EXCEPTION 'signed_digests %: a signed digest is not rewritten (only reserved_at while unsigned, the signature once, fees once over NULL)', encode(OLD.digest, 'hex');
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER signed_digests_no_rewrite
+    BEFORE UPDATE OR DELETE ON signed_digests
+    FOR EACH ROW EXECUTE FUNCTION signed_digests_immutable();
+
+CREATE OR REPLACE TRIGGER signed_digests_no_truncate
+    BEFORE TRUNCATE ON signed_digests
+    FOR EACH STATEMENT EXECUTE FUNCTION signed_digests_immutable();
+
+CREATE OR REPLACE FUNCTION signed_parents_immutable() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'signed_parents is written once: never updated, deleted or truncated';
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER signed_parents_no_rewrite
+    BEFORE UPDATE OR DELETE ON signed_parents
+    FOR EACH ROW EXECUTE FUNCTION signed_parents_immutable();
+
+CREATE OR REPLACE TRIGGER signed_parents_no_truncate
+    BEFORE TRUNCATE ON signed_parents
+    FOR EACH STATEMENT EXECUTE FUNCTION signed_parents_immutable();
+
 -- The zone's own hash-chained audit log (same shape as the business database's, see internal/audit): every decision, signed or
 -- refused, in this database, so it does not depend on the business zone being up or honest. Append-only by trigger.
 CREATE TABLE IF NOT EXISTS audit_log (

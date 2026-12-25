@@ -317,3 +317,48 @@ func TestBTCHeldNoteNamesDriftQuarantine(t *testing.T) {
 		t.Fatalf("note %q", note)
 	}
 }
+
+// VB3-fix5 (b). Under a draining generation, after the payment settled its leftover output is available, so the drain plans a move spending it. If the
+// zone still holds it claimed (a cosigner refused the payment's replacement after the gateway claimed it), the drain is refused replay_nonce_taken, the
+// coin is held as claimed, and the drain's state names it for an operator: not a silent wait.
+func TestBTCDrainingDrainNamesACoinTheZoneStillHolds(t *testing.T) {
+	ctx := context.Background()
+	s, fc := btcClaimWorld(t, "draining")
+	fc.plan = btc.DrainPlan{Amount: big.NewInt(25_000_000), Inputs: 1}
+	mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler))
+	if err != nil || len(mv) != 1 {
+		t.Fatalf("%v %+v", err, mv)
+	}
+	txid := strings.Repeat("cd", 32)
+	if err := s.FailDrainBeforeBroadcast(ctx, mv[0].ID, "the signing zone refused: replay_nonce_taken: "+txid+":0 of 1/0 already signed for intent wd-9", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(fc.held) != 1 || fc.held[0] != txid+":0" {
+		t.Fatalf("held %v", fc.held)
+	}
+	if st, why := driveState(t, s); st != "waiting" || !strings.Contains(why, "held out of the drain moves") {
+		t.Fatalf("after the refusal: %s %q", st, why)
+	}
+	fc.reserved = []btc.ReservedOwner{{Kind: btc.OwnerKindClaimed, ID: "wd-9", Coins: 1}} // what HoldClaimed did in the books
+	if mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler)); err != nil || len(mv) != 0 {
+		t.Fatalf("the next plan: %v %+v", err, mv)
+	}
+	if st, why := driveState(t, s); st != "waiting" || !strings.Contains(why, "an operator must cancel it") {
+		t.Fatalf("the next plan: %s %q", st, why)
+	}
+}
+
+// VB3-fix5 (c). Under a draining generation with nothing reserved (the payment settled and its leftover output was released), the drain plans a move.
+func TestBTCDrainingDrainPlansWhenNothingIsReserved(t *testing.T) {
+	ctx := context.Background()
+	s, fc := btcClaimWorld(t, "draining")
+	fc.reserved = []btc.ReservedOwner{{Kind: "withdrawal", ID: "w1", Coins: 1}}
+	fc.plan = btc.DrainPlan{Amount: big.NewInt(25_000_000), Inputs: 1}
+	if mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler)); err != nil || len(mv) != 0 {
+		t.Fatalf("with an output reserved: %v %+v", err, mv)
+	}
+	fc.reserved = nil
+	if mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler)); err != nil || len(mv) != 1 {
+		t.Fatalf("nothing reserved: %v %+v", err, mv)
+	}
+}

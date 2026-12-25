@@ -49,6 +49,7 @@ const (
 	ReasonCancelClaims    = "replay_cancel_claims"     // 5 a cancel on a chain that requires it names inputs that are not exactly the claims of one signed intent of its partition
 	ReasonIdentity        = "replay_identity_reused"   // 5 the transaction identity was signed under another payload (Bitcoin: same txid, other values)
 	ReasonMemberReused    = "replay_withdrawal_reused" // 5 a withdrawal id the zone signed appears again outside a replacement of its own batch
+	ReasonAnchor          = "replay_anchor"            // 5 a digest of an anchor-rule intent without its anchor as input 0, or an anchor rule on a kind that has none
 	ReasonCPFP            = "policy_cpfp"              // 4 a cpfp child that does not spend the change of a send this zone signed, or whose package is over the fee caps
 	ReasonPaymentRule     = "policy_payment_rule"      // 4 a payment authorization (eip3009) with no credential rule in this zone, or one the rule refused
 	ReasonPaymentWindow   = "policy_payment_window"    // 4 an authorization that is already over, or valid far beyond the zone's own window

@@ -28,6 +28,11 @@ type Payload struct {
 	// FeeCapsSeq is the sequence number of the signed fee-cap change the core built under (0: the caps of the configuration). The zone refuses a
 	// payload whose number is not its own current one (feecaps.go). It does not change the transaction.
 	FeeCapsSeq int64 `json:"fee_caps_seq,omitempty"`
+	// AnchorRule asks the zone to judge the intent by the anchor rule (VB3, docs/signing-zone.md): input 0 is the intent's anchor, recorded at its first
+	// digest, and a later digest of the intent must spend it as input 0 and may take inputs nobody claimed. Only a withdrawal, a hot-to-cold move, a batch
+	// and a drain may set it, and only the first digest decides. It does not change the transaction. A zone party of the version before refuses the field
+	// (strict decoding), so a zone that is not fully upgraded fails closed.
+	AnchorRule bool `json:"anchor_rule,omitempty"`
 }
 
 // PayloadInput is one input. Path is the derivation path below the account key: [branch, index], branch 0 for deposit addresses and

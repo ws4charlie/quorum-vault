@@ -178,6 +178,9 @@ func (a *Adapter) BuildConsolidation(ctx context.Context, tx pgx.Tx, c chain.Con
 		p.Inputs = append(p.Inputs, PayloadInput{TxID: u.txid, Vout: u.vout, Value: u.value, Path: sh.path, Sequence: SequenceRBF, Gen: sh.payloadGen()})
 	}
 	p.Outputs = []PayloadOutput{{Address: sh.address, Value: sum - fee}}
+	if err := a.anchorFirst(ctx, &p); err != nil {
+		return chain.UnsignedTx{}, err
+	}
 	built, raw, err := a.record(ctx, tx, OwnerKindConsolidate, c.ID, "send", p, fee)
 	if err != nil {
 		return chain.UnsignedTx{}, err

@@ -205,6 +205,9 @@ func (a *Adapter) BuildWithdrawal(ctx context.Context, tx pgx.Tx, w chain.Withdr
 	if fee > a.caps().MaxTxFeeSats {
 		return chain.UnsignedTx{}, fmt.Errorf("%w: %d sats against the cap %d", ErrFeeTooHigh, fee, a.caps().MaxTxFeeSats)
 	}
+	if err := a.anchorFirst(ctx, &p); err != nil {
+		return chain.UnsignedTx{}, err
+	}
 	built, err := BuildUnsigned(p, a.acct)
 	if err != nil {
 		return chain.UnsignedTx{}, err

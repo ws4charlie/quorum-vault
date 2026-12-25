@@ -268,6 +268,9 @@ func (a *Adapter) BuildSweep(ctx context.Context, tx pgx.Tx, s chain.SweepIntent
 		p.Inputs = append(p.Inputs, in)
 	}
 	p.Outputs = []PayloadOutput{{Address: sh.address, Value: sum - fee}}
+	if err := a.anchorFirst(ctx, &p); err != nil {
+		return chain.UnsignedTx{}, err
+	}
 	built, raw, err := a.record(ctx, tx, "sweep", s.ID, "send", p, fee)
 	if err != nil {
 		return chain.UnsignedTx{}, err

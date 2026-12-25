@@ -406,6 +406,78 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 		case custody.AttemptCancelled:
 			return txResult{Kind: txCancelled, Hash: n.Hash}, nil
 		case custody.AttemptConsumed:
+			// Bitcoin, anchor rule (VB3): an input other than the anchor was spent by a transaction we did not make. That is books vs chain drift, not a
+			// compromise: the input is quarantined and a replacement under the same intent takes a free output in its place, keeping the anchor and every
+			// good input. The anchor itself gone is a real foreign spend: parked below, with the outpoint. Executions that started before this see
+			// DefaultVersion and park as before (replay-safe).
+			parkWhy, drift := "", false
+			if track == custody.OwnerTrack(custody.Owner{Kind: o.Kind, ID: o.ID}) && workflow.GetVersion(ctx, "btc-anchor-replace", workflow.DefaultVersion, 1) >= 1 {
+				// An anchor replacement uses up a replacement like a fee bump (the budget below, a refusal as too cheap not counted). The budget
+				// stops only a replacement: the outcome is classified first, so an anchor spent outside still parks with the compromise ALERT, and
+				// drift parks, whatever the budget.
+				exhausted := replacements-(n.FeeRefusals-refused0) >= t.MaxReplacements
+				var g custody.GoneInputs
+				if err := call(ctx, buildOpts(ctx), &g, a.ReplaceGoneInputs, o, replacements+1, exhausted); err != nil {
+					alert("an input was spent by a transaction we did not make, and its replacement could not be built: " + err.Error())
+					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
+				if g.Exhausted {
+					alert("an input was spent by a transaction we did not make, and the replacements are exhausted: nothing more is built")
+					if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
+				if g.Wait {
+					if err := workflow.Sleep(ctx, max(t.HotPoll, time.Second)); err != nil {
+						return txResult{}, err
+					}
+					continue
+				}
+				if g.Job != "" {
+					replacements++
+					rr, err := waitJob(ctx, g.Job)
+					if err != nil {
+						return txResult{}, err
+					}
+					if rr.Status != custody.JobDone {
+						// Not signed: the replacement's attempt goes, so the newest send is again the one the zone signed, and a later replacement or
+						// the operator's cancel starts from it. Its free outputs are released if the gateway itself refused it; otherwise (the zone may
+						// hold them claimed) they stay reserved for the owner until it settles.
+						if err := call(ctx, opts(ctx), nil, a.DropRefusedReplacement, o, g.Job); err != nil {
+							return txResult{}, err
+						}
+					}
+					if rr.Status == custody.JobDone {
+						if err := broadcast(g.Job); err != nil {
+							return txResult{}, err
+						}
+					} else if strings.Contains(rr.Reason, zoneKeysetRefusal) {
+						// The zone refuses the replacement by the keyset state: rebuilding cannot help. Park, for an operator; when the reason is the
+						// draining generation's (new inputs refused), the remedy is to cancel the send.
+						why := "the replacement of an input spent by a transaction we did not make was refused by the zone: " + rr.Reason
+						if strings.Contains(rr.Reason, zoneDrainingRefusal) {
+							why += "; the generation is draining: cancel the send"
+						}
+						workflow.GetLogger(ctx).Error("ALERT: "+why, "owner", o.Kind+" "+o.ID)
+						if err := call(ctx, opts(ctx), nil, a.Park, o, why); err != nil {
+							return txResult{}, err
+						}
+						return txResult{}, temporal.NewNonRetryableApplicationError("replacement refused by the zone", "anchor_replace_refused", nil)
+					} else {
+						alert("the replacement of an input spent by a transaction we did not make was not signed: " + rr.Reason)
+						if err := workflow.Sleep(ctx, max(t.StuckAfter, time.Minute)); err != nil {
+							return txResult{}, err
+						}
+					}
+					stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
+					continue
+				}
+				parkWhy, drift = g.Park, g.Drift
+			}
 			// The chain's nonce is past ours and none of our attempts mined: a
 			// transaction we did not make used it, so the hot key signed something
 			// outside this system. Our transaction can never mine. Keep the hold,
@@ -415,9 +487,18 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 			// so. The same steps either way (only text changes), so no version is needed: replay compares the commands, not the log or the
 			// activity's arguments.
 			var where string
-			_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
+			if parkWhy != "" {
+				where = parkWhy
+			} else {
+				_ = call(ctx, opts(ctx), &where, a.ConsumedInfo, o)
+			}
 			what, reason := "the hot wallet nonce was used by a transaction this system did not make; possible key compromise", "nonce consumed by an unknown transaction ("+where+")"
-			if strings.HasPrefix(where, chain.ForeignSpend) {
+			switch {
+			case drift: // the anchor is unspent: inputs are gone from the books, not taken by a key
+				what, reason = where, where
+			case parkWhy != "":
+				what, reason = where+"; possible key compromise", where
+			case strings.HasPrefix(where, chain.ForeignSpend):
 				what, reason = where+"; possible key compromise or books vs chain drift", where
 			}
 			workflow.GetLogger(ctx).Error("ALERT: "+what, "owner", o.Kind+" "+o.ID, "where", where)
@@ -1291,3 +1372,10 @@ func BatchWorkflow(ctx workflow.Context, in Input) error {
 	}
 	return fmt.Errorf("unexpected outcome %q", r.Kind)
 }
+
+// zoneKeysetRefusal is the signing zone's keyset refusal code (gateway.ReasonKeyset).
+// It is matched anywhere in the reason: a cosigner's refusal arrives wrapped (signer_refused: ... keyset_state: ...).
+const zoneKeysetRefusal = "keyset_state:"
+
+// zoneDrainingRefusal is in the zone's reason when it refuses a free input of a replacement under a draining generation (gateway decider.go, replay).
+const zoneDrainingRefusal = "the inputs are under a draining generation"

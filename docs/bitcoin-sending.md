@@ -21,7 +21,7 @@ An output the books hold and the chain does not is quarantined, never spent. The
 | Stuck | Replaced by a transaction that spends the same coins for a higher fee, paid from the change |
 | Replacements used up or over the caps, still unconfirmed (child switched on) | A child spends the change back to the hot wallet and pays for both |
 | One input refused after another was signed | A cancel spends the same coins back to the hot wallet |
-| Coins spent by something else | The withdrawal is parked with an alert |
+| Coins spent by something else | Anchor rule on: the gone coins are quarantined and others take their place ([runbook](runbooks/btc-anchor-rule.md)). Otherwise, or if the first coin is gone: parked with an alert |
 
 When the node refuses a replacement or cancel for a low fee, the next attempt pays more than every earlier one, even after a restart. Both stop at the fee caps with one alert; nothing is voided because of a cap ([runbook](runbooks/btc-stuck.md)).
 

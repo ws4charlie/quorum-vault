@@ -424,6 +424,8 @@ type opts struct {
 	conf       uint64 // default 6
 	// withdraw starts the whole withdrawal path: the signing gateway and party B's cosigner, one hot shard, approvers and the automated key.
 	withdraw bool
+	// anchorMode builds withdrawals under the zone's anchor rule (chain.btc.anchor_mode).
+	anchorMode bool
 	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one). With withdraw it
 	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2). The core's Reconcile timer
 	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:

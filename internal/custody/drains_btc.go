@@ -132,7 +132,12 @@ func (s *Service) planBTCDrain(ctx context.Context, log *slog.Logger, d btcDrain
 	// coins that are free move at once, and the held ones (reserved by a payment the zone refused: its cancel is on the way) are picked up when they come back.
 	compromised := from.State == partition.StateCompromised
 	if reserved > 0 && !compromised {
-		return wait(fmt.Sprintf("%d outputs of the old shard are reserved by transactions that are not final; the drain starts when they are", reserved))
+		why := fmt.Sprintf("%d outputs of the old shard are reserved by transactions that are not final; the drain starts when they are", reserved)
+		// Name what holds them: a coin the zone says a payment claimed (held after a drain refused replay_nonce_taken) needs an operator's cancel.
+		if n := s.btcHeldNote(ctx, d, part, from.Generation); n != "" {
+			why += ": " + n
+		}
+		return wait(why)
 	}
 	note := ""
 	if reserved > 0 {

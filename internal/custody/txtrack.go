@@ -183,12 +183,15 @@ func (s *Service) SubmitJob(ctx context.Context, attempt string, o Owner) (strin
 	// A restarted workflow may submit an old attempt whose transaction was replaced
 	// and the replacement mined: sending it would fail for ever (EVM: "nonce too
 	// low"). If the outcome is already decided, send nothing; the wait loop reports it.
+	// On a chain whose consumed owner is replaced under the anchor rule (chain.InputReplacer, Bitcoin), consumed is not decided: that replacement is
+	// sent in that state, and an old attempt that spends a gone input is refused by the node as inputs spent, which sends nothing either.
 	n, err := s.AttemptState(ctx, o)
 	if err != nil {
 		return "", err
 	}
-	switch n.State {
-	case AttemptMined, AttemptReverted, AttemptCancelled, AttemptConsumed:
+	_, replaces := s.Chain.(chain.InputReplacer)
+	switch {
+	case n.State == AttemptMined, n.State == AttemptReverted, n.State == AttemptCancelled, n.State == AttemptConsumed && !replaces:
 		return "", nil
 	}
 	u := unsignedOf(jobs[0])

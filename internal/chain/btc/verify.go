@@ -616,6 +616,8 @@ type Info struct {
 	Gen, DestGen uint32
 	// Parent is set when the last output goes to the shard of the job's own partition after at least one payment: the change a CPFP child may spend.
 	Parent *Parent
+	// AnchorRule is the payload's anchor_rule: the intent asks for the anchor rule, input 0 (Claims[0]) being its anchor.
+	AnchorRule bool
 }
 
 // Decode reads the guard's view of a job that Verify accepted: what the transaction consumes (outpoints, pinned to their values), its
@@ -626,7 +628,7 @@ func (v *Verifier) Decode(u chain.UnsignedTx) (Info, error) {
 		return Info{}, err
 	}
 	info := Info{Sender: chain.KeyPathAt(int(pr.Gen), PathString(pr.Payload.Inputs[0].Path)), Destination: pr.outs[0].Canonical, Identity: pr.Built.TxID,
-		SignerKey: pr.Built.Pubs[pr.Index], Fee: pr.Fee, Gen: pr.Gen}
+		SignerKey: pr.Built.Pubs[pr.Index], Fee: pr.Fee, Gen: pr.Gen, AnchorRule: pr.Payload.AnchorRule}
 	if own, ok := v.shard[u.KeyRef.PartitionID]; ok {
 		info.DestGen = v.genOfHot(own, pr.outs[0].Canonical)
 	}
