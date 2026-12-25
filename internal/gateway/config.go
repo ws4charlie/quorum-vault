@@ -649,6 +649,21 @@ func bindChainCheck(c *Config) error {
 	return nil
 }
 
+// CheckChainCheckLease is qv-gateway's start check of the zone chain check against its job lease: the check's budget is at most half the lease, and
+// the check plus the signing call (budget + sign_timeout) end before the lease does, so a job is never decided twice at once.
+func CheckChainCheckLease(c *Config, lease time.Duration) error {
+	if c.ChainCheck.Mode == chaincheck.ModeOff {
+		return nil
+	}
+	if c.ChainCheck.Budget*2 > lease {
+		return fmt.Errorf("btc_chain_check budget %s must be at most half of -lease %s", c.ChainCheck.Budget, lease)
+	}
+	if c.ChainCheck.Budget+c.SignTimeout >= lease {
+		return fmt.Errorf("btc_chain_check budget %s plus sign_timeout %s must be less than -lease %s", c.ChainCheck.Budget, c.SignTimeout, lease)
+	}
+	return nil
+}
+
 func amount(what, s string) (*big.Int, error) {
 	n, ok := new(big.Int).SetString(s, 10)
 	if !ok || n.Sign() < 0 || s != n.String() {

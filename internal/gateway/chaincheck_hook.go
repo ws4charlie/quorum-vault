@@ -74,7 +74,11 @@ func (d *Decider) chainPrecheck(ctx context.Context, cc *ChainConfig, codec Chai
 	}
 	ic, ok := codec.(chainInputsCodec)
 	if !ok {
-		return nil, fmt.Errorf("zone chain check: the codec of chain %q gives no inputs", cc.Name)
+		if !o.Enforce() {
+			o.Log().Warn("zone chain check: the codec gives no inputs, not checked (observe: not refused)", "chain", cc.Name)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: the codec of chain %q gives no inputs", ErrChainCheckRetry, cc.Name)
 	}
 	ins, err := ic.ChainInputs(u)
 	if err != nil {
@@ -113,7 +117,8 @@ func (d *Decider) chainPrecheck(ctx context.Context, cc *ChainConfig, codec Chai
 var chainCheckAfterPrecheck func()
 
 // chainDecide runs inside the guard transaction, after replay set rel.NewClaims: it judges the first claims with the results of chainPrecheck.
-func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, rel *Release, job string) error {
+// owner is the intent: the lag clock of an outpoint is that intent's (chaincheck.Observer.RecordFor).
+func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, rel *Release, job, owner string) error {
 	if pre == nil || len(rel.NewClaims) == 0 {
 		return nil
 	}
@@ -128,7 +133,7 @@ func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, r
 			}
 			used[i] = chaincheck.Result{Input: in, Reason: chaincheck.ResultExempt, Err: chaincheck.Exempt}
 		}
-		pre.obs.Record(job, used)
+		pre.obs.RecordFor(job, owner, used)
 		return nil
 	}
 	var used []chaincheck.Result
@@ -154,7 +159,7 @@ func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, r
 		}
 		used = append(used, r)
 	}
-	used = pre.obs.Record(job, used)
+	used = pre.obs.RecordFor(job, owner, used)
 	if !pre.obs.Enforce() {
 		return nil // observe never refuses, for any reason
 	}

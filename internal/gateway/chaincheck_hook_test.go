@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
@@ -600,5 +601,62 @@ func TestChainCheckHookCosignerFreeCancelExempt(t *testing.T) {
 	// a drain is not exempt: with the node down it is a retry, not a signature
 	if _, err := cos.Decide(context.Background(), r.drainOf("d0", coins100(5))[0], pub); err == nil || !errors.Is(err, ErrChainCheckRetry) {
 		t.Fatalf("a drain with the cosigner's node down: %v", err)
+	}
+}
+
+// noInputsCodec is a Bitcoin chain's codec that gives the check no inputs.
+type noInputsCodec struct{ ChainCodec }
+
+// A Bitcoin codec that gives no inputs (VB4b-fix1 P3): observe logs and skips (no check, no error); enforce is a retry, never a signature unchecked.
+func TestChainCheckHookCodecWithoutInputs(t *testing.T) {
+	for _, mode := range []chaincheck.Mode{chaincheck.ModeObserve, chaincheck.ModeEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			s := newHookSide(t, "gateway", mode)
+			pre, err := s.b.gw.dec.chainPrecheck(context.Background(), s.b.cfg.Chains[btcChain], noInputsCodec{}, chain.UnsignedTx{}, "withdrawal")
+			if mode == chaincheck.ModeObserve {
+				if err != nil || pre != nil {
+					t.Fatalf("observe: %v %v", pre, err)
+				}
+				return
+			}
+			if _, refused := IsRejection(err); err == nil || refused || !errors.Is(err, ErrChainCheckRetry) {
+				t.Fatalf("enforce: %v", err)
+			}
+		})
+	}
+}
+
+// The gateway has reserved and claimed; the cosigner, in enforce, has a node one block behind (VB4b-fix1 P3): within lag_grace it retries (unavailable,
+// never a refusal that would drop the gateway's version), holds no claim meanwhile, and signs once the block reaches its node. The gateway's claims
+// stay its intent's throughout.
+func TestChainCheckHookCosignerBehindAfterGatewayReserved(t *testing.T) {
+	s := newHookSide(t, "cosigner", chaincheck.ModeEnforce, func(c *chaincheck.Config) { c.LagGrace = 20 * time.Minute })
+	b := s.b
+	a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+	js := b.jobs("w1", wdIntent("w1", b.other, 100_000), anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x)), "auto")
+	if d := b.run(js[0]); d.Outcome != OutcomeSigned { // the gateway (no check of its own here) reserves, claims and signs
+		t.Fatalf("gateway: %s %q", d.Outcome, d.Reason)
+	}
+	gwOwner := func(in btc.PayloadInput) string {
+		var id string
+		b.guard.pool.QueryRow(context.Background(), `SELECT intent_id FROM exclusive_claims WHERE chain=$1 AND claim=$2`, btcChain, op(in)).Scan(&id)
+		return id
+	}
+	s.fund(3, x) // the anchor's block has not reached the cosigner's node
+	s.want(js[:1], "retry", string(chaincheck.Missing))
+	s.fund(1, a)
+	s.want(js[:1], "retry", string(chaincheck.TooFewConfirmations))
+	for _, in := range []btc.PayloadInput{a, x} {
+		if id, _ := s.owner(op(in)); id != "" {
+			t.Fatalf("the cosigner's retry left a claim on %s for %s", op(in), id)
+		}
+		if id := gwOwner(in); id != "w1" {
+			t.Fatalf("the gateway's claim on %s is %q's", op(in), id)
+		}
+	}
+	s.fund(2, a)
+	s.sign(js)
+	if id, _ := s.owner(op(a)); id != "w1" {
+		t.Fatalf("the cosigner's anchor is %q's after signing", id)
 	}
 }

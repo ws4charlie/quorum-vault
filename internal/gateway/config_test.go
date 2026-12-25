@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 )
@@ -199,7 +200,8 @@ func TestBTCConfigConsolidationsPerHour(t *testing.T) {
 	}
 }
 
-// btc_chain_check (VB4a): absent is off, observe parses with its defaults, enforce is refused until VB4b, an unknown key is refused.
+// btc_chain_check: absent is off; observe and enforce parse with their defaults; the node network, the budget, lag_grace and the lease are bounded;
+// an unknown key is refused.
 func TestConfigBTCChainCheck(t *testing.T) {
 	good, _ := os.ReadFile("config.example.json")
 	build := func(v any) []byte {
@@ -252,6 +254,18 @@ func TestConfigBTCChainCheck(t *testing.T) {
 	if c, err := ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6,
 		"lag_grace": "0s"})); err != nil || c.ChainCheck.LagGrace != 0 {
 		t.Fatalf("lag_grace 0s: %v", err)
+	}
+	// qv-gateway's start check against its lease: budget <= lease/2 and budget + sign_timeout < lease
+	c2 := *cfg
+	c2.SignTimeout, c2.ChainCheck.Budget = 100*time.Second, 50*time.Second
+	if err := CheckChainCheckLease(&c2, 2*time.Minute); err == nil || !strings.Contains(err.Error(), "sign_timeout") {
+		t.Fatalf("budget 50s + sign_timeout 100s against a 2m lease: %v", err)
+	}
+	if err := CheckChainCheckLease(cfg, 2*time.Minute); err != nil {
+		t.Fatalf("the defaults against a 2m lease: %v", err)
+	}
+	if err := CheckChainCheckLease(cfg, 15*time.Second); err == nil {
+		t.Fatal("budget 10s against a 15s lease accepted")
 	}
 	if _, err := ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6, "rpc_password": "x"})); err == nil {
 		t.Fatal("an unknown key in btc_chain_check was accepted")

@@ -420,7 +420,7 @@ func (d *Decider) admit(ctx context.Context, gt *GuardTx, codec ChainCodec, job 
 	}
 
 	// 5a. The zone chain check of the inputs this digest claims first (Bitcoin; off unless the party configured it).
-	if err := d.chainDecide(ctx, gt, pre, rel, job.ID); err != nil {
+	if err := d.chainDecide(ctx, gt, pre, rel, job.ID, intent.ID); err != nil {
 		return err
 	}
 
