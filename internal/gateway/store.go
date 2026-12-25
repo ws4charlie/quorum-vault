@@ -169,6 +169,25 @@ type Claim struct {
 	Pin      string
 }
 
+// ClaimReleased is the kind of a claim an anchored intent left when a cancel of it was signed (VB3b): the cancel spends the anchor, every version of
+// the intent spends it too, so none of them can confirm next to the cancel, and the inputs only the intent's unsigned or replaced versions held are
+// free again. The row stays (the guard never deletes a claim) under the intent that held it; a later intent takes it over (Record).
+const ClaimReleased = "released"
+
+// ReleaseAfterCancel marks the claims of the anchored intent whose anchor the cancel cancelID now holds as released, except those the cancel took.
+// It does nothing for a cancel of an intent without an anchor.
+func (t *GuardTx) ReleaseAfterCancel(ctx context.Context, cancelID string) error {
+	return releaseAfterCancel(ctx, t.tx, t.chain, cancelID)
+}
+
+func releaseAfterCancel(ctx context.Context, tx pgx.Tx, chain, cancelID string) error {
+	_, err := tx.Exec(ctx, `UPDATE exclusive_claims c SET kind=$3 FROM signed_intents x
+		WHERE c.chain=$1 AND c.intent_id = x.intent_id AND c.kind NOT IN ('cancel', $3)
+		AND x.chain=$1 AND x.anchor IS NOT NULL AND EXISTS (SELECT 1 FROM exclusive_claims a WHERE a.chain=$1 AND a.claim = x.anchor AND a.kind='cancel' AND a.intent_id=$2)`,
+		chain, cancelID, ClaimReleased)
+	return err
+}
+
 // GuardTx is a serialized view of the guard for one chain. All methods run in
 // one transaction holding a per-chain advisory lock, so two gateway instances
 // deciding on the same chain take turns: the second sees the first's records.
@@ -514,8 +533,15 @@ func (t *GuardTx) Record(ctx context.Context, r Release) error {
 		}
 	}
 	for _, c := range r.NewClaims {
-		if _, err := t.tx.Exec(ctx, `INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ($1,$2,$3,$4,$5)`, t.chain, c, r.IntentID, r.Kind, r.pinOf(c)); err != nil {
+		// A released claim (ClaimReleased) is taken over; any other existing claim makes the insert fail.
+		tag, err := t.tx.Exec(ctx, `INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (chain, claim) DO UPDATE SET intent_id=EXCLUDED.intent_id, kind=EXCLUDED.kind WHERE exclusive_claims.kind=$6 AND exclusive_claims.pin=EXCLUDED.pin`,
+			t.chain, c, r.IntentID, r.Kind, r.pinOf(c), ClaimReleased)
+		if err != nil {
 			return fmt.Errorf("claim: %w", err)
+		}
+		if tag.RowsAffected() != 1 {
+			return fmt.Errorf("claim %s: already held", c)
 		}
 	}
 	return nil
@@ -549,12 +575,19 @@ func (g *Guard) Finish(ctx context.Context, digest, sig []byte, at time.Time) ([
 		return nil, fmt.Errorf("gateway: store signature: %w", err)
 	}
 	var stored []byte
-	var intentID string
-	if err := tx.QueryRow(ctx, `SELECT signature, intent_id FROM signed_digests WHERE digest=$1`, digest).Scan(&stored, &intentID); err != nil {
+	var intentID, kind, chain string
+	if err := tx.QueryRow(ctx, `SELECT d.signature, d.intent_id, i.kind, i.chain FROM signed_digests d JOIN signed_intents i ON i.intent_id = d.intent_id WHERE d.digest=$1`,
+		digest).Scan(&stored, &intentID, &kind, &chain); err != nil {
 		return nil, fmt.Errorf("gateway: read stored signature: %w", err)
 	}
 	if stored == nil {
 		return nil, errors.New("gateway: digest has no reservation")
+	}
+	// The cancel of an anchored intent is signed: the intent's other claims are released (VB3b Z1), in the transaction that stores the signature.
+	if kind == "cancel" {
+		if err := releaseAfterCancel(ctx, tx, chain, intentID); err != nil {
+			return nil, fmt.Errorf("gateway: release after cancel: %w", err)
+		}
 	}
 	ev, err := auditRecord{mode: ModeGateway, job: signjob.Job{ID: intentID, Digest: digest}}.completedEvent(intentID)
 	if err != nil {

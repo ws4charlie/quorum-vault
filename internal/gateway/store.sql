@@ -133,11 +133,24 @@ BEGIN
     IF TG_OP <> 'UPDATE' THEN
         RAISE EXCEPTION 'exclusive_claims is never deleted or truncated';
     END IF;
-    IF (to_jsonb(NEW) - 'intent_id' - 'kind') IS DISTINCT FROM (to_jsonb(OLD) - 'intent_id' - 'kind')
-        OR NEW.kind <> 'cancel' OR OLD.kind = 'cancel' OR NEW.intent_id = OLD.intent_id THEN
-        RAISE EXCEPTION 'exclusive_claims %: the only change of a claim is a cancel taking it from the intent that holds it', OLD.claim;
+    IF (to_jsonb(NEW) - 'intent_id' - 'kind') IS DISTINCT FROM (to_jsonb(OLD) - 'intent_id' - 'kind') THEN
+        RAISE EXCEPTION 'exclusive_claims %: only the holder and the kind of a claim change', OLD.claim;
     END IF;
-    RETURN NEW;
+    -- A cancel takes a claim from the intent that holds it.
+    IF NEW.kind = 'cancel' AND OLD.kind NOT IN ('cancel', 'released') AND NEW.intent_id <> OLD.intent_id THEN
+        RETURN NEW;
+    END IF;
+    -- VB3b: a claim of an anchored intent is released once a cancel holds that intent's anchor.
+    IF NEW.kind = 'released' AND OLD.kind NOT IN ('cancel', 'released') AND NEW.intent_id = OLD.intent_id AND EXISTS (
+        SELECT 1 FROM signed_intents x JOIN exclusive_claims a ON a.chain = OLD.chain AND a.claim = x.anchor AND a.kind = 'cancel'
+        WHERE x.intent_id = OLD.intent_id AND x.anchor IS NOT NULL) THEN
+        RETURN NEW;
+    END IF;
+    -- A released claim is taken by another intent (not a cancel: a cancel only spends what an intent holds).
+    IF OLD.kind = 'released' AND NEW.kind NOT IN ('cancel', 'released') AND NEW.intent_id <> OLD.intent_id THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'exclusive_claims %: the only changes of a claim are a cancel taking it, its release after the cancel of its anchored intent, and an intent taking a released claim', OLD.claim;
 END;
 $$;
 

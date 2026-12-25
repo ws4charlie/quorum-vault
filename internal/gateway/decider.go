@@ -421,6 +421,14 @@ func (d *Decider) admit(ctx context.Context, gt *GuardTx, codec ChainCodec, job 
 	if err := gt.Record(ctx, *rel); err != nil {
 		return err
 	}
+	// A cosigner frees the anchored intent's other claims when it admits the cancel (VB3b Z1). It never learns that the signature was made, and
+	// it need not: every Bitcoin signing runs through the gateway (party A, the only coordinator of a 2-party keyset, takes calls from the gateway
+	// alone), and the gateway keeps its own claims until it stores the cancel's signature (Guard.Finish). The gateway's release is there.
+	if d.mode == ModeCosigner && intent.Kind == "cancel" {
+		if err := gt.ReleaseAfterCancel(ctx, intent.ID); err != nil {
+			return err
+		}
+	}
 	return gt.audit(ctx, *arec, EventSignAllowed)
 }
 
@@ -744,6 +752,10 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 		// worth (the segwit v0 fee attack signs one input under a payload that understates another).
 		if cl != nil && cl.Pin != rel.pinOf(c) {
 			return nil, reject(ReasonPinChanged, "%s of %s is already claimed with pin %q, not %q", c, rel.Sender, cl.Pin, rel.pinOf(c))
+		}
+		// A claim an anchored intent left when its cancel was signed (VB3b, ReleaseAfterCancel) is free: any intent may take it (Record).
+		if cl != nil && cl.Kind == ClaimReleased {
+			claims[c] = nil
 		}
 	}
 	// One transaction identity has one payload: a second payload with the same identity is not a replacement (a replacement is a
