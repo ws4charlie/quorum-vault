@@ -2,6 +2,7 @@ package dbtest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,6 +32,14 @@ const (
 
 var loginMu sync.Mutex
 
+// handedOver records the guard databases whose schema GuardDSN gave to a role, by database OID and role: a later call (another process started on
+// the same database, e.g. eight gateway replicas) must not change the owner of tables a running service is already using or migrating, which
+// deadlocks against it (40P01). A database dropped and created again has a new OID and is handed over again.
+var (
+	handedMu   sync.Mutex
+	handedOver = map[string]bool{}
+)
+
 // ServiceDSN is bizDSN with the user of the service's own role (core, worker, relay), after making sure that role can log in (the migration
 // creates it NOLOGIN; the owner switches it on, as `qv-migrate -enable-login` does). bizDSN is a DSN of a migrated database of the business server.
 func ServiceDSN(t testing.TB, bizDSN, role string) string {
@@ -41,7 +50,8 @@ func ServiceDSN(t testing.TB, bizDSN, role string) string {
 
 // GuardDSN prepares guardDSN (a replay-guard database of the signing zone's server made by CreateGuardDB) for a spawned gateway or cosigner and
 // returns the DSN it connects with: the database gets the service's own role as owner (the service applies its schema at start and may alter
-// only this database), CONNECT is taken from PUBLIC, and the user of the DSN is the role. Call it once per database, before the service starts.
+// only this database), CONNECT is taken from PUBLIC, and the user of the DSN is the role. The handover runs once per database and role (handedOver):
+// a repeat call, for another process on the same database, only returns the DSN.
 func GuardDSN(t testing.TB, guardDSN, role string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -61,6 +71,16 @@ func GuardDSN(t testing.TB, guardDSN, role string) string {
 		t.Fatal(err)
 	}
 	name := pgx.Identifier{cfg.Database}.Sanitize()
+	var oid uint32
+	if err := pool.QueryRow(ctx, `SELECT oid FROM pg_database WHERE datname = $1`, cfg.Database).Scan(&oid); err != nil {
+		t.Fatalf("dbtest: database %s: %v", name, err)
+	}
+	key := fmt.Sprintf("%d/%s", oid, role)
+	handedMu.Lock()
+	defer handedMu.Unlock()
+	if handedOver[key] {
+		return db.Rewrite(guardDSN, role, "")
+	}
 	for _, stmt := range []string{
 		`ALTER DATABASE ` + name + ` OWNER TO ` + role,
 		`REVOKE CONNECT ON DATABASE ` + name + ` FROM PUBLIC`,
@@ -86,6 +106,7 @@ func GuardDSN(t testing.TB, guardDSN, role string) string {
 	END $$`); err != nil {
 		t.Fatalf("dbtest: hand the schema to %s: %v", role, err)
 	}
+	handedOver[key] = true
 	return db.Rewrite(guardDSN, role, "")
 }
 

@@ -24,6 +24,9 @@ type GoneInputs struct {
 	// Drift: Park is set, and the anchor is unspent: inputs are gone (books vs chain drift), but the owner is not rebuilt around them
 	// (chain.GoneNotReplacedError). The ALERT says drift, not a possible compromise.
 	Drift bool
+	// Cancel (VB3b S1): with Drift, the gone inputs are quarantined and the owner (a sweep, a consolidation or a drain) is to be cancelled without them,
+	// not parked: the caller runs its cancel, which settles like the owner, and the planner starts a new intent. A caller of the version before parks.
+	Cancel bool
 	// Exhausted: a replacement would have been built, but the replacement budget is used up: nothing was enqueued and the build was rolled back. A free
 	// output the pre-sign check found gone on the way stays quarantined (checkedBuild re-applies its quarantine after the rollback, presign.go): that is
 	// books vs chain drift found, whatever is built.
@@ -88,6 +91,11 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 			}
 			res.Park = "books vs chain drift: " + kept.Summary()
 			res.Drift = true
+			if kept.Cancel {
+				// VB3b S1: cancelled without the gone inputs, once each is quarantined (buildCancel leaves out what is quarantined). One that cannot
+				// be (another owner holds it) parks as before, naming the holder.
+				return s.quarantineForCancel(ctx, tx, o, kept.Gone, &res)
+			}
 			return nil
 		case errors.As(err, &spent):
 			res.Park = fmt.Sprintf("%s: %s: the anchor of the transaction was spent by a transaction this system did not make", chain.ForeignSpend, spent.Outpoint)
@@ -117,13 +125,33 @@ func (s *Service) ReplaceGoneInputs(ctx context.Context, o Owner, n int, exhaust
 	return res, err
 }
 
+// quarantineForCancel quarantines the gone inputs of an owner that is to be cancelled without them (VB3b S1) and sets res.Cancel when every one is.
+func (s *Service) quarantineForCancel(ctx context.Context, tx pgx.Tx, o Owner, gone []chain.MissingInput, res *GoneInputs) error {
+	ic, ok := s.Chain.(chain.InputChecker)
+	if !ok {
+		return nil
+	}
+	for _, m := range gone {
+		held, holder, err := ic.QuarantineInput(ctx, tx, m, o.Kind, o.ID)
+		if err != nil {
+			return fmt.Errorf("custody: quarantine %s: %w", m.Outpoint, err)
+		}
+		if !held {
+			res.Park += "; " + m.Outpoint + " could not be quarantined (held by " + holder + "), so it is not cancelled without it"
+			return nil
+		}
+	}
+	res.Cancel = true
+	return nil
+}
+
 // DropRefusedReplacement undoes an anchor replacement the signing zone refused (chain.InputReplacer.DropUnsentReplacement): its attempt goes, the
 // free outputs it reserved are available again, and the owner's newest send is the one the zone signed, so that the operator's cancel spends what the
 // zone holds for the intent. A chain without the anchor rule has nothing to undo.
 //
 // attempt is the replacement's sign job group. Its free outputs are released only when the gateway itself refused it, which it does before it
 // claims anything (gatewayRefusedOnly); after a cosigner's refusal, a signer failure or a partial group the zone may hold them claimed, so they stay
-// reserved for the owner until it settles.
+// reserved for the owner; when it settles they are held as claimed by the intent, or available after a cancel (VB3b: Settle).
 func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt string) (bool, error) {
 	ir, ok := s.Chain.(chain.InputReplacer)
 	if !ok {
@@ -142,11 +170,14 @@ func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt s
 	return dropped, err
 }
 
-// gatewayRefusedOnly reports whether every job of the group was refused by the gateway's own decision (a refusal that is not signer_refused), so no
-// job reached the point where the gateway commits its claims. A job signed, failed or still pending, or a cosigner's refusal, may have claims behind it.
+// gatewayRefusedOnly reports whether every job of the group was refused by the gateway with its structured mark that it had reserved nothing for the
+// digest (signjob.Job.NoClaim, VB3b Z2), so no job reached the point where the gateway commits its claims. Anything else keeps the outputs: a job
+// signed, failed or pending, a cosigner's refusal, a refusal of a digest the gateway had reserved (a retry: its reason ends with
+// signjob.ClaimsHeldNote, for the operator), and any refusal by a gateway that does not set the mark.
 func gatewayRefusedOnly(jobs []signjob.Job) bool {
 	for _, j := range jobs {
-		if j.Status != signjob.StatusRejected || strings.HasPrefix(j.RejectReason, signerRefused+":") {
+		// Fail closed (VB3b Z2): only the gateway's structured mark says nothing was claimed. Reason text is never trusted to release.
+		if j.Status != signjob.StatusRejected || !j.NoClaim {
 			return false
 		}
 	}

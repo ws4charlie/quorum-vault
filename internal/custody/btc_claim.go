@@ -96,6 +96,27 @@ func (s *Service) btcClaimHeld(ctx context.Context, tx pgx.Tx, o Owner) (bool, e
 
 // btcHeldNote says what the reserved coins of the shard under the generation are, for the drain's state text: the ones held by a refused payment, and where their
 // cancel is.
+// btcOnlyClaimed reports whether every reserved coin of the shard under the generation is held as claimed (OwnerKindClaimed, not drift): no payment
+// of it is in flight.
+func (s *Service) btcOnlyClaimed(ctx context.Context, d btcDrainer, part string, gen int) bool {
+	lister, ok := d.(interface {
+		ReservedOwnersUnder(ctx context.Context, partitionID string, gen int) ([]btc.ReservedOwner, error)
+	})
+	if !ok {
+		return false
+	}
+	owners, err := lister.ReservedOwnersUnder(ctx, part, gen)
+	if err != nil || len(owners) == 0 {
+		return false
+	}
+	for _, o := range owners {
+		if o.Kind != btc.OwnerKindClaimed || strings.HasPrefix(o.ID, "drift:") {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, gen int) string {
 	lister, ok := d.(interface {
 		ReservedOwnersUnder(ctx context.Context, partitionID string, gen int) ([]btc.ReservedOwner, error)
@@ -118,6 +139,7 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 		return ""
 	}
 	var pending, signed, unknown, other int
+	var claimedBy []string
 	for _, o := range owners {
 		if o.Kind == btc.OwnerKindClaimed && strings.HasPrefix(o.ID, "drift:") {
 			drift += o.Coins // quarantined by a worker of the version before VB2 (a rolling deploy); the next Reconcile run moves it over
@@ -125,6 +147,7 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 		}
 		if o.Kind == btc.OwnerKindClaimed {
 			unknown += o.Coins
+			claimedBy = append(claimedBy, o.ID)
 			continue
 		}
 		var n, done int
@@ -146,7 +169,8 @@ func (s *Service) btcHeldNote(ctx context.Context, d btcDrainer, part string, ge
 		parts = append(parts, fmt.Sprintf("%d coins held by a refused payment: cancel signed, waiting for confirmation", signed))
 	}
 	if unknown > 0 {
-		parts = append(parts, fmt.Sprintf("%d coins held by a payment the zone says it claimed (drain refused replay_nonce_taken): an operator must cancel it", unknown))
+		parts = append(parts, fmt.Sprintf("%d coins held as claimed by intent %s in the signing zone (a drain refused replay_nonce_taken, or a payment of the intent settled and left them): "+
+			"an operator frees them with POST /v2/btc/claims/{intent}/release for each intent once its settled transaction is at the safe depth (a release cancel, or a version of its cancel spending the anchor alone), docs/runbooks/btc-anchor-rule.md", unknown, strings.Join(claimedBy, ", ")))
 	}
 	if drift > 0 {
 		parts = append(parts, fmt.Sprintf("%d coins quarantined as books vs chain drift (the chain does not have them; resolve each with POST /v2/btc/utxos/{outpoint}/resolve, docs/runbooks/btc-books-vs-chain.md)", drift))

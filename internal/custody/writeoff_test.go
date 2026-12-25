@@ -1216,3 +1216,30 @@ func TestWriteoffVerifiedAfterTheWindowIsNotBooked(t *testing.T) {
 		t.Fatal("booked")
 	}
 }
+
+// VB3b-fix1 P2-3. Reconcile counts the outputs a settled payment left held as claimed for its intent, and the age of the oldest
+// (qv_btc_claimed_outputs, qv_btc_claimed_oldest_seconds; the rule QVBtcClaimedHeld). A legacy drift: quarantine is not one of them.
+func TestReconcileCountsOutputsHeldAsClaimed(t *testing.T) {
+	e := newWoEnv(t)
+	for i, owner := range []string{"w-held", "drift:gone:withdrawal:w9"} {
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO btc_utxos (chain, txid, vout, value, partition_id, path, status, owner_kind, owner_id, updated_at)
+			VALUES ($1, $2, 0, 1000, $3, '1/0', 'reserved', $4, $5, now() - interval '2 hours')`, e.s.Cfg.Chain, fmt.Sprintf("%064x", i+1), e.part, btc.OwnerKindClaimed, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.reconcile()
+	var m bytes.Buffer
+	WriteBooksChainMetrics(&m)
+	if !strings.Contains(m.String(), `qv_btc_claimed_outputs{chain="btc-reg"} 1`+"\n") {
+		t.Fatalf("metrics:\n%s", m.String())
+	}
+	var secs float64
+	for _, l := range strings.Split(m.String(), "\n") {
+		if strings.HasPrefix(l, `qv_btc_claimed_oldest_seconds{chain="btc-reg"} `) {
+			fmt.Sscan(strings.Fields(l)[1], &secs)
+		}
+	}
+	if secs < 7000 || secs > 7400 {
+		t.Fatalf("oldest held %v s, want about 2 hours", secs)
+	}
+}

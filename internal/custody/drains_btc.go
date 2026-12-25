@@ -131,7 +131,10 @@ func (s *Service) planBTCDrain(ctx context.Context, log *slog.Logger, d btcDrain
 	// A draining generation waits for the transactions it has in flight. A compromised one does not: nothing new is signed from it but its own cancels, so the
 	// coins that are free move at once, and the held ones (reserved by a payment the zone refused: its cancel is on the way) are picked up when they come back.
 	compromised := from.State == partition.StateCompromised
-	if reserved > 0 && !compromised {
+	// VB3b C4: coins held as claimed by a payment that settled (the zone still holds them; an operator frees them with the release cancel) do not
+	// stop a draining generation's drain either: the free coins move, the held ones are named, and retirement waits only on them.
+	heldOnly := reserved > 0 && s.btcOnlyClaimed(ctx, d, part, from.Generation)
+	if reserved > 0 && !compromised && !heldOnly {
 		why := fmt.Sprintf("%d outputs of the old shard are reserved by transactions that are not final; the drain starts when they are", reserved)
 		// Name what holds them: a coin the zone says a payment claimed (held after a drain refused replay_nonce_taken) needs an operator's cancel.
 		if n := s.btcHeldNote(ctx, d, part, from.Generation); n != "" {
@@ -142,6 +145,10 @@ func (s *Service) planBTCDrain(ctx context.Context, log *slog.Logger, d btcDrain
 	note := ""
 	if reserved > 0 {
 		note = s.btcHeldNote(ctx, d, part, from.Generation)
+		if heldOnly && !compromised {
+			log.Error("ALERT: a draining generation's coins are held as claimed by settled payments; the drain moves the others, retirement waits on them: an operator frees each with the release cancel (docs/runbooks/btc-anchor-rule.md)",
+				"partition", part, "generation", from.Generation, "held", note)
+		}
 	}
 	plan, err := d.PlanDrain(ctx, part, fromAddr)
 	if err != nil {

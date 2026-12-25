@@ -55,6 +55,7 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 				`TRUNCATE signed_intents CASCADE`,
 				`UPDATE exclusive_claims SET pin = '6' WHERE claim = 'a:0'`,
 				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'batch' WHERE claim = 'a:0'`, // only a cancel takes a claim
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'b:0'`,                // VB3b: no release while no cancel holds w1's anchor
 				`DELETE FROM exclusive_claims WHERE claim = 'b:0'`,
 				`TRUNCATE exclusive_claims`,
 			} {
@@ -75,6 +76,52 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 				`UPDATE signed_intents SET claims = '{0xa#2}' WHERE intent_id = 'e1'`,                   // claims are written once
 				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'withdrawal' WHERE claim = 'a:0'`, // never back from a cancel
 				`UPDATE exclusive_claims SET intent_id = 'k2', kind = 'cancel' WHERE claim = 'a:0'`,     // a cancel's claim is not taken by another
+			} {
+				if _, err := p.Exec(ctx, q); err == nil {
+					t.Errorf("%s: allowed", q)
+				}
+			}
+			// VB3b Z1: once the cancel k1 holds w1's anchor, w1's other claim is released (under w1), then another intent takes it, or a cancel
+			// (VB3b-fix1 P3-4: a released claim is free); a released claim is never released under another holder, and the cancel's own claim is never released.
+			for _, q := range []string{
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'b:0'`,
+				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'batch' WHERE claim = 'b:0'`,
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Errorf("%s: %v", q, err)
+				}
+			}
+			for _, q := range []string{
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'd:0', 'w1', 'released', '5')`,
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'e:0', 'w1', 'released', '5')`,
+				`UPDATE exclusive_claims SET intent_id = 'k2', kind = 'cancel' WHERE claim = 'e:0'`, // a cancel takes a released claim
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'released' WHERE claim = 'd:0'`,   // released stays under its holder
+				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'withdrawal' WHERE claim = 'd:0'`, // not taken back by its own holder
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'a:0'`,                     // the cancel's claim is not released
+			} {
+				if _, err := p.Exec(ctx, q); err == nil {
+					t.Errorf("%s: allowed", q)
+				}
+			}
+			// VB3b Z3: a non-anchor claim of a cancel that holds an anchored intent's anchor (k1 holds w1's a:0) is released under it; the anchor's own
+			// claim never is (above), nor a claim of a cancel that holds no anchor (k2).
+			for _, q := range []string{
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'f:0', 'k1', 'cancel', '5'), ('btc', 'g:0', 'k2', 'cancel', '5')`,
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'f:0'`,
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Errorf("%s: %v", q, err)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'g:0'`,                   // k2 holds no anchor
+				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'released' WHERE claim = 'g:0'`, // never under another holder
 			} {
 				if _, err := p.Exec(ctx, q); err == nil {
 					t.Errorf("%s: allowed", q)

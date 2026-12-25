@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
@@ -35,6 +36,7 @@ const (
 type softTree struct {
 	acct  *hdkeychain.ExtendedKey // private account key
 	calls atomic.Int32
+	fail  atomic.Bool // the signer fails after the decision (a signer failure: the job fails, the reservation stays)
 }
 
 func (s *softTree) Backend() domain.Backend     { return domain.BackendMPC }
@@ -55,12 +57,13 @@ func (s *softTree) At(_ context.Context, path []uint32) (signer.Signer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &softKey{key: priv.ToECDSA(), calls: &s.calls}, nil
+	return &softKey{key: priv.ToECDSA(), calls: &s.calls, fail: &s.fail}, nil
 }
 
 type softKey struct {
 	key   *ecdsa.PrivateKey
 	calls *atomic.Int32
+	fail  *atomic.Bool
 }
 
 func (k *softKey) Backend() domain.Backend     { return domain.BackendMPC }
@@ -68,6 +71,9 @@ func (k *softKey) Key() domain.Key             { return domain.Key{} }
 func (k *softKey) PublicKey() *ecdsa.PublicKey { return &k.key.PublicKey }
 func (k *softKey) SignDigest(_ context.Context, d [32]byte, _ signer.SignOptions) (signer.Result, error) {
 	k.calls.Add(1)
+	if k.fail != nil && k.fail.Load() {
+		return signer.Result{}, errors.New("soft key: signer failure")
+	}
 	sig, err := crypto.Sign(d[:], k.key)
 	if err != nil {
 		return signer.Result{}, err
@@ -104,7 +110,15 @@ func newBTCHarness(t *testing.T) *btcH { return newBTCHarnessWith(t, nil) }
 // newBTCHarnessWith is newBTCHarness with a change to the chain's config (the zone's caps, ceilings and policy) before it is built.
 func newBTCHarnessWith(t *testing.T, tweak func(cf *ChainFile, b *btcH)) *btcH {
 	t.Helper()
-	h := newHarness(t)
+	return newBTCHarnessOn(t, newHarness(t), tweak)
+}
+
+// newBTCHarnessSoft is newBTCHarness without an HSM token (the BTC keys are the soft tree either way): SoftHSM refuses logins after about so many
+// harnesses in one process, so tests that make many take this.
+func newBTCHarnessSoft(t *testing.T) *btcH { return newBTCHarnessOn(t, newHarnessSoft(t), nil) }
+
+func newBTCHarnessOn(t *testing.T, h *harness, tweak func(cf *ChainFile, b *btcH)) *btcH {
+	t.Helper()
 	ctx := context.Background()
 	m, err := hdkeychain.NewMaster(bytes.Repeat([]byte{3}, 32), &chaincfg.RegressionNetParams)
 	if err != nil {

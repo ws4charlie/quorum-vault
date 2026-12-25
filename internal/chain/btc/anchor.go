@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -124,6 +125,14 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 					Why: "the anchor is the output of the cancel of batch " + old + ", and the node no longer has that cancel: " + w}
 			}
 		}
+		// VB3b-fix1b limit 5: a release cancel (or a cancel's subset version, Z3) spends the anchor alone. The core never broadcasts it and keeps no
+		// attempt of it, but it is ours: on chain (someone sent it, after a reorganization took the payment out), it is no foreign spend.
+		if own, err := a.ownCancelOfAnchor(ctx, tx, anchor); err != nil {
+			return chain.UnsignedTx{}, nil, err
+		} else if own != "" {
+			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: op, Why: why}},
+				Why: "the anchor was spent by our own release cancel " + own + " (never broadcast by the core), not by a transaction this system did not make"}
+		}
 		return chain.UnsignedTx{}, nil, &chain.AnchorSpentError{Outpoint: op}
 	}
 	kept := []PayloadInput{anchor}
@@ -153,8 +162,12 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		return chain.UnsignedTx{}, nil, chain.ErrNothingGone
 	}
 	if !swaps {
-		return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: gone,
-			Why: "a " + ownerKind + "'s amount is the sum of its inputs, so it is not rebuilt around a gone input (a cancel without it, then a new intent: VB3b)"}
+		// VB3b S1: a sweep's, a consolidation's or a drain's amount is the sum of its inputs, so it is not rebuilt around a gone input. It is cancelled
+		// without it: the caller quarantines the gone inputs (books vs chain drift; outside this build, which an error rolls back), and the cancel keeps
+		// the anchor and every good input (buildCancel leaves out what is quarantined), so it replaces every version, and its output comes back to the
+		// shard; the planner starts a new intent.
+		return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Gone: gone, Cancel: true,
+			Why: "a " + ownerKind + "'s amount is the sum of its inputs, so it is not rebuilt around a gone input: it is cancelled without it (the anchor and the good inputs back to the shard), then planned again"}
 	}
 	sh, ok := a.hotByAddr(ctx, tx, p.Outputs[len(p.Outputs)-1].Address)
 	if !ok {
@@ -213,7 +226,8 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		if err != nil {
 			return chain.UnsignedTx{}, nil, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
+		// An output already reserved for the owner (a spare) is left as it is: its reservation time says it is older than this build (Drop).
+		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3 AND status='available'`,
 			a.cfg.Chain, txid, vout, ownerKind, ownerID); err != nil {
 			return chain.UnsignedTx{}, nil, err
 		}
@@ -281,27 +295,71 @@ func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID st
 //     cosigner's refusal, a signer failure or a partial group leaves them claimed), and set available they would be refused to every other owner
 //     (replay_nonce_taken). The owner's next replacement takes them first; Settle releases what is left.
 func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, release bool) (bool, error) {
-	tag, err := tx.Exec(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
+	rows, err := tx.Query(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
 		AND a.txid = (SELECT n.txid FROM btc_attempts n WHERE n.chain=$1 AND n.owner_kind=$2 AND n.owner_id=$3 AND n.kind='send' ORDER BY n.created_at DESC, n.txid LIMIT 1)
 		AND EXISTS (SELECT 1 FROM btc_attempts b WHERE b.chain=$1 AND b.owner_kind=$2 AND b.owner_id=$3 AND b.kind='send' AND b.txid <> a.txid
-			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at)`, a.cfg.Chain, ownerKind, ownerID)
-	if err != nil || tag.RowsAffected() == 0 {
+			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at) RETURNING a.created_at`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil {
+		return false, err
+	}
+	var built []time.Time
+	if built, err = pgx.CollectRows(rows, pgx.RowTo[time.Time]); err != nil || len(built) == 0 {
 		return false, err
 	}
 	if release {
-		return true, a.releaseUnspent(ctx, tx, ownerKind, ownerID)
+		// Only what this build reserved: an output an earlier dropped version left reserved for the owner and this one reused may still be claimed
+		// in the zone (the reuse does not touch its row, so it is older than the build).
+		return true, a.releaseUnspentSince(ctx, tx, ownerKind, ownerID, &built[0])
 	}
 	return true, nil
 }
 
-// releaseUnspent makes every output reserved for the owner that no attempt of the owner spends available again: left by a replacement that was
-// dropped. If the zone still holds one claimed, the next owner that picks it is refused replay_nonce_taken, and the drain reserves it as claimed
-// (OwnerKindClaimed) with an ALERT for an operator: visible, not a silent wait.
-func (a *Adapter) releaseUnspent(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
+// ownCancelOfAnchor returns the txid of a signed cancel of ours that spends anchor alone (a release cancel, or a cancel's subset version: never an
+// attempt, never broadcast by the core) and that the node has in a block, or "" when there is none.
+func (a *Adapter) ownCancelOfAnchor(ctx context.Context, tx pgx.Tx, anchor PayloadInput) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT payload FROM sign_jobs WHERE chain=$1 AND status='done' AND intent->>'Kind'='cancel'
+		AND jsonb_array_length(payload->'inputs') = 1 AND payload->'inputs'->0->>'txid' = $2 AND (payload->'inputs'->0->>'vout')::bigint = $3`,
+		a.cfg.Chain, anchor.TxID, int64(anchor.Vout))
+	if err != nil {
+		return "", err
+	}
+	payloads, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return "", err
+	}
+	for _, raw := range payloads {
+		p, err := DecodePayload(raw)
+		if err != nil {
+			return "", err
+		}
+		built, err := BuildUnsigned(p, a.acct)
+		if err != nil {
+			return "", err
+		}
+		// By the release's own confirmations (VB3b-fix2 P3), not its output: someone may already have spent that.
+		if n, err := a.confirmations(ctx, built.TxID); err != nil {
+			return "", err
+		} else if n >= 1 {
+			return built.TxID, nil
+		}
+	}
+	return "", nil
+}
+
+// releaseUnspentSince makes the outputs reserved for the owner that no attempt of the owner spends available again, limited, when since is set, to
+// the outputs whose reservation was made at or after since: those a replacement the gateway itself refused reserved (DropUnsentReplacement). What the
+// zone may hold claimed is not released here: Settle holds it as claimed by the intent (settleLeftovers, VB3b).
+//
+// Invariant it relies on (VB3b-fix1 P3-5): a spare an earlier dropped version left reserved for the owner keeps its updated_at until it is
+// released, settled or changes owner. The replacement that reuses it does not touch its row (reserve: `AND status='available'`). Every other
+// write that refreshes updated_at of a reserved row either changes its status or owner, or re-reserves an input of a remaining attempt after a
+// rollback (reorg.go), which the NOT EXISTS below excludes anyway. TestBTCUTXOWritesReviewedForTheSpareInvariant fails on a new write until it is
+// reviewed against this.
+func (a *Adapter) releaseUnspentSince(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, since *time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
-		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND NOT EXISTS (
+		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND ($4::timestamptz IS NULL OR u.updated_at >= $4) AND NOT EXISTS (
 			SELECT 1 FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
-			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID)
+			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID, since)
 	return err
 }
 

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"time"
@@ -488,7 +489,8 @@ func (a *Adapter) Reservation(ctx context.Context, q chain.Querier, ownerKind, o
 // call is made here, while the settlement's row locks are held.
 func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txid string, f chain.SettleFacts) error {
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$2 AND owner_kind=$3 AND owner_id=$4`, a.cfg.Chain, txid, ownerKind, ownerID).Scan(&raw)
+	var settledKind string
+	err := tx.QueryRow(ctx, `SELECT payload, kind FROM btc_attempts WHERE chain=$1 AND txid=$2 AND owner_kind=$3 AND owner_id=$4`, a.cfg.Chain, txid, ownerKind, ownerID).Scan(&raw, &settledKind)
 	if err != nil {
 		return fmt.Errorf("btc: settle %s: no such attempt of %s %s: %w", txid, ownerKind, ownerID, err)
 	}
@@ -561,8 +563,85 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 			}
 		}
 	}
-	// An output a dropped replacement left reserved for the owner (DropUnsentReplacement) that no attempt spends is free now that the owner settled.
-	return a.releaseUnspent(ctx, tx, ownerKind, ownerID)
+	return a.settleLeftovers(ctx, tx, ownerKind, ownerID, settledKind)
+}
+
+// settleLeftovers decides the outputs still reserved for the owner once one of its transactions settled: ones the settled transaction did not spend
+// (a free input of a dropped replacement, of another version, or of another cancel version, VB3b).
+//   - No anchor rule (every version spent the same inputs): available.
+//   - Anchored, and the zone ran Z1 (the settled transaction is a cancel, or a cancel version of the owner is fully signed: every digest has a done
+//     sign job, so the gateway stored every signature): the intent's claims were released, except what a cancel version itself took (kind cancel in
+//     the zone, never released by Z1). So a leftover no cancel version spends is available; one a cancel version spends, signed or not (its state is
+//     not known: VB3b-fix1a rule b), is held as claimed by the intent.
+//   - Anchored, and no cancel version is known to be signed: the zone may hold every leftover claimed for the intent (a replacement it admitted and
+//     did not sign, another signed version, a cancel submitted and not yet signed) and never learns that the send confirmed: all held as claimed.
+//
+// Held as claimed: OwnerKindClaimed, owner id the intent id, so no payment selects them. An operator frees them with the release cancel
+// (docs/runbooks/btc-anchor-rule.md). Every coin held this way is named in an ALERT (VB3b-fix1 P2-3) and counted by Reconcile (qv_btc_claimed_outputs).
+func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, settledKind string) error {
+	anchored := false
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND (payload->>'anchor_rule')::boolean)`,
+		a.cfg.Chain, ownerKind, ownerID).Scan(&anchored); err != nil {
+		return err
+	}
+	if !anchored {
+		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
+			a.cfg.Chain, ownerKind, ownerID)
+		return err
+	}
+	r, err := a.claimRuleOf(ctx, tx, ownerKind, ownerID)
+	if err != nil {
+		return err
+	}
+	r.released = r.released || settledKind == "cancel"
+	return a.applyClaimRule(ctx, tx, r, ownerKind, ownerID, settledKind)
+}
+
+// applyClaimRule moves each output still reserved for the anchored owner by the rule (claimRule): available, or held as claimed by the intent with
+// an ALERT that names it and the route that frees it.
+func (a *Adapter) applyClaimRule(ctx context.Context, tx pgx.Tx, r claimRule, ownerKind, ownerID, settledKind string) error {
+	rows, err := tx.Query(ctx, `SELECT txid || ':' || vout::text FROM btc_utxos WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' FOR UPDATE`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil {
+		return err
+	}
+	ops, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var free, held []string
+	for _, op := range ops {
+		if r.available(op) {
+			free = append(free, op)
+		} else {
+			held = append(held, op)
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
+		WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND txid || ':' || vout::text = ANY($4)`, a.cfg.Chain, ownerKind, ownerID, free); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now()
+		WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND txid || ':' || vout::text = ANY($5)`, a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed, held); err != nil {
+		return err
+	}
+	if len(held) > 0 {
+		a.alertHeld(r, ownerKind, ownerID, settledKind, held)
+	}
+	return nil
+}
+
+// alertHeld names coins held as claimed, why, and the route that frees them (it works in every state the rule holds a coin in: VB3b-fix2).
+func (a *Adapter) alertHeld(r claimRule, ownerKind, ownerID, settledKind string, held []string) {
+	why := "nothing of the intent is known to be signed by the zone after it, so the zone may still hold them for the intent"
+	if r.released {
+		why = "a cancel version of the intent spends them, so the zone holds them for that cancel"
+	}
+	route := "a release cancel of the intent"
+	if r.versions > 0 {
+		route = "a version of the intent's cancel spending the anchor alone"
+	}
+	slog.Error("ALERT: a settled payment left coins held as claimed ("+why+"); no payment selects them: an operator frees them with POST /v2/btc/claims/"+ownerID+"/release ("+route+") once the payment is at the safe depth (docs/runbooks/btc-anchor-rule.md)",
+		"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "settled", settledKind, "outpoints", held)
 }
 
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no

@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
@@ -187,4 +188,140 @@ func TestBTCAnchorFreeInputStaysTheIntentsAfterAPartialGroup(t *testing.T) {
 	}
 	b.mustRefuse(b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(p, 20_000, free, btcIn(6, 0, 150_000, 1, 0))), "auto")[0], ReasonNonceTaken)
 	b.mustSignAll(b.jobs("r2", in, anchored(b.withInputs(p, 26_000, a, free)), "auto"))
+}
+
+// VB3b Z2. A digest the gateway admitted (its claims are taken) whose signer then failed is retried and refused before replay (here: no valid
+// approval). The refusal says the claims stand ([claims held]), so the core keeps the transaction's free inputs reserved. A refusal of a digest never
+// reserved carries no such note.
+func TestBTCRefusalOfAReservedDigestSaysTheClaimsAreHeld(t *testing.T) {
+	b := newBTCHarness(t)
+	in := wdIntent("w1", b.other, 100_000)
+	a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+	p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+	b.mustSignAll(b.jobs("w1", in, p, "auto"))
+	free := btcIn(9, 0, 160_000, 1, 0)
+	r1 := anchored(b.withInputs(p, 25_000, a, free))
+	b.tree.fail.Store(true)
+	if d := b.run(b.jobs("r1", in, r1, "auto")[0]); d.Outcome == OutcomeSigned || d.Outcome == OutcomeRejected {
+		t.Fatalf("the failing signer: %s %s", d.Outcome, d.Reason)
+	}
+	b.tree.fail.Store(false)
+	if got := b.claimOwner(op(free)); got != "w1" {
+		t.Fatalf("the admitted digest's free input is held by %q", got)
+	}
+	// The retry, without a valid approval: refused, and the reason says the claims stand.
+	retry := b.jobs("r1b", in, r1)[0]
+	d := b.run(retry)
+	if d.Outcome != OutcomeRejected || !strings.HasPrefix(d.Reason, ReasonApprovals+":") || !strings.HasSuffix(d.Reason, signjob.ClaimsHeldNote) {
+		t.Fatalf("the retry: %s %q", d.Outcome, d.Reason)
+	}
+	// A digest never reserved, refused the same way: no note.
+	r2 := anchored(b.withInputs(p, 26_000, a, btcIn(8, 0, 160_000, 1, 0)))
+	if d := b.run(b.jobs("r2", in, r2)[0]); d.Outcome != OutcomeRejected || strings.Contains(d.Reason, signjob.ClaimsHeldNote) {
+		t.Fatalf("a fresh digest: %s %q", d.Outcome, d.Reason)
+	}
+	// VB3b-fix0 4: the structured mark on the job row, which alone lets the core release: on the fresh digest's refusal, not on the retry's.
+	for id, want := range map[string]bool{"r1b": false, "r2": true} {
+		j, err := signjob.Get(context.Background(), b.biz, id)
+		if err != nil || j.Status != signjob.StatusRejected || j.NoClaim != want {
+			t.Fatalf("job %s: %s no_claim %v (%v), want %v", id, j.Status, j.NoClaim, err, want)
+		}
+	}
+}
+
+// VB3b Z1. An anchored intent's replacement was admitted (its free input claimed) but never signed (the gateway's signer failed; a cosigner admits
+// and never stores). The operator's cancel of the intent, from the signed version, spends the anchor and the signed version's inputs. Once the cancel
+// is signed (the gateway: when it stores the signature; a cosigner: when it admits it), the intent's other claim, the free input, is released, and
+// a new intent takes it. Before that the new intent is refused. In the gateway and in a cosigner.
+func TestBTCAnchoredCancelReleasesTheIntentsOtherClaims(t *testing.T) {
+	for _, tc := range []struct{ name, shape string }{{"gateway", "anchor+x"}, {"cosigner", "anchor+x"}, {"gateway", "anchor-alone"}, {"cosigner", "anchor-alone"}} {
+		name := tc.name
+		t.Run(name+"/"+tc.shape, func(t *testing.T) {
+			b := newBTCHarness(t)
+			var cos *Decider
+			var cosGuard *Guard
+			pool := b.guardDB
+			decideCos := func(j signjob.Job) error {
+				path, err := btc.ParsePath(j.KeyRef)
+				if err != nil {
+					t.Fatal(err)
+				}
+				key, err := b.tree.At(context.Background(), path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = cos.Decide(context.Background(), j, key.PublicKey())
+				return err
+			}
+			sign := b.mustSignAll
+			refuse := b.mustRefuse
+			if name == "cosigner" {
+				cosGuard = mustGuard(t, b.harness)
+				cos = NewDecider(b.cfg, b.gw.codecs, cosGuard, ModeCosigner, b.clock)
+				pool = cosGuard.pool
+				sign = func(js []signjob.Job) {
+					t.Helper()
+					for _, j := range js {
+						if err := decideCos(j); err != nil {
+							t.Fatalf("cosigner, job %s: %v", j.ID, err)
+						}
+					}
+				}
+				refuse = func(j signjob.Job, code string) {
+					t.Helper()
+					if why, _ := IsRejection(decideCos(j)); !strings.HasPrefix(why, code+":") {
+						t.Fatalf("cosigner, job %s: %q, want %s", j.ID, why, code)
+					}
+				}
+			}
+			claim := func(c string) (string, string) {
+				t.Helper()
+				var id, kind string
+				if err := pool.QueryRow(context.Background(), `SELECT intent_id, kind FROM exclusive_claims WHERE chain=$1 AND claim=$2`, btcChain, c).Scan(&id, &kind); err != nil {
+					t.Fatal(err)
+				}
+				return id, kind
+			}
+			in := wdIntent("w1", b.other, 100_000)
+			a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+			p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+			sign(b.jobs("w1", in, p, "auto"))
+			free := btcIn(9, 0, 160_000, 1, 0)
+			r1 := b.jobs("r1", in, anchored(b.withInputs(p, 25_000, a, free)), "auto")
+			if name == "gateway" {
+				b.tree.fail.Store(true)
+				if d := b.run(r1[0]); d.Outcome == OutcomeSigned {
+					t.Fatalf("the failing signer signed")
+				}
+				b.tree.fail.Store(false)
+			} else {
+				sign(r1[:1])
+			}
+			if id, kind := claim(op(free)); id != "w1" || kind == ClaimReleased {
+				t.Fatalf("before the cancel the free input is %s/%s", id, kind)
+			}
+			other := btcIn(8, 0, 150_000, 1, 0)
+			w2 := anchored(b.withInputs(p, 20_000, free, other))
+			refuse(b.jobs("w2a", wdIntent("w2", b.other, 100_000), w2, "auto")[0], ReasonNonceTaken)
+			// The cancel of w1, from its signed version: the anchor and x; or the release cancel of VB3b C3 (w1's send settled): the anchor alone.
+			cp := btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a, x}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 290_000}}}
+			if tc.shape == "anchor-alone" {
+				cp = btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 149_000}}}
+			}
+			sign(b.jobs("k1", signjob.Intent{Kind: "cancel", ID: "cancel-w1", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp))
+			if id, kind := claim(op(free)); id != "w1" || kind != ClaimReleased {
+				t.Fatalf("after the cancel the free input is %s/%s, want released by w1", id, kind)
+			}
+			if id, kind := claim(op(a)); id != "cancel-w1" || kind != "cancel" {
+				t.Fatalf("the anchor is %s/%s", id, kind)
+			}
+			// A new intent takes the released input.
+			sign(b.jobs("w2", wdIntent("w2", b.other, 100_000), w2, "auto"))
+			if id, kind := claim(op(free)); id != "w2" || kind != "withdrawal" {
+				t.Fatalf("the free input is %s/%s, want taken by w2", id, kind)
+			}
+			// w1 itself cannot take it back: its anchor is the cancel's.
+			refuse(b.jobs("r2", in, anchored(b.withInputs(p, 30_000, a, free)), "auto")[0], ReasonNonceCancel)
+		})
+	}
 }

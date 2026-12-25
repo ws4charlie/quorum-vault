@@ -157,3 +157,59 @@ func TestQueue(t *testing.T) {
 		}
 	})
 }
+
+// VB3b-fix1 P2-1. A gateway upgraded before its business database has migration 0064 (the no_claim column) still claims, signs and refuses: Claim
+// does not read the column, and RejectNoClaim falls back to a plain rejection (no mark: the core keeps the outputs). With the column, the mark is set.
+func TestGatewayWorksBeforeTheNoClaimMigration(t *testing.T) {
+	ctx := context.Background()
+	pool := dbtest.New(t)
+	for _, q := range []string{
+		`INSERT INTO assets (chain, symbol, decimals) VALUES ('evm-test','ETH',18)`,
+		`INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) VALUES ('p1','qv-us','evm-test','ETH','hot','omnibus',0)`,
+	} {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put := func(id string) {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		j := testJob(id)
+		j.Digest = []byte(id)
+		if err := signjob.Enqueue(ctx, tx, j); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimAndReject := func(id string) {
+		t.Helper()
+		put(id)
+		j, err := signjob.Claim(ctx, pool, "w", time.Minute)
+		if err != nil || j.ID != id {
+			t.Fatalf("claim: %s %v", j.ID, err)
+		}
+		if err := signjob.RejectNoClaim(ctx, pool, id, "w", "keyset_state: x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claimAndReject("with-column")
+	if j, err := signjob.Get(ctx, pool, "with-column"); err != nil || j.Status != signjob.StatusRejected || !j.NoClaim {
+		t.Fatalf("migrated: %+v %v", j, err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE sign_jobs DROP COLUMN no_claim`); err != nil {
+		t.Fatal(err)
+	}
+	claimAndReject("before-0064")
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM sign_jobs WHERE id='before-0064'`).Scan(&status); err != nil || status != signjob.StatusRejected {
+		t.Fatalf("unmigrated: %q %v", status, err)
+	}
+	put("signed")
+	if j, err := signjob.Claim(ctx, pool, "w", time.Minute); err != nil || signjob.Complete(ctx, pool, j.ID, "w", []byte{1}) != nil {
+		t.Fatalf("unmigrated sign: %v", err)
+	}
+}

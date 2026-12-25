@@ -273,3 +273,76 @@ func index(calls []string, prefix string) int {
 	}
 	return -1
 }
+
+// VB3b S1. A sweep whose input is gone with the anchor unspent (ReplaceGoneInputs asks for a cancel without it): the sweep's cancel is enqueued,
+// signed and broadcast, and once it mines the sweep settles with the cancel's hash, not parked. An execution that started before
+// btc-anchor-cancel-bad-input parks as it did.
+func TestConsumedSweepIsCancelledWithoutTheGoneInput(t *testing.T) {
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprint("old=", old), func(t *testing.T) {
+			var ts testsuite.WorkflowTestSuite
+			lg := &errLog{}
+			ts.SetLogger(lg)
+			env := ts.NewTestWorkflowEnvironment()
+			env.RegisterWorkflow(SweepWorkflow)
+			var mu sync.Mutex
+			var calls []string
+			rec := func(name string) { mu.Lock(); calls = append(calls, name); mu.Unlock() }
+			reg := func(name string, fn any) { env.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: name}) }
+			reg("LoadSweep", func(context.Context, string) (SweepState, error) {
+				return SweepState{Status: "planned", Part: "p", SettlesCancel: true}, nil
+			})
+			reg("BuildSweepJob", func(context.Context, string) (string, error) { return "sw:s1:a1", nil })
+			reg("WaitJob", func(context.Context, string, time.Duration) (JobResult, error) {
+				return JobResult{Status: custody.JobDone}, nil
+			})
+			reg("BroadcastJob", func(_ context.Context, _ OwnerArg, job string) (string, error) {
+				rec("Broadcast:" + job)
+				return "h-" + job, nil
+			})
+			reg("RecordBroadcast", func(context.Context, OwnerArg, string) error { return nil })
+			n := 0
+			reg("WaitNonce", func(context.Context, OwnerArg, time.Duration) (NonceResult, error) {
+				mu.Lock()
+				n++
+				k := n
+				mu.Unlock()
+				if k == 1 {
+					return NonceResult{State: custody.AttemptConsumed}, nil
+				}
+				return NonceResult{State: custody.AttemptCancelled, Hash: "h-cancel"}, nil
+			})
+			reg("ReplaceGoneInputs", func(context.Context, OwnerArg, int, bool) (custody.GoneInputs, error) {
+				rec("Replace")
+				return custody.GoneInputs{Park: "books vs chain drift: b:0 (spent) gone, the anchor unspent", Drift: true, Cancel: true}, nil
+			})
+			reg("EnqueueCancel", func(context.Context, OwnerArg) (string, error) { rec("Cancel"); return "cancel:sweep:s1:a1", nil })
+			reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: b:0", nil })
+			reg("EnqueueReplacement", func(context.Context, OwnerArg, string, int) (string, error) { rec("Bump"); return "r", nil })
+			reg("SettleSweep", func(_ context.Context, _ string, hash string, _ bool) error { rec("Settle:" + hash); return nil })
+			reg("FailSweep", func(_ context.Context, _ string, why, _ string) error { rec("Fail:" + why); return nil })
+			reg("TrueUp", func(context.Context, string) (bool, error) { return true, nil })
+			reg("Park", func(_ context.Context, _ OwnerArg, why string) error { rec("Park:" + why); return nil })
+			if old {
+				env.OnGetVersion("btc-anchor-cancel-bad-input", workflow.DefaultVersion, 1).Return(workflow.DefaultVersion)
+			}
+			env.ExecuteWorkflow(SweepWorkflow, Input{ID: "s1", T: Timings{SignTimeout: time.Second, StuckAfter: time.Hour, MaxReplacements: 3, HotPoll: time.Second}})
+			if !env.IsWorkflowCompleted() {
+				t.Fatal("workflow did not complete")
+			}
+			err := env.GetWorkflowError()
+			if old {
+				if err == nil || !has(calls, "Park:books vs chain drift: b:0") || has(calls, "Cancel") || has(calls, "Settle") {
+					t.Fatalf("old: err %v, calls %v", err, calls)
+				}
+				return
+			}
+			if err != nil || !has(calls, "Cancel") || !has(calls, "Broadcast:cancel:sweep:s1:a1") || !has(calls, "Settle:h-cancel") || has(calls, "Park") || has(calls, "Fail") {
+				t.Fatalf("err %v, calls %v", err, calls)
+			}
+			if !hasAlert(lg.msgs, "cancelling without it") {
+				t.Fatalf("alerts %v", lg.msgs)
+			}
+		})
+	}
+}

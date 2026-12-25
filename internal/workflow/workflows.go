@@ -446,7 +446,7 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					if rr.Status != custody.JobDone {
 						// Not signed: the replacement's attempt goes, so the newest send is again the one the zone signed, and a later replacement or
 						// the operator's cancel starts from it. Its free outputs are released if the gateway itself refused it; otherwise (the zone may
-						// hold them claimed) they stay reserved for the owner until it settles.
+						// hold them claimed) they stay reserved for the owner; at Settle they are held as claimed by the intent, or freed by a cancel (VB3b).
 						if err := call(ctx, opts(ctx), nil, a.DropRefusedReplacement, o, g.Job); err != nil {
 							return txResult{}, err
 						}
@@ -475,6 +475,14 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					}
 					stuckAt = workflow.Now(ctx).Add(t.StuckAfter)
 					continue
+				}
+				// VB3b S1: a sweep, a consolidation or a drain with a gone input (the anchor unspent) is cancelled without it: refused here, the
+				// caller's cancel spends the anchor and the good inputs back to the shard and settles like the owner; the planner plans again.
+				// The version is recorded when an execution first reaches this point: one whose history passed it before the deploy replays
+				// DefaultVersion and parks as before (replay-safe); one that reaches it after the deploy gets v1, even if it started earlier.
+				if g.Cancel && workflow.GetVersion(ctx, "btc-anchor-cancel-bad-input", workflow.DefaultVersion, 1) >= 1 {
+					workflow.GetLogger(ctx).Error("ALERT: "+g.Park+"; cancelling without it", "owner", o.Kind+" "+o.ID)
+					return txResult{Kind: txRefused, Reason: g.Park + "; cancelled without it"}, nil
 				}
 				parkWhy, drift = g.Park, g.Drift
 			}

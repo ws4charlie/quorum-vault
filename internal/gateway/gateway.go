@@ -72,6 +72,8 @@ type Decision struct {
 	Outcome string
 	Reason  string // rejection code and detail, or error text
 	Sig     []byte // 64 bytes r||s, for signed and replayed
+	// NoClaim (rejected only): this guard holds no reservation of the digest, so the refusal claimed nothing in the zone (signjob.RejectNoClaim).
+	NoClaim bool
 }
 
 // rejection is a policy refusal; anything else returned from a step is operational.
@@ -212,7 +214,11 @@ func (g *Gateway) Process(ctx context.Context, job signjob.Job) Decision {
 	case OutcomeSigned, OutcomeReplayed:
 		err = signjob.Complete(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Sig)
 	case OutcomeRejected:
-		err = signjob.Reject(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		if d.NoClaim {
+			err = signjob.RejectNoClaim(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		} else {
+			err = signjob.Reject(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		}
 	case OutcomeFailed:
 		err = signjob.Fail(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
 	}
@@ -243,6 +249,13 @@ func (g *Gateway) decide(ctx context.Context, job signjob.Job) Decision {
 	switch {
 	case errors.As(err, &rj):
 		d.Outcome, d.Reason = OutcomeRejected, rj.Error()
+		// VB3b Z2: the structured mark the core releases on. Set only when the guard positively reads no reservation of the digest: a refusal by
+		// the other party comes after this gateway reserved it, and an error reading the guard leaves the mark off (the core keeps the outputs).
+		if g.guard != nil {
+			if held, herr := g.guard.Reserved(ctx, job.Digest); herr == nil && !held {
+				d.NoClaim = true
+			}
+		}
 	case errors.Is(err, errSigner):
 		d.Outcome, d.Reason = OutcomeFailed, err.Error()
 	case err != nil:
@@ -309,7 +322,7 @@ func (g *Gateway) evaluate(ctx context.Context, job signjob.Job) (sig []byte, re
 	}
 	verdict, err := v.dec.Decide(ctx, job, pub)
 	if err != nil {
-		return nil, false, err
+		return nil, false, g.claimsHeld(ctx, job, err)
 	}
 	if !verdict.NeedSign {
 		return verdict.Signature, verdict.Replayed, nil
@@ -392,6 +405,22 @@ func (g *Gateway) signWith(ctx context.Context, s signer.Signer, digest []byte, 
 		}
 		return nil, fmt.Errorf("%w: sign timed out after %s", errSigner, g.curCfg().SignTimeout)
 	}
+}
+
+// claimsHeld adds signjob.ClaimsHeldNote to the reason of a refusal of a digest the guard had already reserved (an earlier attempt of the job was
+// admitted, then its signer failed or its lease ended): the claims taken then stand, so the core must not set the transaction's inputs free (custody
+// gatewayRefusedOnly). The decider checks approvals, tier and the keyset state before replay, so such a retry can be refused while its claims stand.
+// It adds it to a rejection of a digest the guard has reserved. When the guard cannot tell, it adds it too: kept outputs are
+// visible to an operator, wrongly freed ones are not.
+func (g *Gateway) claimsHeld(ctx context.Context, job signjob.Job, err error) error {
+	var rj *rejection
+	if !errors.As(err, &rj) || g.guard == nil {
+		return err
+	}
+	if held, herr := g.guard.Reserved(ctx, job.Digest); herr != nil || held {
+		return &rejection{code: rj.code, detail: rj.detail + " " + signjob.ClaimsHeldNote}
+	}
+	return err
 }
 
 // signerError maps a failure of a signer to the gateway's outcomes: an availability failure never finishes the job (a retry: nothing was signed or
