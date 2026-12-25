@@ -248,15 +248,32 @@ make kind-gate CHAIN=base PUBKEY=gate.pub KID=gate-1 OUT=/abs/out RPC_URL_FILE=/
 | | |
 |---|---|
 | RPC | `RPC_URL_FILE` is required (a 0600 file); there is no default. `https` on port 443 only; `user:password@` is refused. The URL is never printed. The node's chain id must be `lib.sh` `QV_KIND_BASE_CHAIN_ID`. Only the release's core and worker reach the RPC host, on 443, at the addresses it had when `kind-gate` ran: if the provider moves them, run the same `kind-gate` again |
-| `RPC_LOG_CHUNK` | blocks per `eth_getLogs` call, 1 to 10000, default 2000 (also for `CHAIN=base-sepolia`). It must not exceed the provider's limit, for example 10 on Alchemy's free plan. Give it on every run. In base mode `kind-gate` asks the provider for one such span **before a key exists** and refuses with the provider's own words. If the limit falls later, payments are booked late, never skipped ([runbook](../../docs/runbooks/x402-hot-wallet.md#configuration)) |
+| `RPC_LOG_CHUNK` | blocks per `eth_getLogs` call, 1 to 10000, default 2000 (also for `CHAIN=base-sepolia`). It must not exceed the provider's limit. **Use a provider that allows 2000; 10 (Alchemy's free plan) does not work for this pilot** ("RPC calls" below). Give it on every run. In base mode `kind-gate` asks the provider for one such span **before a key exists** and refuses with the provider's own words. If the limit falls later, payments are booked late, never skipped ([runbook](../../docs/runbooks/x402-hot-wallet.md#configuration)) |
 | Token | Circle's USDC, `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`. **Before a key exists** `kind-gate` reads `name()`, `version()`, `decimals()` and `DOMAIN_SEPARATOR()`, recomputes the separator, and refuses a mismatch or an address with no contract. Every address in `ci/kind` must pass its EIP-55 checksum (`kindcfg` test) |
 | Names | keyset `hot-main-1`, release `qv-business-base`, wallet `qv-us/base/USDC/hot/omnibus/1`; shard 0 is `main-0`, never funded |
 | Limits | 0.05 USDC per payment, 0.50 per hour, 1.00 per day. `kindgate` refuses any higher value on this chain. A new cluster starts with empty hour and day totals |
 | Funding | no `FUND`. Make the backup first (below), then send a small amount of USDC yourself to the address it prints, and run the same `kind-gate` again: it books the transfer |
 | ETH | none is needed. Deposits, and so sweeps, are off; the refill is your own transfer; nothing is cancelled on chain (an unused authorization expires). Gate's facilitator submits each payment and pays its gas, the L1 data fee included. **The other side of this:** USDC leaves the wallet only as x402 payments, at most 1.00 a day, so do not send more than you can leave there |
-| Final after | 12 blocks (Base Sepolia: 2) |
+| Final after | 300 blocks, which are **60 s**: Base and Base Sepolia make a block every 200 ms. A payment is booked about a minute after it is mined, an unused authorization is released about a minute after its `validBefore`, and `kind-gate` waits up to that long to book a transfer that has just arrived. The provider must answer `eth_call` for a block 300 back |
 
 **The key stays in this mode.** Anvil mode, `base-sepolia`, both stand-ins, `kind-gate-flow` and `kind-smoke` refuse a cluster or keep dir that holds the mainnet key. `CHAIN=base` refuses a cluster that another mode has used and a keep dir that another mode made. Three marks say which mode a key belongs to, and any one is enough to refuse: the keep dir's `chain`, the work dir's `gate/real-chain-base`, and the annotation `quorumvault.io/gate-key-mode` on namespace `qv-signing`. `make kind-gate-forget` needs `YES=1 MAINNET=<wallet address>`; `REAL=1` is not enough.
+
+### RPC calls
+
+At 5 blocks a second the block span of one `eth_getLogs` call decides whether a free plan is enough. While an authorization is open, the worker reads its events every 10 s, each time from the block at which it was requested up to the final head. One pass `t` seconds after the request makes `(5 x t + 1) / RPC_LOG_CHUNK` calls, rounded up, plus one `eth_blockNumber` and, until it sees the payment, one `eth_getBlockByNumber`. Passes go on until the payment, or `validBefore`, is 60 s old.
+
+| Calls (Alchemy compute units) | chunk 2000 | chunk 10 |
+|---|---|---|
+| Idle, per month | 851,000 (14.7 million) | the same |
+| One payment, mined 5 s after the request | 21 (620) | 161 (9,000) |
+| One authorization of 600 s that is never used | 226 (7,600) | 11,254 (669,000) |
+| First pass after the worker was down for an hour with one open | 12 (630) | 1,803 (108,000) |
+
+Free plans: Ankr 1,000,000 calls a month; Alchemy 30,000,000 units a month and 300 units a second, which is five `eth_getLogs` a second. Idle calls are measured on the stand-in over 10 minutes; the other rows are the formula, which a run with 0.2 s blocks, 300 confirmations and chunk 10 confirmed. Reconcile, every 5 minutes, reads an open authorization's span once more.
+
+- **Chunk 2000 fits both plans** with the 10 s interval as it is. On Ankr the idle deployment alone uses 85% of the month.
+- **Chunk 10 does not.** From about 100 s after a request, one pass needs more than the 50 calls that Alchemy's free plan allows in 10 s. When the provider refuses one call, the whole pass counts for nothing and the next one starts again with a longer span. So an authorization that is never used may never be released, and payments made after it wait with it. After an hour's outage one pass needs at least 6 minutes. Nothing is lost or booked twice, but the money stays held.
+- **If you are in that state:** put the URL of a provider that allows 2000 blocks or more in `RPC_URL_FILE` and run `kind-gate` again with `RPC_LOG_CHUNK=2000`. After an outage, do this before you start the worker again.
 
 ### Stop and resume
 

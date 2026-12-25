@@ -12,7 +12,7 @@
 SEP_CHAIN=base-sepolia SEP_USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e SEP_DEFAULT_RPC=https://sepolia.base.org
 SEP_REL=qv-business-base-sepolia          # the second release of chart qv-business (its pods: $SEP_REL-core, -worker, -relay)
 SEP_SECRET=qv-custody-config-base-sepolia # its custody config (holds the RPC URL, which may carry an API key: a Secret, never a ConfigMap)
-SEP_TITLE="Base Sepolia" SEP_KEEP_MARK=$SEP_CHAIN SEP_SHARD0=sep-0 SEP_CONFIRMATIONS=2 SEP_START=sep-start-height
+SEP_TITLE="Base Sepolia" SEP_KEEP_MARK=$SEP_CHAIN SEP_SHARD0=sep-0 SEP_CONFIRMATIONS=300 SEP_START=sep-start-height
 GATE_KEYSET=hot-1                         # the keyset of Gate's shard; these names are this mode's (and GATE_KEYSET anvil's), gate-base.sh base_profile sets Base mainnet's
 SEP_MARK_FILE=chain                       # in a keep dir: "base-sepolia" marks the key a real-mode run kept (funded on the real chain)
 SEP_REAL_MARK=real-chain                  # in the cluster's gate work dir ($G): the address of the real-mode key the parties hold. kind-gate-forget cannot

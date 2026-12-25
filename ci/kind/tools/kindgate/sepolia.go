@@ -366,7 +366,7 @@ func cfgSepolia(args []string) error {
 	name := fs.String("name", "", "the token's EIP-712 name, as read from the chain (chaininfo)")
 	version := fs.String("version", "", "the token's EIP-712 version, as read from the chain (chaininfo)")
 	l1fee := fs.String("l1-fee", "", "the custody config's l1_fee: empty (Base Sepolia: required) or none (an anvil stand-in)")
-	confirmations := fs.Uint64("confirmations", 2, "blocks before the core counts an event final")
+	confirmations := fs.Uint64("confirmations", 300, "blocks (Base: 5 a second) before the core counts an event final")
 	startHeight := fs.Uint64("start-height", 0, "the scan's first block (the chain has no deposits: its head when the mode was set up)")
 	logChunk := fs.Uint64("log-chunk", evm.DefaultLogChunkBlocks, "blocks per eth_getLogs call (the core's log_chunk_blocks): at most what the RPC provider allows")
 	perPayment := fs.String("per-payment", "50000", "fast lane and x402: the largest single payment (base units; 50000 = 0.05 USDC)")
@@ -444,6 +444,8 @@ func cfgSepolia(args []string) error {
 		Withdrawal: lane.Withdrawal,
 		Scan:       custody.ScanFile{Interval: "10s", StartHeight: *startHeight},
 		Cold:       custody.ColdFile{PlanInterval: "60s"},
+		// Base makes 50 blocks between two scans, more than the 32 that Reconcile allows by default: its timer would alert on a healthy scan. 600 are 2 minutes
+		Reconcile: custody.ReconcileFile{MaxScanLagBlocks: 600},
 	}
 	if *logChunk != evm.DefaultLogChunkBlocks { // the default stays out of the file: a cluster whose images are older than the setting refuses an unknown field
 		cf.Chain.LogChunkBlocks = logChunk
@@ -544,13 +546,40 @@ func toBook(chainBal *big.Int, posted string, inFlight bool) (*big.Int, error) {
 // asset and shard: chain balance minus the hot account, booked with FundHotAsset under an id that names the chain, asset, shard and block. It books
 // only while no x402 authorization of the chain is open or waiting to be booked, read before and after the chain (a payment in flight would make the
 // difference a lie), and waits up to -wait for that. With authorizations open and nothing to book it warns and books nothing. A chain that holds less
+// seedRow is one amount the chain holds and the books do not: diff, out of the balance bal at the head.
+type seedRow struct {
+	sym   string
+	shard int
+	diff  *big.Int
+	bal   *big.Int
+}
+
+// isFinal: every balance to book is also the balance confirmations blocks back. Reconcile compares the books with that block, so a transfer that is booked
+// earlier is a false difference and an alert.
+func isFinal(todo []seedRow, head *big.Int, confirmations uint64, balance func(seedRow, *big.Int) (*big.Int, error)) (bool, error) {
+	at := new(big.Int).Sub(head, new(big.Int).SetUint64(confirmations))
+	for _, r := range todo {
+		if at.Sign() < 0 {
+			return false, nil
+		}
+		b, err := balance(r, at)
+		if err != nil {
+			return false, err
+		}
+		if b.Cmp(r.bal) != 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // than the books (with none open) is an error (Reconcile shows it). Every error has the RPC URL replaced (it may carry a key).
 func seed(args []string) (err error) {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
 	cfgPath := fs.String("cfg", "", "the base-sepolia custody config")
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
 	dsn := fs.String("dsn", "", "business database DSN of the core's role")
-	wait := fs.Duration("wait", 90*time.Second, "how long to wait for open x402 authorizations to close")
+	wait := fs.Duration("wait", 3*time.Minute, "how long to wait for open x402 authorizations to close and for a transfer to become final (a minute each)")
 	fs.Parse(args)
 	url, err := readURL(*rpcFile)
 	if err != nil {
@@ -580,12 +609,22 @@ func seed(args []string) (err error) {
 			FROM x402_authorizations WHERE chain=$1`, cfg.Chain).Scan(&open, &done)
 		return
 	}
-	type row struct {
-		sym   string
-		shard int
-		diff  *big.Int
+	balance := func(as custody.Asset, addr common.Address, height *big.Int) (*big.Int, error) {
+		if as.Native() {
+			return ec.BalanceAt(ctx, addr, height)
+		}
+		data, _ := a.Pack("balanceOf", addr)
+		out, err := ec.CallContract(ctx, callMsg(as.Address, data), height)
+		if err != nil {
+			return nil, err
+		}
+		if len(out) != 32 {
+			return nil, fmt.Errorf("balanceOf: a %d-byte answer, want 32", len(out))
+		}
+		return new(big.Int).SetBytes(out), nil
 	}
 	deadline := time.Now().Add(*wait)
+	told := false
 	for try := 0; ; try++ {
 		if try > 0 {
 			time.Sleep(time.Duration(1+try%3) * time.Second) // 1-3 s between reads
@@ -598,25 +637,13 @@ func seed(args []string) (err error) {
 		if err != nil {
 			return err
 		}
-		var todo []row
+		var todo []seedRow
 		for _, sym := range cfg.AssetList {
 			as := cfg.Assets[sym]
 			for i := range cfg.HotShards {
-				var chainBal *big.Int
-				if as.Native() {
-					if chainBal, err = ec.BalanceAt(ctx, cfg.HotShards[i], h.Number); err != nil {
-						return err
-					}
-				} else {
-					data, _ := a.Pack("balanceOf", cfg.HotShards[i])
-					out, err := ec.CallContract(ctx, callMsg(as.Address, data), h.Number)
-					if err != nil {
-						return err
-					}
-					if len(out) != 32 {
-						return fmt.Errorf("%s balanceOf: a %d-byte answer, want 32", sym, len(out))
-					}
-					chainBal = new(big.Int).SetBytes(out)
+				chainBal, err := balance(as, cfg.HotShards[i], h.Number)
+				if err != nil {
+					return fmt.Errorf("%s shard %d: %w", sym, i, err)
 				}
 				var posted string
 				err = svc.Pool.QueryRow(ctx, `SELECT coalesce((SELECT posted::text FROM ledger_accounts WHERE id=$1),'0')`, "hot:"+cfg.PartitionKey(sym, i).String()).Scan(&posted)
@@ -628,7 +655,7 @@ func seed(args []string) (err error) {
 					return fmt.Errorf("%s shard %d: %w", sym, i, err)
 				}
 				if d.Sign() > 0 {
-					todo = append(todo, row{sym, i, d})
+					todo = append(todo, seedRow{sym, i, d, chainBal})
 				}
 			}
 		}
@@ -648,6 +675,20 @@ func seed(args []string) (err error) {
 		}
 		if open2 > 0 || done1 != done0 {
 			continue // an authorization started or finished meanwhile: read again
+		}
+		if ok, err := isFinal(todo, h.Number, cfg.EVM.Confirmations, func(r seedRow, at *big.Int) (*big.Int, error) {
+			return balance(cfg.Assets[r.sym], cfg.HotShards[r.shard], at)
+		}); err != nil {
+			return err
+		} else if !ok {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("refusing: the transfer to the wallet is not final yet after %s (%d blocks): run again", *wait, cfg.EVM.Confirmations)
+			}
+			if !told {
+				told = true
+				fmt.Printf("books: a transfer arrived; waiting until it is final (%d blocks)\n", cfg.EVM.Confirmations)
+			}
+			continue
 		}
 		for _, r := range todo {
 			id := fmt.Sprintf("kind-gate-seed-%s-%s-%d-b%d", cfg.Chain, strings.ToLower(r.sym), r.shard, h.Number.Uint64())

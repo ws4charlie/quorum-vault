@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"strings"
 	"testing"
@@ -113,5 +114,30 @@ func TestToBook(t *testing.T) {
 	}
 	if _, err := toBook(big.NewInt(1), "x", false); err == nil {
 		t.Error("a posted balance that is not a number must be an error")
+	}
+}
+
+// A top-up is booked once it is final: the books must hold what the chain holds at the block Reconcile reads.
+func TestIsFinal(t *testing.T) {
+	arrived := int64(1000) // the transfer's block
+	bal := func(_ seedRow, at *big.Int) (*big.Int, error) {
+		if at.Int64() >= arrived {
+			return big.NewInt(50), nil
+		}
+		return big.NewInt(0), nil
+	}
+	rows := []seedRow{{sym: "USDC", shard: 1, diff: big.NewInt(50), bal: big.NewInt(50)}}
+	for _, c := range []struct {
+		head int64
+		conf uint64
+		rows []seedRow
+		want bool
+	}{{1000, 0, rows, true}, {1000, 300, rows, false}, {1299, 300, rows, false}, {1300, 300, rows, true}, {10, 300, rows, false}, {10, 300, nil, true}} {
+		if ok, err := isFinal(c.rows, big.NewInt(c.head), c.conf, bal); err != nil || ok != c.want {
+			t.Errorf("head %d, %d confirmations, %d rows: %v %v, want %v", c.head, c.conf, len(c.rows), ok, err, c.want)
+		}
+	}
+	if _, err := isFinal(rows, big.NewInt(2000), 300, func(seedRow, *big.Int) (*big.Int, error) { return nil, errors.New("no state") }); err == nil {
+		t.Error("a failed read passed")
 	}
 }

@@ -64,13 +64,15 @@ Signing zone (`chains.<name>.evm`; the token also needs its `tokens` entry and a
 Business core (`chain`; same values, plus the hot shard that pays):
 
 ```json
-"chain_id": 84532, "confirmations": 12,
+"chain_id": 84532, "confirmations": 300,
 "x402": { "USDC": { "name": "USDC", "version": "2", "max_window_seconds": 600, "per_payment_limit": "500000", "shard": 0 } }
 ```
 
 The core and the zone must agree: a payload built from the core's values that differs from the zone's is refused (`tx_mismatch`). `per_payment_limit` is in the token's base units (500000 = 0.5 USDC).
 
-`log_chunk_blocks` in the core's `chain` block (1 to 10000, default 2000) is the block span of one `eth_getLogs` call. Set it to the RPC provider's limit when that is lower. Above the limit every log query fails: no payment and no deposit is booked, no authorization is released, and nothing is skipped; it goes on where it stopped once the span fits.
+`confirmations` is in blocks. Base and Base Sepolia make a block every 200 ms, so 300 is 60 s.
+
+`log_chunk_blocks` in the core's `chain` block (1 to 10000, default 2000) is the block span of one `eth_getLogs` call. Set it to the RPC provider's limit when that is lower. Above the limit every log query fails: no payment and no deposit is booked, no authorization is released, and nothing is skipped; it goes on where it stopped once the span fits. A small span also means many calls: at 5 blocks a second, 10 is too small for a free plan ([RPC calls](../../ci/kind/README.md#rpc-calls)).
 
 **Pointing a dev deployment at the public Base Sepolia** is configuration only: `chain.rpc_url` to a Base Sepolia node (`https://sepolia.base.org` is rate limited; use a provider for anything steady), `chain_id` 84532, and the two blocks above. Nothing in CI does this: CI and every test use a local node (`make base-up` starts one; the tests also take any lane's anvil and set its chain id to 84532). Fund the hot address with test USDC from Circle's faucet, and test ETH is not needed for x402 (the facilitator pays the gas).
 

@@ -52,6 +52,8 @@ base() { gate --chain base --rpc-url-file "${1:-$t/real}"; }
 stop() { QV_KIND_GATE_STOP_AFTER=mode "$@"; }
 
 if [ "$sec" = interface ]; then
+# final after 60 s on the real chains, which make 5 blocks a second; the stand-ins (automine) at once
+[ "$(cat ci/kind/gate-base.sh ci/kind/gate-sepolia.sh | grep -o "SEP_CONFIRMATIONS=[0-9]*" | sort | uniq -c | xargs)" = "2 SEP_CONFIRMATIONS=300" ] && grep -q 'if \[ -n "$SEP_SIM" \]; then l1=none conf=0; else l1="" conf="$SEP_CONFIRMATIONS"; fi' ci/kind/gate.sh && ok || no "confirmations are not 300 on base and base-sepolia"
 # ---- the interface, with no cluster at all: nothing of a key may appear
 rm -rf "${root:?}/ci/kind/.work/qv-kind-basetest-${sec:?}"
 mk() { make -s kind-gate CHAIN=base PUBKEY="$t/pub" KID=k OUT="$t/o" "$@"; }
