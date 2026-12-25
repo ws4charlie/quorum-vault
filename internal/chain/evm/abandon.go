@@ -11,6 +11,7 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/jackc/pgx/v5"
 
@@ -81,17 +82,31 @@ func (a *Adapter) passedIn(ctx context.Context, addr common.Address, n, tip uint
 	return lo, nil
 }
 
-// spenderIn finds S in the block: the sender's transaction at nonce n, else a type-4 authorization of the address at nonce n.
-func spenderIn(blk *types.Block, addr common.Address, n uint64) (*types.Transaction, string) {
-	for _, tx := range blk.Transactions() {
-		if tx.Nonce() != n {
-			continue
-		}
-		if from, err := types.Sender(types.LatestSignerForChainID(tx.ChainId()), tx); err == nil && from == addr {
-			return tx, ""
+// spenderIn finds S in blk: the sender's transaction at nonce n, else a type-4 transaction carrying an authorization of addr at nonce n. It returns S
+// with its hash as the node names it. The sender and the hash are the node's ("from", "hash" of eth_getBlockByNumber): the node is trusted for the
+// block as for everything here, and approvers check S on a node of their own. (anvil's impersonated transactions carry no signature of the sender, so
+// neither the sender nor the hash can be computed from the decoded transaction.) An authorization's authority is recovered from its signature.
+func (a *Adapter) spenderIn(ctx context.Context, blk *types.Block, addr common.Address, n uint64) (*types.Transaction, string, string, error) {
+	var raw struct {
+		Transactions []struct {
+			Hash  common.Hash    `json:"hash"`
+			From  common.Address `json:"from"`
+			Nonce hexutil.Uint64 `json:"nonce"`
+		} `json:"transactions"`
+	}
+	if err := a.ec.Client().CallContext(ctx, &raw, "eth_getBlockByNumber", hexutil.EncodeBig(blk.Number()), true); err != nil {
+		return nil, "", "", unavailable(fmt.Sprintf("block %s", blk.Number()), err)
+	}
+	txs := blk.Transactions()
+	if len(raw.Transactions) != len(txs) {
+		return nil, "", "", unavailable(fmt.Sprintf("block %s", blk.Number()), fmt.Errorf("the node changed the block while it was read"))
+	}
+	for i, t := range raw.Transactions {
+		if uint64(t.Nonce) == n && t.From == addr && txs[i].Nonce() == n {
+			return txs[i], t.Hash.Hex(), "", nil
 		}
 	}
-	for _, tx := range blk.Transactions() {
+	for i, tx := range txs {
 		if tx.Type() != types.SetCodeTxType {
 			continue
 		}
@@ -100,16 +115,15 @@ func spenderIn(blk *types.Block, addr common.Address, n uint64) (*types.Transact
 				continue
 			}
 			if who, err := au.Authority(); err == nil && who == addr {
-				return tx, chain.AbandonByAuthorization
+				return tx, raw.Transactions[i].Hash.Hex(), chain.AbandonByAuthorization, nil
 			}
 		}
 	}
-	return nil, ""
+	return nil, "", "", nil
 }
 
 // whose says whose transaction S is: ours (the owner's attempt, or a job of the owner by its signing hash), another owner's job, or nobody's ("").
-func (a *Adapter) whose(ctx context.Context, q chain.AbandonQuery, tx *types.Transaction, addr common.Address, n uint64) (string, error) {
-	h := tx.Hash().Hex()
+func (a *Adapter) whose(ctx context.Context, q chain.AbandonQuery, tx *types.Transaction, h string, addr common.Address, n uint64) (string, error) {
 	var one int
 	err := a.pool.QueryRow(ctx, `SELECT 1 FROM evm_tx_attempts WHERE chain=$1 AND lower(tx_hash)=lower($2) AND lower(address)=lower($3) AND nonce=$4`,
 		a.cfg.Chain, h, addr.Hex(), int64(n)).Scan(&one)
@@ -182,21 +196,24 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	if err != nil {
 		return chain.AbandonEvidence{}, unavailable(fmt.Sprintf("block %d", b), err)
 	}
-	s, by := spenderIn(blk, addr, n)
+	s, sh, by, err := a.spenderIn(ctx, blk, addr, n)
+	if err != nil {
+		return chain.AbandonEvidence{}, err
+	}
 	if s == nil {
 		return chain.AbandonEvidence{}, fmt.Errorf("%w: nonce %d passed in block %d with no transaction of the sender %s", chain.ErrAbandonRefused, n, b, addr.Hex())
 	}
-	if q.Spender != "" && !strings.EqualFold(s.Hash().Hex(), q.Spender) {
-		return chain.AbandonEvidence{}, fmt.Errorf("%w: the hint %s is not the transaction that used nonce %d in block %d (%s is)", chain.ErrAbandonRefused, q.Spender, n, b, s.Hash().Hex())
+	if q.Spender != "" && !strings.EqualFold(sh, q.Spender) {
+		return chain.AbandonEvidence{}, fmt.Errorf("%w: the hint %s is not the transaction that used nonce %d in block %d (%s is)", chain.ErrAbandonRefused, q.Spender, n, b, sh)
 	}
-	job, err := a.whose(ctx, q, s, addr, n)
+	job, err := a.whose(ctx, q, s, sh, addr, n)
 	if err != nil {
 		return chain.AbandonEvidence{}, err
 	}
 	if tip < b+a.cfg.Confirmations {
-		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s is in block %d with %d of %d blocks on top", chain.ErrAbandonWait, s.Hash().Hex(), b, tip-b, a.cfg.Confirmations)
+		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s is in block %d with %d of %d blocks on top", chain.ErrAbandonWait, sh, b, tip-b, a.cfg.Confirmations)
 	}
-	return chain.AbandonEvidence{Spender: s.Hash().Hex(), Block: blk.Hash().Hex(), Height: b, Consumed: addr.Hex() + ":" + strconv.FormatUint(n, 10),
+	return chain.AbandonEvidence{Spender: sh, Block: blk.Hash().Hex(), Height: b, Consumed: addr.Hex() + ":" + strconv.FormatUint(n, 10),
 		By: by, SpenderJob: job}, nil
 }
 
@@ -254,11 +271,14 @@ func (a *Adapter) RecheckAbandon(ctx context.Context, q chain.AbandonQuery, e ch
 	if err != nil {
 		return unavailable("block "+r.BlockHash.Hex(), err)
 	}
-	s, by := spenderIn(blk, addr, n)
-	if s == nil || !strings.EqualFold(s.Hash().Hex(), e.Spender) || by != e.By {
+	s, sh, by, err := a.spenderIn(ctx, blk, addr, n)
+	if err != nil {
+		return err
+	}
+	if s == nil || !strings.EqualFold(sh, e.Spender) || by != e.By {
 		return fmt.Errorf("%w: %s no longer uses nonce %d of %s in its block", chain.ErrAbandonRefused, e.Spender, n, addr.Hex())
 	}
-	job, err := a.whose(ctx, q, s, addr, n)
+	job, err := a.whose(ctx, q, s, sh, addr, n)
 	if err != nil {
 		return err
 	}

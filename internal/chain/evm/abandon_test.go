@@ -158,6 +158,28 @@ func TestAbandonProofEVM(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
+	t.Run("S with no signature of the sender (anvil impersonation): found by the node's from, re-checked", func(t *testing.T) {
+		e := newEnv(t)
+		_, n := e.abBuild()
+		if err := e.rpc.CallContext(e.ctx, nil, "anvil_impersonateAccount", e.hot); err != nil {
+			t.Fatal(err)
+		}
+		defer e.rpc.CallContext(e.ctx, nil, "anvil_stopImpersonatingAccount", e.hot)
+		var h common.Hash
+		if err := e.rpc.CallContext(e.ctx, &h, "eth_sendTransaction", map[string]any{"from": e.hot, "to": e.dest, "value": "0x1", "gas": "0x5208",
+			"nonce": "0x" + new(big.Int).SetUint64(n).Text(16)}); err != nil {
+			t.Fatal(err)
+		}
+		e.receipt(h)
+		e.mine(e.cfg.Confirmations)
+		ev, err := e.ad.ProveAbandon(e.ctx, e.abQuery())
+		if err != nil || ev.Spender != h.Hex() || ev.By != "" {
+			t.Fatalf("%+v %v", ev, err)
+		}
+		if err := e.ad.RecheckAbandon(e.ctx, e.abQuery(), ev); err != nil {
+			t.Fatal(err)
+		}
+	})
 	t.Run("the node cannot answer: never refused", func(t *testing.T) {
 		e := newEnv(t)
 		e.abBuild()
