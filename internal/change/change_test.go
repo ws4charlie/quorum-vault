@@ -93,8 +93,8 @@ func TestNoopKind(t *testing.T) {
 	if _, err := prod.Validate("noop", []byte(`{"note":"hi"}`)); !errors.Is(err, ErrUnknownKind) {
 		t.Errorf("production allowed a noop: %v", err)
 	}
-	if got := prod.Kinds(); len(got) != 1 || got[0] != KindBTCWriteoff { // this package's own kinds; the gateway and ceremony register theirs at start
-		t.Errorf("production kinds = %v, want only %s", got, KindBTCWriteoff)
+	if got := prod.Kinds(); len(got) != 2 || got[0] != KindBTCWriteoff || got[1] != KindParkedRelease { // this package's own kinds; the gateway and ceremony register theirs at start
+		t.Errorf("production kinds = %v, want only %s and %s", got, KindBTCWriteoff, KindParkedRelease)
 	}
 	for name, p := range map[string]string{
 		"no note":     `{}`,
