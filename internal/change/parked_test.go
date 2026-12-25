@@ -68,3 +68,52 @@ func TestParkedVerdictIsItsOwnMessage(t *testing.T) {
 		t.Fatal("a write-off verdict verified as a parked verdict")
 	}
 }
+
+// PC2: an abandon carries its proof (and the incident when S is of no owner of ours); a cancel carries neither.
+func TestParkedAbandonPayload(t *testing.T) {
+	prod := NewRegistry(true)
+	good := func() map[string]any {
+		m := goodParked()
+		m["action"] = "abandon"
+		m["proof"] = map[string]any{"spender": "aa11", "block": "bb22", "height": 812, "consumed": "cc33:0"}
+		m["incident"] = "INC-9: stolen hot key"
+		return m
+	}
+	if _, err := prod.Validate(KindParkedRelease, mustJSON(t, good())); err != nil {
+		t.Fatalf("a good abandon: %v", err)
+	}
+	ours := good()
+	delete(ours, "incident")
+	ours["proof"].(map[string]any)["spender_owner"] = "sweep:s1"
+	if _, err := prod.Validate(KindParkedRelease, mustJSON(t, ours)); err != nil {
+		t.Fatalf("S of another owner of ours, no incident: %v", err)
+	}
+	auth := good()
+	auth["proof"].(map[string]any)["by"] = "authorization"
+	if _, err := prod.Validate(KindParkedRelease, mustJSON(t, auth)); err != nil {
+		t.Fatalf("an EIP-7702 authorization: %v", err)
+	}
+	for name, edit := range map[string]func(m map[string]any){
+		"no proof":                  func(m map[string]any) { delete(m, "proof") },
+		"no spender":                func(m map[string]any) { m["proof"].(map[string]any)["spender"] = "" },
+		"no block":                  func(m map[string]any) { delete(m["proof"].(map[string]any), "block") },
+		"no height":                 func(m map[string]any) { m["proof"].(map[string]any)["height"] = 0 },
+		"no consumed":               func(m map[string]any) { m["proof"].(map[string]any)["consumed"] = " " },
+		"unknown by":                func(m map[string]any) { m["proof"].(map[string]any)["by"] = "create" },
+		"foreign S, no incident":    func(m map[string]any) { delete(m, "incident") },
+		"long incident":             func(m map[string]any) { m["incident"] = strings.Repeat("i", MaxWriteoffIncident+1) },
+		"a field the proof lacks":   func(m map[string]any) { m["proof"].(map[string]any)["amount"] = "1" },
+		"a cancel with a proof":     func(m map[string]any) { m["action"] = "cancel"; delete(m, "incident") },
+		"a cancel with an incident": func(m map[string]any) { m["action"] = "cancel"; delete(m, "proof") },
+	} {
+		m := good()
+		edit(m)
+		if _, err := prod.Validate(KindParkedRelease, mustJSON(t, m)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	s := Summarize(KindParkedRelease, mustJSON(t, good()))
+	if !strings.Contains(s.Text, "aa11 consumed cc33:0 in block bb22 at height 812") || !strings.Contains(s.Text, "INC-9") || s.Fields["proof.spender"] != "aa11" {
+		t.Fatalf("summary %+v", s)
+	}
+}

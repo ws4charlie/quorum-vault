@@ -105,3 +105,44 @@ func TestBatchJobPrefix(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// PC2 (Gate, B1): BatchGone's versions are the batch's SEND track only. The cancel's own sign job (cancel:batch:<id>:a1) is not a version: with it counted,
+// the buried cancel would be "a version in the chain" and every PC0 reject would answer "may have paid".
+func TestBatchGoneCountsTheSendTrackOnly(t *testing.T) {
+	ctx := context.Background()
+	e := newWEnv(t)
+	e.fund(100_000)
+	e.fund(100_000)
+	u1, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1 := mustTxID(t, e, u1)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET owner_kind='batch', owner_id='B1' WHERE txid=$1`, v1); err != nil {
+		t.Fatal(err)
+	}
+	p1 := e.payload(u1)
+	cp := Payload{Version: PayloadVersion, Inputs: p1.Inputs[:1], Outputs: []PayloadOutput{{Address: p1.Outputs[len(p1.Outputs)-1].Address, Value: p1.Inputs[0].Value - 1000}}}
+	built, err := BuildUnsigned(cp, e.a.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(cp)
+	e.attemptRow("batch", built.TxID, "B1", "cancel", string(raw))
+	e.node.txs[built.TxID] = int64(e.a.cfg.Confirmations)
+	for _, q := range []string{
+		`INSERT INTO assets (chain, symbol, decimals) VALUES ('btc-t','BTC',8) ON CONFLICT DO NOTHING`,
+		`INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) VALUES ('` + wPart + `','qv-us','btc-t','BTC','hot','omnibus',0) ON CONFLICT DO NOTHING`,
+	} {
+		if _, err := e.a.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.a.pool.Exec(ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status)
+		VALUES ('cancel:batch:B1:a1', $1, '1/0', $2, '{}', '\x01', $3::jsonb, 'done')`, wPart, e.cfg.Chain, string(raw)); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.BatchGone(ctx, "B1", built.TxID); err != nil {
+		t.Fatalf("the buried cancel with its own sign job: %v, want proven", err)
+	}
+}

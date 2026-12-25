@@ -689,7 +689,8 @@ func cancelNonce(ctx workflow.Context, t Timings, o OwnerArg) (txResult, error) 
 	if cj == "" {
 		// The chain has no cancel. A refusal should leave nothing behind, but that is checked, not assumed: only when the
 		// chain says no attempt was ever broadcast and no reservation is open may the money be released. (This activity
-		// is called only here, which EVM never reaches, so EVM histories do not change.)
+		// is called only here. PC2 B7: EVM reaches it too, through the compromised-generation hand-over of an unsigned nonce (custody/txtrack.go
+		// enqueueCancel, drain_inflight.go): the nonce is then the drain's, so NothingToFree finds no reservation of the owner.)
 		var fr FreeResult
 		if err := call(ctx, opts(ctx), &fr, a.NothingToFree, o); err != nil {
 			return txResult{}, err

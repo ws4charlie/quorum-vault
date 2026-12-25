@@ -42,7 +42,8 @@ func parkedReasonClass(kind, reason string, queued bool) string {
 	case strings.HasPrefix(rest, "the gateway refused to cancel the nonce"):
 		return "cancel_refused"
 	case strings.HasPrefix(rest, "nonce consumed by an unknown transaction"), strings.Contains(rest, "spent by a transaction we did not make"),
-		strings.Contains(rest, "books vs chain drift"):
+		// PC2 B6: the Bitcoin ForeignSpend parks say "this system did not make" (chain.ForeignSpend; custody/anchor.go), not "we"
+		strings.Contains(rest, "spent by a transaction this system did not make"), strings.Contains(rest, "books vs chain drift"):
 		return "nonce_consumed"
 	case strings.HasPrefix(rest, "the zone has refused fee caps"):
 		return "fee_caps"
