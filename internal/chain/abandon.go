@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -103,6 +104,22 @@ func (e *AbandonScanError) Error() string {
 func (e *AbandonScanError) Unwrap() error { return ErrAbandonWait }
 
 // AbandonOursError: S, or a transaction found while proving, is a version of this owner. The owner settles as it through the normal path, never by abandon.
+// AbandonUnprovableError (Gate B4, Solana): the value every version needs was advanced or withdrawn by transactions that did not sign it (an ordinary
+// advance or withdraw of the nonce account, top level or inner), with no durable-nonce transaction on the value. Which value such a transaction consumed
+// cannot be read from it, so the abandon is refused with this reason (never "cannot answer"); the owner stays parked with no product exit, and an
+// operator checks who used the nonce authority.
+type AbandonUnprovableError struct {
+	Account, Value string
+	Movers         []string
+}
+
+func (e *AbandonUnprovableError) Error() string {
+	return fmt.Sprintf("not provable: the value %s of %s was advanced or withdrawn by %s, which did not sign it, and no durable-nonce transaction on it exists: which value that consumed cannot be proven; the owner stays parked: check who used the nonce authority",
+		e.Value, e.Account, strings.Join(e.Movers, ", "))
+}
+
+func (e *AbandonUnprovableError) Unwrap() error { return ErrAbandonRefused }
+
 type AbandonOursError struct {
 	TxID    string
 	Version string // the attempt id

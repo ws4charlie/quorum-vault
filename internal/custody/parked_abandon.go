@@ -163,6 +163,7 @@ func (s *Service) proposeAbandon(ctx context.Context, o parkedOwner, r ParkedRel
 			slog.Error("ALERT parked abandon: the spender is the owner's own transaction: it settles through its normal path", "chain", s.Cfg.Chain,
 				"owner", o.kind+" "+o.id, "tx", oe.TxID, "attempt", oe.Version)
 		}
+		alertUnprovable(err, s.Cfg.Chain+" "+o.kind+" "+o.id)
 		return nil, abandonErr(err)
 	}
 	pf := &change.ParkedProof{Spender: e.Spender, Block: e.Block, Height: e.Height, Consumed: e.Consumed, By: e.By}
@@ -329,6 +330,7 @@ func abandonOutcomeOf(err error) (AbandonOutcome, bool) {
 	case errors.Is(err, chain.ErrNodeUnavailable), errors.Is(err, chain.ErrAbandonWait):
 		return AbandonOutcome{Status: AbandonWait, Why: err.Error()}, true
 	case errors.Is(err, chain.ErrAbandonRefused), errors.Is(err, chain.ErrAbandonCancel):
+		alertUnprovable(err, "")
 		return AbandonOutcome{Status: AbandonRefused, Why: err.Error()}, true
 	}
 	return AbandonOutcome{}, false
@@ -512,4 +514,15 @@ func (s *Service) recheckAbandonForApply(ctx context.Context, id string) (wait, 
 func (s *Service) alertAbandonOurs(p change.ParkedRelease, changeID string, out AbandonOutcome) {
 	slog.Error("ALERT parked abandon: the spender is the owner's own transaction: settle it through the owner's normal path (runbook parked-resolution, 'ours: settle as')",
 		"chain", s.Cfg.Chain, "owner", p.OwnerKind+" "+p.OwnerID, "change", changeID, "tx", out.TxID, "detail", out.Why)
+}
+
+// alertUnprovable raises the ALERT of Gate B4: the owner's value was moved by transactions that did not sign it. The abandon is refused (a proposal gets
+// 409 and no change; an applied one ends refused), the owner stays parked with no product exit, and an operator checks who used the nonce authority
+// (runbook parked-resolution, "not provable").
+func alertUnprovable(err error, owner string) {
+	var ue *chain.AbandonUnprovableError
+	if errors.As(err, &ue) {
+		slog.Error("ALERT parked abandon: not provable: the nonce value was moved by a transaction that did not sign it; the owner stays parked; check who used the nonce authority (runbook parked-resolution, 'not provable')",
+			"owner", owner, "account", ue.Account, "value", ue.Value, "movers", strings.Join(ue.Movers, ","))
+	}
 }

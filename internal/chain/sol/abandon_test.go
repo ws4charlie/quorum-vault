@@ -163,14 +163,47 @@ func TestAbandonProofSOL(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
-	t.Run("V moved by a transaction that did not sign it: refused with its own reason, naming it", func(t *testing.T) {
+	t.Run("V moved by a transaction that did not sign it: refused with its own reason, naming it, nothing released (Gate B4)", func(t *testing.T) {
 		e := newSolAb(t)
 		sig := e.send(e.recent(), AdvanceNonceIx(e.acct, e.k.Pub)) // an advance in an ordinary transaction
 		e.final(sig)
-		if _, err := e.a.ProveAbandon(e.ctx, e.q); !errors.Is(err, chain.ErrAbandonRefused) || !strings.Contains(err.Error(), sig) || !strings.Contains(err.Error(), "not provable") {
+		_, err := e.a.ProveAbandon(e.ctx, e.q)
+		var ue *chain.AbandonUnprovableError
+		if !errors.As(err, &ue) || !errors.Is(err, chain.ErrAbandonRefused) || errors.Is(err, chain.ErrNodeUnavailable) || len(ue.Movers) != 1 || ue.Movers[0] != sig ||
+			!strings.Contains(err.Error(), sig) || !strings.Contains(err.Error(), "not provable") || !strings.Contains(err.Error(), "nonce authority") {
 			t.Fatalf("%v", err)
 		}
+		if r, err := e.a.Reservation(e.ctx, e.a.pool, "withdrawal", "w1"); err != nil || !r.Open {
+			t.Fatalf("the reservation changed: %+v %v", r, err)
+		}
+		var st string
+		if err := e.a.pool.QueryRow(e.ctx, `SELECT status FROM sol_nonce_allocations WHERE owner_id='w1'`).Scan(&st); err != nil || st != "broadcast" {
+			t.Fatalf("the allocation is %q (%v)", st, err)
+		}
 	})
+	// the neighbour of B4: the same ordinary advance, but after a durable-nonce transaction signed with V (failed or succeeded): that one is S
+	for _, c := range []struct {
+		name string
+		lam  uint64
+		fail bool
+	}{{"failed", 1_000_000_000_000, true}, {"succeeded", 1_000_000, false}} { // succeeded: 1_000_000 lamports, above the rent-exempt minimum of a new account
+		t.Run("a "+c.name+" durable-nonce transaction on V, then an ordinary advance: S is the durable one", func(t *testing.T) {
+			e := newSolAb(t)
+			sig := e.send(e.v, AdvanceNonceIx(e.acct, e.k.Pub), TransferIx(e.k.Pub, NonceAddress(e.k.Pub, 7), c.lam)) // not w1's version (another destination)
+			tx := e.final(sig)
+			if failed := tx.Meta != nil && len(tx.Meta.Err) > 0 && string(tx.Meta.Err) != "null"; failed != c.fail {
+				t.Fatalf("failed=%v, want %v: %+v", failed, c.fail, tx.Meta)
+			}
+			e.final(e.send(e.recent(), AdvanceNonceIx(e.acct, e.k.Pub)))
+			ev, err := e.a.ProveAbandon(e.ctx, e.q)
+			if err != nil || ev.Spender != sig || ev.Height != tx.Slot || ev.Consumed != Address(e.acct)+":"+Address(e.v) {
+				t.Fatalf("%+v %v", ev, err)
+			}
+			if err := e.a.RecheckAbandon(e.ctx, e.q, ev); err != nil {
+				t.Fatalf("recheck: %v", err)
+			}
+		})
+	}
 	t.Run("the node cannot answer", func(t *testing.T) {
 		e := newSolAb(t)
 		e.a.rpc = NewRPC("http://127.0.0.1:1")

@@ -258,11 +258,10 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 		if first > 0 {
 			return chain.AbandonEvidence{}, fmt.Errorf("%w: the node's history of %s starts at slot %d and may be truncated", chain.ErrNodeUnavailable, al.address, first)
 		}
-		why := fmt.Sprintf("the value %s of %s is gone with no durable-nonce transaction on it", al.value, al.address)
 		if len(movers) > 0 {
-			why += fmt.Sprintf("; it was advanced or withdrawn by %s, which did not sign it: which value that consumed is not provable here", strings.Join(movers, ", "))
+			return chain.AbandonEvidence{}, &chain.AbandonUnprovableError{Account: al.address, Value: al.value, Movers: movers}
 		}
-		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s", chain.ErrAbandonRefused, why)
+		return chain.AbandonEvidence{}, fmt.Errorf("%w: the value %s of %s is gone with no durable-nonce transaction on it", chain.ErrAbandonRefused, al.value, al.address)
 	}
 	if q.Spender != "" && q.Spender != sig {
 		return chain.AbandonEvidence{}, fmt.Errorf("%w: the hint %s is not the durable-nonce transaction on %s (%s is)", chain.ErrAbandonRefused, q.Spender, al.value, sig)

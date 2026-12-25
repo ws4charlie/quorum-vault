@@ -330,6 +330,32 @@ func TestParkedAbandonRefusals(t *testing.T) {
 			}
 		}
 	})
+	t.Run("Gate B4: the value moved by a transaction that did not sign it: refused with its own reason, no change; at the release refused, nothing voided", func(t *testing.T) {
+		ue := &chain.AbandonUnprovableError{Account: "A1", Value: "V1", Movers: []string{"sigX"}}
+		e := newAbEnv(t)
+		e.c.prove = ue
+		code, out := e.propose("k1", nil)
+		if code != 409 || !strings.Contains(fmt.Sprint(out["error"]), "sigX") || !strings.Contains(fmt.Sprint(out["error"]), "not provable") || strings.Contains(fmt.Sprint(out["error"]), "cannot answer") {
+			t.Fatalf("%d %v", code, out)
+		}
+		if e.count(`SELECT count(*) FROM change_requests`) != 0 || e.holdStatus() != "pending" {
+			t.Fatal("a change was made or the hold moved")
+		}
+		// the same answer at the third check of an applied abandon: the resolution ends refused, the owner stays parked, the hold stays
+		e2 := newAbEnv(t)
+		cid := e2.approved("k2")
+		if o, err := e2.s.ApplyParkedRelease(e2.ctx, cid); err != nil || o != ParkedApplied {
+			t.Fatalf("%s %v", o, err)
+		}
+		e2.c.recheck = ue
+		r, err := e2.s.ReleaseAbandon(e2.ctx, cid)
+		if err != nil || r.Status != AbandonRefused || !strings.Contains(r.Why, "sigX") || len(e2.c.applied) != 0 || e2.holdStatus() != "pending" {
+			t.Fatalf("%+v %v", r, err)
+		}
+		if st := e2.s.mustWdStatus(t, "w1"); st != "broadcast" {
+			t.Fatalf("the withdrawal is %s, want it untouched", st)
+		}
+	})
 	t.Run("the reservation fails to close: one transaction, nothing released", func(t *testing.T) {
 		e := newAbEnv(t)
 		cid := e.approved("k1")
@@ -562,4 +588,13 @@ func TestParkedAbandonOptionC(t *testing.T) {
 			t.Fatalf("built: %v", err)
 		}
 	})
+}
+
+func (s *Service) mustWdStatus(t *testing.T, id string) string {
+	t.Helper()
+	var st string
+	if err := s.Pool.QueryRow(context.Background(), `SELECT status FROM withdrawals WHERE id=$1`, id).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	return st
 }
