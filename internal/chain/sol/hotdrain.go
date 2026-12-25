@@ -227,7 +227,7 @@ func (a *Adapter) NextDrainStep(ctx context.Context, shardPart, oldAddr, succAdd
 		}
 		// the last owner of the account landed and the node still shows the value it signed: the node lags, a version may still be on its way
 		var last string
-		if err := a.pool.QueryRow(ctx, `SELECT nonce_value FROM sol_nonce_allocations WHERE chain=$1 AND address=$2 AND status IN ('confirmed','cancelled') ORDER BY id DESC LIMIT 1`,
+		if err := a.pool.QueryRow(ctx, `SELECT nonce_value FROM sol_nonce_allocations WHERE chain=$1 AND address=$2 AND status IN ('confirmed','cancelled','abandoned') ORDER BY id DESC LIMIT 1`,
 			a.cfg.Chain, Address(na)).Scan(&last); err == nil && last == Address(st.Value) {
 			rep.Wait = fmt.Sprintf("the node still shows the value the last owner of pool account %d signed", i)
 			return nil, rep, nil

@@ -25,6 +25,7 @@ const (
 	ResolutionSettledAsPaid = "settled_as_paid" // a version of the owner's own send settled first: it settled as paid, nothing voided
 	ResolutionRefused       = "refused"         // the zone refused the cancel, or it could not be built: the owner stays parked
 	ResolutionExpired       = "expired"
+	ResolutionAbandoned     = "abandoned" // PC2: a named foreign S at depth consumed what every version needed; the owner ended, its holds released
 )
 
 // ErrParkedVerdict: the zone's verdict on a parked_release is missing, refused, or does not verify; nothing is applied on it.

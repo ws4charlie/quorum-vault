@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +31,7 @@ type pkRun struct {
 	renew     []custody.ResolutionCancel // what EnqueueResolutionCancel answers in the renewal loop, in order (the last repeats); none: final
 	first     []custody.ResolutionCancel // what it answers to the start's one real try, in order (the last repeats); none: NoTrack (EnqueueCancel)
 	jobs      map[string]string          // WaitJob's answer per job ("done", "rejected", "gateway"), else job
+	abandon   []custody.AbandonOutcome   // PC2: what ReleaseAbandon answers, in order (the last repeats)
 }
 
 type pkResult struct {
@@ -212,6 +214,19 @@ func (o pkRun) run(t *testing.T) pkResult {
 		})
 	}
 	reg("TrueUp", func(context.Context, string) (bool, error) { return true, nil })
+	na := 0
+	reg("ReleaseAbandon", func(context.Context, string) (custody.AbandonOutcome, error) {
+		mu.Lock()
+		k := min(na, len(o.abandon)-1)
+		na++
+		mu.Unlock()
+		out := o.abandon[k]
+		rec("ReleaseAbandon:" + out.Status)
+		if out.Status == custody.ResolutionAbandoned {
+			rec("End:" + custody.ResolutionAbandoned) // ReleaseAbandon ends the resolution in its own transaction
+		}
+		return out, nil
+	})
 	env.ExecuteWorkflow(ParkedResolveWorkflow, ParkedInput{ChangeID: "c1", T: Timings{SignTimeout: time.Second, StuckAfter: time.Hour, MaxReplacements: 0, HotPoll: time.Second}})
 	if !env.IsWorkflowCompleted() {
 		t.Fatal("workflow did not complete")
@@ -527,4 +542,58 @@ func TestParkedResolveRestartAfterTheRelease(t *testing.T) {
 			})
 		}
 	}
+}
+
+// PC2: an abandon releases only through ReleaseAbandon (the third check, then one transaction); it never enqueues a cancel, never voids through the
+// cancel's release; a wait waits, a refusal or "ours" ends refused saying why, and a send of ours that settles meanwhile settles as paid.
+func TestParkedResolveAbandon(t *testing.T) {
+	ab := func(st string, why string) custody.AbandonOutcome {
+		return custody.AbandonOutcome{Status: st, Why: why}
+	}
+	st := custody.ResolutionState{OwnerKind: "withdrawal", OwnerID: "o1", Part: "p", Open: true, Resolving: true, OwnerStatus: "broadcast", Action: "abandon"}
+	none := func(t *testing.T, r pkResult) {
+		t.Helper()
+		for _, c := range r.calls {
+			if strings.HasPrefix(c, "EnqueueCancel") || strings.HasPrefix(c, "First:") || strings.HasPrefix(c, "Renew:") || strings.HasPrefix(c, "Broadcast") {
+				t.Fatalf("an abandon ran the cancel path: %v", r.calls)
+			}
+		}
+		if rel := releases(r.calls); len(rel) != 0 {
+			t.Fatalf("an abandon released through the cancel's release: %v", rel)
+		}
+	}
+	t.Run("released", func(t *testing.T) {
+		r := pkRun{kind: "withdrawal", st: st, abandon: []custody.AbandonOutcome{ab(custody.ResolutionAbandoned, "abandoned: s1")}}.run(t)
+		if r.err != nil || r.status != "" || !slices.Contains(r.calls, "End:abandoned") {
+			t.Fatalf("%+v", r)
+		}
+		none(t, r)
+	})
+	t.Run("waits, then released", func(t *testing.T) {
+		r := pkRun{kind: "withdrawal", st: st, abandon: []custody.AbandonOutcome{ab(custody.AbandonWait, "node"), ab(custody.AbandonWait, "depth"), ab(custody.ResolutionAbandoned, "")}}.run(t)
+		if r.err != nil || len(slices.DeleteFunc(slices.Clone(r.calls), func(c string) bool { return c != "ReleaseAbandon:wait" })) != 2 || !slices.Contains(r.calls, "End:abandoned") {
+			t.Fatalf("%+v", r)
+		}
+		none(t, r)
+	})
+	t.Run("refused at the third check", func(t *testing.T) {
+		r := pkRun{kind: "withdrawal", st: st, abandon: []custody.AbandonOutcome{ab(custody.AbandonRefused, "S is no longer in block b1 (a reorg)")}}.run(t)
+		if r.status != custody.ResolutionRefused || !strings.Contains(r.result, "re-check failed: S is no longer in block b1") {
+			t.Fatalf("%+v", r)
+		}
+		none(t, r)
+	})
+	t.Run("ours: refused, settle as", func(t *testing.T) {
+		r := pkRun{kind: "withdrawal", st: st, abandon: []custody.AbandonOutcome{{Status: custody.AbandonOurs, TxID: "t9", Why: "ours: settle as t9 (attempt cancel:withdrawal:o1:a1)"}}}.run(t)
+		if r.status != custody.ResolutionRefused || !strings.HasPrefix(r.result, "ours: settle as t9") {
+			t.Fatalf("%+v", r)
+		}
+		none(t, r)
+	})
+	t.Run("a send of ours settles while it waits: settled as paid", func(t *testing.T) {
+		r := pkRun{kind: "withdrawal", st: st, owner: []string{"pending", "send_settled"}, abandon: []custody.AbandonOutcome{ab(custody.AbandonWait, "depth")}}.run(t)
+		if r.status != custody.ResolutionSettledAsPaid {
+			t.Fatalf("%+v", r)
+		}
+	})
 }

@@ -82,6 +82,9 @@ func kafkaBrokers() string {
 // mpcMode reports whether the hot keys are two-party MPC keys (QV_CUSTODY_SIGNER=mpc) instead of HSM keys (hsm, the default).
 func mpcMode() bool { return os.Getenv("QV_CUSTODY_SIGNER") == "mpc" }
 
+// useMPC says whether this system's hot keys are MPC keys: mpcMode, unless the test asks for HSM keys (opts.hsm).
+func useMPC(o opts) bool { return mpcMode() && !o.hsm }
+
 // teeMode reports whether the three parties run in the SIMULATED enclave run mode (QV_CUSTODY_TEE=sim, with QV_CUSTODY_SIGNER=mpc): parties built
 // with -tags teesim on the attested sealer, one broker each (e2e/mpcstack/tee.go, docs/runbooks/tee-broker.md). Any mpc test runs in it.
 func teeMode() bool { return mpcMode() && os.Getenv("QV_CUSTODY_TEE") == "sim" }
@@ -188,6 +191,12 @@ type opts struct {
 	// business config and the zone sign x402 authorizations of USDT on shard 1 (two shards at least), which is a Gate-governed wallet (gateDemoWallet), and the zone has two
 	// operators (op1, op2) to sign its gate setting. The test signs and applies that setting itself (gate_test.go).
 	gate bool
+	// parked (PC2) turns on the core's console (org e2e-org) and parked_resolution (POST /v2/parked/..., the ParkedResolve workflow), and makes alice and
+	// bob Ed25519 zone operators (change_org e2e-org, s.woKeys) whose approvals the zone verifies, as the Bitcoin suite's console option does.
+	parked bool
+	// hsm keeps the hot keys in SoftHSM (the hsm backend) even when QV_CUSTODY_SIGNER=mpc, and records their HSM key ids (s.hsmKeys): a test that must
+	// sign a transaction of the hot key itself (PC2's abandon: S, "what a stolen key does") does it with a real signature, never an impersonation.
+	hsm bool
 }
 
 // routeOpts are the health rules of the mpc_route section (zero: the gateway's defaults).
@@ -302,6 +311,9 @@ type system struct {
 	dir     string
 	approv  map[string]ed25519.PrivateKey
 	ops     map[string]ed25519.PrivateKey          // the zone operators (opts.keysets)
+	woKeys  map[string]ed25519.PrivateKey          // opts.parked: the zone operators alice and bob
+	hsmKeys []string                               // the hot keys' HSM key ids, hex (HSM mode)
+	coreEnv []string                               // opts.parked: the core's console environment
 	wa      map[string]*webauthntest.Authenticator // SIMULATED WebAuthn approvers (software authenticators)
 
 	svc *custody.Service
@@ -433,7 +445,7 @@ func newSystem(t *testing.T, o opts) *system {
 		s.base = evmtest.Anvil(t, evmtest.BaseSepoliaChainID)
 	}
 
-	if mpcMode() { // the two parties take about a second to boot: they start now, while the databases and the chain are set up, and are waited for below
+	if useMPC(o) { // the two parties take about a second to boot: they start now, while the databases and the chain are set up, and are waited for below
 		s.mpc = mpcstack.Start3(t, filepath.Join(dir, "mpc"), mpcBin, mpcstack.Opts{Proxy: o.mpcProxy, TEE: teeOptsFor(o)})
 		s.tm.Phase("mpc-start")
 	}
@@ -480,7 +492,7 @@ func newSystem(t *testing.T, o opts) *system {
 	signers := map[string]gateway.SignerFile{}
 	var keys []struct{ id, pub string }
 	var mpcShards []mpcstack.Shard
-	if mpcMode() {
+	if useMPC(o) {
 		s.mpc.WaitReady(60 * time.Second)
 		s.tm.Phase("mpc-wait")
 		s.mpc.DKG()
@@ -503,6 +515,7 @@ func newSystem(t *testing.T, o opts) *system {
 			t.Cleanup(func() { tok.DestroyPrivateKey(context.Background(), id) })
 			s.shardAddr = append(s.shardAddr, common.HexToAddress(k.Address))
 			keys = append(keys, struct{ id, pub string }{hex.EncodeToString(k.HSMKeyID), hex.EncodeToString(k.PublicKey)})
+			s.hsmKeys = append(s.hsmKeys, hex.EncodeToString(k.HSMKeyID))
 			s.fundETH(s.shardAddr[i], eth(0)) // exists, empty; funded below with the ledger entry
 		}
 	}
@@ -592,6 +605,19 @@ func newSystem(t *testing.T, o opts) *system {
 		cf.Chain.L1Fee = "none" // anvil keeps the chain id but never reports an OP-stack l1Fee (docs/limits.md)
 		cf.Chain.X402 = map[string]custody.X402File{"USDT": {Name: "USDC", Version: "2", MaxWindowSeconds: 600, PerPaymentLimit: "500000", Shard: gateDemoShard}}
 	}
+	var verdictPath string
+	if o.parked {
+		pub, priv, _ := ed25519.GenerateKey(rand.Reader) // a mock verdict key: a fresh seed in the test's temp dir, never in the repo
+		verdictPath = filepath.Join(s.dir, "verdict.key")
+		if err := os.WriteFile(verdictPath, []byte(hex.EncodeToString(priv.Seed())+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cf.Reconcile.Interval = "1h"
+		cf.WriteoffVerdictKeys = []custody.VerdictKeyFile{{Kid: "e2e-zone-1", PublicKey: hex.EncodeToString(pub)}}
+		cf.ParkedResolution = true
+		s.coreEnv = []string{"QV_CONSOLE=1", "QV_CONSOLE_ORG=e2e-org", "QV_CONSOLE_ORIGINS=http://127.0.0.1:9", "QV_APPROVAL_PAGE_ORIGIN=http://127.0.0.1:8",
+			"QV_CONSOLE_RECONCILE_INTERVAL=0"}
+	}
 	s.cf = cf
 	s.cfgPath = filepath.Join(s.dir, "custody.json")
 	writeJSON(t, s.cfgPath, cf)
@@ -613,7 +639,7 @@ func newSystem(t *testing.T, o opts) *system {
 		for i := range s.shardAddr {
 			p := s.cfg.PartitionKey(sym, i).String()
 			hot[p] = s.shardAddr[i].Hex()
-			if mpcMode() {
+			if useMPC(o) {
 				signers[p] = s.mpc.GatewaySigner(mpcShards[i])
 			} else {
 				signers[p] = gateway.SignerFile{Token: "quorumvault", KeyID: keys[i].id, PublicKey: keys[i].pub}
@@ -659,7 +685,7 @@ func newSystem(t *testing.T, o opts) *system {
 		}
 		gf.Chains[s.chainName] = c
 	}
-	if mpcMode() && o.route != nil {
+	if useMPC(o) && o.route != nil {
 		gf.MPCRoute = s.mpc.RouteFile(o.route.interval, o.route.failCount, o.route.window, o.route.recoverCount)
 	}
 	if o.approvalWeb {
@@ -683,10 +709,23 @@ func newSystem(t *testing.T, o opts) *system {
 		c.DrainsPerHour = &perHour
 		gf.Chains[s.chainName] = c
 	}
+	if o.parked {
+		if gf.Operators == nil {
+			gf.Operators = &gateway.OperatorsFile{Keys: map[string]gateway.OperatorFile{}, MinOperators: 2}
+		}
+		s.woKeys = map[string]ed25519.PrivateKey{}
+		for _, who := range []string{"alice", "bob"} {
+			pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+			s.woKeys[who] = priv
+			gf.Operators.Keys["wo-"+who] = gateway.OperatorFile{PublicKey: hex.EncodeToString(pub), Identity: who}
+		}
+		gf.ChangeOrg = "e2e-org"
+		gf.WriteoffVerdictKey = &gateway.VerdictKeyFile{Kid: "e2e-zone-1", PrivateKeyFile: verdictPath}
+	}
 	s.gf = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")
 	writeJSON(t, s.gwPath, gf)
-	if mpcMode() {
+	if useMPC(o) {
 		// The cosigner (party B's authorizer) has its own copy of the signing-zone rules, without any signer entries, and
 		// its own replay-guard database. It also reads the gateway's guard to see what the gateway reserved.
 		cf2 := gf
@@ -792,7 +831,7 @@ func signTimeout(o opts) string {
 	if o.signTimeout != "" {
 		return o.signTimeout
 	}
-	if mpcMode() {
+	if useMPC(o) {
 		return sd(5 * time.Second)
 	}
 	return "3s"
@@ -952,7 +991,7 @@ func (s *system) startCore() {
 	if s.o.gate { // as the qv-business chart does with agentgate.enabled: AgentGate's certificate joins the core's service allow-list
 		args = append(args, "-service-allow", "business/guardian,business/worker,business/agentgate")
 	}
-	s.core = s.spawn("qv-core", nil, append(args, pkitest.CoreArgs()...)...)
+	s.core = s.spawn("qv-core", s.coreEnv, append(args, pkitest.CoreArgs()...)...)
 	s.apiURL = "https://" + addr
 	s.waitFor(30*time.Second, "qv-core listening", func() bool {
 		resp, err := pkitest.PeopleClient().Get(s.apiURL + "/v2/reconcile")

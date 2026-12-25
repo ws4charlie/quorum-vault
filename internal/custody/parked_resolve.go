@@ -47,6 +47,10 @@ var ErrParkedOff = errors.New("custody: parked resolution is off on this core (p
 // ParkedReleaseRequest is a proposal of POST /v2/parked/{owner_kind}/{id}/{action}.
 type ParkedReleaseRequest struct {
 	OwnerKind, OwnerID, Action, Note, RequestedBy, IdempotencyKey string
+	// PC2, abandon only: the incident (required when S is of no owner of ours), the proposer's hint of S and its block (checked by the same rules,
+	// never trusted alone), and the height a bounded Bitcoin scan resumes from (Gate item 8).
+	Incident, Spender, Block string
+	From                     uint64
 }
 
 // parkedOwner is what the core reads of an owner for a resolution.
@@ -74,7 +78,7 @@ type ownerSpec struct {
 
 var ownerSpecs = map[string]ownerSpec{
 	"withdrawal":         {"withdrawals", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
-	OwnerKindBatch:       {"btc_batches", "reason", "partition_id", []string{"confirmed", "cancelled", "discarded"}},
+	OwnerKindBatch:       {"btc_batches", "reason", "partition_id", []string{"confirmed", "cancelled", "discarded", "abandoned"}},
 	"sweep":              {"sweeps", "failure_reason", "to_partition_id", []string{"confirmed", "failed"}},
 	OwnerKindToCold:      {"cold_moves", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
 	OwnerKindConsolidate: {"consolidations", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
@@ -137,8 +141,8 @@ func (s *Service) cancelResolvable(o parkedOwner) error {
 }
 
 // RequestParkedRelease proposes a parked_release change for one parked owner of this core's chain (the route only proposes; nothing moves before people
-// approve it, the zone verifies the approvals and the apply runs). Refused: the flag off (ErrParkedOff), abandon ("not yet (PC2)"), an owner that is not
-// parked, is being resolved, is a batch member (use reject), or is parked for a reason PC1 does not cancel ("not resolvable: <reason>"), and a second
+// approve it, the zone verifies the approvals and the apply runs). Refused: the flag off (ErrParkedOff), an owner that is not
+// parked, is being resolved, is a batch member (use reject), or is parked for a reason its action does not resolve ("not resolvable: <reason>"), and a second
 // live proposal for the same owner. The same requester and Idempotency-Key with the same body return the stored change (created false).
 func (s *Service) RequestParkedRelease(ctx context.Context, r ParkedReleaseRequest) (Change, bool, error) {
 	if !s.Cfg.ParkedResolution {
@@ -153,7 +157,6 @@ func (s *Service) RequestParkedRelease(ctx context.Context, r ParkedReleaseReque
 	switch r.Action {
 	case change.ParkedActionCancel:
 	case change.ParkedActionAbandon:
-		return Change{}, false, fmt.Errorf("%w: abandon: not yet (PC2)", ErrNotPending)
 	default:
 		return Change{}, false, &InvalidChange{"action", "must be " + change.ParkedActionCancel + " or " + change.ParkedActionAbandon}
 	}
@@ -167,12 +170,21 @@ func (s *Service) RequestParkedRelease(ctx context.Context, r ParkedReleaseReque
 	if err != nil {
 		return Change{}, false, err
 	}
-	if err := s.cancelResolvable(o); err != nil {
-		return Change{}, false, err
-	}
 	ow := o.owner()
 	p := change.ParkedRelease{OwnerKind: o.kind, OwnerID: o.id, Chain: s.Cfg.Chain, Action: r.Action, Reason: o.reason,
 		Tracks: []string{string(OwnerTrack(ow)), string(CancelTrack(ow))}, Note: r.Note, RequestedBy: r.RequestedBy}
+	if r.Action == change.ParkedActionAbandon {
+		// PC2 R4: the proof is computed now and is part of what the approvers sign and the zone verifies
+		if err := s.abandonResolvable(o); err != nil {
+			return Change{}, false, err
+		}
+		if p.Proof, err = s.proposeAbandon(ctx, o, r); err != nil {
+			return Change{}, false, err
+		}
+		p.Incident = strings.TrimSpace(r.Incident)
+	} else if err := s.cancelResolvable(o); err != nil {
+		return Change{}, false, err
+	}
 	payload, err := json.Marshal(p)
 	if err != nil {
 		return Change{}, false, err
@@ -215,7 +227,13 @@ func (s *Service) RequestParkedRelease(ctx context.Context, r ParkedReleaseReque
 func (s *Service) ApplyParkedRelease(ctx context.Context, id string) (string, error) {
 	var outcome, why string
 	var p change.ParkedRelease
-	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+	// PC2 R5: an abandon's evidence is checked again against the chain before the transaction (no chain call under the locks); the transaction then
+	// applies it only if the owner is still parked with the snapshot. A chain that cannot answer changes nothing (awaiting_chain).
+	abWait, abWhy, err := s.recheckAbandonForApply(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		outcome, why = "", ""
 		c, err := s.lockChange(ctx, tx, id)
 		if err != nil {
@@ -257,8 +275,12 @@ func (s *Service) ApplyParkedRelease(ctx context.Context, id string) (string, er
 				reason, why = d.reason, d.why
 			}
 		}
-		if why == "" && p.Action != change.ParkedActionCancel {
-			why = "abandon: not yet (PC2)"
+		if why == "" && p.Action == change.ParkedActionAbandon {
+			if abWait != "" {
+				outcome = ParkedAwaitingChain
+				return nil
+			}
+			why = abWhy
 		}
 		if why == "" {
 			o, err := s.loadParkedOwner(ctx, tx, p.OwnerKind, p.OwnerID, true)
@@ -269,6 +291,10 @@ func (s *Service) ApplyParkedRelease(ctx context.Context, id string) (string, er
 				return err
 			case o.reason != p.Reason:
 				reason, why = "parked_snapshot_changed", "the owner's reason is no longer the one approved: "+o.reason
+			case p.Action == change.ParkedActionAbandon:
+				if rerr := s.abandonResolvable(o); rerr != nil {
+					why = rerr.Error()
+				}
 			default:
 				if rerr := s.cancelResolvable(o); rerr != nil {
 					why = rerr.Error()

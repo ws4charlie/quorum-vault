@@ -313,7 +313,7 @@ func (a *Adapter) takeSlot(ctx context.Context, tx pgx.Tx, kind, id, partitionID
 		value := Address(st.Value)
 		// The last owner of this account landed and the node still shows the value it signed: the node lags. Wait for it to catch up.
 		var last string
-		if err := tx.QueryRow(ctx, `SELECT nonce_value FROM sol_nonce_allocations WHERE chain=$1 AND address=$2 AND status IN ('confirmed','cancelled')
+		if err := tx.QueryRow(ctx, `SELECT nonce_value FROM sol_nonce_allocations WHERE chain=$1 AND address=$2 AND status IN ('confirmed','cancelled','abandoned')
 			ORDER BY id DESC LIMIT 1`, a.cfg.Chain, addr).Scan(&last); err == nil && last == value {
 			continue
 		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {

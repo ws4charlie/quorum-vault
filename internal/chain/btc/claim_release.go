@@ -76,6 +76,32 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 		}
 		return ClaimRelease{}, fmt.Errorf("%w: settled at height %d, the tip is %d, the safe depth %d", ErrNotDeepEnough, h, tip, a.cfg.Confirmations)
 	}
+	p, err := DecodePayload(raw)
+	if err != nil {
+		return ClaimRelease{}, err
+	}
+	return a.buildRelease(ctx, tx, intentID, ownerKind, p.Inputs[0])
+}
+
+// BuildAbandonRelease is the release cancel of an intent whose owner was abandoned (PC2 option C): no version settled, but S, a transaction that is
+// none of them, consumed the anchor at depth. The caller has checked that the owner's abandon ended and re-checked S at depth (custody). version is one
+// of the owner's anchored payloads: its input 0 is the anchor, which must be consumed (the outpoint S spent).
+func (a *Adapter) BuildAbandonRelease(ctx context.Context, tx pgx.Tx, intentID, ownerKind string, version []byte, consumed string) (ClaimRelease, error) {
+	if err := a.refreshCaps(ctx); err != nil {
+		return ClaimRelease{}, err
+	}
+	p, err := DecodePayload(version)
+	if err != nil {
+		return ClaimRelease{}, err
+	}
+	if len(p.Inputs) == 0 || opOf(p.Inputs[0]) != consumed {
+		return ClaimRelease{}, fmt.Errorf("btc: intent %s: the abandon consumed %s, not the anchor of its versions", intentID, consumed)
+	}
+	return a.buildRelease(ctx, tx, intentID, ownerKind, p.Inputs[0])
+}
+
+// buildRelease builds the release cancel: the anchor alone, back to its shard.
+func (a *Adapter) buildRelease(ctx context.Context, tx pgx.Tx, intentID, ownerKind string, anchor PayloadInput) (ClaimRelease, error) {
 	held, err := a.heldBy(ctx, tx, intentID, false)
 	if err != nil {
 		return ClaimRelease{}, err
@@ -90,11 +116,6 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	if err != nil {
 		return ClaimRelease{}, err
 	}
-	p, err := DecodePayload(raw)
-	if err != nil {
-		return ClaimRelease{}, err
-	}
-	anchor := p.Inputs[0]
 	sh, err := a.cancelShard(ctx, tx, ownerKind, anchor)
 	if err != nil {
 		return ClaimRelease{}, err
