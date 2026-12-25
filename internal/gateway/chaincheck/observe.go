@@ -32,9 +32,10 @@ type Observer struct {
 	total       map[Reason]uint64
 	mismatch    map[Reason]uint64
 	unavailable bool
-	// lagSince is when this party's node first answered missing or too_few_confirmations for an outpoint (since its last other answer): the start of
-	// that outpoint's lag_grace. In memory: a restart starts the clock again, so the grace can only grow, never past the job's own expiry.
-	lagSince map[string]time.Time
+	// lagSince (enforce only) is when this party's node first answered missing or too_few_confirmations for an outpoint, and for which owner (the
+	// intent): the start of that outpoint's lag_grace. Another answer, the end of the grace (a final verdict), or another owner asking after the grace
+	// drops or restarts it. In memory: a restart starts the clock again, so the grace can only grow, never past the job's own expiry.
+	lagSince map[string]lagClock
 	now      func() time.Time
 }
 
@@ -44,7 +45,7 @@ func NewObserver(party string, cfg Config, node Node, log *slog.Logger) *Observe
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	return &Observer{party: party, cfg: cfg, node: node, log: log.With("chain_check_party", party), total: map[Reason]uint64{}, mismatch: map[Reason]uint64{},
-		lagSince: map[string]time.Time{}, now: time.Now}
+		lagSince: map[string]lagClock{}, now: time.Now}
 }
 
 // SetClock replaces the observer's clock (tests).
@@ -150,6 +151,18 @@ func (o *Observer) Evaluate(ctx context.Context, inputs []Input) []Result {
 // result counts in qv_zone_chain_check_total; only a final mismatch counts in qv_zone_chain_check_mismatch_total and is an ALERT line. The log line of
 // a result that is not ok says what the decider does with it in this mode.
 func (o *Observer) Record(job string, results []Result) []Result {
+	return o.RecordFor(job, job, results)
+}
+
+// lagClock is one outpoint's lag_grace: since when, for which owner.
+type lagClock struct {
+	since time.Time
+	owner string
+}
+
+// RecordFor is Record with the owner of the lag clock: the intent the job belongs to (its retries come back as the same intent). Another owner that
+// asks after an outpoint's grace has ended gets a fresh grace.
+func (o *Observer) RecordFor(job, owner string, results []Result) []Result {
 	if !o.Active() {
 		return results
 	}
@@ -157,17 +170,13 @@ func (o *Observer) Record(job string, results []Result) []Result {
 	out := make([]Result, len(results))
 	for i, r := range results {
 		in := r.Input
-		r = o.judge(r)
+		r = o.judge(r, owner)
 		out[i] = r
 		switch {
 		case r.Reason == ResultOK || r.Reason == ResultExempt:
 			o.log.Debug("zone chain check passed", "job", job, "outpoint", in.Outpoint(), "result", string(r.Reason))
 		case r.Pending:
-			what := "observe: not refused"
-			if enforce {
-				what = "enforce: retried"
-			}
-			o.log.Warn("zone chain check: the party's node may be behind ("+what+" until lag_grace ends)", "job", job, "outpoint", in.Outpoint(),
+			o.log.Warn("zone chain check: the party's node may be behind (enforce: retried until lag_grace ends)", "job", job, "outpoint", in.Outpoint(),
 				"result", string(r.Reason), "final_at", r.FinalAt.UTC().Format(time.RFC3339), "error", r.Err.Error())
 		case r.Reason == ChainUnavailable:
 			msg := "zone chain check: the party's node cannot answer"
@@ -189,6 +198,8 @@ func (o *Observer) Record(job string, results []Result) []Result {
 			what := "observe: not refused"
 			if enforce {
 				what = "enforce: refused"
+			} else if Lagging(r.Reason) {
+				what = "observe: not refused; the node may be behind"
 			}
 			o.log.Error("ALERT zone chain check mismatch ("+what+")", "job", job, "outpoint", in.Outpoint(), "anchor", in.Anchor,
 				"result", string(r.Reason), "error", r.Err.Error())
@@ -197,8 +208,9 @@ func (o *Observer) Record(job string, results []Result) []Result {
 	return out
 }
 
-// judge counts r and decides Pending from the outpoint's lag clock.
-func (o *Observer) judge(r Result) Result {
+// judge counts r and, in enforce, decides Pending from the outpoint's lag clock. In observe a lag answer is a mismatch at once: the job signs and
+// never comes back, so a grace would never end and the signal would never show.
+func (o *Observer) judge(r Result, owner string) Result {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	op := r.Input.Outpoint()
@@ -211,23 +223,26 @@ func (o *Observer) judge(r Result) Result {
 	default:
 		o.unavailable = false // the node answered
 	}
-	if Lagging(r.Reason) {
-		since, ok := o.lagSince[op]
-		if !ok {
-			since = now
-			o.lagSince[op] = since
+	switch {
+	case Lagging(r.Reason) && o.cfg.Mode == ModeEnforce:
+		c, ok := o.lagSince[op]
+		if !ok || (c.owner != owner && !now.Before(c.since.Add(o.cfg.LagGrace))) {
+			c = lagClock{since: now, owner: owner} // the first lag, or another owner after the grace: a fresh grace
+			o.lagSince[op] = c
 		}
-		if end := since.Add(o.cfg.LagGrace); now.Before(end) {
+		if end := c.since.Add(o.cfg.LagGrace); now.Before(end) {
 			r.Pending, r.FinalAt = true, end
+		} else {
+			delete(o.lagSince, op) // final: a later lag starts its own grace
 		}
-	} else if r.Reason != ChainUnavailable && r.Reason != ChainRecheck {
-		delete(o.lagSince, op) // the node gave another answer: a later lag starts its own clock
+	case r.Reason != ChainUnavailable && r.Reason != ChainRecheck:
+		delete(o.lagSince, op) // the node gave another answer (found, deep enough, or a mismatch): a later lag starts its own clock
 	}
 	if !r.Pending && slices.Contains(Mismatches, r.Reason) {
 		o.mismatch[r.Reason]++
 	}
-	for k, t := range o.lagSince { // forget clocks long past their grace (a job that never came back)
-		if now.Sub(t) > 4*o.cfg.LagGrace+time.Hour {
+	for k, c := range o.lagSince { // forget clocks of jobs that never came back
+		if now.Sub(c.since) > o.cfg.LagGrace+time.Hour {
 			delete(o.lagSince, k)
 		}
 	}

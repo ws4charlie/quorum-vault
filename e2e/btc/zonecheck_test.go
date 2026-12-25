@@ -103,9 +103,10 @@ func (s *system) waitSynced(n partyNode) {
 	})
 }
 
-// chainCheckFile is the btc_chain_check section of the party whose node this is: mode observe, the anchor at 2 confirmations (the core spends at 2).
+// chainCheckFile is the btc_chain_check section of the party whose node this is: mode observe, the anchor at 2 confirmations (the core spends at 2),
+// budget 5s (budget + the lane's sign_timeout 20s stays under its 30s lease: gateway.CheckChainCheckLease).
 func (n partyNode) chainCheckFile() *chaincheck.File {
-	return &chaincheck.File{Mode: "observe", RPCURL: n.url, RPCAuthFile: n.auth, AnchorMinConf: 2, InputMinConf: 1, Timeout: "5s"}
+	return &chaincheck.File{Mode: "observe", RPCURL: n.url, RPCAuthFile: n.auth, AnchorMinConf: 2, InputMinConf: 1, Timeout: "5s", Budget: "5s"}
 }
 
 // zoneParty is one party's observer, built from that party's own config file as the process builds it.
@@ -288,8 +289,8 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 		s.waitSynced(p.node)
 		res := p.obs.Observe(s.ctx, w.ID, ins[:1])
 		want(p, res, chaincheck.Missing)
-		if !res[0].Pending { // within lag_grace (default 20m): a retry in enforce, not yet a mismatch
-			t.Fatalf("%s: missing not pending within lag_grace: %+v", p.name, res[0])
+		if res[0].Pending { // observe: a mismatch at once (the lag grace is enforce's only)
+			t.Fatalf("%s: missing pending in observe: %+v", p.name, res[0])
 		}
 	}
 	// 4. chain_unavailable: stop one party's node at a time. Only that party sees it (each checks its own node, none is shared); its process's probe raises
@@ -316,7 +317,7 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="chain_unavailable"} 1`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="script_mismatch"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="value_mismatch"} 1`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 0`, p.name), // pending within lag_grace
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 1`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="script_mismatch"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="too_few_confirmations"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_unavailable{party=%q} 1`, p.name),

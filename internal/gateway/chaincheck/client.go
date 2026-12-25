@@ -115,21 +115,23 @@ type rpcError struct {
 
 // call makes one JSON-RPC call. A 401 answer reads the auth file again and, when the credentials in it changed, repeats the call once with them.
 func (c *Client) call(ctx context.Context, out any, method string, params ...any) error {
-	err := c.call1(ctx, out, method, params...)
+	user, pass := c.creds()
+	err := c.call1(ctx, out, method, user, pass, params...)
 	if !errors.Is(err, errUnauthorized) {
 		return err
 	}
-	changed, rerr := c.reloadAuth()
-	if rerr != nil {
+	if _, rerr := c.reloadAuth(); rerr != nil {
 		return fmt.Errorf("%w (and reading it again: %v)", err, rerr)
 	}
-	if !changed {
+	// Repeat once if the credentials now differ from the ones this request used: read again here, or by a concurrent call that met the same 401.
+	nu, np := c.creds()
+	if nu == user && np == pass {
 		return err
 	}
-	return c.call1(ctx, out, method, params...)
+	return c.call1(ctx, out, method, nu, np, params...)
 }
 
-func (c *Client) call1(ctx context.Context, out any, method string, params ...any) error {
+func (c *Client) call1(ctx context.Context, out any, method, user, pass string, params ...any) error {
 	if params == nil {
 		params = []any{}
 	}
@@ -141,7 +143,7 @@ func (c *Client) call1(ctx context.Context, out any, method string, params ...an
 	if err != nil {
 		return err
 	}
-	req.SetBasicAuth(c.creds())
+	req.SetBasicAuth(user, pass)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.hc.Do(req)
 	if err != nil {

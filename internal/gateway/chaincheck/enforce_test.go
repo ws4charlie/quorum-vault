@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -275,5 +276,121 @@ func TestRecordLagGrace(t *testing.T) {
 		&fakeNode{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if got = o0.Record("j", []Result{res(a, Missing)}); got[0].Pending {
 		t.Fatalf("lag_grace 0: %+v", got)
+	}
+}
+
+// Two calls meet the same 401 at once (VB4b-fix1 P3): the first to read the file again gets the new cookie; the second finds the file unchanged
+// since that read, but its own request used the old one, so it repeats too. Both succeed.
+func TestClientConcurrent401(t *testing.T) {
+	var arrived sync.WaitGroup
+	arrived.Add(2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, p, _ := r.BasicAuth()
+		if u == "__cookie__" && p == "first" {
+			arrived.Done()
+			arrived.Wait() // both calls in flight with the old cookie
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if p != "second" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"chain": "regtest", "blocks": 1, "headers": 1}, "error": nil, "id": 1})
+	}))
+	defer srv.Close()
+	auth := authFile(t, "__cookie__:first\n", 0o600)
+	c, err := NewClient(Config{RPCURL: srv.URL, RPCAuthFile: auth, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auth, []byte("__cookie__:second\n"), 0o600); err != nil { // the node restarted
+		t.Fatal(err)
+	}
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() { _, err := c.ChainInfo(context.Background()); errs <- err }()
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+}
+
+// In observe a lag answer (missing, too_few_confirmations) is a mismatch at once: counted, an ALERT line that says the node may be behind, never
+// Pending (the job signs and never comes back, so a grace would hide it). The same outpoint in enforce: 0 while pending, 1 when final (fix1a A2).
+func TestRecordLagBothModes(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	in := Input{Txid: txidA, ValueSats: 1, Script: scriptA}
+	res := []Result{{Input: in, Reason: Missing, Err: &Error{Reason: Missing, Outpoint: in.Outpoint()}}}
+	missing := func(o *Observer) string {
+		var m bytes.Buffer
+		o.WriteMetrics(&m)
+		for _, l := range strings.Split(m.String(), "\n") {
+			if strings.HasPrefix(l, `qv_zone_chain_check_mismatch_total{party="gateway",reason="missing"} `) {
+				return strings.TrimPrefix(l, `qv_zone_chain_check_mismatch_total{party="gateway",reason="missing"} `)
+			}
+		}
+		return "?"
+	}
+	for _, mode := range []Mode{ModeObserve, ModeEnforce} {
+		var logs bytes.Buffer
+		o := NewObserver("gateway", Config{Mode: mode, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second, Budget: time.Second, LagGrace: 20 * time.Minute},
+			&fakeNode{}, slog.New(slog.NewTextHandler(&logs, nil)))
+		o.SetClock(func() time.Time { return now })
+		got := o.Record("j", res)
+		if mode == ModeObserve {
+			if got[0].Pending || missing(o) != "1" || !strings.Contains(logs.String(), "ALERT zone chain check mismatch (observe: not refused; the node may be behind)") {
+				t.Fatalf("observe: pending=%v missing=%s\n%s", got[0].Pending, missing(o), logs.String())
+			}
+			continue
+		}
+		if !got[0].Pending || missing(o) != "0" || strings.Contains(logs.String(), "ALERT") {
+			t.Fatalf("enforce, first answer: pending=%v missing=%s\n%s", got[0].Pending, missing(o), logs.String())
+		}
+		now = now.Add(20 * time.Minute)
+		if got = o.Record("j", res); got[0].Pending || missing(o) != "1" || !strings.Contains(logs.String(), "ALERT zone chain check mismatch (enforce: refused)") {
+			t.Fatalf("enforce, after the grace: pending=%v missing=%s\n%s", got[0].Pending, missing(o), logs.String())
+		}
+	}
+}
+
+// The lag clock does not outlive its grace (VB4b-fix1 P3): after a final verdict, or when another intent asks after the grace of one that never came
+// back, the next lag gets a fresh grace. Lag, recover, lag again: Pending again.
+func TestRecordLagClockFresh(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	o := NewObserver("gateway", Config{Mode: ModeEnforce, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second, Budget: time.Second, LagGrace: 20 * time.Minute},
+		&fakeNode{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	o.SetClock(func() time.Time { return now })
+	in := Input{Txid: txidA, ValueSats: 1, Script: scriptA}
+	lag := []Result{{Input: in, Reason: Missing, Err: &Error{Reason: Missing, Outpoint: in.Outpoint()}}}
+	pending := func(job, owner string) bool { return o.RecordFor(job, owner, lag)[0].Pending }
+	// intent A lags and never comes back; B asks after A's grace: a fresh grace, not a refusal
+	if !pending("ja", "A") {
+		t.Fatal("A's first lag not pending")
+	}
+	now = now.Add(25 * time.Minute)
+	if !pending("jb", "B") {
+		t.Fatal("B, after A's grace ended: refused at once with no grace")
+	}
+	// B within its grace; then final for B once its grace ends; the final verdict drops the clock: C gets a fresh grace
+	now = now.Add(20 * time.Minute)
+	if pending("jb", "B") {
+		t.Fatal("B after its own grace still pending")
+	}
+	if !pending("jc", "B") {
+		t.Fatal("after the final verdict the clock was kept")
+	}
+	// lag, recover, lag again: Pending again
+	o.RecordFor("jc", "B", []Result{{Input: in, Reason: ResultOK}})
+	now = now.Add(time.Hour)
+	if !pending("jd", "D") {
+		t.Fatal("lag after recovery not pending")
+	}
+	// another intent within the first one's grace shares the outpoint's clock
+	now = now.Add(15 * time.Minute)
+	if r := o.RecordFor("je", "E", lag)[0]; !r.Pending || !r.FinalAt.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("E within D's grace: %+v", r)
 	}
 }
