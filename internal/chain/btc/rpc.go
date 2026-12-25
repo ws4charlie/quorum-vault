@@ -90,9 +90,11 @@ type Tx struct {
 	Vout []Output `json:"vout"`
 }
 
-// Vin is an input; a coinbase input has the Coinbase field set.
+// Vin is an input; a coinbase input has the Coinbase field set, any other the outpoint it spends (PC2: the abandon proof names the spender).
 type Vin struct {
 	Coinbase string `json:"coinbase"`
+	Txid     string `json:"txid,omitempty"`
+	Vout     uint32 `json:"vout,omitempty"`
 }
 
 // Output is a transaction output. Value is the decimal BTC amount exactly as the node wrote it.
