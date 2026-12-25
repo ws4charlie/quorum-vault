@@ -17,6 +17,7 @@ import (
 //	qv_parked_oldest_seconds{chain}                 how long the oldest parked owner has been parked (since its row last changed; 0 with none)
 //	qv_btc_reserved_outputs_of_parked{chain,kind}   Bitcoin outputs reserved to a parked owner, restored ones (ResolveQuarantined) included
 //	qv_owner_stalled{chain,kind}                    open owners not parked, signing or broadcast, whose row has not changed for OwnerStalledAfter
+//	qv_parked_resolutions{chain,status}             parked resolutions by status (PC2: "abandoned" is the abandon outcome), every status at 0 from the first run
 
 // OwnerStalledAfter is the bound of qv_owner_stalled.
 const OwnerStalledAfter = 6 * time.Hour
@@ -56,7 +57,11 @@ type parkedChainMetrics struct {
 	oldest   float64
 	reserved map[string]int // kind
 	stalled  map[string]int // kind
+	resolved map[string]int // resolution status
 }
+
+// resolutionStatuses are the statuses of parked_resolutions (0065, 0066).
+var resolutionStatuses = []string{ResolutionOpen, ResolutionSettled, ResolutionSettledAsPaid, ResolutionRefused, ResolutionExpired, ResolutionAbandoned}
 
 var parkedGauge = struct {
 	sync.Mutex
@@ -65,7 +70,24 @@ var parkedGauge = struct {
 
 // parkedMetrics measures this chain's parked and stalled owners.
 func (s *Service) parkedMetrics(ctx context.Context) error {
-	m := parkedChainMetrics{owners: map[[2]string]int{}, reserved: map[string]int{}, stalled: map[string]int{}}
+	m := parkedChainMetrics{owners: map[[2]string]int{}, reserved: map[string]int{}, stalled: map[string]int{}, resolved: map[string]int{}}
+	rrows, err := s.Pool.Query(ctx, `SELECT status, count(*) FROM parked_resolutions WHERE chain=$1 GROUP BY status`, s.Cfg.Chain)
+	if err != nil {
+		return err
+	}
+	for rrows.Next() {
+		var st string
+		var n int
+		if err := rrows.Scan(&st, &n); err != nil {
+			rrows.Close()
+			return err
+		}
+		m.resolved[st] = n
+	}
+	rrows.Close()
+	if err := rrows.Err(); err != nil {
+		return err
+	}
 	now := s.Now()
 	stalledBefore := now.Add(-OwnerStalledAfter)
 	for _, kind := range parkedKinds() {
@@ -151,6 +173,13 @@ func writeParkedMetrics(w io.Writer) {
 			if n, ok := parkedGauge.byChain[c].reserved[k]; ok {
 				fmt.Fprintf(w, "qv_btc_reserved_outputs_of_parked{chain=%q,kind=%q} %d\n", c, k, n)
 			}
+		}
+	}
+	fmt.Fprintln(w, "# HELP qv_parked_resolutions Parked resolutions by status (abandoned: the abandon outcome), at the last Reconcile run.")
+	fmt.Fprintln(w, "# TYPE qv_parked_resolutions gauge")
+	for _, c := range chains {
+		for _, st := range resolutionStatuses {
+			fmt.Fprintf(w, "qv_parked_resolutions{chain=%q,status=%q} %d\n", c, st, parkedGauge.byChain[c].resolved[st])
 		}
 	}
 	fmt.Fprintln(w, "# HELP qv_owner_stalled Open owners, not parked, signing or broadcast, whose row has not changed for 6 hours, at the last Reconcile run.")

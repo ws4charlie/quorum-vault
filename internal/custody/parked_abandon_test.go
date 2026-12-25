@@ -27,7 +27,25 @@ type abChain struct {
 	calls                map[string]int
 	applied              []string // the change ids ApplyAbandonReservation ran for
 	failApply            bool
+	part                 string // the partition of the release cancel
 	gone                 map[string]error // BatchGone's answer per batch (PC0's proof for the batches a member was resent from); missing: gone
+}
+
+// option C: the claim release of the abandoned owner's intent (counted)
+func (c *abChain) BuildClaimRelease(context.Context, pgx.Tx, string) (btc.ClaimRelease, error) {
+	return btc.ClaimRelease{}, btc.ErrNoSettledVersion
+}
+func (c *abChain) ReleaseClaimed(context.Context, pgx.Tx, string) ([]string, error) {
+	c.calls["released"]++
+	return []string{"cc:1"}, nil
+}
+func (c *abChain) BuildAbandonRelease(_ context.Context, _ pgx.Tx, intent, kind string, version []byte, consumed string) (btc.ClaimRelease, error) {
+	c.calls["build_release"]++
+	if consumed != c.ev.Consumed || kind != "withdrawal" || len(version) == 0 {
+		return btc.ClaimRelease{}, fmt.Errorf("build_release: %s %s %q", kind, consumed, version)
+	}
+	return btc.ClaimRelease{Unsigned: chain.UnsignedTx{Chain: "btc-reg", Digest: []byte{1}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: c.part}},
+		PartitionID: c.part, To: "bcrt1qshard", Held: []string{"cc:1"}, OwnerKind: kind}, nil
 }
 
 func (c *abChain) BatchGone(_ context.Context, batch, _ string) error { return c.gone[batch] }
@@ -75,6 +93,7 @@ func newAbEnv(t *testing.T) *abEnv {
 	e := &abEnv{prEnv: newPrEnv(t), c: &abChain{calls: map[string]int{},
 		ev: chain.AbandonEvidence{Spender: "s1", Block: "b1", Height: 4990, Consumed: "aa:0"}}}
 	e.s.Chain = e.c
+	e.c.part = e.part
 	e.withdrawal("w1", "broadcast", reasonForeign, false)
 	if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
 		return e.s.Led.Hold(e.ctx, tx, ledger.HoldReq{ID: "wd-hold:w1", Account: custAcct("c1", e.s.Cfg.Chain, btc.Native), CounterAccount: wdAcct(e.s.Cfg.Chain, btc.Native),
@@ -258,6 +277,15 @@ func TestParkedAbandonApplyAndRelease(t *testing.T) {
 	}
 	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='parked.resolution_ended' AND payload->>'status'='abandoned'`) != 1 {
 		t.Fatal("no audit event")
+	}
+	// the abandon outcome is its own metric label
+	if err := e.s.parkedMetrics(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var w strings.Builder
+	writeParkedMetrics(&w)
+	if want := `qv_parked_resolutions{chain="` + e.s.Cfg.Chain + `",status="abandoned"} 1`; !strings.Contains(w.String(), want+"\n") {
+		t.Fatalf("missing %s in\n%s", want, w.String())
 	}
 	// a repeat (a restart after the release) changes nothing
 	if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != "" || len(e.c.applied) != 1 {
@@ -465,6 +493,71 @@ func TestParkedAbandonBatch(t *testing.T) {
 		}
 		if e.state("btc_batches", "B1") != "broadcast" || e.state("withdrawals", "m1") != "broadcast" || e.hold("m1") != "pending" {
 			t.Fatal("partly abandoned")
+		}
+	})
+}
+
+// PC2 option C (B5): the release cancel of an abandoned owner's intent is built only after the abandon ENDED, with S re-checked at depth at the build
+// and again before the held outputs become available.
+func TestParkedAbandonOptionC(t *testing.T) {
+	ended := func(t *testing.T) *abEnv {
+		t.Helper()
+		e := newAbEnv(t)
+		// the owner's send job of intent w1 (decided: the abandon does not wait for it)
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status) VALUES ('wd:w1:a1.0', $1, '1/0', $2, '{"ID":"w1"}', '\x01', '{"v":1}', 'done')`,
+			e.part, e.s.Cfg.Chain); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	release := func(e *abEnv) (ClaimRelease, error) { return e.s.ReleaseBTCClaim(e.ctx, "w1", "ops", "INC-11 option C") }
+	t.Run("before the abandon ended: no release", func(t *testing.T) {
+		e := ended(t)
+		if _, err := release(e); err == nil || e.c.calls["build_release"] != 0 {
+			t.Fatalf("built before the abandon ended: %v", err)
+		}
+	})
+	t.Run("after it ended: built with S re-checked, released with S re-checked", func(t *testing.T) {
+		e := ended(t)
+		cid := e.approved("k1")
+		if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+			t.Fatalf("%s %v", out, err)
+		}
+		if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != ResolutionAbandoned {
+			t.Fatalf("%+v %v", out, err)
+		}
+		n := e.c.calls["recheck"]
+		out, err := release(e)
+		if err != nil || out.State != "pending" || out.Job != "claim-release:w1:a1" || e.c.calls["recheck"] != n+1 || e.c.calls["build_release"] != 1 {
+			t.Fatalf("build: %+v %v (%v)", out, err, e.c.calls)
+		}
+		if _, err := e.s.Pool.Exec(e.ctx, `UPDATE sign_jobs SET status='done' WHERE id LIKE 'claim-release:w1:a1%'`); err != nil {
+			t.Fatal(err)
+		}
+		// S no longer holds: nothing becomes available
+		e.c.recheck = fmt.Errorf("%w: S is no longer in block b1 (a reorg)", chain.ErrAbandonRefused)
+		if _, err := release(e); err == nil || !strings.Contains(err.Error(), "no longer holds") || e.c.calls["released"] != 0 {
+			t.Fatalf("released with S gone: %v", err)
+		}
+		e.c.recheck = fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable)
+		if _, err := release(e); err == nil || !strings.Contains(err.Error(), "ask again later") || e.c.calls["released"] != 0 {
+			t.Fatalf("node down: %v", err)
+		}
+		e.c.recheck = nil
+		if out, err := release(e); err != nil || out.State != "released" || e.c.calls["released"] != 1 {
+			t.Fatalf("release: %+v %v", out, err)
+		}
+	})
+	t.Run("S no longer holds at the build: nothing enqueued", func(t *testing.T) {
+		e := ended(t)
+		cid := e.approved("k1")
+		e.s.ApplyParkedRelease(e.ctx, cid)
+		if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != ResolutionAbandoned {
+			t.Fatalf("%+v %v", out, err)
+		}
+		e.c.recheck = &chain.AbandonOursError{TxID: "r1", Version: "claim-release:w1:a1"}
+		if _, err := release(e); err == nil || e.c.calls["build_release"] != 0 || e.count(`SELECT count(*) FROM sign_jobs WHERE id LIKE 'claim-release:%'`) != 0 {
+			t.Fatalf("built: %v", err)
 		}
 	})
 }

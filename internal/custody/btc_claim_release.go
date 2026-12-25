@@ -11,7 +11,9 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
 
@@ -22,6 +24,11 @@ import (
 type btcClaimReleaser interface {
 	BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID string) (btc.ClaimRelease, error)
 	ReleaseClaimed(ctx context.Context, tx pgx.Tx, intentID string) ([]string, error)
+}
+
+// btcAbandonReleaser builds the release cancel of an intent whose owner was abandoned (PC2 option C).
+type btcAbandonReleaser interface {
+	BuildAbandonRelease(ctx context.Context, tx pgx.Tx, intentID, ownerKind string, version []byte, consumed string) (btc.ClaimRelease, error)
 }
 
 // ClaimReleaseTrack is the track of an intent's release cancel. Its jobs are "<track>:a<n>": a refused or failed one is followed by the next. The zone
@@ -62,6 +69,10 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			switch last.Status {
 			case signjob.StatusDone:
 				// Signed: the zone released the intent's claims (the gateway as it stored this signature, each cosigner as it admitted the cancel).
+				// PC2 option C: for an abandoned owner's intent, S is checked at depth again before anything becomes available.
+				if err := s.abandonReleaseCheck(ctx, tx, intentID); err != nil {
+					return err
+				}
 				if out.Outputs, err = cr.ReleaseClaimed(ctx, tx, intentID); err != nil {
 					return err
 				}
@@ -88,6 +99,21 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			}
 		}
 		rel, err := cr.BuildClaimRelease(ctx, tx, intentID)
+		if errors.Is(err, btc.ErrNoSettledVersion) {
+			// PC2 option C: no version settled, but the intent's owner was abandoned: S consumed the anchor at depth (checked again here)
+			if ab, ok, aerr := s.abandonedOwnerOfIntent(ctx, tx, intentID); aerr != nil {
+				return aerr
+			} else if ok {
+				if err := s.abandonReleaseCheck(ctx, tx, intentID); err != nil {
+					return err
+				}
+				ar, can := s.Chain.(btcAbandonReleaser)
+				if !can {
+					return fmt.Errorf("%w: chain %s cannot release an abandoned intent's claims", ErrInvalid, s.Cfg.Chain)
+				}
+				rel, err = ar.BuildAbandonRelease(ctx, tx, intentID, ab.kind, ab.version, ab.p.Proof.Consumed)
+			}
+		}
 		switch {
 		case errors.Is(err, btc.ErrNoSettledVersion):
 			return fmt.Errorf("%w: intent %s has no settled anchored send: a release cancel is only for an intent whose payment settled", ErrNotPending, intentID)
@@ -177,4 +203,83 @@ func lastTrackJob(ctx context.Context, tx pgx.Tx, t Track) (*signjob.Job, int, e
 		return nil, 0, err
 	}
 	return &j, n, nil
+}
+
+// abandoned is an ended abandon of the owner of an intent (PC2 option C).
+type abandoned struct {
+	kind, id, change string
+	p                change.ParkedRelease
+	version          []byte // one of the owner's anchored versions of the intent (a send-track job's payload)
+}
+
+// abandonedOwnerOfIntent finds the ended ("abandoned") resolution of the owner whose send track signed the intent.
+func (s *Service) abandonedOwnerOfIntent(ctx context.Context, tx pgx.Tx, intentID string) (abandoned, bool, error) {
+	rows, err := tx.Query(ctx, `SELECT r.change_id::text, c.payload FROM parked_resolutions r JOIN change_requests c ON c.id = r.change_id
+		WHERE r.chain = $1 AND r.status = 'abandoned' ORDER BY r.ended_at DESC`, s.Cfg.Chain)
+	if err != nil {
+		return abandoned{}, false, err
+	}
+	type row struct {
+		id      string
+		payload []byte
+	}
+	var rs []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.payload); err != nil {
+			rows.Close()
+			return abandoned{}, false, err
+		}
+		rs = append(rs, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return abandoned{}, false, err
+	}
+	for _, r := range rs {
+		p, err := change.ParseParkedRelease(r.payload)
+		if err != nil || p.Action != change.ParkedActionAbandon || p.Proof == nil {
+			continue
+		}
+		var v []byte
+		err = tx.QueryRow(ctx, `SELECT payload FROM sign_jobs WHERE starts_with(id, $1) AND intent->>'ID' = $2 ORDER BY created_at LIMIT 1`,
+			string(OwnerTrack(Owner{Kind: p.OwnerKind, ID: p.OwnerID}))+":", intentID).Scan(&v)
+		if isNoRows(err) {
+			continue
+		}
+		if err != nil {
+			return abandoned{}, false, err
+		}
+		return abandoned{kind: p.OwnerKind, id: p.OwnerID, change: r.id, p: p, version: v}, true, nil
+	}
+	return abandoned{}, false, nil
+}
+
+// abandonReleaseCheck: when the intent's owner was abandoned and no version of it settled, S must still be the consumer at depth (B5: at the build of
+// R/K' and again at ReleaseClaimed). Any failure refuses (a node that cannot answer: ask again later). An intent with a settled send is not concerned.
+func (s *Service) abandonReleaseCheck(ctx context.Context, tx pgx.Tx, intentID string) error {
+	ab, ok, err := s.abandonedOwnerOfIntent(ctx, tx, intentID)
+	if err != nil || !ok {
+		return err
+	}
+	var settled bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND settled_at IS NOT NULL)`,
+		s.Cfg.Chain, ab.kind, ab.id).Scan(&settled); err != nil || settled {
+		return err
+	}
+	o, err := s.loadParkedOwner(ctx, tx, ab.kind, ab.id, false)
+	if err != nil {
+		return err
+	}
+	if _, _, _, err := s.recheckAbandon(ctx, tx, o, ab.p); err != nil {
+		var se *chain.AbandonOursError
+		switch {
+		case errors.As(err, &se):
+			return fmt.Errorf("%w: intent %s: %v: the owner settles as its own transaction", ErrNotPending, intentID, err)
+		case errors.Is(err, chain.ErrNodeUnavailable), errors.Is(err, chain.ErrAbandonWait):
+			return fmt.Errorf("%w: intent %s: the abandon's S cannot be checked now (%v); ask again later", ErrNotPending, intentID, err)
+		}
+		return fmt.Errorf("%w: intent %s: the abandon's evidence no longer holds (%v): nothing is released", ErrNotPending, intentID, err)
+	}
+	return nil
 }

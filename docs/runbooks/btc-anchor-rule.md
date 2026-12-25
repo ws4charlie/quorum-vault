@@ -55,6 +55,10 @@ After a release, the payment's anchor is held by the release cancel in the zone.
 
 **Rollout of the cancel version release (Z3).** Migration first, then every zone party (gateway and cosigners), then the core. A party not yet upgraded refuses the version (`nonce_changed`, or `fee_not_higher` for a cancel that spent the anchor alone): the release stays `refused`/pending and visible in the route; ask again after the upgrade. There is no mixed-version test (backlog).
 
+**An abandoned payment (PC2 option C).** When the payment's owner was abandoned ([parked-resolution.md](parked-resolution.md#abandon-the-payment-can-never-happen)) no version settled, but S, a transaction of no version, spent the anchor at depth. The same route then builds the release cancel from the anchor S consumed, only once that abandon has **ended** (`abandoned`), and checks S again at depth both when it builds the cancel and before it makes the held outputs available: S gone (a reorg), a version of ours found instead (`ours: settle as`), or a node that cannot answer refuses 409, and nothing becomes available.
+
+**Which resolution.** A coin held as claimed by a settled payment: the release route. A parked owner whose cancel can still free something: `cancel`. A parked owner whose every version can never happen because S used what they all need: `abandon`. A withdrawal waiting in a batch queue: `reject` (`POST /v2/withdrawals/{id}/rejections`).
+
 Each request and each release writes an audit record (`btc_claims.release_requested`, `btc_claims.released`) with who and why.
 
 ## What the worker does
