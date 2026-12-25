@@ -66,7 +66,7 @@ type AbandonPlan struct {
 // AbandonProver is a chain that can prove an abandon.
 //   - ProveAbandon names S (the route, when the change is proposed).
 //   - RecheckAbandon checks the evidence again: S is still in the best chain in the same block at depth, it still consumes what every version needs, no
-//     version of ours is in the chain (apply, and the workflow right before the release).
+//     version of ours is in the chain, and S is still of another owner of ours exactly when e.SpenderJob is set (apply, and the workflow before the release).
 //   - PlanAbandonReservation reads the chain for the release; ApplyAbandonReservation writes it in the release's transaction: the owner's reservation is
 //     closed as used (Bitcoin per input; EVM and Solana: the allocation abandoned, so the nonce or value is never handed out again).
 //

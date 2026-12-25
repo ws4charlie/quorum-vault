@@ -163,6 +163,32 @@ func TestAbandonProofBTC(t *testing.T) {
 			t.Fatalf("%v", err)
 		}
 	})
+	t.Run("S is ours with its attempt row deleted, and S a mined R: ours, never abandon (Gate)", func(t *testing.T) {
+		e := newAbEnv(t)
+		if tag, err := e.a.pool.Exec(e.ctx, `DELETE FROM btc_attempts WHERE txid=$1`, e.txid); err != nil || tag.RowsAffected() != 1 { // the build recorded it
+			t.Fatalf("%v %v", tag, err)
+		}
+		e.spend(e.txid, depth(e), e.ins[0])
+		var oe *chain.AbandonOursError
+		if _, err := e.prove(t); !errors.As(err, &oe) || oe.TxID != e.txid {
+			t.Fatalf("deleted attempt row: %v", err)
+		}
+		// R: the claim-release of the intent, the common input (the anchor) alone, mined as S
+		e2 := newAbEnv(t)
+		p := e2.payload(chain.UnsignedTx{Payload: e2.raw})
+		p.Inputs = p.Inputs[:1]
+		p.Outputs = []PayloadOutput{{Address: e2.hot, Value: p.Inputs[0].Value - 2_000}}
+		r, err := BuildUnsigned(p, e2.a.acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := jsonMarshal(p)
+		e2.q.Versions = append(e2.q.Versions, chain.AbandonVersion{ID: "claim-release:w1:a1", Track: "claim-release:w1", Payloads: [][]byte{raw}, MayExist: true})
+		e2.spend(r.TxID, depth(e2), e2.ins[0])
+		if _, err := e2.prove(t); !errors.As(err, &oe) || oe.TxID != r.TxID || oe.Version != "claim-release:w1:a1" {
+			t.Fatalf("a mined R: %v", err)
+		}
+	})
 	t.Run("S is another owner's transaction: named with its job, no incident needed", func(t *testing.T) {
 		e := newAbEnv(t)
 		// another owner's attempt that spends the common input

@@ -104,7 +104,8 @@ func TestParkedRouteRefusals(t *testing.T) {
 		code                   int
 		has                    string
 	}{
-		{"abandon", "batch", "B1", "abandon", note, 409, "not yet (PC2)"},
+		{"abandon on a chain that cannot prove one", "batch", "B1", "abandon", note, 409, "cannot prove an abandon"}, // PC2: the proof is the chain's (parked_abandon_test.go)
+		{"abandon of a batch member", "withdrawal", "w1", "abandon", note, 409, "not resolvable here: use reject"},
 		{"other reason", "batch", "B2", "cancel", note, 409, "not resolvable: refused, the chain has no cancel"},
 		{"not parked", "batch", "B3", "cancel", note, 409, "is not parked"},
 		{"not open", "batch", "B4", "cancel", note, 409, "is confirmed"},

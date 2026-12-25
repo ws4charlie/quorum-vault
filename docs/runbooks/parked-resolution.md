@@ -16,7 +16,7 @@ A **parked** owner (a withdrawal, a batch, a sweep, a hot-to-cold move, a consol
 | `a cancel is needed and cannot be built: ...` | fix the cause first (usually fee caps too low for the cancel), then cancel here; if it still cannot be built, the resolution ends refused and you may propose again |
 | a batch member (a withdrawal in the batch queue, any reason) | `not resolvable here: use reject`: `POST /v2/withdrawals/{id}/rejections`. For a member resent from a cancelled batch, the reject route first proves from the chain that the batch paid nobody ([books vs chain](btc-books-vs-chain.md)) |
 | `the zone has refused fee caps ...` | not a cancel: apply the fee-cap change to the core and the zone ([fee caps](btc-fee-caps.md)) |
-| no cancel and not clean, the gateway refused the cancel, nonce consumed, foreign spend, books vs chain drift | not yet: these need proof that the payment can never happen (abandon, PC2). Follow [stolen hot key](stolen-hot-key.md) or [books vs chain](btc-books-vs-chain.md) |
+| no cancel and not clean, the gateway refused the cancel, nonce consumed, foreign spend, books vs chain drift (and row 1 when the input is already spent at depth) | **abandon** (below): only with a transaction S, named on the chain, that consumed what every version of the payment needs |
 
 Any other reason answers `not resolvable: <reason>`.
 
@@ -26,7 +26,7 @@ Any other reason answers `not resolvable: <reason>`.
    ```
    POST /v2/parked/{owner_kind}/{id}/cancel      {"note": "what was fixed, or the incident"}
    ```
-   `owner_kind` is one of `withdrawal`, `batch`, `sweep`, `to-cold`, `consolidate`, `drain`, `rebalance`. The core builds the change (`parked_release`) from its own records: the owner, the chain, the action, the parked reason as it is now, and the owner's tracks. The answer names the change. `abandon` answers `not yet (PC2)`.
+   `owner_kind` is one of `withdrawal`, `batch`, `sweep`, `to-cold`, `consolidate`, `drain`, `rebalance`. The core builds the change (`parked_release`) from its own records: the owner, the chain, the action, the parked reason as it is now, and the owner's tracks. The answer names the change.
 2. **Approve**: two people other than the requester approve the change (`POST /v2/changes/{id}/approvals`), within 24 hours.
 3. **The zone verifies** the approvals at the signature level against its own operators and signs its verdict (`qv-parked-verdict-v1`). A refusal or no verdict within the window cancels the change.
 4. **The core applies** it (within about 15 seconds): the owner's reason becomes `parked: resolving <change id>` and the `ParkedResolve` workflow (`parked-resolve:<change id>`) starts. If the owner's reason changed since the proposal, the change is cancelled (`parked_snapshot_changed`): propose again.
@@ -40,6 +40,19 @@ Any other reason answers `not resolvable: <reason>`.
    - a batch with nothing signed is discarded at once (its members back in the queue), as `POST /v2/batches/{id}/cancel` does.
 
    The audit log has `parked.resolution_started` and `parked.resolution_ended` for the owner. A worker that died in between is picked up by the core's sweep, which restarts the workflow for every open resolution.
+
+## Abandon: the payment can never happen
+
+Use abandon only when a cancel cannot free anything because a transaction **S** already consumed what every version of the payment (its send, every cancel, CPFP and claim-release attempt) needs: on Bitcoin an input common to all of them, spent at depth. If that input is still unspent the route answers `not abandon: ... propose a cancel`.
+
+1. **Propose**: `POST /v2/parked/{owner_kind}/{id}/abandon {"note": "...", "incident": "INC-..."}`. The core finds S and puts the proof in the change (`proof.spender`, `proof.block`, `proof.height`, `proof.consumed`, and `proof.spender_owner` when S is another owner's transaction of ours). `incident` (128 characters) is required when S is of no owner of ours: the input is then a loss, written off later with VW1.
+   - `503 chain_unavailable` with `from`: the node could not answer, or the scan stopped at a bound (144 blocks without a hint). Call again with `"from": <from>`, or give the hint `"spender": "<txid>", "block": "<hash>"` (checked by the same rules, never trusted alone).
+   - `409 not yet`: S is below the safe depth, or a job of the owner is still with the gateway. Wait.
+   - `409 ours: settle as <txid> (attempt <id>)`: S is the owner's **own** transaction. See below.
+2. **Approvers check S on an independent node** before approving: that `proof.spender` is in `proof.block` at `proof.height`, spends `proof.consumed`, and is not one of ours unless `proof.spender_owner` says so. The zone verifies the approvals as for a cancel.
+3. **Apply** checks the proof again (a node down changes nothing; a reorg or a mined version of ours cancels the change). The workflow checks it a **third** time right before the release, then in one transaction: every input of every version is closed (spent by S or another foreign transaction at depth: quarantined with a books-vs-chain record of source `abandon`; spent by another owner of ours: spent; unspent: held as `claimed/<intent>`; never available), the owner ends failed (a withdrawal's hold voided back to the customer), and the resolution ends `abandoned`. An input spent below depth, or a node down, waits.
+
+**`ours: settle as <txid>`** (refusal at the route, `change.cancelled` at apply, or the resolution `refused`, each with an `ALERT parked abandon: the spender is the owner's own transaction` line): S is a version of this owner (its send, a cancel, `R` or `K'`), but its normal settle path did not settle it (for example its attempt row is gone, or it is an `R`/`K'`, which have no attempt row). Never abandon it. Restore the owner's attempt record for that transaction so its normal settle path books it, or escalate; no money is released meanwhile.
 
 ## Turning it off
 

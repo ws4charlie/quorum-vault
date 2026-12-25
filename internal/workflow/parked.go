@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 )
 
@@ -127,6 +128,40 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 	}
 	if done, err := decided(); done || err != nil {
 		return err
+	}
+
+	// PC2: an abandon. Its evidence is checked a third time right before the release (custody.ReleaseAbandon), which closes the reservation as used, ends
+	// the owner, releases its holds and ends the resolution "abandoned" in one transaction. A chain that cannot answer, or a job still signing, waits; a
+	// version of ours that settles meanwhile settles the owner (decided); S being ours where the settle path cannot see it ends refused, "ours: settle as".
+	// GetVersion: this branch adds commands to ParkedResolve (released in PC1). No run before it can be an abandon (PC1's apply refused abandon), so
+	// a replayed run without the marker never reaches here; it still ends refused rather than run commands its history does not have.
+	if st.Action == change.ParkedActionAbandon {
+		if workflow.GetVersion(ctx, "parked-abandon", workflow.DefaultVersion, 1) == workflow.DefaultVersion {
+			return end(custody.ResolutionRefused, "abandon: this run predates the abandon release")
+		}
+		for {
+			var out custody.AbandonOutcome
+			if err := call(ctx, opts(ctx), &out, a.ReleaseAbandon, cid); err != nil {
+				return err
+			}
+			switch out.Status {
+			case "", custody.ResolutionAbandoned:
+				return nil // released and ended in one transaction (or ended already)
+			case custody.AbandonOurs:
+				return refused(out.Why + ": settle it through the owner's normal path (runbook parked-resolution, \"ours\")")
+			case custody.AbandonRefused:
+				return refused("abandon evidence re-check failed: " + out.Why)
+			}
+			if err := turn(); err != nil { // wait: the node, the depth, or a job of ours still with the gateway
+				return err
+			}
+			if err := workflow.Sleep(ctx, lookEvery(ctx)); err != nil {
+				return err
+			}
+			if done, err := decided(); done || err != nil {
+				return err
+			}
+		}
 	}
 
 	// A batch with nothing signed is discarded in one step, as CancelBatch does (every refused input read, the shared sibling wait).
@@ -410,4 +445,17 @@ func (a *Activities) EnqueueResolutionCancel(ctx context.Context, o OwnerArg, fi
 func (a *Activities) EndResolution(ctx context.Context, changeID, status, result string) error {
 	a.log().Info("parked resolution ended", "change", changeID, "status", status, "result", result)
 	return nonRetry(a.D.Svc.EndResolution(ctx, changeID, status, result))
+}
+
+// ReleaseAbandon is the release of an applied abandon (PC2): custody.ReleaseAbandon. "ours" raises the ALERT here, once per try.
+func (a *Activities) ReleaseAbandon(ctx context.Context, changeID string) (custody.AbandonOutcome, error) {
+	out, err := a.D.Svc.ReleaseAbandon(ctx, changeID)
+	if err == nil && out.Status == custody.AbandonOurs {
+		a.log().Error("ALERT parked abandon: the spender is the owner's own transaction: settle it through the owner's normal path (runbook parked-resolution, 'ours: settle as')",
+			"change", changeID, "tx", out.TxID, "detail", out.Why)
+	}
+	if err == nil && out.Status == custody.AbandonWait {
+		a.log().Info("parked abandon waits", "change", changeID, "why", out.Why)
+	}
+	return out, nonRetry(err)
 }

@@ -1,0 +1,336 @@
+package custody
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
+	"github.com/ws4charlie/quorum-vault/internal/change"
+	"github.com/ws4charlie/quorum-vault/internal/ledger"
+)
+
+// PC2: the custody side of an abandon against a prover whose answers the test sets (the Bitcoin prover has its own tests against a node, chain/btc).
+
+// abChain is the write-off chain with an AbandonProver whose answers the test sets, counting the calls of each check.
+type abChain struct {
+	btcViewChain
+	prove, recheck, plan error
+	ev                   chain.AbandonEvidence
+	calls                map[string]int
+	applied              []string // the change ids ApplyAbandonReservation ran for
+	failApply            bool
+}
+
+func (c *abChain) ProveAbandon(_ context.Context, q chain.AbandonQuery) (chain.AbandonEvidence, error) {
+	c.calls["prove"]++
+	if q.Spender != "" && q.Spender != c.ev.Spender {
+		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s does not spend the input", chain.ErrAbandonRefused, q.Spender)
+	}
+	return c.ev, c.prove
+}
+func (c *abChain) RecheckAbandon(context.Context, chain.AbandonQuery, chain.AbandonEvidence) error {
+	c.calls["recheck"]++
+	return c.recheck
+}
+func (c *abChain) PlanAbandonReservation(context.Context, chain.AbandonQuery, chain.AbandonEvidence) (chain.AbandonPlan, error) {
+	c.calls["plan"]++
+	return chain.AbandonPlan{Inputs: []chain.AbandonInput{{Outpoint: "aa:0", Action: chain.AbandonSpentForeign, Spender: c.ev.Spender}}}, c.plan
+}
+func (c *abChain) ApplyAbandonReservation(ctx context.Context, tx pgx.Tx, _ chain.AbandonQuery, _ chain.AbandonEvidence, _ chain.AbandonPlan, changeID string) error {
+	c.applied = append(c.applied, changeID)
+	if c.failApply {
+		return errors.New("apply failed")
+	}
+	return nil
+}
+
+// Reservation: closed (the abandon's reservation is the prover's, faked here).
+func (c *abChain) Reservation(context.Context, chain.Querier, string, string) (chain.Reservation, error) {
+	return chain.Reservation{}, nil
+}
+
+var _ chain.AbandonProver = (*abChain)(nil)
+
+type abEnv struct {
+	*prEnv
+	c *abChain
+}
+
+const reasonForeign = "parked: " + ParkedReasonReplacementRefused + "keyset_state: generation 1 is compromised"
+
+// newAbEnv: withdrawal w1 broadcast and parked for row 1, its hold on c1's balance, and a prover that names S s1 at depth.
+func newAbEnv(t *testing.T) *abEnv {
+	t.Helper()
+	e := &abEnv{prEnv: newPrEnv(t), c: &abChain{calls: map[string]int{},
+		ev: chain.AbandonEvidence{Spender: "s1", Block: "b1", Height: 4990, Consumed: "aa:0"}}}
+	e.s.Chain = e.c
+	e.withdrawal("w1", "broadcast", reasonForeign, false)
+	if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+		return e.s.Led.Hold(e.ctx, tx, ledger.HoldReq{ID: "wd-hold:w1", Account: custAcct("c1", e.s.Cfg.Chain, btc.Native), CounterAccount: wdAcct(e.s.Cfg.Chain, btc.Native),
+			Amount: big.NewInt(1000), Metadata: map[string]any{"withdrawal": "w1"}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+func (e *abEnv) propose(key string, body map[string]any) (int, map[string]any) {
+	e.t.Helper()
+	if body == nil {
+		body = map[string]any{"note": "INC-11: S found", "incident": "INC-11 stolen hot key"}
+	}
+	return e.post("withdrawal", "w1", "abandon", key, body)
+}
+
+// approved proposes through the route, approves as bob and carol and records the zone's verdict for an abandon.
+func (e *abEnv) approved(key string) string {
+	e.t.Helper()
+	code, out := e.propose(key, nil)
+	if code != 201 {
+		e.t.Fatalf("propose: %d %v", code, out)
+	}
+	cid := out["change"].(string)
+	pk := &pkEnv{woEnv: e.woEnv, change: cid}
+	pk.approve("bob", "carol")
+	ops := []string{"bob", "carol"}
+	pk.mark(true, ops, time.Now().UTC().Truncate(time.Second), e.vkey, func(c Change, at time.Time) change.Verdict {
+		return change.ParkedVerdict(c.Org, c.ID, c.Hash[:], true, ops, at, change.ParkedActionAbandon)
+	})
+	return cid
+}
+
+func (e *abEnv) holdStatus() string {
+	var st string
+	e.s.Pool.QueryRow(e.ctx, `SELECT status FROM ledger_holds WHERE id='wd-hold:w1'`).Scan(&st)
+	return st
+}
+
+func (e *abEnv) resolution(cid string) (string, string) {
+	var st string
+	var r *string
+	e.s.Pool.QueryRow(e.ctx, `SELECT status, result FROM parked_resolutions WHERE change_id=$1`, cid).Scan(&st, &r)
+	if r == nil {
+		return st, ""
+	}
+	return st, *r
+}
+
+// R4: the proposal carries the proof and the incident in what the approvers sign; the hint is checked; a node that cannot answer is 503 with the height.
+func TestParkedAbandonPropose(t *testing.T) {
+	e := newAbEnv(t)
+	code, out := e.propose("k1", nil)
+	if code != 201 {
+		t.Fatalf("%d %v", code, out)
+	}
+	c, err := e.s.GetChange(e.ctx, out["change"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := change.ParseParkedRelease(c.Payload)
+	if err != nil || p.Action != change.ParkedActionAbandon || p.Proof == nil || p.Proof.Spender != "s1" || p.Proof.Block != "b1" || p.Proof.Height != 4990 ||
+		p.Proof.Consumed != "aa:0" || p.Incident != "INC-11 stolen hot key" {
+		t.Fatalf("%+v %v", p, err)
+	}
+	if s := change.Summarize(c.Kind, c.Payload); !strings.Contains(s.Text, "s1") || !strings.Contains(s.Text, "b1") {
+		t.Fatalf("the summary does not name S: %s", s)
+	}
+
+	t.Run("no incident while S is of no owner of ours", func(t *testing.T) {
+		e := newAbEnv(t)
+		if code, out := e.propose("k1", map[string]any{"note": "x"}); code != 400 && code != 409 || !strings.Contains(fmt.Sprint(out), "incident") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("S of another owner of ours: no incident needed, the owner named", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.ev.SpenderJob = "sweep:s9:a1.0"
+		code, out := e.propose("k1", map[string]any{"note": "x"})
+		if code != 201 {
+			t.Fatalf("%d %v", code, out)
+		}
+		c, _ := e.s.GetChange(e.ctx, out["change"].(string))
+		if p, _ := change.ParseParkedRelease(c.Payload); p.Proof.SpenderOwner != "sweep:s9" {
+			t.Fatalf("%+v", p.Proof)
+		}
+	})
+	t.Run("a wrong hint: refused", func(t *testing.T) {
+		e := newAbEnv(t)
+		if code, out := e.propose("k1", map[string]any{"note": "x", "incident": "i", "spender": "s2"}); code != 409 || !strings.Contains(fmt.Sprint(out), "does not spend") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("the node cannot answer: 503", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.prove = fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable)
+		if code, out := e.propose("k1", nil); code != 503 || out["error"] != "chain_unavailable" {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("a bounded scan: 503 with the height to resume from", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.prove = &chain.AbandonScanError{From: 100, Reached: 243}
+		if code, out := e.propose("k1", nil); code != 503 || out["from"] != float64(244) {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("below depth: 409 not yet", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.prove = fmt.Errorf("%w: 3 of 6 confirmations", chain.ErrAbandonWait)
+		if code, out := e.propose("k1", nil); code != 409 || !strings.Contains(fmt.Sprint(out), "not yet") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("the common input unspent: 409, propose a cancel", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.prove = fmt.Errorf("%w: aa:0 is unspent", chain.ErrAbandonCancel)
+		if code, out := e.propose("k1", nil); code != 409 || !strings.Contains(fmt.Sprint(out), "propose a cancel") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("S is ours: 409 ours: settle as", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.c.prove = &chain.AbandonOursError{TxID: "t9", Version: "cancel:withdrawal:w1:n2:a1"}
+		if code, out := e.propose("k1", nil); code != 409 || !strings.Contains(fmt.Sprint(out), "ours: settle as t9") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("a job still with the gateway: 409 not yet", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.signJob("wd:w1:a1.0", "signing")
+		if code, out := e.propose("k1", nil); code != 409 || !strings.Contains(fmt.Sprint(out), "still with the gateway") || e.c.calls["prove"] != 0 {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+	t.Run("a batch member: use reject", func(t *testing.T) {
+		e := newAbEnv(t)
+		e.withdrawal("w2", "approved", reasonForeign, true)
+		if code, out := e.post("withdrawal", "w2", "abandon", "k1", map[string]any{"note": "x", "incident": "i"}); code != 409 || !strings.Contains(fmt.Sprint(out), "use reject") {
+			t.Fatalf("%d %v", code, out)
+		}
+	})
+}
+
+// R5-R6: apply checks the evidence again (wait changes nothing; a failure cancels the change); the release checks it a third time and then, in one
+// transaction, closes the reservation, voids the hold, fails the owner and ends the resolution "abandoned".
+func TestParkedAbandonApplyAndRelease(t *testing.T) {
+	e := newAbEnv(t)
+	cid := e.approved("k1")
+	e.c.recheck = fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable)
+	if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedAwaitingChain {
+		t.Fatalf("apply with the node down: %s %v", out, err)
+	}
+	if st, _ := e.resolution(cid); st != "" || e.reasonOf("withdrawals", "failure_reason", "w1") != reasonForeign {
+		t.Fatal("a wait changed something")
+	}
+	e.c.recheck = nil
+	if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+		t.Fatalf("apply: %s %v", out, err)
+	}
+	// the third check waits, then releases
+	e.c.recheck = fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable)
+	if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != AbandonWait || len(e.c.applied) != 0 || e.holdStatus() != "pending" {
+		t.Fatalf("release with the node down: %+v %v", out, err)
+	}
+	e.c.recheck = nil
+	n := e.c.calls["recheck"]
+	out, err := e.s.ReleaseAbandon(e.ctx, cid)
+	if err != nil || out.Status != ResolutionAbandoned || e.c.calls["recheck"] != n+1 || len(e.c.applied) != 1 {
+		t.Fatalf("release: %+v %v (%v)", out, err, e.c.calls)
+	}
+	if e.holdStatus() != "voided" {
+		t.Fatalf("hold %s", e.holdStatus())
+	}
+	var ws string
+	e.s.Pool.QueryRow(e.ctx, `SELECT status FROM withdrawals WHERE id='w1'`).Scan(&ws)
+	if st, r := e.resolution(cid); st != ResolutionAbandoned || ws != "failed" || !strings.Contains(r, "s1 consumed aa:0 in block b1") || !strings.Contains(r, "INC-11") {
+		t.Fatalf("%s %s %s", st, ws, r)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='parked.resolution_ended' AND payload->>'status'='abandoned'`) != 1 {
+		t.Fatal("no audit event")
+	}
+	// a repeat (a restart after the release) changes nothing
+	if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != "" || len(e.c.applied) != 1 {
+		t.Fatalf("repeat: %+v %v", out, err)
+	}
+}
+
+func TestParkedAbandonRefusals(t *testing.T) {
+	t.Run("a reorg at apply: the change is cancelled", func(t *testing.T) {
+		e := newAbEnv(t)
+		cid := e.approved("k1")
+		e.c.recheck = fmt.Errorf("%w: S is no longer in block b1 (a reorg)", chain.ErrAbandonRefused)
+		if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedCancelled {
+			t.Fatalf("%s %v", out, err)
+		}
+		if e.count(`SELECT count(*) FROM outbox WHERE payload->>'type'='change.cancelled' AND payload->>'detail' LIKE '%a reorg%'`) != 1 {
+			t.Fatal("no reason")
+		}
+	})
+	t.Run("ours at apply (a mined R): cancelled, ours: settle as", func(t *testing.T) {
+		e := newAbEnv(t)
+		cid := e.approved("k1")
+		e.c.recheck = &chain.AbandonOursError{TxID: "r1", Version: "claim-release:w1:a1"}
+		if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedCancelled {
+			t.Fatalf("%s %v", out, err)
+		}
+		if e.count(`SELECT count(*) FROM outbox WHERE payload->>'type'='change.cancelled' AND payload->>'detail' LIKE 'ours: settle as r1%'`) != 1 {
+			t.Fatal("no ours reason")
+		}
+	})
+	t.Run("refused at the third check, and ours at the third check: nothing released", func(t *testing.T) {
+		for _, err := range []error{fmt.Errorf("%w: reorg", chain.ErrAbandonRefused), &chain.AbandonOursError{TxID: "t9", Version: "wd:w1:a1"}} {
+			e := newAbEnv(t)
+			cid := e.approved("k1")
+			if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+				t.Fatalf("%s %v", out, err)
+			}
+			e.c.recheck = err
+			out, rerr := e.s.ReleaseAbandon(e.ctx, cid)
+			if rerr != nil || (out.Status != AbandonRefused && out.Status != AbandonOurs) || len(e.c.applied) != 0 || e.holdStatus() != "pending" {
+				t.Fatalf("%+v %v", out, rerr)
+			}
+		}
+	})
+	t.Run("the reservation fails to close: one transaction, nothing released", func(t *testing.T) {
+		e := newAbEnv(t)
+		cid := e.approved("k1")
+		if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+			t.Fatalf("%s %v", out, err)
+		}
+		e.c.failApply = true
+		if _, err := e.s.ReleaseAbandon(e.ctx, cid); err == nil {
+			t.Fatal("no error")
+		}
+		if st, _ := e.resolution(cid); st != ResolutionOpen || e.holdStatus() != "pending" {
+			t.Fatalf("partly released: %s %s", st, e.holdStatus())
+		}
+	})
+	t.Run("a job enqueued after apply: the release waits", func(t *testing.T) {
+		e := newAbEnv(t)
+		cid := e.approved("k1")
+		if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+			t.Fatalf("%s %v", out, err)
+		}
+		e.signJob("cancel:withdrawal:w1:a1.0", "pending")
+		if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != AbandonWait || len(e.c.applied) != 0 {
+			t.Fatalf("%+v %v", out, err)
+		}
+	})
+}
+
+// signJob writes a sign job of the withdrawal's partition with the status.
+func (e *abEnv) signJob(id, status string) {
+	e.t.Helper()
+	if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status) VALUES ($1, $2, '1/0', $3, '{"id":"w1"}', '\x01', '{}', $4)`,
+		id, e.part, e.s.Cfg.Chain, status); err != nil {
+		e.t.Fatal(err)
+	}
+}

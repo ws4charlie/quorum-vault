@@ -384,8 +384,8 @@ func (a *Adapter) RecheckAbandon(ctx context.Context, q chain.AbandonQuery, e ch
 	if err != nil {
 		return err
 	}
-	if job != e.SpenderJob {
-		return fmt.Errorf("%w: S's owner changed since the proof (%q, now %q)", chain.ErrAbandonRefused, e.SpenderJob, job)
+	if (job == "") != (e.SpenderJob == "") {
+		return fmt.Errorf("%w: whose transaction S is changed since the proof (another owner of ours: %v, now %v)", chain.ErrAbandonRefused, e.SpenderJob != "", job != "")
 	}
 	return nil
 }

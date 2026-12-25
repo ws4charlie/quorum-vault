@@ -16,6 +16,7 @@ import (
 
 	"github.com/ws4charlie/quorum-vault/internal/audit"
 	"github.com/ws4charlie/quorum-vault/internal/auth"
+	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/change"
 	"github.com/ws4charlie/quorum-vault/internal/coldsign"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
@@ -1018,17 +1019,31 @@ func (a *API) requestParkedRelease(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct {
 		Note string `json:"note"`
+		// PC2 abandon: the incident, and the proposer's hint of S (checked, never trusted alone) or the height a bounded scan resumes from
+		Incident string `json:"incident"`
+		Spender  string `json:"spender"`
+		Block    string `json:"block"`
+		From     uint64 `json:"from"`
 	}
 	if err := decode(r, &body); err != nil {
 		a.fail(w, err)
 		return
 	}
 	req := ParkedReleaseRequest{OwnerKind: r.PathValue("owner_kind"), OwnerID: r.PathValue("id"), Action: r.PathValue("action"), Note: body.Note,
-		RequestedBy: actor, IdempotencyKey: r.Header.Get("Idempotency-Key")}
+		RequestedBy: actor, IdempotencyKey: r.Header.Get("Idempotency-Key"), Incident: body.Incident, Spender: body.Spender, Block: body.Block, From: body.From}
 	c, created, err := a.svc.RequestParkedRelease(r.Context(), req)
 	switch {
 	case errors.Is(err, ErrParkedOff):
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "parked_resolution_off", "detail": err.Error()})
+		return
+	case errors.Is(err, ErrParkedChainWait):
+		// PC2 (Gate item 8): the node cannot answer, or a bounded scan stopped: the detail names the last height reached; call again with from=<it+1>
+		resp := map[string]any{"error": "chain_unavailable", "detail": err.Error()}
+		var se *chain.AbandonScanError
+		if errors.As(err, &se) {
+			resp["reached"], resp["from"] = se.Reached, se.Reached+1
+		}
+		writeJSON(w, http.StatusServiceUnavailable, resp)
 		return
 	case errors.Is(err, ErrChangesOff):
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
