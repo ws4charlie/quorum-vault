@@ -488,7 +488,8 @@ func (a *Adapter) Reservation(ctx context.Context, q chain.Querier, ownerKind, o
 // call is made here, while the settlement's row locks are held.
 func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txid string, f chain.SettleFacts) error {
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND txid=$2 AND owner_kind=$3 AND owner_id=$4`, a.cfg.Chain, txid, ownerKind, ownerID).Scan(&raw)
+	var settledKind string
+	err := tx.QueryRow(ctx, `SELECT payload, kind FROM btc_attempts WHERE chain=$1 AND txid=$2 AND owner_kind=$3 AND owner_id=$4`, a.cfg.Chain, txid, ownerKind, ownerID).Scan(&raw, &settledKind)
 	if err != nil {
 		return fmt.Errorf("btc: settle %s: no such attempt of %s %s: %w", txid, ownerKind, ownerID, err)
 	}
@@ -561,8 +562,33 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 			}
 		}
 	}
-	// An output a dropped replacement left reserved for the owner (DropUnsentReplacement) that no attempt spends is free now that the owner settled.
-	return a.releaseUnspent(ctx, tx, ownerKind, ownerID)
+	return a.settleLeftovers(ctx, tx, ownerKind, ownerID, settledKind)
+}
+
+// settleLeftovers decides the outputs still reserved for the owner once one of its transactions settled: ones the settled transaction did not spend
+// (a free input of a dropped replacement, or of another version, VB3b).
+//   - A cancel settled: available. The zone released the intent's other claims when the cancel was signed (VB3b Z1).
+//   - A send of an anchored owner settled: the zone may still hold them claimed for the intent (a replacement it admitted and did not sign, or another
+//     signed version), and it never learns that the send confirmed. They are held as claimed by the intent (OwnerKindClaimed, owner id the intent
+//     id, which is the owner's id): no payment selects them, so one cannot be refused for them after another. An operator frees them with the
+//     release cancel (docs/runbooks/btc-anchor-rule.md).
+//   - Otherwise (no anchor rule: every version spent the same inputs): available.
+func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, settledKind string) error {
+	anchored := false
+	if settledKind != "cancel" {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND (payload->>'anchor_rule')::boolean)`,
+			a.cfg.Chain, ownerKind, ownerID).Scan(&anchored); err != nil {
+			return err
+		}
+	}
+	if anchored {
+		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
+			a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed)
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
+		a.cfg.Chain, ownerKind, ownerID)
+	return err
 }
 
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no

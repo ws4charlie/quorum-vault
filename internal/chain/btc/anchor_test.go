@@ -624,3 +624,59 @@ func TestDropReleaseKeepsAReusedSpare(t *testing.T) {
 		}
 	}
 }
+
+// VB3b C1, item 4 and row 10. An anchored withdrawal's first send v0 is broadcast; a replacement v1 (a free output) is broadcast too, signed: the
+// zone holds the free output for the intent. v0 confirms and settles: the free output, which v0 did not spend, is held as claimed by the intent, not
+// available and not silently reserved. A reorganization rolls v0 back: v0's own inputs go back to the owner, the held output stays held; v0 settles
+// again: still held.
+func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
+	ctx := context.Background()
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	free := e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := mustTxID(t, e, u0)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, t0); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	u1, _, err := e.replaceGone("withdrawal", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u1)); err != nil {
+		t.Fatal(err)
+	}
+	delete(e.node.spent, b+":0")                                                                             // v0 is the one that confirms after all (b was only in a mempool conflict)
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved' WHERE txid=$1`, b); err != nil { // the books had quarantined b
+		t.Fatal(err)
+	}
+	e.settleAttempt("withdrawal", "w1", t0)
+	if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" || e.status(a) != "spent" || e.reservedUnder() != 1 {
+		t.Fatalf("after v0 settled: free %s (%s), anchor %s, %d reserved", e.status(free), e.ownerOf(free), e.status(a), e.reservedUnder())
+	}
+	// Row 10: v0 is rolled back by a reorganization.
+	var h int64
+	var hash string
+	if err := e.a.pool.QueryRow(ctx, `SELECT settled_height, settled_block_hash FROM btc_attempts WHERE txid=$1`, t0).Scan(&h, &hash); err != nil {
+		t.Fatal(err)
+	}
+	e.forget(t0)
+	if err := e.commit(func(tx pgx.Tx) error {
+		_, err := e.a.RollbackSettles(ctx, tx, "rb1", []chain.ReorgSettle{{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t0, Height: uint64(h), Hash: hash}})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if e.status(a) != "reserved" || e.ownerOf(a) != "withdrawal w1" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
+		t.Fatalf("after the rollback: anchor %s (%s), free %s", e.status(a), e.ownerOf(a), e.ownerOf(free))
+	}
+	e.settleAttempt("withdrawal", "w1", t0)
+	if e.status(a) != "spent" || e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
+		t.Fatalf("after v0 settled again: anchor %s, free %s (%s)", e.status(a), e.status(free), e.ownerOf(free))
+	}
+}

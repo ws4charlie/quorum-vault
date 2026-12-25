@@ -305,10 +305,6 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 // releaseUnspent makes every output reserved for the owner that no attempt of the owner spends available again: left by a replacement that was
 // dropped. If the zone still holds one claimed, the next owner that picks it is refused replay_nonce_taken, and the drain reserves it as claimed
 // (OwnerKindClaimed) with an ALERT for an operator: visible, not a silent wait.
-func (a *Adapter) releaseUnspent(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
-	return a.releaseUnspentSince(ctx, tx, ownerKind, ownerID, nil)
-}
-
 // releaseUnspentSince is releaseUnspent limited, when since is set, to the outputs whose reservation was made at or after since.
 func (a *Adapter) releaseUnspentSince(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, since *time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
