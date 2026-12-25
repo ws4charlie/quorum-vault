@@ -1,0 +1,580 @@
+package btc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
+)
+
+func anchorEnv(t *testing.T) *wEnv {
+	return newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
+}
+
+func (e *wEnv) replaceGone(kind, id string) (chain.UnsignedTx, []chain.MissingInput, error) {
+	var u chain.UnsignedTx
+	var gone []chain.MissingInput
+	err := e.commit(func(tx pgx.Tx) (err error) {
+		u, gone, err = e.a.ReplaceGoneInputs(context.Background(), tx, kind, id)
+		return
+	})
+	return u, gone, err
+}
+
+// Off by default: input 0 is the oldest and the payload asks for no anchor rule.
+func TestAnchorModeOffBuildsAsBefore(t *testing.T) {
+	e := newWEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	e.node.depth[b+":0"] = 50
+	u, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.payload(u)
+	if p.AnchorRule || p.Inputs[0].TxID != a {
+		t.Fatalf("anchor_rule %v, input 0 %s", p.AnchorRule, p.Inputs[0].TxID)
+	}
+}
+
+// With anchor mode on, the deepest input is input 0 and the payload asks for the rule; with no input deep enough it is built without it.
+func TestAnchorModePutsTheDeepestInputFirst(t *testing.T) {
+	e := anchorEnv(t)
+	a, b, c := e.fund(60_000), e.fund(60_000), e.fund(60_000)
+	e.node.depth[a+":0"], e.node.depth[b+":0"], e.node.depth[c+":0"] = 3, 40, 7
+	u, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := e.payload(u)
+	if !p.AnchorRule || p.Inputs[0].TxID != b {
+		t.Fatalf("anchor_rule %v, input 0 %s, want %s", p.AnchorRule, p.Inputs[0].TxID, b)
+	}
+
+	f := anchorEnv(t)
+	x, y := f.fund(100_000), f.fund(100_000)
+	f.node.depth[x+":0"], f.node.depth[y+":0"] = 1, 1 // below spend_confirmations (2)
+	u, err = f.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := f.payload(u); p.AnchorRule {
+		t.Fatal("no input is deep enough, yet the payload asks for the anchor rule")
+	}
+}
+
+// A non-anchor input spent by a foreign transaction is quarantined with a diff record, a free output takes its place, the anchor and the good input
+// are kept, the payment is the same and the fee is higher.
+func TestReplaceGoneInputsSwapsTheBadInput(t *testing.T) {
+	e := anchorEnv(t)
+	a, b, c := e.fund(60_000), e.fund(60_000), e.fund(60_000)
+	free := e.fund(80_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p0 := e.payload(u0)
+	var oldFee int64
+	e.a.pool.QueryRow(context.Background(), `SELECT fee FROM btc_attempts WHERE owner_id='w1'`).Scan(&oldFee)
+	e.node.spent[b+":0"] = true
+	u, gone, err := e.replaceGone("withdrawal", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 1 || gone[0].Outpoint != b+":0" || gone[0].Why != "missing" {
+		t.Fatalf("gone %+v", gone)
+	}
+	p := e.payload(u)
+	if !p.AnchorRule || p.Inputs[0].TxID != a {
+		t.Fatalf("anchor lost: %+v", p.Inputs)
+	}
+	ins := map[string]bool{}
+	for _, in := range p.Inputs {
+		ins[in.TxID] = true
+	}
+	if ins[b] || !ins[c] || !ins[free] {
+		t.Fatalf("inputs %v: want the bad one out, the good one and the free one in", ins)
+	}
+	if p.Outputs[0] != p0.Outputs[0] {
+		t.Fatalf("payment changed: %+v vs %+v", p.Outputs[0], p0.Outputs[0])
+	}
+	var fee int64
+	e.a.pool.QueryRow(context.Background(), `SELECT fee FROM btc_attempts WHERE owner_id='w1' AND txid=$1`, mustTxID(t, e, u)).Scan(&fee)
+	if fee <= oldFee {
+		t.Fatalf("fee %d not above %d", fee, oldFee)
+	}
+	if got := e.diffOf(b + ":0"); got[:len(StatusQuarantined)] != StatusQuarantined {
+		t.Fatalf("bad input: %s", got)
+	}
+	if e.status(free) != "reserved" {
+		t.Fatalf("free output %s", e.status(free))
+	}
+}
+
+// The anchor spent by a foreign transaction is an AnchorSpentError naming it; nothing is quarantined or built.
+func TestReplaceGoneInputsAnchorSpent(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	if _, err := e.build("w1", 150_000, true); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[a+":0"], e.node.spent[b+":0"] = true, true
+	_, _, err := e.replaceGone("withdrawal", "w1")
+	var as *chain.AnchorSpentError
+	if !errors.As(err, &as) || as.Outpoint != a+":0" {
+		t.Fatalf("err %v", err)
+	}
+	if e.status(b) != "reserved" || e.attemptRows() != 1 {
+		t.Fatalf("something changed: %s, %d attempts", e.status(b), e.attemptRows())
+	}
+}
+
+// Not anchored (mode off, a sweep kind) → ErrNotAnchored; nothing gone, or only an output of a transaction still in the mempool → ErrNothingGone; no
+// free output → nothing quarantined.
+func TestReplaceGoneInputsRefusals(t *testing.T) {
+	e := newWEnv(t)
+	e.fund(100_000)
+	e.fund(100_000)
+	if _, err := e.build("w1", 150_000, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.Is(err, chain.ErrNotAnchored) {
+		t.Fatalf("mode off: %v", err)
+	}
+	if _, _, err := e.replaceGone("rebalance", "w1"); !errors.Is(err, chain.ErrNotAnchored) {
+		t.Fatalf("rebalance: %v", err)
+	}
+
+	f := anchorEnv(t)
+	a, b := f.fund(100_000), f.fund(100_000)
+	f.node.depth[a+":0"] = 30
+	if _, err := f.build("w1", 150_000, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.replaceGone("withdrawal", "w1"); !errors.Is(err, chain.ErrNothingGone) {
+		t.Fatalf("nothing gone: %v", err)
+	}
+	f.node.spent[b+":0"] = true
+	f.node.txs[b] = 0 // its transaction is still in the mempool: not gone for good
+	if _, _, err := f.replaceGone("withdrawal", "w1"); !errors.Is(err, chain.ErrNothingGone) {
+		t.Fatalf("an input of a mempool transaction: %v", err)
+	}
+	delete(f.node.txs, b)
+	if _, _, err := f.replaceGone("withdrawal", "w1"); !errors.Is(err, chain.ErrNotEnoughOutputs) {
+		t.Fatalf("no free output: %v", err)
+	}
+	if f.status(b) != "reserved" {
+		t.Fatalf("the bad input was quarantined though nothing was built: %s", f.status(b))
+	}
+}
+
+// VB3-fix1. A batch that pays members of a cancelled batch again is anchored at the cancel's held output, even when another input is deeper: the zone
+// checks the resend at the first digest only, and every later digest keeps only the anchor. Held output not deep enough, or the members of two cancelled
+// batches in one: built without the rule.
+func TestAnchoredResendBatchIsAnchoredAtTheHeldOutput(t *testing.T) {
+	env := func(t *testing.T) *wEnv {
+		return newWEnvWith(t, func(c *Config) { c.AnchorMode, c.MaxTxFeeSats = true, 100_000 })
+	}
+	resend := []BatchMember{{ID: "a", To: "", Amount: 30_000, ResendOf: "old"}, {ID: "c", To: "", Amount: 30_000}}
+	withDest := func(e *wEnv, ms []BatchMember) []BatchMember {
+		out := append([]BatchMember{}, ms...)
+		for i := range out {
+			out[i].To = e.dest
+		}
+		return out
+	}
+
+	e := env(t)
+	other, held := e.fund(100_000), e.fund(40_000) // the held output alone cannot pay: the batch spends both
+	e.node.depth[other+":0"], e.node.depth[held+":0"] = 50, 3
+	e.holdFor(held, "old")
+	b, err := e.buildBatch("new", withDest(e, resend), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := e.payload(b.Tx); !p.AnchorRule || len(p.Inputs) != 2 || p.Inputs[0].TxID != held {
+		t.Fatalf("anchor_rule %v, input 0 %s: want the held output %s", p.AnchorRule, p.Inputs[0].TxID, held)
+	}
+	// The node no longer has the cancel whose output is the anchor (VB3-fix3 P3-1):
+	//   - nothing visible took the cancel's inputs: drift, "a reorganization or a double spend";
+	//   - the old batch confirmed in its place: drift, it says so;
+	//   - an input of the cancel is spent in a block and the old batch is not confirmed: a foreign spend, a possible compromise.
+	cin := btcTxID(0xC1)
+	e.attemptRow(OwnerKindBatch, held, "old", "cancel", `{"version":2,"inputs":[{"txid":"`+cin+`","vout":0,"value":1,"path":[1,0],"sequence":1}],"outputs":[]}`)
+	e.attemptRow(OwnerKindBatch, btcTxID(0xB1), "old", "send", `{}`)
+	e.node.spent[held+":0"] = true
+	var nr *chain.GoneNotReplacedError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "a reorganization or a double spend") {
+		t.Fatalf("the cancel gone, nothing visible: %v", err)
+	}
+	e.node.txs[btcTxID(0xB1)] = 2
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || !strings.Contains(nr.Why, "batch old confirmed in its place") {
+		t.Fatalf("the old batch confirmed: %v", err)
+	}
+	delete(e.node.txs, btcTxID(0xB1))
+	// Another version of the old batch's cancel confirmed (it spent the cancel's input): ours, drift, not a foreign spend (VB3-fix4 P3-2).
+	e.attemptRow(OwnerKindBatch, btcTxID(0xC2), "old", "cancel", `{}`)
+	e.node.spent[cin+":0"], e.node.txs[cin], e.node.txs[btcTxID(0xC2)] = true, 4, 2
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || !nr.Anchor || !strings.Contains(nr.Why, "another version") {
+		t.Fatalf("another cancel version confirmed: %v", err)
+	}
+	delete(e.node.txs, btcTxID(0xC2))
+	if _, err := e.a.pool.Exec(context.Background(), `DELETE FROM btc_attempts WHERE txid=$1`, btcTxID(0xC2)); err != nil {
+		t.Fatal(err)
+	}
+	var as0 *chain.AnchorSpentError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as0) || as0.Outpoint != held+":0" {
+		t.Fatalf("the cancel's input spent outside: %v", err)
+	}
+	delete(e.node.spent, cin+":0")
+	delete(e.node.txs, cin)
+	e.node.txs[held] = 3
+	var as *chain.AnchorSpentError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &as) || as.Outpoint != held+":0" {
+		t.Fatalf("the held output spent in a block: %v", err)
+	}
+
+	f := env(t)
+	other, held = f.fund(100_000), f.fund(100_000)
+	f.node.depth[other+":0"], f.node.depth[held+":0"] = 50, 1
+	f.holdFor(held, "old")
+	if b, err = f.buildBatch("new", withDest(f, resend), true); err != nil {
+		t.Fatal(err)
+	}
+	if p := f.payload(b.Tx); p.AnchorRule {
+		t.Fatalf("anchored at %s though the held output is not deep enough", p.Inputs[0].TxID)
+	}
+
+	g := env(t)
+	h1, h2 := g.fund(100_000), g.fund(100_000)
+	g.node.depth[h1+":0"], g.node.depth[h2+":0"] = 50, 50
+	g.holdFor(h1, "old")
+	g.holdFor(h2, "old2")
+	two := []BatchMember{{ID: "a", Amount: 30_000, ResendOf: "old"}, {ID: "b", Amount: 30_000, ResendOf: "old2"}}
+	if b, err = g.buildBatch("new", withDest(g, two), true); err != nil {
+		t.Fatal(err)
+	}
+	if p := g.payload(b.Tx); p.AnchorRule {
+		t.Fatal("anchored though the batch pays the members of two cancelled batches")
+	}
+}
+
+// VB3-fix2 (P3-2). The output of a cancelled batch's cancel that a resend batch spends is never swapped out, even when it is not the anchor (a batch
+// signed before VB3-fix1): drift, naming it, nothing quarantined. Any other coin that was once a cancel's output is an ordinary coin and is swapped.
+func TestReplaceGoneInputsNeverDropsAResendOutput(t *testing.T) {
+	e := newWEnvWith(t, func(c *Config) { c.AnchorMode, c.MaxTxFeeSats = true, 100_000 })
+	other, held := e.fund(100_000), e.fund(40_000)
+	e.fund(100_000) // free
+	e.holdFor(held, "old")
+	e.cancelAttempt(held, "old")
+	b, err := e.buildBatch("new", []BatchMember{{ID: "a", To: e.dest, Amount: 30_000, ResendOf: "old"}, {ID: "c", To: e.dest, Amount: 30_000}}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As a batch signed before the fix: anchored at the other input, the held output second.
+	p := e.payload(b.Tx)
+	p.Inputs[0], p.Inputs[1] = p.Inputs[1], p.Inputs[0]
+	raw, _ := json.Marshal(p)
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET payload=$1::jsonb WHERE owner_id='new'`, raw); err != nil {
+		t.Fatal(err)
+	}
+	if p.Inputs[0].TxID != other {
+		t.Fatalf("inputs %+v", p.Inputs)
+	}
+	e.node.spent[held+":0"] = true
+	var nr *chain.GoneNotReplacedError
+	if _, _, err := e.replaceGone(OwnerKindBatch, "new"); !errors.As(err, &nr) || nr.Anchor || nr.Gone[0].Outpoint != held+":0" || !strings.Contains(nr.Why, "batch old") {
+		t.Fatalf("err %v", err)
+	}
+	if e.attemptRows() != 2 {
+		t.Fatalf("%d attempts", e.attemptRows())
+	}
+
+	// A withdrawal spending a coin that was once a cancel's output: an ordinary coin, swapped like any other.
+	f := anchorEnv(t)
+	a, x := f.fund(100_000), f.fund(100_000)
+	f.fund(100_000) // free
+	f.node.depth[a+":0"] = 30
+	f.cancelAttempt(x, "w0")
+	if _, err := f.build("w1", 150_000, true); err != nil {
+		t.Fatal(err)
+	}
+	f.node.spent[x+":0"] = true
+	if _, gone, err := f.replaceGone("withdrawal", "w1"); err != nil || len(gone) != 1 || gone[0].Outpoint != x+":0" {
+		t.Fatalf("an old cancel output in a withdrawal: gone %v err %v", gone, err)
+	}
+	// A batch spending a withdrawal's old cancel output: an ordinary coin too (only a batch's cancel output is held for a resend).
+	g := newWEnvWith(t, func(c *Config) { c.AnchorMode, c.MaxTxFeeSats = true, 100_000 })
+	ga, gx := g.fund(50_000), g.fund(50_000)
+	g.fund(100_000) // free
+	g.node.depth[ga+":0"] = 30
+	g.cancelAttemptOf("withdrawal", gx, "w0")
+	if _, err := g.buildBatch("b1", []BatchMember{{ID: "m", To: g.dest, Amount: 60_000}}, true); err != nil {
+		t.Fatal(err)
+	}
+	if p := g.payload(mustBatchTx(t, g, "b1")); len(p.Inputs) != 2 || p.Inputs[0].TxID != ga {
+		t.Fatalf("batch inputs %+v", p.Inputs)
+	}
+	g.node.spent[gx+":0"] = true
+	if _, gone, err := g.replaceGone(OwnerKindBatch, "b1"); err != nil || len(gone) != 1 || gone[0].Outpoint != gx+":0" {
+		t.Fatalf("a withdrawal's old cancel output in a batch: gone %v err %v", gone, err)
+	}
+}
+
+// mustBatchTx is the newest send of batch id as the unsigned transaction payload() reads.
+func mustBatchTx(t *testing.T, e *wEnv, id string) chain.UnsignedTx {
+	t.Helper()
+	var raw []byte
+	if err := e.a.pool.QueryRow(context.Background(), `SELECT payload FROM btc_attempts WHERE owner_id=$1 AND kind='send' ORDER BY created_at DESC LIMIT 1`, id).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	return chain.UnsignedTx{Payload: raw}
+}
+
+// cancelAttempt records txid as the cancel of owner (a batch), as buildCancel does.
+func (e *wEnv) cancelAttempt(txid, owner string) { e.cancelAttemptOf(OwnerKindBatch, txid, owner) }
+
+func (e *wEnv) cancelAttemptOf(kind, txid, owner string) {
+	e.attemptRow(kind, txid, owner, "cancel", "{}")
+}
+
+// attemptRow records an attempt of owner (kind, id) as txid with the payload.
+func (e *wEnv) attemptRow(kind, txid, owner, akind, payload string) {
+	e.t.Helper()
+	if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,$2,$3,$4,$5,$6::jsonb,1000)`,
+		e.cfg.Chain, txid, kind, owner, akind, payload); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// VB3-fix1/fix2 (P2). A real anchored consolidation and a real anchored sweep (one output each) with a gone input and the anchor unspent are not
+// rebuilt (their amount is the sum of their inputs): a GoneNotReplacedError (drift) naming the input, nothing quarantined. The anchor gone: an
+// AnchorSpentError. And a real drain (BuildDrain, generation 1 draining).
+func TestReplaceGoneInputsKindsBoundToTheirInputsAreDrift(t *testing.T) {
+	check := func(t *testing.T, e *wEnv, kind, id string, u chain.UnsignedTx) {
+		t.Helper()
+		p := e.payload(u)
+		if !p.AnchorRule || len(p.Outputs) != 1 || len(p.Inputs) < 2 {
+			t.Fatalf("%s: anchor_rule %v, %d outputs, %d inputs", kind, p.AnchorRule, len(p.Outputs), len(p.Inputs))
+		}
+		anchor, bad := p.Inputs[0], p.Inputs[1]
+		rows := e.attemptRows()
+		e.node.spent[op(bad)] = true
+		var nr *chain.GoneNotReplacedError
+		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &nr) || nr.Anchor || len(nr.Gone) != 1 || nr.Gone[0].Outpoint != op(bad) || !strings.Contains(nr.Why, "sum of its inputs") {
+			t.Fatalf("%s: err %v", kind, err)
+		}
+		if e.status(bad.TxID) != "reserved" || e.attemptRows() != rows {
+			t.Fatalf("%s: something changed: %s, %d attempts", kind, e.status(bad.TxID), e.attemptRows())
+		}
+		e.node.spent[op(anchor)] = true
+		var as *chain.AnchorSpentError
+		if _, _, err := e.replaceGone(kind, id); !errors.As(err, &as) || as.Outpoint != op(anchor) {
+			t.Fatalf("%s: anchor gone: %v", kind, err)
+		}
+	}
+	{
+		e := newWEnvWith(t, func(c *Config) {
+			c.ConsolidateAbove, c.ConsolidateMaxFeeRate, c.SweepMaxFeeRate, c.AnchorMode = 6, 20, 30, true
+		})
+		for i := 0; i < 8; i++ {
+			e.fund(10_000)
+		}
+		c := e.plan()
+		u, err := e.consolidate("c1", c.Amount.Int64())
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, e, OwnerKindConsolidate, "c1", u)
+	}
+	{ // a real drain: generation 1 draining into an active generation 2, its hot shard moved to the successor's
+		e := newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
+		e.registerTree(secondXpub(t))
+		e.setTree(func(ctx context.Context, tx pgx.Tx, id partition.ShardID) error {
+			if _, err := partition.StartDraining(ctx, tx, "t", id, 1); err != nil {
+				return err
+			}
+			_, err := partition.Activate(ctx, tx, "t", id, 2)
+			return err
+		})
+		e.fund(100_000)
+		e.fund(100_000)
+		to, err := e.a.shardOfGen(wPart, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := e.a.PlanDrain(context.Background(), wPart, e.hot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u chain.UnsignedTx
+		if err := e.commit(func(tx pgx.Tx) (err error) {
+			u, err = e.a.BuildDrain(context.Background(), tx, DrainRequest{ID: "d1", PartitionID: wPart, From: e.hot, To: to.address, Amount: plan.Amount})
+			return
+		}); err != nil {
+			t.Fatal(err)
+		}
+		check(t, e, OwnerKindDrain, "d1", u)
+	}
+	e := newWEnvWith(t, func(c *Config) { c.AnchorMode = true })
+	addr := e.depositAddr(4)
+	e.recordDeposit(addr, 500_000)
+	e.recordDeposit(addr, 500_000)
+	u, err := e.buildSweep("s1", addr, 1_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, e, "sweep", "s1", u)
+}
+
+func op(in PayloadInput) string { return fmt.Sprintf("%s:%d", in.TxID, in.Vout) }
+
+func btcTxID(b byte) string { return strings.Repeat(fmt.Sprintf("%02x", b), 32) }
+
+// VB3-fix3 (P2). A replacement the zone refused is undone: its attempt goes, the free output it reserved is available again, the gone input stays
+// quarantined. Then the cancel is built from the send the zone signed, leaving out the quarantined input and keeping the anchor: the subset the zone
+// accepts for an anchored intent (gateway TestBTCZoneCancelAfterARefusedReplacement).
+func TestDropUnsentReplacementThenCancelSpendsWhatTheZoneHolds(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	free := e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	if _, _, err := e.replaceGone("withdrawal", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if e.status(free) != "reserved" || e.attemptRows() != 2 {
+		t.Fatalf("the replacement: %s, %d attempts", e.status(free), e.attemptRows())
+	}
+	drop := func() bool { return e.drop("w1", false) }
+	if !drop() {
+		t.Fatal("nothing dropped")
+	}
+	// VB3-fix4: the free output stays reserved for the owner (the zone may hold it claimed for the intent; set available it would be refused to
+	// every other owner).
+	if e.status(free) != "reserved" || e.ownerOf(free) != "withdrawal w1" || e.status(a) != "reserved" || e.attemptRows() != 1 ||
+		e.diffOf(b + ":0")[:len(StatusQuarantined)] != StatusQuarantined {
+		t.Fatalf("after the drop: free %s (%s), anchor %s, %d attempts, gone %s", e.status(free), e.ownerOf(free), e.status(a), e.attemptRows(), e.diffOf(b+":0"))
+	}
+	if drop() { // the newest send is the broadcast first one: it stays
+		t.Fatal("dropped the first send")
+	}
+	// The next replacement takes the owner's spare output first, not a newly available one.
+	other := e.fund(100_000)
+	u2, _, err := e.replaceGone("withdrawal", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ins := e.payload(u2).Inputs; len(ins) != 2 || ins[0].TxID != a || ins[1].TxID != free || e.status(other) != "available" {
+		t.Fatalf("second replacement inputs %+v, other %s", ins, e.status(other))
+	}
+	if !drop() {
+		t.Fatal("second replacement not dropped")
+	}
+	var c chain.UnsignedTx
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		c, err = e.a.buildCancel(context.Background(), tx, "withdrawal", "w1")
+		return
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p := e.payload(c); len(p.Inputs) != 1 || p.Inputs[0].TxID != a {
+		t.Fatalf("cancel inputs %+v: want the anchor alone", p.Inputs)
+	}
+	// VB3-fix5: the cancel settles; the free output the dropped replacement kept, which no attempt spends, is available again.
+	if n := e.reservedUnder(); e.status(free) != "reserved" || n != 2 {
+		t.Fatalf("free before the settle: %s, %d reserved", e.status(free), n)
+	}
+	e.settleAttempt("withdrawal", "w1", mustTxID(t, e, c))
+	if n := e.reservedUnder(); e.status(free) != "available" || e.status(a) != "spent" || n != 0 {
+		t.Fatalf("after the settle: free %s, anchor %s, %d reserved", e.status(free), e.status(a), n)
+	}
+}
+
+// VB3-fix5 (a). A replacement the gateway itself refused (it claims nothing then) is dropped with its free output available at once.
+func TestDropUnsentReplacementTheGatewayRefusedReleases(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	free := e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	if _, _, err := e.replaceGone("withdrawal", "w1"); err != nil {
+		t.Fatal(err)
+	}
+	if !e.drop("w1", true) {
+		t.Fatal("nothing dropped")
+	}
+	if e.status(free) != "available" || e.ownerOf(free) != "" || e.status(a) != "reserved" || e.attemptRows() != 1 {
+		t.Fatalf("free %s (%s), anchor %s, %d attempts", e.status(free), e.ownerOf(free), e.status(a), e.attemptRows())
+	}
+}
+
+// reservedUnder is what the drain planner reads (ReservedUnder, generation 1 of the test partition).
+func (e *wEnv) reservedUnder() int {
+	e.t.Helper()
+	n, err := e.a.ReservedUnder(context.Background(), wPart, 1)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+func (e *wEnv) drop(owner string, release bool) bool {
+	e.t.Helper()
+	var dropped bool
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		dropped, err = e.a.DropUnsentReplacement(context.Background(), tx, "withdrawal", owner, release)
+		return
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return dropped
+}
+
+// settleAttempt confirms the owner's attempt txid two blocks deep and settles it.
+func (e *wEnv) settleAttempt(kind, owner, txid string) {
+	e.t.Helper()
+	ctx := context.Background()
+	e.atHeight(txid, e.node.height()-2)
+	f, err := e.a.PrepareSettle(ctx, kind, owner, txid)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.commit(func(tx pgx.Tx) error { return e.a.Settle(ctx, tx, kind, owner, txid, f) }); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *wEnv) ownerOf(txid string) string {
+	e.t.Helper()
+	var k, id *string
+	if err := e.a.pool.QueryRow(context.Background(), `SELECT owner_kind, owner_id FROM btc_utxos WHERE txid=$1`, txid).Scan(&k, &id); err != nil {
+		e.t.Fatal(err)
+	}
+	if k == nil || id == nil {
+		return ""
+	}
+	return *k + " " + *id
+}

@@ -40,7 +40,7 @@ func (c *BTCCodec) Decode(u chain.UnsignedTx) (TxInfo, error) {
 		return TxInfo{}, fmt.Errorf("gateway: decode btc payload: %w", err)
 	}
 	info := TxInfo{Sender: i.Sender, Destination: i.Destination, Claims: i.Claims, Pins: i.Pins, Identity: i.Identity, SignerKey: i.SignerKey,
-		Fees: []*big.Int{new(big.Int).SetUint64(i.Fee)}, Gen: i.Gen, DestGen: i.DestGen}
+		Fees: []*big.Int{new(big.Int).SetUint64(i.Fee)}, Gen: i.Gen, DestGen: i.DestGen, AnchorRule: i.AnchorRule}
 	if i.Parent != nil {
 		info.Parent = &ParentFacts{VSize: i.Parent.VSize, Fee: i.Parent.Fee, ChangeVout: i.Parent.ChangeVout, ChangeValue: i.Parent.ChangeValue}
 	}

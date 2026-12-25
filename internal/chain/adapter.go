@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -502,6 +503,66 @@ type InputChecker interface {
 	// available, reserved by that owner, or held for a resend (a resend must spend it, and the chain does not have it). It reports whether it
 	// changed the row; when it did not, holder says who has the output ("<owner_kind>/<owner_id>", or its status).
 	QuarantineInput(ctx context.Context, tx pgx.Tx, in MissingInput, ownerKind, ownerID string) (held bool, holder string, err error)
+}
+
+// InputReplacer is implemented by a chain cell whose intents can be anchored (Bitcoin, VB3: the zone's anchor rule). When the outcome of an owner is
+// consumed (an input of its newest attempt was spent by a transaction this system did not make), ReplaceGoneInputs builds, in tx, a replacement under
+// the same intent: the anchor stays input 0, every gone non-anchor input is quarantined (books vs chain drift), free outputs take their place, and the
+// fee is higher than every earlier attempt's. Every good input is kept.
+//
+// It returns ErrNotAnchored when the owner's attempt was not built under the anchor rule, its kind takes no anchor, or the owner is on its cancel
+// track: the caller parks as before. It returns a *GoneNotReplacedError (drift) when inputs are gone and the anchor is unspent but the owner is not
+// rebuilt (a sweep, a consolidation, a drain: their amount is the sum of their inputs; or a resend batch's cancel output, which is never swapped), or
+// when a resend batch's anchor is gone because a reorganization took its cancel out. It returns an *AnchorSpentError when the anchor itself was spent:
+// a real foreign spend, which no replacement can survive. Gone lists what was quarantined.
+//
+// DropUnsentReplacement undoes such a replacement that the signing zone did not sign: the owner's newest send, never broadcast and not its first,
+// is deleted (the gone inputs it quarantined stay quarantined). With release (the gateway refused it before claiming anything) the outputs no
+// remaining attempt spends are available again; otherwise they stay reserved for the owner, as the zone may hold them claimed, until the owner
+// settles. Then the owner's newest send is the one the zone signed, and a cancel built from it spends only what the zone holds for the intent. It
+// reports whether it dropped one.
+type InputReplacer interface {
+	ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (u UnsignedTx, gone []MissingInput, err error)
+	DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, release bool) (bool, error)
+}
+
+// ErrNotAnchored: the owner cannot be replaced under the anchor rule (see InputReplacer).
+var ErrNotAnchored = errors.New("chain: not an anchored attempt")
+
+// ErrNothingGone: every input of the owner's newest attempt is still on chain: there is nothing to replace (the caller looks again).
+var ErrNothingGone = errors.New("chain: no input of the attempt is gone")
+
+// GoneNotReplacedError: inputs of an anchored owner other than the anchor are gone and the anchor is unspent (books vs chain drift), but the owner is
+// not rebuilt around them: its kind's amount is the sum of its inputs (a sweep, a consolidation, a drain), or a gone input is the output of a cancel this
+// system signed (in a batch it keeps the batch from paying its members a second time). Nothing was quarantined or built: the caller parks, as drift.
+//
+// Anchor: the gone input is the anchor itself, and it is not a foreign spend either (a resend batch's anchor is its cancel's output, and a
+// reorganization took the cancel out): still drift, for an operator.
+type GoneNotReplacedError struct {
+	Gone   []MissingInput
+	Why    string
+	Anchor bool
+}
+
+// Summary is what is gone and why it is not replaced, for an ALERT or a park reason.
+func (e *GoneNotReplacedError) Summary() string {
+	var ops []string
+	for _, m := range e.Gone {
+		ops = append(ops, m.Outpoint+" ("+m.Why+")")
+	}
+	if e.Anchor {
+		return strings.Join(ops, ", ") + " gone, the anchor: " + e.Why
+	}
+	return strings.Join(ops, ", ") + " gone, the anchor unspent; not replaced: " + e.Why
+}
+
+func (e *GoneNotReplacedError) Error() string { return "chain: " + e.Summary() }
+
+// AnchorSpentError: the anchor of an anchored owner was spent by a transaction this system did not make.
+type AnchorSpentError struct{ Outpoint string }
+
+func (e *AnchorSpentError) Error() string {
+	return "chain: the anchor " + e.Outpoint + " was spent by a transaction this system did not make"
 }
 
 // BooksChainDiffer is implemented by a chain cell that keeps its own outputs and can quarantine those the chain does not have (Bitcoin): Reconcile

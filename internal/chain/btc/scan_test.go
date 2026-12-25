@@ -31,6 +31,7 @@ type fakeNode struct {
 	estimate    float64          // sat/vB the node answers to estimatesmartfee; 0: no estimate
 	mempoolMin  float64          // sat/vB the node answers to getmempoolinfo as its minimum mempool fee
 	beforeTxOut func()           // called (unlocked state allowed) before gettxout answers, to change the chain between two reads
+	depth       map[string]int64 // "txid:vout" -> confirmations gettxout answers (default 10)
 	ibd         bool             // getblockchaininfo: initialblockdownload
 	moreHeaders int              // getblockchaininfo: headers beyond the blocks
 	stale       map[string]int   // hash -> height of a block rewindTo dropped (getblockheader still knows it, off the main chain)
@@ -52,7 +53,7 @@ type out struct {
 }
 
 func newNode(t *testing.T) *fakeNode {
-	n := &fakeNode{txs: map[string]int64{}, spent: map[string]bool{}, unconfirmed: map[string]bool{}}
+	n := &fakeNode{txs: map[string]int64{}, spent: map[string]bool{}, unconfirmed: map[string]bool{}, depth: map[string]int64{}}
 	n.srv = httptest.NewServer(http.HandlerFunc(n.serve))
 	t.Cleanup(n.srv.Close)
 	n.mine(nil...) // genesis
@@ -127,6 +128,9 @@ func (n *fakeNode) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res = map[string]any{"bestblock": "x", "confirmations": 10, "value": 1}
+		if d, ok := n.depth[fmt.Sprintf("%s:%d", id, vout)]; ok {
+			res = map[string]any{"bestblock": "x", "confirmations": d, "value": 1}
+		}
 		if n.unconfirmed[fmt.Sprintf("%s:%d", id, vout)] {
 			res = map[string]any{"bestblock": "x", "confirmations": 0, "value": 1}
 		}

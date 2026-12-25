@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
 
@@ -203,6 +204,13 @@ func (d *Decider) decideBatch(ctx context.Context, job signjob.Job, key SignerKe
 					return reject(ReasonMemberReused, "withdrawal %s was already signed in batch %s: only a batch that spends an output of the cancel signed for %s may sign it again (cancels signed: %v)",
 						m.ID, prev.BatchID, prev.BatchID, outs)
 				}
+				// This check runs at the first record only. Under the same-set rule every later digest spends the same inputs, so the cancel's output
+				// too. Under the anchor rule a later digest keeps only the anchor: so the anchor must be the cancel's output, or a replacement could
+				// drop it and pay the member a second time beside its old batch (VB3-fix1).
+				if info.AnchorRule && (len(info.Claims) == 0 || !slices.Contains(outs, info.Claims[0])) {
+					return reject(ReasonAnchor, "withdrawal %s is sent again after batch %s: an anchored resend must have the output of that batch's cancel as its anchor, input 0 (cancels signed: %v)",
+						m.ID, prev.BatchID, outs)
+				}
 				m.Resend = true
 			}
 		}
@@ -245,6 +253,14 @@ func (d *Decider) decideBatch(ctx context.Context, job signjob.Job, key SignerKe
 		rel := Release{IntentID: b.ID, IntentHash: hash[:], Kind: signjob.KindBatch, Asset: b.Asset, Amount: total, Sender: info.Sender, PartitionID: b.PartitionID,
 			Claims: info.Claims, Pins: info.Pins, Identity: info.Identity, Digest: guardKey, Fees: info.Fees, PayloadHash: payloadHash(job.Payload), At: now, Members: members,
 			Parent: info.Parent}
+		if err := anchorOf(signjob.KindBatch, info, &rel); err != nil {
+			return err
+		}
+		if kv != nil && cc.Family == FamilyBTC {
+			if e := kv.tree(cc.Name)[int(info.Gen)]; e != nil {
+				rel.Draining = e.State == partition.StateDraining
+			}
+		}
 		return d.admit(ctx, gt, codec, job, intent, rec, &rel, info, key, v, arec, now)
 	})
 	if err != nil {
