@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -213,7 +214,8 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 		if err != nil {
 			return chain.UnsignedTx{}, nil, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
+		// An output already reserved for the owner (a spare) is left as it is: its reservation time says it is older than this build (Drop).
+		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3 AND status='available'`,
 			a.cfg.Chain, txid, vout, ownerKind, ownerID); err != nil {
 			return chain.UnsignedTx{}, nil, err
 		}
@@ -281,15 +283,21 @@ func (a *Adapter) resendOf(ctx context.Context, tx pgx.Tx, ownerKind, ownerID st
 //     cosigner's refusal, a signer failure or a partial group leaves them claimed), and set available they would be refused to every other owner
 //     (replay_nonce_taken). The owner's next replacement takes them first; Settle releases what is left.
 func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, release bool) (bool, error) {
-	tag, err := tx.Exec(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
+	rows, err := tx.Query(ctx, `DELETE FROM btc_attempts a WHERE a.chain=$1 AND a.owner_kind=$2 AND a.owner_id=$3 AND a.kind='send' AND a.broadcast_at IS NULL
 		AND a.txid = (SELECT n.txid FROM btc_attempts n WHERE n.chain=$1 AND n.owner_kind=$2 AND n.owner_id=$3 AND n.kind='send' ORDER BY n.created_at DESC, n.txid LIMIT 1)
 		AND EXISTS (SELECT 1 FROM btc_attempts b WHERE b.chain=$1 AND b.owner_kind=$2 AND b.owner_id=$3 AND b.kind='send' AND b.txid <> a.txid
-			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at)`, a.cfg.Chain, ownerKind, ownerID)
-	if err != nil || tag.RowsAffected() == 0 {
+			AND b.broadcast_at IS NOT NULL AND b.created_at <= a.created_at) RETURNING a.created_at`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil {
+		return false, err
+	}
+	var built []time.Time
+	if built, err = pgx.CollectRows(rows, pgx.RowTo[time.Time]); err != nil || len(built) == 0 {
 		return false, err
 	}
 	if release {
-		return true, a.releaseUnspent(ctx, tx, ownerKind, ownerID)
+		// Only what this build reserved: an output an earlier dropped version left reserved for the owner and this one reused may still be claimed
+		// in the zone (the reuse does not touch its row, so it is older than the build).
+		return true, a.releaseUnspentSince(ctx, tx, ownerKind, ownerID, &built[0])
 	}
 	return true, nil
 }
@@ -298,10 +306,15 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 // dropped. If the zone still holds one claimed, the next owner that picks it is refused replay_nonce_taken, and the drain reserves it as claimed
 // (OwnerKindClaimed) with an ALERT for an operator: visible, not a silent wait.
 func (a *Adapter) releaseUnspent(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) error {
+	return a.releaseUnspentSince(ctx, tx, ownerKind, ownerID, nil)
+}
+
+// releaseUnspentSince is releaseUnspent limited, when since is set, to the outputs whose reservation was made at or after since.
+func (a *Adapter) releaseUnspentSince(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, since *time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
-		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND NOT EXISTS (
+		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND ($4::timestamptz IS NULL OR u.updated_at >= $4) AND NOT EXISTS (
 			SELECT 1 FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
-			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID)
+			WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND i->>'txid' = u.txid AND (i->>'vout')::bigint = u.vout)`, a.cfg.Chain, ownerKind, ownerID, since)
 	return err
 }
 

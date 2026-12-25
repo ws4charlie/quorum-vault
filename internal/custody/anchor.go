@@ -143,10 +143,11 @@ func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt s
 }
 
 // gatewayRefusedOnly reports whether every job of the group was refused by the gateway's own decision (a refusal that is not signer_refused), so no
-// job reached the point where the gateway commits its claims. A job signed, failed or still pending, or a cosigner's refusal, may have claims behind it.
+// job reached the point where the gateway commits its claims. A refusal of a digest the gateway had already reserved (a retry: the reason ends with
+// signjob.ClaimsHeldNote) is not: the claims taken by the earlier attempt stand. A job signed, failed or still pending, or a cosigner's refusal, may have claims behind it.
 func gatewayRefusedOnly(jobs []signjob.Job) bool {
 	for _, j := range jobs {
-		if j.Status != signjob.StatusRejected || strings.HasPrefix(j.RejectReason, signerRefused+":") {
+		if j.Status != signjob.StatusRejected || strings.HasPrefix(j.RejectReason, signerRefused+":") || strings.Contains(j.RejectReason, signjob.ClaimsHeldNote) {
 			return false
 		}
 	}

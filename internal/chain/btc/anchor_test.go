@@ -578,3 +578,49 @@ func (e *wEnv) ownerOf(txid string) string {
 	}
 	return *k + " " + *id
 }
+
+// VB3b Z2 (the r6 residual). A replacement reuses the spares an earlier dropped version left reserved (the zone may hold them); the gateway refuses
+// the new one at its first decision. Drop with release frees only what this build reserved (TestDropUnsentReplacementTheGatewayRefusedReleases),
+// never a reused spare.
+func TestDropReleaseKeepsAReusedSpare(t *testing.T) {
+	e := anchorEnv(t)
+	a, b := e.fund(100_000), e.fund(100_000)
+	s1, s2 := e.fund(60_000), e.fund(60_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(context.Background(), `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[b+":0"] = true
+	u1, _, err := e.replaceGone("withdrawal", "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	took := map[string]bool{}
+	for _, in := range e.payload(u1).Inputs[1:] {
+		took[in.TxID] = true
+	}
+	if !e.drop("w1", false) { // a cosigner refused: kept
+		t.Fatal("nothing dropped")
+	}
+	u2, _, err := e.replaceGone("withdrawal", "w1") // reuses the spares
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range e.payload(u2).Inputs[1:] {
+		if !took[in.TxID] {
+			t.Fatalf("the second replacement took %s, not a spare (%v)", in.TxID, took)
+		}
+	}
+	if !e.drop("w1", true) { // the gateway refused it at its first decision
+		t.Fatal("second replacement not dropped")
+	}
+	for _, sp := range []string{s1, s2} {
+		if took[sp] && (e.status(sp) != "reserved" || e.ownerOf(sp) != "withdrawal w1") {
+			t.Fatalf("spare %s: %s (%s), want kept for w1", sp, e.status(sp), e.ownerOf(sp))
+		}
+	}
+}

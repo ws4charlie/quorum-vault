@@ -521,6 +521,13 @@ func (t *GuardTx) Record(ctx context.Context, r Release) error {
 	return nil
 }
 
+// Reserved reports whether the digest has a reservation (signed or not): an earlier attempt was admitted and its claims were taken.
+func (g *Guard) Reserved(ctx context.Context, digest []byte) (bool, error) {
+	var ok bool
+	err := g.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM signed_digests WHERE digest=$1)`, digest).Scan(&ok)
+	return ok, err
+}
+
 // Touch marks a stale reservation as being signed again from at.
 func (t *GuardTx) Touch(ctx context.Context, digest []byte, at time.Time) error {
 	_, err := t.tx.Exec(ctx, `UPDATE signed_digests SET reserved_at=$2 WHERE digest=$1 AND signature IS NULL`, digest, at)

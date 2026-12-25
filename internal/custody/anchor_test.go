@@ -242,6 +242,7 @@ func TestGatewayRefusedOnly(t *testing.T) {
 	}{
 		{"the gateway refused every job", []signjob.Job{keyset, keyset}, true},
 		{"a cosigner refused", []signjob.Job{rej("signer_refused: cosigner c2: keyset_state: ...")}, false},
+		{"a retry of an admitted digest refused (VB3b Z2)", []signjob.Job{rej("approvals: no valid approval from a configured, enabled approver " + signjob.ClaimsHeldNote)}, false},
 		{"a partial group", []signjob.Job{{Status: signjob.StatusDone}, keyset}, false},
 		{"a signer failure", []signjob.Job{{Status: signjob.StatusFailed}, keyset}, false},
 		{"a job still pending", []signjob.Job{keyset, {Status: "pending"}}, false},

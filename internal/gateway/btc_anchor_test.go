@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
@@ -187,4 +188,36 @@ func TestBTCAnchorFreeInputStaysTheIntentsAfterAPartialGroup(t *testing.T) {
 	}
 	b.mustRefuse(b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(p, 20_000, free, btcIn(6, 0, 150_000, 1, 0))), "auto")[0], ReasonNonceTaken)
 	b.mustSignAll(b.jobs("r2", in, anchored(b.withInputs(p, 26_000, a, free)), "auto"))
+}
+
+// VB3b Z2. A digest the gateway admitted (its claims are taken) whose signer then failed is retried and refused before replay (here: no valid
+// approval). The refusal says the claims stand ([claims held]), so the core keeps the transaction's free inputs reserved. A refusal of a digest never
+// reserved carries no such note.
+func TestBTCRefusalOfAReservedDigestSaysTheClaimsAreHeld(t *testing.T) {
+	b := newBTCHarness(t)
+	in := wdIntent("w1", b.other, 100_000)
+	a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+	p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+	b.mustSignAll(b.jobs("w1", in, p, "auto"))
+	free := btcIn(9, 0, 160_000, 1, 0)
+	r1 := anchored(b.withInputs(p, 25_000, a, free))
+	b.tree.fail.Store(true)
+	if d := b.run(b.jobs("r1", in, r1, "auto")[0]); d.Outcome == OutcomeSigned || d.Outcome == OutcomeRejected {
+		t.Fatalf("the failing signer: %s %s", d.Outcome, d.Reason)
+	}
+	b.tree.fail.Store(false)
+	if got := b.claimOwner(op(free)); got != "w1" {
+		t.Fatalf("the admitted digest's free input is held by %q", got)
+	}
+	// The retry, without a valid approval: refused, and the reason says the claims stand.
+	retry := b.jobs("r1b", in, r1)[0]
+	d := b.run(retry)
+	if d.Outcome != OutcomeRejected || !strings.HasPrefix(d.Reason, ReasonApprovals+":") || !strings.HasSuffix(d.Reason, signjob.ClaimsHeldNote) {
+		t.Fatalf("the retry: %s %q", d.Outcome, d.Reason)
+	}
+	// A digest never reserved, refused the same way: no note.
+	r2 := anchored(b.withInputs(p, 26_000, a, btcIn(8, 0, 160_000, 1, 0)))
+	if d := b.run(b.jobs("r2", in, r2)[0]); d.Outcome != OutcomeRejected || strings.Contains(d.Reason, signjob.ClaimsHeldNote) {
+		t.Fatalf("a fresh digest: %s %q", d.Outcome, d.Reason)
+	}
 }

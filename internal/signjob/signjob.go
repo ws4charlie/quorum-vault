@@ -103,3 +103,7 @@ func (i Intent) Canonical() []byte {
 
 // Hash is SHA-256 of Canonical; approvers sign this.
 func (i Intent) Hash() [32]byte { return sha256.Sum256(i.Canonical()) }
+
+// ClaimsHeldNote ends a refusal reason when the signing gateway refused a digest it had already reserved (an earlier attempt of the job was
+// admitted): the zone's claims on the transaction's inputs stand, so the core must not set them free.
+const ClaimsHeldNote = "[claims held]"
