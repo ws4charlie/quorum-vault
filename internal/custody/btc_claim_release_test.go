@@ -2,6 +2,7 @@ package custody
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/auth/authtest"
 	"github.com/ws4charlie/quorum-vault/internal/chain"
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
+	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
 
 // claimReleaseChain is a fake Bitcoin cell with outputs held as claimed by intent w1 (whose send settled, or not).
@@ -20,6 +22,7 @@ type claimReleaseChain struct {
 	held    []string
 	built   int
 	part    string
+	cancel  bool // the intent has a cancel version (VB3b Z3)
 }
 
 func (f *claimReleaseChain) BuildClaimRelease(context.Context, pgx.Tx, string) (btc.ClaimRelease, error) {
@@ -31,7 +34,7 @@ func (f *claimReleaseChain) BuildClaimRelease(context.Context, pgx.Tx, string) (
 	}
 	f.built++
 	u := chain.UnsignedTx{Chain: "btc", Digest: []byte{byte(f.built)}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: f.part, Path: "m/1/0"}}
-	return btc.ClaimRelease{Unsigned: u, PartitionID: f.part, To: "hot", Held: append([]string(nil), f.held...)}, nil
+	return btc.ClaimRelease{Unsigned: u, PartitionID: f.part, To: "hot", Held: append([]string(nil), f.held...), TxID: "rtx", OwnerKind: "withdrawal", CancelVersion: f.cancel}, nil
 }
 
 func (f *claimReleaseChain) ReleaseClaimed(context.Context, pgx.Tx, string) ([]string, error) {
@@ -141,4 +144,57 @@ func tableDigests(t *testing.T, s *Service) map[string]string {
 		}
 	}
 	return out
+}
+
+// VB3b-fix1b (Z3, limits 4 and 6). The intent w1 has a cancel K (its cancel track's job) that holds the anchor in the zone: the release, under the
+// route's conditions (admin, fresh passkey, settled and deep, audited), is enqueued as a further version of K's own intent, the same intent (so the
+// same hash for the zone). The request and the release are audited with the zone intent, the version and the claims released.
+func TestReleaseBTCClaimAsAVersionOfTheCancel(t *testing.T) {
+	ctx := context.Background()
+	s, fc := newSvc(t)
+	part := s.Cfg.PartitionKey(s.Cfg.Native, 0).String()
+	rc := &claimReleaseChain{fakeChain: fc, held: []string{"f:0"}, part: part, settled: true, cancel: true}
+	s.Chain = rc
+	is, h := apiWith(t, s, false)
+	admin := tok(is, authtest.Spec{Sub: "alice", Roles: []string{"admin"}})
+	o := Owner{Kind: "withdrawal", ID: "w1"}
+	k := signjob.Intent{Kind: "cancel", ID: string(CancelTrack(o)), PartitionID: part, Chain: s.Cfg.Chain, Asset: s.Cfg.Native, To: "hot", Amount: "0"}
+	if err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+		return signjob.Enqueue(ctx, tx, signjob.Job{ID: CancelTrack(o).FirstJob(), PartitionID: part, KeyRef: "k", Chain: s.Cfg.Chain, Intent: mustJSONc(t, k), Digest: []byte{7}, Payload: []byte(`{}`)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body := map[string]any{"reason": "a cancel lost the race"}
+	if w := do(h, "POST", "/v2/btc/claims/w1/release", admin, body); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"pending"`) {
+		t.Fatalf("request: %d %s", w.Code, w.Body)
+	}
+	var got signjob.Intent
+	var raw []byte
+	if err := s.Pool.QueryRow(ctx, `SELECT intent FROM sign_jobs WHERE id='claim-release:w1:a1'`).Scan(&raw); err != nil || json.Unmarshal(raw, &got) != nil || got.Hash() != k.Hash() {
+		t.Fatalf("the release's zone intent %+v, want K's %+v (%v)", got, k, err)
+	}
+	audit := func(typ, field string) string {
+		var v string
+		s.Pool.QueryRow(ctx, `SELECT COALESCE(payload->'data'->>$2, payload->>$2, '') FROM outbox WHERE topic='qv.audit' AND payload->>'type'=$1`, typ, field).Scan(&v)
+		return v
+	}
+	if audit("btc_claims.release_requested", "version") != "cancel_subset" || audit("btc_claims.release_requested", "zone_intent") != k.ID || audit("btc_claims.release_requested", "txid") != "rtx" {
+		t.Fatalf("request audit: version %q, zone intent %q", audit("btc_claims.release_requested", "version"), audit("btc_claims.release_requested", "zone_intent"))
+	}
+	s.Pool.Exec(ctx, `UPDATE sign_jobs SET status='done' WHERE id='claim-release:w1:a1'`)
+	if w := do(h, "POST", "/v2/btc/claims/w1/release", admin, body); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"released"`) {
+		t.Fatalf("signed: %d %s", w.Code, w.Body)
+	}
+	if audit("btc_claims.released", "version") != "cancel_subset" || audit("btc_claims.released", "zone_intent") != k.ID {
+		t.Fatalf("release audit: %q %q", audit("btc_claims.released", "version"), audit("btc_claims.released", "zone_intent"))
+	}
+}
+
+func mustJSONc(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

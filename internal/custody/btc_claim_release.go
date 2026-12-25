@@ -70,7 +70,16 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 					return nil // released before
 				}
 				out.Released = true
-				return auditEvent(ctx, tx, intentID, "btc_claims.released", map[string]any{"chain": s.Cfg.Chain, "by": actor, "reason": reason, "job": last.ID, "outputs": out.Outputs})
+				var zi signjob.Intent
+				if err := json.Unmarshal(last.Intent, &zi); err != nil {
+					return err
+				}
+				version := "release"
+				if zi.ID != string(t) {
+					version = "cancel_subset"
+				}
+				return auditEvent(ctx, tx, intentID, "btc_claims.released", map[string]any{"chain": s.Cfg.Chain, "by": actor, "reason": reason, "job": last.ID, "outputs": out.Outputs,
+					"zone_intent": zi.ID, "version": version, "claims_released": out.Outputs})
 			case signjob.StatusRejected, signjob.StatusFailed:
 				// The next attempt is built below.
 			default:
@@ -84,8 +93,6 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			return fmt.Errorf("%w: intent %s has no settled anchored send: a release cancel is only for an intent whose payment settled", ErrNotPending, intentID)
 		case errors.Is(err, btc.ErrNotDeepEnough):
 			return fmt.Errorf("%w: intent %s: %v; ask again later", ErrNotPending, intentID, err)
-		case errors.Is(err, btc.ErrHeldByCancel):
-			return fmt.Errorf("%w: intent %s: a cancel of it was signed before its send settled; that cancel holds the coins in the signing zone for good: resolve them as drift (docs/runbooks/btc-anchor-rule.md)", ErrNotPending, intentID)
 		case errors.Is(err, btc.ErrNothingHeld):
 			if last != nil {
 				out.State, out.Reason = "refused", last.RejectReason
@@ -95,7 +102,21 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 		case err != nil:
 			return err
 		}
-		ib, err := json.Marshal(signjob.Intent{Kind: "cancel", ID: string(t), PartitionID: rel.PartitionID, Chain: s.Cfg.Chain, Asset: s.Cfg.Native, To: rel.To, Amount: "0"})
+		zi := signjob.Intent{Kind: "cancel", ID: string(t), PartitionID: rel.PartitionID, Chain: s.Cfg.Chain, Asset: s.Cfg.Native, To: rel.To, Amount: "0"}
+		version := "release"
+		if rel.CancelVersion {
+			// VB3b Z3: a cancel K of the intent holds its anchor in the zone. The release is a further version of K's own intent (the same intent,
+			// so the same hash) spending the anchor alone; when it is signed the zone releases K's other claims as well as the intent's.
+			k, err := cancelIntentOf(ctx, tx, Owner{Kind: rel.OwnerKind, ID: intentID})
+			if err != nil {
+				return err
+			}
+			if k.To != rel.To || k.PartitionID != rel.PartitionID {
+				return fmt.Errorf("custody: intent %s: its cancel %s pays %s of %s, the release would pay %s of %s", intentID, k.ID, k.To, k.PartitionID, rel.To, rel.PartitionID)
+			}
+			zi, version = k, "cancel_subset"
+		}
+		ib, err := json.Marshal(zi)
 		if err != nil {
 			return err
 		}
@@ -107,12 +128,27 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 		if last != nil {
 			out.Reason = "the last cancel " + last.ID + " was " + last.Status + ": " + last.RejectReason
 		}
-		return auditEvent(ctx, tx, intentID, "btc_claims.release_requested", map[string]any{"chain": s.Cfg.Chain, "by": actor, "reason": reason, "job": id, "held": rel.Held})
+		return auditEvent(ctx, tx, intentID, "btc_claims.release_requested", map[string]any{"chain": s.Cfg.Chain, "by": actor, "reason": reason, "job": id, "held": rel.Held,
+			"zone_intent": zi.ID, "version": version, "txid": rel.TxID})
 	})
 	if err == nil && out.Released {
 		slog.Info("btc claimed outputs released", "chain", s.Cfg.Chain, "intent", intentID, "outputs", out.Outputs, "by", actor)
 	}
 	return out, err
+}
+
+// cancelIntentOf is the zone intent of the owner's newest cancel job (its cancel track): the intent a further version of that cancel must carry.
+func cancelIntentOf(ctx context.Context, tx pgx.Tx, o Owner) (signjob.Intent, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT intent FROM sign_jobs WHERE starts_with(id, $1) ORDER BY created_at DESC, id DESC LIMIT 1`, string(CancelTrack(o))+":").Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return signjob.Intent{}, fmt.Errorf("custody: %s %s has a cancel attempt and no cancel sign job", o.Kind, o.ID)
+	}
+	if err != nil {
+		return signjob.Intent{}, err
+	}
+	var i signjob.Intent
+	return i, json.Unmarshal(raw, &i)
 }
 
 // lastTrackJob is the newest first job of an attempt of the track ("<track>:a<n>", not its other inputs' jobs), and n.

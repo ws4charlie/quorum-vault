@@ -150,7 +150,7 @@ func TestBTCCancelSubsetReleasesTheCancelsOtherClaims(t *testing.T) {
 			k := z.b.jobs("k", z.cancelIntent(), z.cancelOf(10_000, a, free))
 			z.fail(k)
 			z.refuse(y(z, p, free, other)[0], ReasonNonceCancel)
-			z.b.advance(z.b.cfg.SignTimeout + time.Second) // the gateway's reservation is stale: the retry may sign
+			z.b.advance(z.b.cfg.SignTimeout + time.Second)                        // the gateway's reservation is stale: the retry may sign
 			z.sign(z.b.jobs("kb", z.cancelIntent(), z.cancelOf(10_000, a, free))) // the retry of the same digests signs
 			z.sign(z.b.jobs("k1", z.cancelIntent(), z.cancelOf(1_000, a)))
 			z.wantClaim(t, free, "cancel-w1", ClaimReleased)

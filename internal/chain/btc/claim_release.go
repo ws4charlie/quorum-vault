@@ -24,9 +24,6 @@ var ErrNoSettledVersion = errors.New("btc: the intent has no settled anchored se
 // it out, and a version of the intent the release lets the zone forget could then confirm in its place.
 var ErrNotDeepEnough = errors.New("btc: the intent's settled send is not at the safe depth yet")
 
-// ErrHeldByCancel: the intent has a cancel version (VB3b-fix1 P2-2, fix1a). That cancel holds the anchor in the signing zone (the gateway takes it
-// at its decision), so a new cancel of the intent spending the anchor is refused there every time.
-var ErrHeldByCancel = errors.New("btc: a signed cancel of the intent holds its anchor in the signing zone")
 
 // ErrNothingHeld: no output is held as claimed by the intent.
 var ErrNothingHeld = errors.New("btc: no output is held as claimed by the intent")
@@ -37,6 +34,11 @@ type ClaimRelease struct {
 	PartitionID string
 	To          string   // the shard the cancel pays (its own, under the anchor's generation)
 	Held        []string // the outputs held as claimed by the intent, "<txid>:<vout>"
+	TxID        string   // the release cancel's txid (never broadcast: the core recognises it on chain, ReleaseTxIDs)
+	// OwnerKind is the owner kind of the intent's attempts. CancelVersion: the intent has a cancel version, signed or not, which holds the anchor in
+	// the zone (the gateway takes it at its decision); the release is then a further version of that cancel's own intent (VB3b Z3), not a new cancel.
+	OwnerKind     string
+	CancelVersion bool
 }
 
 // BuildClaimRelease builds the release cancel of the intent: input 0 of its settled anchored send (the anchor) alone, back to the shard it came from,
@@ -76,11 +78,10 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 		return ClaimRelease{}, ErrNothingHeld
 	}
 	// A cancel version of the intent, signed or not (the gateway takes the anchor for it at its decision): a new cancel of the intent spending the
-	// anchor would be refused there (the anchor is consumed by that cancel).
-	if _, spends, err := a.cancelInputs(ctx, tx, ownerKind, intentID); err != nil {
+	// anchor would be refused there (the anchor is consumed by that cancel), so the caller enqueues this one under that cancel's own intent.
+	_, spends, err := a.cancelInputs(ctx, tx, ownerKind, intentID)
+	if err != nil {
 		return ClaimRelease{}, err
-	} else if len(spends) > 0 {
-		return ClaimRelease{}, ErrHeldByCancel
 	}
 	p, err := DecodePayload(raw)
 	if err != nil {
@@ -109,7 +110,8 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	if err != nil {
 		return ClaimRelease{}, err
 	}
-	return ClaimRelease{Unsigned: unsignedOf(a.cfg.Chain, built, cr, sh.partition, c), PartitionID: sh.partition, To: sh.address, Held: held}, nil
+	return ClaimRelease{Unsigned: unsignedOf(a.cfg.Chain, built, cr, sh.partition, c), PartitionID: sh.partition, To: sh.address, Held: held, TxID: built.TxID,
+		OwnerKind: ownerKind, CancelVersion: len(spends) > 0}, nil
 }
 
 // ReleaseClaimed makes the outputs held as claimed by the intent available, and returns them. Call it only once the intent's release cancel (or any

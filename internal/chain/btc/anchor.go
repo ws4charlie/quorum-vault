@@ -125,6 +125,14 @@ func (a *Adapter) ReplaceGoneInputs(ctx context.Context, tx pgx.Tx, ownerKind, o
 					Why: "the anchor is the output of the cancel of batch " + old + ", and the node no longer has that cancel: " + w}
 			}
 		}
+		// VB3b-fix1b limit 5: a release cancel (or a cancel's subset version, Z3) spends the anchor alone. The core never broadcasts it and keeps no
+		// attempt of it, but it is ours: on chain (someone sent it, after a reorganization took the payment out), it is no foreign spend.
+		if own, err := a.ownCancelOfAnchor(ctx, tx, anchor); err != nil {
+			return chain.UnsignedTx{}, nil, err
+		} else if own != "" {
+			return chain.UnsignedTx{}, nil, &chain.GoneNotReplacedError{Anchor: true, Gone: []chain.MissingInput{{Outpoint: op, Why: why}},
+				Why: "the anchor was spent by our own release cancel " + own + " (never broadcast by the core), not by a transaction this system did not make"}
+		}
 		return chain.UnsignedTx{}, nil, &chain.AnchorSpentError{Outpoint: op}
 	}
 	kept := []PayloadInput{anchor}
@@ -304,6 +312,37 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 		return true, a.releaseUnspentSince(ctx, tx, ownerKind, ownerID, &built[0])
 	}
 	return true, nil
+}
+
+// ownCancelOfAnchor returns the txid of a signed cancel of ours that spends anchor alone (a release cancel, or a cancel's subset version: never an
+// attempt, never broadcast by the core) and whose output the node has, or "" when there is none.
+func (a *Adapter) ownCancelOfAnchor(ctx context.Context, tx pgx.Tx, anchor PayloadInput) (string, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT payload FROM sign_jobs WHERE chain=$1 AND status='done' AND intent->>'Kind'='cancel'
+		AND jsonb_array_length(payload->'inputs') = 1 AND payload->'inputs'->0->>'txid' = $2 AND (payload->'inputs'->0->>'vout')::bigint = $3`,
+		a.cfg.Chain, anchor.TxID, int64(anchor.Vout))
+	if err != nil {
+		return "", err
+	}
+	payloads, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return "", err
+	}
+	for _, raw := range payloads {
+		p, err := DecodePayload(raw)
+		if err != nil {
+			return "", err
+		}
+		built, err := BuildUnsigned(p, a.acct)
+		if err != nil {
+			return "", err
+		}
+		if on, err := a.OutputOnChain(ctx, built.TxID+":0"); err != nil {
+			return "", err
+		} else if on {
+			return built.TxID, nil
+		}
+	}
+	return "", nil
 }
 
 // releaseUnspentSince makes the outputs reserved for the owner that no attempt of the owner spends available again, limited, when since is set, to

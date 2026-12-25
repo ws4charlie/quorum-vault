@@ -882,8 +882,14 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 			if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
 				t.Fatalf("free %s (%s), want held: K holds it in the zone", e.status(free), e.ownerOf(free))
 			}
-			if err := release(); !errors.Is(err, ErrHeldByCancel) {
-				t.Fatalf("release: %v", err)
+			// VB3b-fix1b: the release is a further version of K's own intent (Z3): built as the anchor alone, flagged as a cancel version.
+			var rel ClaimRelease
+			if err := e.commit(func(tx pgx.Tx) (err error) { rel, err = e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); err != nil ||
+				!rel.CancelVersion || rel.OwnerKind != "withdrawal" || len(rel.Held) != 1 || rel.Held[0] != free+":0" || rel.TxID == "" {
+				t.Fatalf("release %+v %v", rel, err)
+			}
+			if p := e.payload(rel.Unsigned); len(p.Inputs) != 1 || p.Inputs[0].TxID != a {
+				t.Fatalf("release inputs %+v", p.Inputs)
 			}
 		})
 	}
@@ -1006,4 +1012,44 @@ func TestCancelVersionsKeepWhatTheyMayHold(t *testing.T) {
 			t.Fatalf("restored: %s (%s) %+v, want held as claimed by w1", e.status(free), e.ownerOf(free), r)
 		}
 	})
+}
+
+// VB3b-fix1b limit 5. The anchor of an open anchored payment is gone from the chain. With no cancel of ours spending it, that is a foreign spend
+// (AnchorSpentError: "possible key compromise"). When a signed cancel of ours spends the anchor alone (the release cancel, or a cancel's subset
+// version: never an attempt, never broadcast by the core) and the node has its output, it is our own release: drift, named, no compromise.
+func TestAnchorSpentByOurOwnReleaseCancelIsNoForeignSpend(t *testing.T) {
+	ctx := context.Background()
+	e := anchorEnv(t)
+	a := e.fund(100_000)
+	e.fund(100_000)
+	e.node.depth[a+":0"] = 30
+	u0, err := e.build("w1", 150_000, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u0)); err != nil {
+		t.Fatal(err)
+	}
+	e.node.spent[a+":0"] = true
+	var spent *chain.AnchorSpentError
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &spent) {
+		t.Fatalf("no cancel of ours: %v, want AnchorSpentError", err)
+	}
+	anchor := e.payload(u0).Inputs[0]
+	rel := Payload{Version: PayloadVersion, Inputs: []PayloadInput{anchor}, Outputs: []PayloadOutput{{Address: e.hot, Value: anchor.Value - 1_000}}}
+	built, err := BuildUnsigned(rel, e.a.acct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(rel)
+	e.markSigned(chain.UnsignedTx{Digest: built.Digests[0], Payload: raw})
+	var drift *chain.GoneNotReplacedError
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &drift) || !drift.Anchor || !strings.Contains(drift.Why, "our own release cancel "+built.TxID) {
+		t.Fatalf("our own release on chain: %v, want drift naming it", err)
+	}
+	// The node does not have the release's output: the spender is unknown again.
+	e.node.spent[built.TxID+":0"] = true
+	if _, _, err := e.replaceGone("withdrawal", "w1"); !errors.As(err, &spent) {
+		t.Fatalf("release not on chain: %v, want AnchorSpentError", err)
+	}
 }

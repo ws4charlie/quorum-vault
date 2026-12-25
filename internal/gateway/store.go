@@ -477,8 +477,8 @@ type Release struct {
 	NewClaims   []string  // claims nobody holds yet, taken by this intent
 	// Subset (VB3b Z3): a version of a known cancel intent that holds an anchored intent's anchor and spends a subset of the claims it holds now, the
 	// anchor first. When it is recorded with its signature (the gateway at Finish, a cosigner at its admit), the cancel's other claims are released.
-	Subset bool
-	TakeClaims  []string  // a cancel taking over the claims of a different intent
+	Subset     bool
+	TakeClaims []string // a cancel taking over the claims of a different intent
 	// Parent, when set, is recorded as the change of the transaction Identity (see ParentFacts).
 	Parent *ParentFacts
 	// Members are the withdrawals of a batch, recorded as rows of their own when the batch is first reserved (NewIntent).
