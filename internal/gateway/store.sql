@@ -43,6 +43,8 @@ ALTER TABLE signed_digests ALTER COLUMN nonce DROP NOT NULL;
 ALTER TABLE signed_digests ALTER COLUMN tip DROP NOT NULL;
 ALTER TABLE signed_digests ALTER COLUMN fee_cap DROP NOT NULL;
 ALTER TABLE signed_digests ADD COLUMN IF NOT EXISTS fees numeric(78,0)[];
+-- VB3b Z3: the claims a subset version of a cancel spends (the anchor first), NULL for every other digest. Written at the reservation, never changed.
+ALTER TABLE signed_digests ADD COLUMN IF NOT EXISTS subset_claims text[];
 ALTER TABLE signed_digests ADD COLUMN IF NOT EXISTS payload_hash bytea;
 
 -- Which intent owns a claim on a chain. A cancel takes over the claims of what it frees.
@@ -148,12 +150,19 @@ BEGIN
         WHERE x.intent_id = OLD.intent_id AND x.anchor IS NOT NULL) THEN
         RETURN NEW;
     END IF;
+    -- VB3b Z3: a cancel's own claim is released, under the cancel, once a subset version of it is signed, only when that cancel holds an anchored
+    -- intent's anchor and the claim is not that anchor.
+    IF OLD.kind = 'cancel' AND NEW.kind = 'released' AND NEW.intent_id = OLD.intent_id AND EXISTS (
+        SELECT 1 FROM signed_intents x JOIN exclusive_claims a ON a.chain = x.chain AND a.claim = x.anchor AND a.kind = 'cancel' AND a.intent_id = OLD.intent_id
+        WHERE x.chain = OLD.chain AND x.anchor IS NOT NULL AND x.anchor <> OLD.claim) THEN
+        RETURN NEW;
+    END IF;
     -- A released claim is free: another intent takes it, a cancel included (VB3b-fix1 P3-4: a compromised generation's cancel whose inputs are all
     -- released takes them as it would take never-claimed ones; the decider admits it as a cancel with no claims).
     IF OLD.kind = 'released' AND NEW.kind <> 'released' AND NEW.intent_id <> OLD.intent_id THEN
         RETURN NEW;
     END IF;
-    RAISE EXCEPTION 'exclusive_claims %: the only changes of a claim are a cancel taking it, its release after the cancel of its anchored intent, and an intent or a cancel taking a released claim', OLD.claim;
+    RAISE EXCEPTION 'exclusive_claims %: the only changes of a claim are a cancel taking it, its release after the cancel of its anchored intent, the release of a non-anchor claim of such a cancel after its subset version, and an intent or a cancel taking a released claim', OLD.claim;
 END;
 $$;
 

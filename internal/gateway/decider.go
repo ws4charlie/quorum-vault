@@ -428,6 +428,11 @@ func (d *Decider) admit(ctx context.Context, gt *GuardTx, codec ChainCodec, job 
 		if err := gt.ReleaseAfterCancel(ctx, intent.ID); err != nil {
 			return err
 		}
+		if rel.Subset { // VB3b Z3: the cancel's own other claims too
+			if err := gt.ReleaseCancelSubset(ctx, intent.ID, rel.Claims); err != nil {
+				return err
+			}
+		}
 	}
 	return gt.audit(ctx, *arec, EventSignAllowed)
 }
@@ -793,9 +798,20 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 				}
 				return nil, reject(ReasonAnchor, "intent %s is anchored at %s of %s: every digest spends it as input 0, this one spends %s of %s first", i.ID, rec.Anchor, rec.Sender, first, rel.Sender)
 			}
-		case !sameSet(rec.Claims, rel.Claims) || rec.Sender != rel.Sender:
-			// A new digest for a known intent is only a replacement that consumes the same things.
-			return nil, reject(ReasonNonceChanged, "intent %s was signed against %v of %s, not %v", i.ID, rec.Claims, rec.Sender, rel.Claims)
+		case sameSet(rec.Claims, rel.Claims) && rec.Sender == rel.Sender:
+			// A replacement that consumes the same things (each must still be the intent's: the loop below).
+		default:
+			// VB3b Z3: a cancel that holds an anchored intent's anchor may sign a version spending a subset of what it holds now (exclusive_claims,
+			// never the union of signed_intents.claims: a released claim is no longer its), the anchor first, under the same sender. Every version of
+			// the cancel and of the anchored intent spends the anchor, so at most one of them confirms. Anything else consumes other things: refused.
+			ok, err := d.cancelSubset(ctx, gt, i, rec, rel, claims)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, reject(ReasonNonceChanged, "intent %s was signed against %v of %s, not %v", i.ID, rec.Claims, rec.Sender, rel.Claims)
+			}
+			rel.Subset = true
 		}
 		for _, c := range rel.Claims {
 			switch cl := claims[c]; {
@@ -826,7 +842,9 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 		if err != nil {
 			return nil, err
 		}
-		if last != nil && !codec.FeesRaised(last.Fees, rel.Fees) {
+		// A subset version of a cancel that spends the anchor alone (VB3b Z3, the release cancel: never broadcast) need not raise the fee; any other
+		// version does. The caps still apply to every one.
+		if last != nil && !(rel.Subset && len(rel.Claims) == 1) && !codec.FeesRaised(last.Fees, rel.Fees) {
 			return nil, reject(ReasonFeeNotHigher, "fees %v do not exceed the signed fees %v", rel.Fees, last.Fees)
 		}
 		return nil, nil
@@ -858,6 +876,24 @@ func (d *Decider) replay(ctx context.Context, gt *GuardTx, i signjob.Intent, rec
 		}
 	}
 	return nil, nil
+}
+
+// cancelSubset reports whether rel is a subset version of the known cancel intent i (VB3b Z3): i holds the anchor of an anchored intent, rel spends that
+// anchor first, under the intent's sender, and every claim of rel is held by i now as a cancel claim.
+func (d *Decider) cancelSubset(ctx context.Context, gt *GuardTx, i signjob.Intent, rec *IntentRecord, rel *Release, claims map[string]*Claim) (bool, error) {
+	if rec.Kind != "cancel" || rec.Sender != rel.Sender || len(rel.Claims) == 0 {
+		return false, nil
+	}
+	anchor, err := gt.CancelAnchor(ctx, i.ID)
+	if err != nil || anchor == "" || rel.Claims[0] != anchor {
+		return false, err
+	}
+	for _, c := range rel.Claims {
+		if cl := claims[c]; cl == nil || cl.IntentID != i.ID || cl.Kind != "cancel" {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // noClaims reports whether none of the claims exists in this guard.

@@ -109,6 +109,24 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 					t.Errorf("%s: allowed", q)
 				}
 			}
+			// VB3b Z3: a non-anchor claim of a cancel that holds an anchored intent's anchor (k1 holds w1's a:0) is released under it; the anchor's own
+			// claim never is (above), nor a claim of a cancel that holds no anchor (k2).
+			for _, q := range []string{
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'f:0', 'k1', 'cancel', '5'), ('btc', 'g:0', 'k2', 'cancel', '5')`,
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'f:0'`,
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Errorf("%s: %v", q, err)
+				}
+			}
+			for _, q := range []string{
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'g:0'`,                   // k2 holds no anchor
+				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'released' WHERE claim = 'g:0'`, // never under another holder
+			} {
+				if _, err := p.Exec(ctx, q); err == nil {
+					t.Errorf("%s: allowed", q)
+				}
+			}
 			// signed_digests and signed_parents (VB3-fix1): a digest's fees, payload and identity never change; reserved_at only while unsigned,
 			// the signature once, fees once over NULL. A parent record is written once.
 			for _, q := range []string{

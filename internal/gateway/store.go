@@ -180,6 +180,34 @@ func (t *GuardTx) ReleaseAfterCancel(ctx context.Context, cancelID string) error
 	return releaseAfterCancel(ctx, t.tx, t.chain, cancelID)
 }
 
+// CancelAnchor returns the anchor of the anchored intent whose anchor claim the cancel cancelID holds ("" when it holds none).
+func (t *GuardTx) CancelAnchor(ctx context.Context, cancelID string) (string, error) {
+	var anchor string
+	err := t.tx.QueryRow(ctx, `SELECT x.anchor FROM signed_intents x JOIN exclusive_claims a ON a.chain = x.chain AND a.claim = x.anchor
+		WHERE x.chain=$1 AND x.anchor IS NOT NULL AND a.kind='cancel' AND a.intent_id=$2 LIMIT 1`, t.chain, cancelID).Scan(&anchor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return anchor, err
+}
+
+// ReleaseCancelSubset is releaseCancelSubset in this transaction (a cosigner, at its admit of the subset version).
+func (t *GuardTx) ReleaseCancelSubset(ctx context.Context, cancelID string, keep []string) error {
+	return releaseCancelSubset(ctx, t.tx, t.chain, cancelID, keep)
+}
+
+// releaseCancelSubset (VB3b Z3): a subset version of the cancel cancelID was signed (keep: the claims it spends, the anchor first). The claims the
+// cancel holds that it does not spend are released, under the cancel. Every version of the cancel and every version of the anchored intent spend the
+// anchor, so at most one of them confirms; the anchor's own claim is never released (the trigger refuses it too).
+func releaseCancelSubset(ctx context.Context, tx pgx.Tx, chain, cancelID string, keep []string) error {
+	if len(keep) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE exclusive_claims SET kind=$4 WHERE chain=$1 AND intent_id=$2 AND kind='cancel' AND claim <> $3 AND NOT (claim = ANY($5))`,
+		chain, cancelID, keep[0], ClaimReleased, keep)
+	return err
+}
+
 func releaseAfterCancel(ctx context.Context, tx pgx.Tx, chain, cancelID string) error {
 	_, err := tx.Exec(ctx, `UPDATE exclusive_claims c SET kind=$3 FROM signed_intents x
 		WHERE c.chain=$1 AND c.intent_id = x.intent_id AND c.kind NOT IN ('cancel', $3)
@@ -447,6 +475,9 @@ type Release struct {
 	At          time.Time // reservation time
 	NewIntent   bool      // false: another signature for an intent already recorded
 	NewClaims   []string  // claims nobody holds yet, taken by this intent
+	// Subset (VB3b Z3): a version of a known cancel intent that holds an anchored intent's anchor and spends a subset of the claims it holds now, the
+	// anchor first. When it is recorded with its signature (the gateway at Finish, a cosigner at its admit), the cancel's other claims are released.
+	Subset bool
 	TakeClaims  []string  // a cancel taking over the claims of a different intent
 	// Parent, when set, is recorded as the change of the transaction Identity (see ParentFacts).
 	Parent *ParentFacts
@@ -517,8 +548,12 @@ func (t *GuardTx) Record(ctx context.Context, r Release) error {
 	if r.Identity != "" {
 		identity = r.Identity
 	}
-	if _, err := t.tx.Exec(ctx, `INSERT INTO signed_digests (digest, intent_id, fees, payload_hash, tx_identity, signature, reserved_at, signed_at)
-		VALUES ($1,$2,$3::numeric[],$4,$5,$6,$7,NULL)`, r.Digest, r.IntentID, fees, r.PayloadHash, identity, r.Signature, r.At); err != nil {
+	var subset []string
+	if r.Subset {
+		subset = r.Claims
+	}
+	if _, err := t.tx.Exec(ctx, `INSERT INTO signed_digests (digest, intent_id, fees, payload_hash, tx_identity, signature, reserved_at, signed_at, subset_claims)
+		VALUES ($1,$2,$3::numeric[],$4,$5,$6,$7,NULL,$8)`, r.Digest, r.IntentID, fees, r.PayloadHash, identity, r.Signature, r.At, subset); err != nil {
 		return fmt.Errorf("record digest: %w", err)
 	}
 	if r.Parent != nil && r.Identity != "" {
@@ -576,8 +611,9 @@ func (g *Guard) Finish(ctx context.Context, digest, sig []byte, at time.Time) ([
 	}
 	var stored []byte
 	var intentID, kind, chain string
-	if err := tx.QueryRow(ctx, `SELECT d.signature, d.intent_id, i.kind, i.chain FROM signed_digests d JOIN signed_intents i ON i.intent_id = d.intent_id WHERE d.digest=$1`,
-		digest).Scan(&stored, &intentID, &kind, &chain); err != nil {
+	var subset []string
+	if err := tx.QueryRow(ctx, `SELECT d.signature, d.intent_id, i.kind, i.chain, d.subset_claims FROM signed_digests d JOIN signed_intents i ON i.intent_id = d.intent_id WHERE d.digest=$1`,
+		digest).Scan(&stored, &intentID, &kind, &chain, &subset); err != nil {
 		return nil, fmt.Errorf("gateway: read stored signature: %w", err)
 	}
 	if stored == nil {
@@ -587,6 +623,10 @@ func (g *Guard) Finish(ctx context.Context, digest, sig []byte, at time.Time) ([
 	if kind == "cancel" {
 		if err := releaseAfterCancel(ctx, tx, chain, intentID); err != nil {
 			return nil, fmt.Errorf("gateway: release after cancel: %w", err)
+		}
+		// A subset version of the cancel (VB3b Z3): the cancel's own other claims are released as well.
+		if err := releaseCancelSubset(ctx, tx, chain, intentID, subset); err != nil {
+			return nil, fmt.Errorf("gateway: release a cancel's other claims: %w", err)
 		}
 	}
 	ev, err := auditRecord{mode: ModeGateway, job: signjob.Job{ID: intentID, Digest: digest}}.completedEvent(intentID)
