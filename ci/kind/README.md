@@ -267,7 +267,9 @@ make kind-gate-resume
 
 `kind-gate-pause` returns success only when the gateway and both cosigners show the pause; otherwise it fails and names the ones that do not. From then on the Vault signs nothing for the Gate wallet: Gate gets `403 kid_unknown`, also for a complete, valid request. **An authorization signed before the pause stays valid until its `validBefore`, at most 600 s.**
 
-The pause is a signed Gate setting in the three guard databases: the wallet stays Gate-governed, with no limits and no usable Gate key. It therefore survives pod restarts, a node restart and a helm upgrade. Running `kind-gate` again keeps it and prints `PAUSED`; so does a new cluster restored from the keep dir. Only `kind-gate-resume` lifts it, or a `gate_setting` change that the operators approve in the console. Both commands work for any Gate that `kind-gate` onboarded, not for one of `kind-gate-flow`.
+The pause is a signed Gate setting in the three guard databases: the wallet stays Gate-governed, with no limits and no usable Gate key. It therefore survives pod restarts, a node restart and a helm upgrade. Running `kind-gate` again keeps it and prints `PAUSED`; so does a new cluster restored from the keep dir. Only `kind-gate-resume` lifts it, or a `gate_setting` change that the operators approve in the console. If the databases disagree about a wallet, the pause still goes in, follows the database with the highest version, and prints a warning.
+
+`kind-gate-resume` puts `kind-gate`'s own setting back, so it first reads the full history of settings in the three databases. If anyone else changed a key, a limit or a wallet, before the pause or during it, it refuses and the wallet stays paused. Look at the change in the console, then run `make kind-gate-resume DROP_CHANGES=1` to undo that change and resume. Both commands work for any Gate that `kind-gate` onboarded, not for one of `kind-gate-flow`.
 
 ### Backup and restore
 
@@ -289,7 +291,7 @@ To restore, on this or another machine:
 
 ### The stand-in
 
-An `http://<service>.<namespace>.svc:<port>` URL names a node in the cluster, with a private chain id, as for Base Sepolia. Its key is marked `base-stand-in` and is never accepted as the mainnet key. It is kept only with `QV_KIND_BASE_SIM_KEEP=1`. The `gate-base` smoke case runs onboarding, payment, pause, restarts, resume and backup against it; `gate-base_test.sh` tests every refusal without a cluster.
+An `http://<service>.<namespace>.svc:<port>` URL names a node in the cluster, with a private chain id, as for Base Sepolia. Its key is marked `base-stand-in` and is never accepted as the mainnet key. It is kept only with `QV_KIND_BASE_SIM_KEEP=1`. The `gate-base` smoke case runs onboarding, payment, pause, restarts, resume and backup against it; `gate-base_test.sh` tests every refusal, and pause and resume against fake databases, without a cluster.
 
 ## Small machines (`QV_KIND_PROFILE=small`)
 

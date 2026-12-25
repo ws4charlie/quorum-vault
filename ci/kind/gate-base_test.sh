@@ -229,7 +229,7 @@ says "a second resume" "nothing to resume" ps_ ci/kind/pause.sh resume
 ps_ ci/kind/pause.sh pause > /dev/null 2>&1
 mkdir "$G/lock"; echo $$ > "$G/lock/pid"
 ps_ ci/kind/pause.sh pause > "$t/race" 2>&1 & pp=$!
-until grep -q "holds .*; waiting" "$t/race" || ! kill -0 $pp 2>/dev/null; do sleep 0.1; done
+until grep -q "holds .*; waiting" "$t/race" || [ -z "$(jobs -r)" ]; do sleep 0.1; done
 for d in $dbs; do jq -cn --argjson s "$S1" --argjson v "$(($(tail -1 "$db/$d" | jq .version) + 1))" '{version:$v,setting:$s,envelope:false}' >> "$db/$d"; done
 rm -f "${G:?}/paused" "${KD:?}/paused"; rm -rf "${G:?}/lock"
 wait $pp; grep -q "^PAUSED:" "$t/race" && ok || no "race: $(tail -3 "$t/race")"

@@ -424,6 +424,7 @@ kind-gate-forget:
 	YES="$(YES)" REAL="$(REAL)" MAINNET="$(MAINNET)" ci/kind/forget.sh
 # Stop and resume the wallet of kind-gate's Gate (ci/kind/README.md, "Stop and resume"): pause returns when the gateway and both cosigners sign nothing for it.
 # It survives pod restarts, a node restart and a further kind-gate; only kind-gate-resume lifts it. Name the cluster with QV_KIND_NAME.
+# kind-gate-resume refuses when someone else changed the Gate setting; DROP_CHANGES=1 undoes that change and resumes.
 kind-gate-pause:
 	ci/kind/pause.sh pause
 kind-gate-resume:

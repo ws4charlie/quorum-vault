@@ -106,7 +106,7 @@ show_all
 if ! gs_paused && shows resumed 2> /dev/null; then echo "not paused: nothing to resume on $QV_KIND_NAME"; exit 0; fi
 history || { echo "pause.sh: NOT RESUMED, still paused: cannot read the settings of every guard database (above). Run kind-gate-resume again" >&2; exit 1; }
 if ! "$G/kindgate" pause -history "$GS_TMP/history" -setting "$G/setting.json" -own "$G/$GS_OWN" -only-ours; then
-  [ "${DROP_CHANGES:-}" = 1 ] || { echo "pause.sh: NOT RESUMED, still paused: kind-gate's setting would undo the change above (a key, limit or wallet). Look at it in the console (gate_setting changes). To undo it and resume: make kind-gate-resume DROP_CHANGES=1. To keep it: run kind-gate with it first (for a key: PUBKEY and KID), then the same" >&2; exit 1; }
+  [ "${DROP_CHANGES:-}" = 1 ] || { echo "pause.sh: NOT RESUMED, still paused: kind-gate's setting would undo the change above (a key, limit or wallet). Look at it in the console (gate_setting changes). To undo it and resume: make kind-gate-resume DROP_CHANGES=1" >&2; exit 1; }
   echo "pause.sh: DROP_CHANGES=1: the change above is undone" >&2
 fi
 gs_own
