@@ -140,17 +140,20 @@ BEGIN
     IF NEW.kind = 'cancel' AND OLD.kind NOT IN ('cancel', 'released') AND NEW.intent_id <> OLD.intent_id THEN
         RETURN NEW;
     END IF;
-    -- VB3b: a claim of an anchored intent is released once a cancel holds that intent's anchor.
+    -- VB3b: a claim of an anchored intent is released once a cancel holds that intent's anchor. Deliberately not "once the cancel's signature is
+    -- recorded": a cosigner never records its own signature and releases at its Decide admit of the cancel. That is safe because every version of the
+    -- intent and the cancel spend the anchor, so at most one of them confirms, and the gateway (party A) takes part in every signing of the cancel.
     IF NEW.kind = 'released' AND OLD.kind NOT IN ('cancel', 'released') AND NEW.intent_id = OLD.intent_id AND EXISTS (
         SELECT 1 FROM signed_intents x JOIN exclusive_claims a ON a.chain = OLD.chain AND a.claim = x.anchor AND a.kind = 'cancel'
         WHERE x.intent_id = OLD.intent_id AND x.anchor IS NOT NULL) THEN
         RETURN NEW;
     END IF;
-    -- A released claim is taken by another intent (not a cancel: a cancel only spends what an intent holds).
-    IF OLD.kind = 'released' AND NEW.kind NOT IN ('cancel', 'released') AND NEW.intent_id <> OLD.intent_id THEN
+    -- A released claim is free: another intent takes it, a cancel included (VB3b-fix1 P3-4: a compromised generation's cancel whose inputs are all
+    -- released takes them as it would take never-claimed ones; the decider admits it as a cancel with no claims).
+    IF OLD.kind = 'released' AND NEW.kind <> 'released' AND NEW.intent_id <> OLD.intent_id THEN
         RETURN NEW;
     END IF;
-    RAISE EXCEPTION 'exclusive_claims %: the only changes of a claim are a cancel taking it, its release after the cancel of its anchored intent, and an intent taking a released claim', OLD.claim;
+    RAISE EXCEPTION 'exclusive_claims %: the only changes of a claim are a cancel taking it, its release after the cancel of its anchored intent, and an intent or a cancel taking a released claim', OLD.claim;
 END;
 $$;
 

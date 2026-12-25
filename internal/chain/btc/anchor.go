@@ -309,6 +309,12 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 // releaseUnspentSince makes the outputs reserved for the owner that no attempt of the owner spends available again, limited, when since is set, to
 // the outputs whose reservation was made at or after since: those a replacement the gateway itself refused reserved (DropUnsentReplacement). What the
 // zone may hold claimed is not released here: Settle holds it as claimed by the intent (settleLeftovers, VB3b).
+//
+// Invariant it relies on (VB3b-fix1 P3-5): a spare an earlier dropped version left reserved for the owner keeps its updated_at until it is
+// released, settled or changes owner. The replacement that reuses it does not touch its row (reserve: `AND status='available'`). Every other
+// write that refreshes updated_at of a reserved row either changes its status or owner, or re-reserves an input of a remaining attempt after a
+// rollback (reorg.go), which the NOT EXISTS below excludes anyway. TestBTCUTXOWritesReviewedForTheSpareInvariant fails on a new write until it is
+// reviewed against this.
 func (a *Adapter) releaseUnspentSince(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, since *time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
 		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND ($4::timestamptz IS NULL OR u.updated_at >= $4) AND NOT EXISTS (

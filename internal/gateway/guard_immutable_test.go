@@ -81,8 +81,8 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 					t.Errorf("%s: allowed", q)
 				}
 			}
-			// VB3b Z1: once the cancel k1 holds w1's anchor, w1's other claim is released (under w1), then another intent takes it; a cancel never
-			// takes a released claim, a released claim is never released under another holder, and the cancel's own claim is never released.
+			// VB3b Z1: once the cancel k1 holds w1's anchor, w1's other claim is released (under w1), then another intent takes it, or a cancel
+			// (VB3b-fix1 P3-4: a released claim is free); a released claim is never released under another holder, and the cancel's own claim is never released.
 			for _, q := range []string{
 				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'b:0'`,
 				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'batch' WHERE claim = 'b:0'`,
@@ -91,12 +91,18 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 					t.Errorf("%s: %v", q, err)
 				}
 			}
-			if _, err := p.Exec(ctx, `INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'd:0', 'w1', 'released', '5')`); err != nil {
-				t.Fatal(err)
+			for _, q := range []string{
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'd:0', 'w1', 'released', '5')`,
+				`INSERT INTO exclusive_claims (chain, claim, intent_id, kind, pin) VALUES ('btc', 'e:0', 'w1', 'released', '5')`,
+				`UPDATE exclusive_claims SET intent_id = 'k2', kind = 'cancel' WHERE claim = 'e:0'`, // a cancel takes a released claim
+			} {
+				if _, err := p.Exec(ctx, q); err != nil {
+					t.Fatalf("%s: %v", q, err)
+				}
 			}
 			for _, q := range []string{
-				`UPDATE exclusive_claims SET intent_id = 'k2', kind = 'cancel' WHERE claim = 'd:0'`,   // a cancel does not take a released claim
 				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'released' WHERE claim = 'd:0'`, // released stays under its holder
+				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'withdrawal' WHERE claim = 'd:0'`, // not taken back by its own holder
 				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'a:0'`,                   // the cancel's claim is not released
 			} {
 				if _, err := p.Exec(ctx, q); err == nil {

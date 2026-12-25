@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -883,5 +886,35 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 				t.Fatalf("release: %v", err)
 			}
 		})
+	}
+}
+
+// VB3b-fix1 P3-5. releaseUnspentSince tells a spare (left reserved by an earlier dropped version, possibly claimed in the zone) from what the refused
+// build reserved by updated_at. That holds only while no write refreshes updated_at of a reserved row and keeps its owner (see releaseUnspentSince).
+// Every write of btc_utxos was reviewed for that; a new one changes a count here and must be reviewed, then counted.
+func TestBTCUTXOWritesReviewedForTheSpareInvariant(t *testing.T) {
+	want := map[string]int{
+		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 5, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
+		"drain.go": 1, "reorg.go": 2, "sweep.go": 1, "tx.go": 5, "undo.go": 1, "withdraw.go": 1,
+	}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int{}
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(b), "UPDATE btc_utxos"); n > 0 {
+			got[f] = n
+		}
+	}
+	if !maps.Equal(got, want) {
+		t.Fatalf("writes of btc_utxos per file %v, reviewed %v: review the changed file's new write against the invariant of releaseUnspentSince (anchor.go), then update this count", got, want)
 	}
 }

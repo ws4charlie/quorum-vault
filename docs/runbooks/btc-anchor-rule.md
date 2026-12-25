@@ -4,7 +4,7 @@
 
 > **Do not turn `anchor_mode` on outside test lanes** (it is off by default). A replacement the zone refuses on the keyset rule parks its payment, and today nobody can cancel a parked payment: its outputs stay reserved and its signed version stays out there. Two things lift this rule, both in the backlog: (a) an end-to-end test of a cosigner refusal through to the cancel and the coin's reuse (the fee-caps path); (b) an operator route to cancel a parked payment.
 
-> **Upgrade every zone party (the gateway, cosigners B and C) before the core**, for this release too. A zone party of the version before does not release a payment's claims when its cancel is signed, so an output the new core makes available after a release cancel is still claimed there, and the next payment that picks it is refused (`replay_nonce_taken`).
+> **Order for this release: `qv-migrate` first (migration 0064, the `sign_jobs.no_claim` column), then every zone party (the gateway, cosigners B and C), then the core.** The column is additive, so the running binaries keep working. A gateway started before the migration still claims and signs, and marks no refusal `no_claim` (the core then keeps the outputs). Zone before core, because a zone party of the version before does not release a payment's claims when its cancel is signed, so an output the new core makes available after a release cancel is still claimed there, and the next payment that picks it is refused (`replay_nonce_taken`).
 
 ## Why
 Before this rule the zone signed a later version of a payment (a fee bump) only if it spent exactly the same inputs as the first. That keeps a payment from being paid twice, but it also means one input spent by something else (a leaked key, a row for an output that never confirmed) blocks the payment for good: no valid version can be built, and the withdrawal is parked as a possible key compromise.
@@ -33,7 +33,8 @@ While a generation is draining, a later version of a payment signed under it may
 - **the gateway refused it, and marked the job `no_claim`** (it had reserved nothing for that digest): available again at once. Without that mark they stay reserved, as below: a retry of a digest the gateway had already reserved (its reason ends with `[claims held]`), and any refusal by a gateway of the version before;
 - **a cosigner refused it, a signer failed, or only part of the group signed:** reserved for the payment, since the zone may hold them claimed. The payment's next version takes them first. Then:
   - **its cancel settles:** available. The zone released the payment's other claims when the cancel was signed (the gateway as it stores the signature, each cosigner as it admits the cancel);
-  - **its send settles:** held as claimed by the payment (owner `claimed`, owner id the payment's intent id). No payment selects them. Free them with the [release cancel](#release-outputs-held-as-claimed).
+  - **its send settles:** held as claimed by the payment (owner `claimed`, owner id the payment's intent id). No payment selects them. The core log names them (`ALERT: a settled payment left coins ...`), Reconcile counts them (`qv_btc_claimed_outputs`, `qv_btc_claimed_oldest_seconds`), and `QVBtcClaimedHeld` opens a ticket after 6 hours. Free them with the [release cancel](#release-outputs-held-as-claimed);
+  - **its send settles after a cancel of it was fully signed** (the cancel lost the race): the coins the cancel does not spend are available (the zone released them at the cancel's signature). Coins the cancel spends stay held: that cancel holds them in the zone for good, since it can never confirm. The ALERT says so, and the release is refused for them (409, "a cancel of it was signed before its send settled"). Resolve them as drift ([books vs chain](btc-books-vs-chain.md)).
 
 A drain moves the free coins around held ones (a draining generation too): its state names them (`N coins held as claimed by intent <id> in the signing zone ...: an operator frees them with POST /v2/btc/claims/{intent}/release ...`), the core log has an `ALERT: a draining generation's coins are held as claimed ...`, and the generation is retired only after they are released and moved. A drain refused `replay_nonce_taken` for a coin the core did not know was claimed holds it the same way.
 
@@ -44,6 +45,8 @@ The release cancel is a cancel of the settled payment that spends its anchor alo
 2. As an admin with a fresh passkey login: `POST /v2/btc/claims/{intent}/release` with `{"reason": "<why>"}`. The answer is `{"state": "pending", "job": "claim-release:<intent>:a1", "outputs": [...]}`. It is refused 409 if the payment has no settled anchored send (a version of it may still confirm: wait for it to settle, or cancel it as usual), or if that send is not yet `confirmations` deep (the scanner's safe depth, default 6: ask again later), and 404 if nothing is held for it. The release never changes the payment itself: it stays paid, its ledger entries and its settled transaction stay as they are, and the cancel is no attempt of the payment (a reorganization that rolls the payment back resends its paid version, never the cancel).
 3. The sign job goes through the zone like any cancel (no approval; it counts against `cancels_per_hour`).
 4. Call the same endpoint again. `"state": "released"` with the outputs: they are available, and the next drain or payment may take them. `"pending"`: not signed yet, call again later. `"refused"` or a new job with `reason`: the zone refused the last one (the reason says why); fix that, and the call builds the next attempt.
+
+After a release, the payment's anchor is held by the release cancel in the zone. If a reorganization then rolls the payment back, its paid version is resent as it is, but it can no longer be fee-bumped or replaced: the zone refuses any new version, because the release cancel holds the anchor. If the paid version does not confirm again, cancel or resolve it as drift.
 
 Each request and each release writes an audit record (`btc_claims.release_requested`, `btc_claims.released`) with who and why.
 
@@ -65,9 +68,9 @@ Each new version counts against `max_replacements`. Once that is used up, the wo
 ## Rollout
 The payload of an anchored payment carries `anchor_rule`. A zone party of the version before decodes payloads strictly and refuses that field, so a zone of mixed versions refuses anchored payments (they stay unsigned, then are cancelled and retried as usual) and never signs them under the old rule.
 
-1. Upgrade the gateway and both cosigners (B and C), before the core. Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make the guard records immutable:
+1. Run `qv-migrate` (0064: `sign_jobs.no_claim`). Then upgrade the gateway and both cosigners (B and C), before the core. Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make the guard records immutable:
    - `signed_intents`: only the batch of a withdrawal row, and claims once over NULL;
-   - `exclusive_claims`: only a cancel taking a claim from a payment, the release of an anchored payment's claim once a cancel holds its anchor, and a payment taking a released claim;
+   - `exclusive_claims`: only a cancel taking a claim from a payment, the release of an anchored payment's claim once a cancel holds its anchor (deliberately not "once its signature is recorded": a cosigner releases as it admits the cancel; safe because every version and the cancel spend the anchor, and the gateway is in every signing), and a payment or a cancel taking a released claim;
    - `signed_digests`: only `reserved_at` while unsigned, the signature once, fees once over NULL;
    - `signed_parents`: never changed.
 
