@@ -369,6 +369,7 @@ func cfgSepolia(args []string) error {
 	confirmations := fs.Uint64("confirmations", 300, "blocks (Base: 5 a second) before the core counts an event final")
 	startHeight := fs.Uint64("start-height", 0, "the scan's first block (the chain has no deposits: its head when the mode was set up)")
 	logChunk := fs.Uint64("log-chunk", evm.DefaultLogChunkBlocks, "blocks per eth_getLogs call (the core's log_chunk_blocks): at most what the RPC provider allows")
+	scanInterval := fs.String("scan-interval", "30s", "how often the core scans and settles x402 (each scan is a paid RPC call)")
 	perPayment := fs.String("per-payment", "50000", "fast lane and x402: the largest single payment (base units; 50000 = 0.05 USDC)")
 	perHour := fs.String("per-hour", "500000", "fast lane: the total in a rolling hour")
 	perDay := fs.String("per-day", "1000000", "fast lane: the total in a rolling day")
@@ -442,9 +443,10 @@ func cfgSepolia(args []string) error {
 		// nothing to sweep (no deposits); the scan reads one block number per interval (public RPC limits), and the same interval settles x402
 		Sweep:      custody.SweepFile{K: 20, MinSweepWei: "1000000000000000000000", PlanInterval: "30s"},
 		Withdrawal: lane.Withdrawal,
-		Scan:       custody.ScanFile{Interval: "10s", StartHeight: *startHeight},
+		Scan:       custody.ScanFile{Interval: *scanInterval, StartHeight: *startHeight},
 		Cold:       custody.ColdFile{PlanInterval: "60s"},
-		// Base makes 50 blocks between two scans, more than the 32 that Reconcile allows by default: its timer would alert on a healthy scan. 600 are 2 minutes
+		// Base makes 150 blocks between two scans (30 s), more than the 32 that Reconcile allows by default: its timer would alert on a healthy scan. 600 are 2
+		// minutes: two scans in a row may fail
 		Reconcile: custody.ReconcileFile{MaxScanLagBlocks: 600},
 	}
 	if *logChunk != evm.DefaultLogChunkBlocks { // the default stays out of the file: a cluster whose images are older than the setting refuses an unknown field
@@ -542,10 +544,6 @@ func toBook(chainBal *big.Int, posted string, inFlight bool) (*big.Int, error) {
 	return d, nil
 }
 
-// seed books what the chain holds and the books do not on base-sepolia's hot shards (the human's faucet funding: the operator's seed step), each
-// asset and shard: chain balance minus the hot account, booked with FundHotAsset under an id that names the chain, asset, shard and block. It books
-// only while no x402 authorization of the chain is open or waiting to be booked, read before and after the chain (a payment in flight would make the
-// difference a lie), and waits up to -wait for that. With authorizations open and nothing to book it warns and books nothing. A chain that holds less
 // seedRow is one amount the chain holds and the books do not: diff, out of the balance bal at the head.
 type seedRow struct {
 	sym   string
@@ -573,6 +571,10 @@ func isFinal(todo []seedRow, head *big.Int, confirmations uint64, balance func(s
 	return true, nil
 }
 
+// seed books what the chain holds and the books do not on base-sepolia's hot shards (the human's faucet funding: the operator's seed step), each
+// asset and shard: chain balance minus the hot account, booked with FundHotAsset under an id that names the chain, asset, shard and block. It books
+// only while no x402 authorization of the chain is open or waiting to be booked, read before and after the chain (a payment in flight would make the
+// difference a lie), and waits up to -wait for that. With authorizations open and nothing to book it warns and books nothing. A chain that holds less
 // than the books (with none open) is an error (Reconcile shows it). Every error has the RPC URL replaced (it may carry a key).
 func seed(args []string) (err error) {
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)

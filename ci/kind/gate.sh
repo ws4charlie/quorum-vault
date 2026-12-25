@@ -255,10 +255,10 @@ else
   "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   USDC="$SEP_USDC"
   [ -s "$G/$SEP_START" ] || jq -r .block "$G/tmp/info.json" > "$G/$SEP_START"   # the scan starts at the head the mode was set up at (no deposits)
-  if [ -n "$SEP_SIM" ]; then l1=none conf=0; else l1="" conf="$SEP_CONFIRMATIONS"; fi   # 300 blocks are 60 s: both chains make 5 blocks a second. anvil reports no OP-stack l1Fee; Base and Base Sepolia do (custody l1_fee default)
+  if [ -n "$SEP_SIM" ]; then l1=none conf=0 scan=10s; else l1="" conf="$SEP_CONFIRMATIONS" scan=30s; fi   # 300 blocks are 60 s: both chains make 5 blocks a second. anvil reports no OP-stack l1Fee; Base and Base Sepolia do (custody l1_fee default)
   "$G/kindgate" cfg-sepolia -chain "$SEP_CHAIN" -in "$C" -out "$G" -rpc-url-file "$SEP_URL_FILE" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" \
     -hot1 "$HOT" -sep0 "$G/$SEP_SHARD0.json" -name "$(jq -r .name "$G/tmp/info.json")" -version "$(jq -r .version "$G/tmp/info.json")" \
-    -l1-fee "$l1" -confirmations "$conf" -start-height "$(cat "$G/$SEP_START")" -log-chunk "$LOG_CHUNK" > "$G/tmp/cfg.json"
+    -l1-fee "$l1" -confirmations "$conf" -scan-interval "$scan" -start-height "$(cat "$G/$SEP_START")" -log-chunk "$LOG_CHUNK" > "$G/tmp/cfg.json"
 fi
 PART="$(jq -r .partition "$G/tmp/cfg.json")"
 

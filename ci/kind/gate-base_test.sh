@@ -52,8 +52,9 @@ base() { gate --chain base --rpc-url-file "${1:-$t/real}"; }
 stop() { QV_KIND_GATE_STOP_AFTER=mode "$@"; }
 
 if [ "$sec" = interface ]; then
+grep -q "MaxScanLagBlocks: 600}" ci/kind/tools/kindgate/sepolia.go && ok || no "reconcile.max_scan_lag_blocks is not 600: 150 blocks pass between two scans, the default bound is 32"
 # final after 60 s on the real chains, which make 5 blocks a second; the stand-ins (automine) at once
-[ "$(cat ci/kind/gate-base.sh ci/kind/gate-sepolia.sh | grep -o "SEP_CONFIRMATIONS=[0-9]*" | sort | uniq -c | xargs)" = "2 SEP_CONFIRMATIONS=300" ] && grep -q 'if \[ -n "$SEP_SIM" \]; then l1=none conf=0; else l1="" conf="$SEP_CONFIRMATIONS"; fi' ci/kind/gate.sh && ok || no "confirmations are not 300 on base and base-sepolia"
+[ "$(cat ci/kind/gate-base.sh ci/kind/gate-sepolia.sh | grep -o "SEP_CONFIRMATIONS=[0-9]*" | sort | uniq -c | xargs)" = "2 SEP_CONFIRMATIONS=300" ] && grep -q 'if \[ -n "$SEP_SIM" \]; then l1=none conf=0 scan=10s; else l1="" conf="$SEP_CONFIRMATIONS" scan=30s; fi' ci/kind/gate.sh && ok || no "confirmations are not 300, or the scan not every 30 s, on base and base-sepolia"
 # ---- the interface, with no cluster at all: nothing of a key may appear
 rm -rf "${root:?}/ci/kind/.work/qv-kind-basetest-${sec:?}"
 mk() { make -s kind-gate CHAIN=base PUBKEY="$t/pub" KID=k OUT="$t/o" "$@"; }
