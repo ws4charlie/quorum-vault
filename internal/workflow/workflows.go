@@ -847,6 +847,9 @@ func WithdrawalWorkflow(ctx workflow.Context, in Input) error {
 			return err
 		}
 		var rebuilt bool
+		// The loop breaks on any error other than errNoOutputs. That works only because custody.ErrSiblingSigning (another input's job of the refused
+		// attempt still with the gateway) never reaches the workflow: opts retries the activity without bound. So FeeCapsHold is not checked while the
+		// activity is retrying: the wait is bounded first by the sibling's decision, then by FeeCapsHold.
 		if err := call(ctx, opts(ctx), &rebuilt, a.RebuildWithdrawalJob, id); err != nil {
 			if isType(err, errNoOutputs) {
 				continue // the outputs free up or arrive; the refused job is still the one on record

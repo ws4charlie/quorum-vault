@@ -205,3 +205,16 @@ func TestChainCheckUnavailableIsWaitedForLikeTooFewOutputs(t *testing.T) {
 		t.Fatalf("activities %v", calls)
 	}
 }
+
+// custody.ErrSiblingSigning (another input's sign job of a refused attempt is still with the gateway, VB4b-fix3) stays a plain, retryable activity error:
+// nonRetry gives it no type, so opts retries the activity without bound and the workflow never sees it (the fee-cap loop would otherwise break on it).
+func TestSiblingSigningStaysRetryable(t *testing.T) {
+	err := nonRetry(fmt.Errorf("custody: withdrawal w1: %w", custody.ErrSiblingSigning))
+	var ae *temporal.ApplicationError
+	if errors.As(err, &ae) {
+		t.Fatalf("%v became an application error of type %q (non-retryable %v)", err, ae.Type(), ae.NonRetryable())
+	}
+	if !errors.Is(err, custody.ErrSiblingSigning) {
+		t.Fatalf("%v lost ErrSiblingSigning", err)
+	}
+}
