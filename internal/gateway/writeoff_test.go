@@ -231,14 +231,18 @@ func TestWriteoffVerifierRecordsThenMarks(t *testing.T) {
 	bad := r.woEnvelope(woOpt{})
 	bad = r.signed(bad, r.edApproval(bad), r.pkApproval(bad, r.pk, "zed", webauthntest.Options{}))
 	gid, bid := woID(t, good), woID(t, bad)
-	other := r.woGood() // a row whose id is not the one its bytes name
-	src := &fakeWoSource{pending: []PendingChange{{ID: gid, Envelope: good}, {ID: bid, Envelope: bad}, {ID: gid[:35] + "f", Envelope: other}}, marks: map[string]string{}}
+	other := r.woGood() // a row whose id is not the one its bytes name: a fixed uuid, never equal to a generated one (gid[:35]+"f" equalled gid 1 run in 16)
+	const wrongID = "00000000-0000-4000-8000-00000000beef"
+	if gid == wrongID || bid == wrongID {
+		t.Fatal("generated id collides with the fixed wrong id")
+	}
+	src := &fakeWoSource{pending: []PendingChange{{ID: gid, Envelope: good}, {ID: bid, Envelope: bad}, {ID: wrongID, Envelope: other}}, marks: map[string]string{}}
 	signer := testVerdictSigner(t)
 	n, err := VerifyPendingWriteoffs(context.Background(), src, r.guard, r.cfg, signer, r.clock(), slog.Default())
 	if err != nil || n != 3 {
 		t.Fatalf("round: %d %v", n, err)
 	}
-	if src.marks[gid] != "ok" || src.marks[bid] != "approver zed not a zone operator" || !strings.Contains(src.marks[gid[:35]+"f"], "another change id") {
+	if src.marks[gid] != "ok" || src.marks[bid] != "approver zed not a zone operator" || !strings.Contains(src.marks[wrongID], "another change id") {
 		t.Fatalf("marks %v", src.marks)
 	}
 	// VW1-fix2a: every mark carries the zone's signature over the verdict (org, id, hash, ok, the operators' identities sorted, the verify time)

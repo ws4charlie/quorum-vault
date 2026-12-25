@@ -115,7 +115,11 @@ func TestBitcoinCeremonyThroughTheCommandLine(t *testing.T) {
 	// Refusals through the same command line.
 	evil := base
 	evil.ID, evil.Inputs = "rf-evil", []coldsign.BTCInput{{TxID: txid(), Value: 5_000_000, Address: cold}}
-	evil.Outputs = []coldsign.BTCOutput{{Address: cold[:len(cold)-1] + "q", Value: 4_990_000}}
+	last := "q" // another destination: the cold address with its last character changed, never to the same character
+	if strings.HasSuffix(cold, last) {
+		last = "p"
+	}
+	evil.Outputs = []coldsign.BTCOutput{{Address: cold[:len(cold)-1] + last, Value: 4_990_000}}
 	evilPath := mk("evil", evil)
 	if m := runErr("sign", "-config", cfgPath, "-request", evilPath, "-approval", approve("alice", evilPath), "-approval", approve("bob", evilPath)); !strings.Contains(m, "refused") {
 		t.Errorf("an unpinned destination: %s", m)
