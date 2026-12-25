@@ -94,7 +94,7 @@ func (a *Adapter) BuildBatch(ctx context.Context, tx pgx.Tx, batchID, partitionI
 			held[m.ResendOf] = us
 		}
 	}
-	// A group whose held output is gone (quarantined as books vs chain drift: chain.ErrResendHoldGone) can never be paid: it is taken out of the
+	// A group with no held output (quarantined, released or spent: chain.ErrResendHoldGone, goneHold says which) cannot be paid: it is taken out of the
 	// batch, to be parked, and the batch is built again without it. Waiting for it would hold the queue, which it heads (it keeps its queued_at).
 	for _, m := range members {
 		if m.ResendOf != "" && len(held[m.ResendOf]) == 0 {
@@ -104,7 +104,7 @@ func (a *Adapter) BuildBatch(ctx context.Context, tx pgx.Tx, batchID, partitionI
 					group = append(group, g.ID)
 				}
 			}
-			where, err := a.driftOfResend(ctx, tx, m.ResendOf)
+			where, err := a.goneHold(ctx, tx, m.ResendOf)
 			if err != nil {
 				return BatchBuild{}, err
 			}
@@ -410,19 +410,33 @@ func (a *Adapter) BatchShares(ctx context.Context, q chain.Querier, batchID, txi
 	return FeeShares(fee, scripts, uint64(EstimateVSize(built.Tx))), nil
 }
 
-// driftOfResend names the output held for the resend of oldBatchID that was quarantined as books vs chain drift (its diff record keeps the batch), as
-// ": held output <txid:vout> quarantined as books vs chain drift (record <id>)"; empty when there is none.
-func (a *Adapter) driftOfResend(ctx context.Context, tx pgx.Tx, oldBatchID string) (string, error) {
+// goneHold says what became of the output held for the resend of oldBatchID, naming it:
+//   - quarantined while it was held (its diff record keeps the batch): ": held output <txid:vout> quarantined as books vs chain drift (record <id>)";
+//   - otherwise the output of the batch's settled cancel, as the books have it now (released: available, or taken by another owner; or spent):
+//     ": its cancel's output <txid:vout> is not held for it any more (now <status> [<owner>]); no books vs chain drift is recorded for the hold";
+//   - empty when the books know no such output.
+func (a *Adapter) goneHold(ctx context.Context, tx pgx.Tx, oldBatchID string) (string, error) {
 	var op, id string
 	err := tx.QueryRow(ctx, `SELECT outpoint, id FROM btc_books_chain_diffs WHERE chain=$1 AND held_for_resend=$2 AND status='quarantined' ORDER BY quarantined_at DESC LIMIT 1`,
 		a.cfg.Chain, oldBatchID).Scan(&op, &id)
+	if err == nil {
+		return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)", op, id), nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	var now string
+	err = tx.QueryRow(ctx, `SELECT u.txid || ':' || u.vout, u.status || COALESCE(' ' || u.owner_kind || '/' || u.owner_id, '')
+		FROM btc_attempts t JOIN btc_utxos u ON u.chain=t.chain AND u.txid=t.txid AND u.vout=0
+		WHERE t.chain=$1 AND t.owner_kind=$2 AND t.owner_id=$3 AND t.kind='cancel' AND t.settled_at IS NOT NULL ORDER BY t.settled_at DESC LIMIT 1`,
+		a.cfg.Chain, OwnerKindBatch, oldBatchID).Scan(&op, &now)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf(": held output %s quarantined as books vs chain drift (record %s)", op, id), nil
+	return fmt.Sprintf(": its cancel's output %s is not held for it any more (now %s); no books vs chain drift is recorded for the hold", op, now), nil
 }
 
 // forcedGroups is the cancelled batches whose members ms pay again, in order, each once.

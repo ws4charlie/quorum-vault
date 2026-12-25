@@ -111,11 +111,15 @@ Steps:
 A quarantined output that a transaction of ours spends after all (it confirms and is settled) is marked spent, and its record closes by itself (resolution `settled`, by `settle`).
 
 ## Parked resend members
-When the output a cancelled batch's resend must spend is quarantined, the batch's members are parked ("the cancelled batch may have been paid after all"). A resolve does not resume them. For each parked member:
+Members of a cancelled batch may only be paid by spending the output of that batch's cancel, which is held for them. When no output is held any more, they are parked ("no output is held for the resend of a cancelled batch"). The reason names the output and says what became of it:
+- `held output <txid>:<vout> quarantined as books vs chain drift (record <id>)`: the chain does not have it.
+- `its cancel's output <txid>:<vout> is not held for it any more (now ...)`: there is no drift. The hold was released while every member was parked, or a batch that paid the other members spent it, and this member was resumed afterwards.
+
+A resolve does not resume parked members. For each one:
 - Check on the chain whether the cancelled batch's transaction paid it.
   - **Paid:** fail the withdrawal as paid (incident process).
   - **Not paid, and the output was restored:** resume the member. It is paid from the restored hold.
-  - **Not paid, and the output was resolved spent:** a resume would park the member again, because it still names the cancelled batch. Void the withdrawal and request it again.
+  - **Not paid, and the output was resolved spent, or the hold was released or spent without drift:** a resume would park the member again, because it still names the cancelled batch. Void the withdrawal and request it again.
 
 ## Rolling deploy from the version before VB2
 A worker of the old version quarantines with owner `claimed` and an owner id `drift:...` even after migration 0058 ran. The new code takes such a row as quarantined (the pre-sign check holds it, the drain note counts it), and every Reconcile run moves it over to `quarantined` with a record (source `migration`). Nothing needs to be done by hand.
