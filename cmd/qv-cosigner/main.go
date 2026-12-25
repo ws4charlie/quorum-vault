@@ -22,6 +22,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/cosigner"
 	"github.com/ws4charlie/quorum-vault/internal/db"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/health"
 	"github.com/ws4charlie/quorum-vault/internal/kafkatls"
 	"github.com/ws4charlie/quorum-vault/internal/outbox"
@@ -167,6 +168,13 @@ func run(log *slog.Logger) error {
 			}()
 		}
 	}
+	// The zone chain check against THIS cosigner's own bitcoind (btc_chain_check of its own config; docs/runbooks/btc-zone-chain-check.md). VB4a: observe or
+	// off, and only the node probe and the metrics run here; the decider calls the check from VB4b on.
+	chainCheck, err := chaincheck.Open(*auditSource, cfg.ChainCheck, log)
+	if err != nil {
+		return err
+	}
+	go chainCheck.RunProbe(ctx, 30*time.Second)
 	c, err := cosigner.New(cfg, guard, log, nil)
 	if err != nil {
 		return err
@@ -216,6 +224,7 @@ func run(log *slog.Logger) error {
 			certs.ServeHTTP(w, r)
 			cosigner.WriteSocketMetrics(w, sockTLS, time.Now()) // the party-to-cosigner channel certificate (pinned, loaded once)
 			guard.WriteDrainMetrics(w, cfg, gateway.ModeCosigner)
+			chainCheck.WriteMetrics(w)
 		})
 		msrv := &http.Server{Addr: *metricsListen, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 		go func() {

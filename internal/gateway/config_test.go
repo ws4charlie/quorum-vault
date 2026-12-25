@@ -196,3 +196,34 @@ func TestBTCConfigConsolidationsPerHour(t *testing.T) {
 		t.Fatalf("a negative limit: %v", err)
 	}
 }
+
+// btc_chain_check (VB4a): absent is off, observe parses with its defaults, enforce is refused until VB4b, an unknown key is refused.
+func TestConfigBTCChainCheck(t *testing.T) {
+	good, _ := os.ReadFile("config.example.json")
+	build := func(v any) []byte {
+		var m map[string]any
+		json.Unmarshal(good, &m)
+		if v != nil {
+			m["btc_chain_check"] = v
+		}
+		b, _ := json.Marshal(m)
+		return b
+	}
+	cfg, err := ParseConfig(build(nil))
+	if err != nil || cfg.ChainCheck.Mode != "off" {
+		t.Fatalf("absent: %+v %v", cfg.ChainCheck, err)
+	}
+	cfg, err = ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/etc/qv/btc-node-auth", "anchor_min_conf": 6}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.ChainCheck; c.Mode != "observe" || c.AnchorMinConf != 6 || c.InputMinConf != 1 || c.RPCAuthFile != "/etc/qv/btc-node-auth" {
+		t.Fatalf("observe: %+v", c)
+	}
+	if _, err := ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6})); err == nil || !strings.Contains(err.Error(), "VB4b") {
+		t.Fatalf("enforce: %v", err)
+	}
+	if _, err := ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6, "rpc_password": "x"})); err == nil {
+		t.Fatal("an unknown key in btc_chain_check was accepted")
+	}
+}
