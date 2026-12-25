@@ -5,6 +5,7 @@ package main
 // that chain; simchain, the stand-in's setup, refuses any node that is not anvil.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,42 +23,10 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 
+	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/custody"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
 )
-
-const (
-	sepoliaChain = "base-sepolia"
-	// CircleUSDC is Circle's USDC on Base Sepolia (FiatTokenV2_2, EIP-3009).
-	circleUSDC = "0x036CbD53842c5426634e7929541eC2318f3dCF7e"
-)
-
-// sepoliaChainID is the chain id base-sepolia mode expects of the node, from lib.sh: Base Sepolia's (QV_KIND_SEPOLIA_CHAIN_ID) for the real chain, the
-// stand-in's (QV_KIND_SEPOLIA_SIM_CHAIN_ID, anvil's own) for the in-cluster stand-in. No other file of the lane carries a chain id (kindcfg
-// TestKindChainIDDecidedInLibOnly). The two must differ: a signature made for the stand-in's token (Circle's address and domain) must not be valid on
-// the real chain.
-func sepoliaChainID(standIn bool) (uint64, error) {
-	read := func(name string) (uint64, error) {
-		v := os.Getenv(name)
-		var id uint64
-		if _, err := fmt.Sscan(v, &id); err != nil || id == 0 || fmt.Sprint(id) != v {
-			return 0, fmt.Errorf("%s %q: run through ci/kind/gate.sh (lib.sh sets it)", name, v)
-		}
-		return id, nil
-	}
-	real, err := read("QV_KIND_SEPOLIA_CHAIN_ID")
-	if err != nil || !standIn {
-		return real, err
-	}
-	sim, err := read("QV_KIND_SEPOLIA_SIM_CHAIN_ID")
-	if err != nil {
-		return 0, err
-	}
-	if sim == real {
-		return 0, fmt.Errorf("refusing: the stand-in's chain id %d is Base Sepolia's (QV_KIND_SEPOLIA_SIM_CHAIN_ID must be a private id, lib.sh)", sim)
-	}
-	return sim, nil
-}
 
 // readURL reads an RPC URL from a file (it may carry an API key: it is never an argument, never printed).
 func readURL(path string) (string, error) {
@@ -104,7 +73,9 @@ type tokenInfo struct {
 	Block    uint64 `json:"block"`
 }
 
-func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common.Address, chainID uint64) (*tokenInfo, error) {
+// readTokenInfo reads the token and the wallet's balances. checkDomain (a mainnet) also recomputes the EIP-712 domain separator from what the contract says and
+// refuses one that differs: every signature would be for another domain.
+func readTokenInfo(ctx context.Context, ec *ethclient.Client, a abi.ABI, tok, wallet common.Address, chainID uint64, checkDomain bool) (*tokenInfo, error) {
 	id, err := ec.ChainID(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("chain id: %w", err)
@@ -118,10 +89,6 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common
 	}
 	if len(code) == 0 {
 		return nil, fmt.Errorf("refusing: no contract at %s on this chain", tok.Hex())
-	}
-	a, err := tokenABI()
-	if err != nil {
-		return nil, err
 	}
 	ti := &tokenInfo{ChainID: chainID}
 	if ti.Name, err = stringCall(ctx, ec, a, tok, "name"); err != nil {
@@ -138,6 +105,16 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common
 	ti.Decimals = out[31]
 	if ti.Decimals != 6 {
 		return nil, fmt.Errorf("refusing: %s has %d decimals, want 6 (USDC)", tok.Hex(), ti.Decimals)
+	}
+	if checkDomain {
+		data, _ := a.Pack("DOMAIN_SEPARATOR")
+		ds, err := ec.CallContract(ctx, callMsg(tok, data), nil)
+		if err != nil {
+			return nil, fmt.Errorf("DOMAIN_SEPARATOR(): %w", err)
+		}
+		if want := evm.DomainSeparator(ti.Name, ti.Version, chainID, tok); !bytes.Equal(ds, want[:]) {
+			return nil, fmt.Errorf("%w: it answers %x, (%q, %q, %d, %s) gives %x", errDomain, ds, ti.Name, ti.Version, chainID, tok.Hex(), want)
+		}
 	}
 	h, err := ec.HeaderByNumber(ctx, nil)
 	if err != nil {
@@ -165,11 +142,19 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, tok, wallet common
 func chaininfo(args []string) (err error) {
 	fs := flag.NewFlagSet("chaininfo", flag.ExitOnError)
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
-	tok := fs.String("usdc", circleUSDC, "the token")
-	wallet := fs.String("wallet", "", "the Gate wallet's address")
-	standIn := fs.Bool("stand-in", false, "the node is the in-cluster stand-in (its chain id is QV_KIND_SEPOLIA_SIM_CHAIN_ID), not Base Sepolia")
+	tok := fs.String("usdc", "", "the token (default: Circle's USDC on the chain)")
+	wallet := fs.String("wallet", common.Address{}.Hex(), "the Gate wallet's address (default: none yet, the zero address)")
+	standIn := fs.Bool("stand-in", false, "the node is the in-cluster stand-in (its chain id is the private one of lib.sh), not the real chain")
+	chain := chainFlag(fs)
 	fs.Parse(args)
-	sid, err := sepoliaChainID(*standIn)
+	ch, err := chain()
+	if err != nil {
+		return err
+	}
+	if *tok == "" {
+		*tok = ch.USDC
+	}
+	sid, err := ch.chainID(*standIn)
 	if err != nil {
 		return err
 	}
@@ -189,14 +174,18 @@ func chaininfo(args []string) (err error) {
 		return fmt.Errorf("dial the RPC: %w", err)
 	}
 	defer rc.Close()
-	ti, err := readTokenInfo(ctx, ec, common.HexToAddress(*tok), common.HexToAddress(*wallet), *chainID)
+	a, err := tokenABI()
+	if err != nil {
+		return err
+	}
+	ti, err := readTokenInfo(ctx, ec, a, common.HexToAddress(*tok), common.HexToAddress(*wallet), *chainID, ch.Mainnet)
 	if err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(ti)
 }
 
-// simchain sets up the CI stand-in for Base Sepolia on an anvil node: the EIP-3009 mock's runtime code at Circle's address with its name "USDC" in
+// simchain sets up the CI stand-in for Base Sepolia on an anvil node: the EIP-3009 mock's runtime code at Circle's address with the real token's name in
 // storage (the mock computes DOMAIN_SEPARATOR from its own address and the chain id, so the domain is that of the real token), and, with -to, a
 // transfer from a pre-funded account (the "human" with the faucet's USDC) that tops -to up to -amount. It is the smoke case's own step, never
 // gate.sh's: kind-gate on base-sepolia mints nothing.
@@ -205,7 +194,12 @@ func simchain(args []string) error {
 	rpcURL := fs.String("rpc", "", "the stand-in's RPC address as this machine sees it")
 	to := fs.String("to", "", "fund this address (optional)")
 	amount := fs.String("amount", "0", "the USDC balance -to should hold afterwards (base units)")
+	chain := chainFlag(fs)
 	fs.Parse(args)
+	ch, err := chain()
+	if err != nil {
+		return err
+	}
 	want, ok := new(big.Int).SetString(*amount, 10)
 	if !ok || want.Sign() < 0 {
 		return fmt.Errorf("-amount %q", *amount)
@@ -217,14 +211,14 @@ func simchain(args []string) error {
 		return err
 	}
 	defer rc.Close()
-	sid, err := sepoliaChainID(true)
+	sid, err := ch.chainID(true)
 	if err != nil {
 		return err
 	}
 	if id, err := ec.ChainID(ctx); err != nil || id.Uint64() != sid {
 		return fmt.Errorf("refusing: chain id %v, want %d", id, sid)
 	}
-	tok := common.HexToAddress(circleUSDC)
+	tok := common.HexToAddress(ch.USDC)
 	a, err := tokenABI()
 	if err != nil {
 		return err
@@ -244,7 +238,7 @@ func simchain(args []string) error {
 		if err != nil {
 			return err
 		}
-		ctor, _ := a.Pack("", "USDC")
+		ctor, _ := a.Pack("", ch.SimToken)
 		r, err := send(ctx, ec, key, nil, append(common.FromHex(strings.TrimSpace(string(bin))), ctor...))
 		if err != nil {
 			return fmt.Errorf("deploy the mock: %w", err)
@@ -256,10 +250,10 @@ func simchain(args []string) error {
 		if err := rc.CallContext(ctx, nil, "anvil_setCode", tok, hexutil.Bytes(rt)); err != nil {
 			return err
 		}
-		// slot 0: `string name` = "USDC" (a short string: the bytes left-aligned, length*2 in the last byte)
+		// slot 0: `string name` (a short string: the bytes left-aligned, length*2 in the last byte)
 		var slot [32]byte
-		copy(slot[:], "USDC")
-		slot[31] = 4 * 2
+		copy(slot[:], ch.SimToken)
+		slot[31] = byte(len(ch.SimToken) * 2)
 		if err := rc.CallContext(ctx, nil, "anvil_setStorageAt", tok, common.Hash{}, common.Hash(slot)); err != nil {
 			return err
 		}
@@ -310,7 +304,7 @@ func readKeyset(path string) (keysetPub, error) {
 	return k, nil
 }
 
-// cfgSepolia writes the base-sepolia mode's configs into -out: the second release's custody config (custody-base-sepolia.json: shard 0 = keyset
+// cfgSepolia writes the configs of a real-chain mode (-chain, base-sepolia by default) into -out: the second release's custody config (custody-<chain>.json: shard 0 = keyset
 // sep-0, Vault's unfunded sweep destination; shard 1 = hot-1, Gate's; Circle USDC with x402 on shard 1; the gate section), the zone's configs
 // (signing.json, cosigner.json: the lane's evm-kind exactly as kind-up made it, so no shard 1 and no x402 there, plus the chain base-sepolia) and the
 // gate setting (setting.json, the wallet on base-sepolia). Prints {"partition","wallet_address"}.
@@ -334,7 +328,15 @@ func cfgSepolia(args []string) error {
 	perPayment := fs.String("per-payment", "50000", "fast lane and x402: the largest single payment (base units; 50000 = 0.05 USDC)")
 	perHour := fs.String("per-hour", "500000", "fast lane: the total in a rolling hour")
 	perDay := fs.String("per-day", "1000000", "fast lane: the total in a rolling day")
+	chain := chainFlag(fs)
 	fs.Parse(args)
+	ch, err := chain()
+	if err != nil {
+		return err
+	}
+	if err := ch.checkLimits(*perPayment, *perHour, *perDay); err != nil {
+		return err
+	}
 	if *name == "" || *version == "" {
 		return errors.New("-name and -version: the token's own, read from the chain")
 	}
@@ -346,7 +348,10 @@ func cfgSepolia(args []string) error {
 	if err != nil {
 		return err
 	}
-	sid, err := sepoliaChainID(ui.StandIn)
+	if err := ch.checkURL(ui); err != nil {
+		return err
+	}
+	sid, err := ch.chainID(ui.StandIn)
 	if err != nil {
 		return err
 	}
@@ -375,14 +380,14 @@ func cfgSepolia(args []string) error {
 	if err := os.MkdirAll(*out, 0o700); err != nil {
 		return err
 	}
-	if _, ok := gf.Chains[sepoliaChain]; ok {
-		return fmt.Errorf("the lane's signing.json already has a chain %s", sepoliaChain)
+	if _, ok := gf.Chains[ch.Name]; ok {
+		return fmt.Errorf("the lane's signing.json already has a chain %s", ch.Name)
 	}
-	token := common.HexToAddress(circleUSDC).Hex()
+	token := common.HexToAddress(ch.USDC).Hex()
 
 	// ---- the core: the second release's own custody config
 	cf := custody.File{Entity: lane.Entity,
-		Chain: custody.ChainFile{Name: sepoliaChain, ChainID: sid, RPCURL: url, Confirmations: *confirmations, Factory: placeholderFactory,
+		Chain: custody.ChainFile{Name: ch.Name, ChainID: sid, RPCURL: url, Confirmations: *confirmations, Factory: placeholderFactory,
 			SweepDestination: sep0.Address, HotShards: []string{sep0.Address, hot1.Address}, MaxTxFeeWei: "10000000000000000", L1Fee: *l1fee,
 			Assets: map[string]custody.AssetFile{"ETH": {Decimals: 18, MinDeposit: "0", PriceWei: "1"},
 				asset: {Address: token, Decimals: 6, MinDeposit: "1000", PriceWei: "300000000"}},
@@ -394,24 +399,25 @@ func cfgSepolia(args []string) error {
 		Cold:       custody.ColdFile{PlanInterval: "60s"},
 	}
 	cf.Withdrawal.Tiers = map[string][]custody.TierFile{"ETH": {{MinAmount: "0", Approvals: 1, Auto: true}}, asset: {{MinAmount: "0", Approvals: 1, Auto: true}}}
-	custodyPath := filepath.Join(*out, "custody-base-sepolia.json")
+	custodyName := "custody-" + ch.Name + ".json"
+	custodyPath := filepath.Join(*out, custodyName)
 	if err := writeJSON(custodyPath, cf); err != nil {
 		return err
 	}
 	c, err := custody.LoadConfig(custodyPath)
 	if err != nil {
-		return fmt.Errorf("custody-base-sepolia.json: %w", err)
+		return fmt.Errorf("%s: %w", custodyName, err)
 	}
 	part := c.PartitionKey(asset, gateShard).String()
 	if c.SinkShard != 0 {
-		return fmt.Errorf("custody-base-sepolia.json: sweeps land on shard %d, want 0 (shard 1 is Gate's)", c.SinkShard)
+		return fmt.Errorf("%s: sweeps land on shard %d, want 0 (shard 1 is Gate's)", custodyName, c.SinkShard)
 	}
 	cf.Gate = &custody.GateFile{Audience: *audience, Wallets: map[string]custody.GateWalletFile{*walletID: {Partition: part}}}
 	if err := writeJSON(custodyPath, cf); err != nil {
 		return err
 	}
 	if _, err := custody.LoadConfig(custodyPath); err != nil {
-		return fmt.Errorf("custody-base-sepolia.json: %w", err)
+		return fmt.Errorf("%s: %w", custodyName, err)
 	}
 
 	// ---- the zone: evm-kind as the lane made it (no shard 1, no x402), and base-sepolia
@@ -420,8 +426,8 @@ func cfgSepolia(args []string) error {
 		return err
 	}
 	laneEVMPart := (&custody.Config{Entity: c.Entity, Chain: lane.Chain.Name}).PartitionKey(c.Native, 0).String()
-	if lane.Chain.Name == sepoliaChain {
-		return fmt.Errorf("custody-evm.json is chain %s, want the lane's anvil", sepoliaChain)
+	if lane.Chain.Name == ch.Name {
+		return fmt.Errorf("custody-evm.json is chain %s, want the lane's anvil", ch.Name)
 	}
 	sep := gateway.ChainFile{
 		EVM: &gateway.EVMFile{ChainID: sid, Factory: placeholderFactory, SweepDestination: sep0.Address, HotAddresses: map[string]string{},
@@ -436,7 +442,7 @@ func cfgSepolia(args []string) error {
 		sep.EVM.HotAddresses[c.PartitionKey(sym, gateShard).String()] = hot1.Address
 	}
 	for fname, f := range map[string]*gateway.File{"signing.json": &gf, "cosigner.json": &cos} {
-		f.Chains[sepoliaChain] = sep
+		f.Chains[ch.Name] = sep
 		if s, ok := gf.Signers[laneEVMPart]; ok && f == &gf { // the gateway's signers: the lane's coordinators, each base-sepolia shard with its own keyset
 			s0, s1 := s, s
 			s0.KeysetID, s0.PublicKey = sep0.Keyset, sep0.PublicKey

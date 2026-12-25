@@ -1,0 +1,31 @@
+# The stand-in for Base mainnet (smoke/gate-base.sh): the same as sepolia-sim.yaml (which see), in a namespace of its own: an anvil with a private chain id
+# (@QV_KIND_BASE_SIM_CHAIN_ID@, anvil's own, filled in from ci/kind/lib.sh), never Base's: nothing signed here is valid on a public chain.
+apiVersion: v1
+kind: Namespace
+metadata: { name: qv-base-sim }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: base, namespace: qv-base-sim }
+spec:
+  selector: { app: base-sim }
+  ports: [{ name: rpc, port: 8545, targetPort: 8545 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: base, namespace: qv-base-sim }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: base-sim } }
+  template:
+    metadata: { labels: { app: base-sim } }
+    spec:
+      containers:
+        - name: anvil
+          image: ghcr.io/foundry-rs/foundry:v1.8.5
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c", "exec anvil --host 0.0.0.0 --chain-id @QV_KIND_BASE_SIM_CHAIN_ID@ --network ethereum"]
+          ports: [{ containerPort: 8545 }]
+          readinessProbe: { exec: { command: ["cast", "chain-id", "--rpc-url", "http://127.0.0.1:8545"] }, periodSeconds: 2, failureThreshold: 60 }
+          resources: { requests: { cpu: 50m, memory: 64Mi }, limits: { memory: 384Mi } }
