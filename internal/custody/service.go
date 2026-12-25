@@ -54,6 +54,7 @@ type Service struct {
 
 	sweepAlerted   sync.Map // address -> true: the ALERT for a refused sweep of a later key generation was given (per process)
 	siblingAlerted sync.Map // owner track -> true: the ALERT for a refused attempt whose other input has been signing too long was given (per process)
+	resendAlerted  sync.Map // withdrawal id -> true: the ALERT for a lapsed resend member the chain cannot yet let go was given (per process; PC0-fix1)
 
 	reconSkipSince  atomic.Int64 // Unix time the chain comparisons of Reconcile began to be skipped (0: they are not)
 	nodeBehind      atomic.Bool  // the last Reconcile read came from a node behind the books (ALERTed once per episode: booksdiff.go)
