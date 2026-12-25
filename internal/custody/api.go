@@ -70,6 +70,7 @@ func (a *API) Handler() http.Handler {
 	a.handle(mux, "POST /v2/batches/{id}/cancel", a.cancelBatch)
 	a.handle(mux, "GET /v2/reconcile", a.reconcile)
 	a.handle(mux, "POST /v2/btc/utxos/{outpoint}/resolve", a.resolveBTCOutput)
+	a.handle(mux, "POST /v2/btc/claims/{intent}/release", a.releaseBTCClaim)
 	a.handle(mux, "POST /v2/btc/writeoffs", a.requestBTCWriteoff)
 	a.handle(mux, "POST /v2/btc/reorg/rollback", a.rollbackReorg)
 	a.handle(mux, "GET /v2/refills", a.listRefills)
@@ -900,6 +901,28 @@ func (a *API) resolveBTCOutput(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"outpoint": r.PathValue("outpoint"), "record": res.Record, "before": res.Before, "after": res.After, "changed": res.Changed, "by": actor})
+}
+
+// releaseBTCClaim asks for, follows and finishes the release of the outputs held as claimed by an anchored intent whose send settled
+// (Service.ReleaseBTCClaim, docs/runbooks/btc-anchor-rule.md): body {"reason": "..."}. Ask again until the state is "released".
+func (a *API) releaseBTCClaim(w http.ResponseWriter, r *http.Request) {
+	actor, ok := a.actor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &body); err != nil {
+		a.fail(w, err)
+		return
+	}
+	res, err := a.svc.ReleaseBTCClaim(r.Context(), r.PathValue("intent"), actor, body.Reason)
+	if err != nil {
+		a.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // rollbackReorg is the deep-reorg rollback (Service.RollbackReorg): body {"apply": false} returns the plan (a dry run, nothing changes);

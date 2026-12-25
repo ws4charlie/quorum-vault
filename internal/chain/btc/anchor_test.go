@@ -679,4 +679,31 @@ func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
 	if e.status(a) != "spent" || e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
 		t.Fatalf("after v0 settled again: anchor %s, free %s (%s)", e.status(a), e.status(free), e.ownerOf(free))
 	}
+	// VB3b C3: the release cancel spends the anchor alone, back to the shard, and is recorded nowhere; the held output is released only by
+	// ReleaseClaimed. An intent with no settled anchored send has none.
+	var attempts int
+	e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_attempts`).Scan(&attempts)
+	var rel ClaimRelease
+	if err := e.commit(func(tx pgx.Tx) (err error) { rel, err = e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); err != nil {
+		t.Fatal(err)
+	}
+	p0, err := DecodePayload(rel.Unsigned.Payload)
+	if err != nil || len(p0.Inputs) != 1 || p0.Inputs[0].TxID != a || len(p0.Outputs) != 1 || p0.Outputs[0].Address != rel.To || len(rel.Held) != 1 || rel.Held[0] != free+":0" || rel.Unsigned.More != nil {
+		t.Fatalf("release cancel %+v %+v %v", p0, rel, err)
+	}
+	var after int
+	e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_attempts`).Scan(&after)
+	if after != attempts || e.ownerOf(free) != OwnerKindClaimed+" w1" {
+		t.Fatalf("building it recorded %d attempts, free %s", after-attempts, e.ownerOf(free))
+	}
+	if err := e.commit(func(tx pgx.Tx) error { _, err := e.a.BuildClaimRelease(ctx, tx, "w9"); return err }); !errors.Is(err, ErrNoSettledVersion) {
+		t.Fatalf("no settled send: %v", err)
+	}
+	var got []string
+	if err := e.commit(func(tx pgx.Tx) (err error) { got, err = e.a.ReleaseClaimed(ctx, tx, "w1"); return err }); err != nil || len(got) != 1 || e.status(free) != "available" {
+		t.Fatalf("released %v %v, free %s", got, err, e.status(free))
+	}
+	if err := e.commit(func(tx pgx.Tx) error { _, err := e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); !errors.Is(err, ErrNothingHeld) {
+		t.Fatalf("nothing held: %v", err)
+	}
 }

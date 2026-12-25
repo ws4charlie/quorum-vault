@@ -227,8 +227,9 @@ func TestBTCRefusalOfAReservedDigestSaysTheClaimsAreHeld(t *testing.T) {
 // is signed (the gateway: when it stores the signature; a cosigner: when it admits it), the intent's other claim, the free input, is released, and
 // a new intent takes it. Before that the new intent is refused. In the gateway and in a cosigner.
 func TestBTCAnchoredCancelReleasesTheIntentsOtherClaims(t *testing.T) {
-	for _, name := range []string{"gateway", "cosigner"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct{ name, shape string }{{"gateway", "anchor+x"}, {"cosigner", "anchor+x"}, {"gateway", "anchor-alone"}, {"cosigner", "anchor-alone"}} {
+		name := tc.name
+		t.Run(name+"/"+tc.shape, func(t *testing.T) {
 			b := newBTCHarness(t)
 			var cos *Decider
 			var cosGuard *Guard
@@ -295,8 +296,11 @@ func TestBTCAnchoredCancelReleasesTheIntentsOtherClaims(t *testing.T) {
 			other := btcIn(8, 0, 150_000, 1, 0)
 			w2 := anchored(b.withInputs(p, 20_000, free, other))
 			refuse(b.jobs("w2a", wdIntent("w2", b.other, 100_000), w2, "auto")[0], ReasonNonceTaken)
-			// The cancel of w1, from its signed version: the anchor and x.
+			// The cancel of w1, from its signed version: the anchor and x; or the release cancel of VB3b C3 (w1's send settled): the anchor alone.
 			cp := btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a, x}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 290_000}}}
+			if tc.shape == "anchor-alone" {
+				cp = btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 149_000}}}
+			}
 			sign(b.jobs("k1", signjob.Intent{Kind: "cancel", ID: "cancel-w1", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp))
 			if id, kind := claim(op(free)); id != "w1" || kind != ClaimReleased {
 				t.Fatalf("after the cancel the free input is %s/%s, want released by w1", id, kind)
