@@ -90,6 +90,10 @@ var (
 	ErrCursorMoved         = errors.New("custody: scan cursor moved")
 	ErrMemberRemoved       = errors.New("custody: a withdrawal that cannot be paid was taken out of the batch")
 	ErrBatchLocked         = errors.New("custody: the withdrawal is in a batch that was signed: cancel the whole batch, not one withdrawal")
+	// ErrResendUnproven: the withdrawal is resent from a cancelled batch, and the chain does not prove that no version of that batch paid it.
+	ErrResendUnproven = errors.New("custody: the chain does not prove that the cancelled batch this withdrawal is resent from did not pay it")
+	// ErrResendNodeUnavailable: the same check could not ask the node; call again.
+	ErrResendNodeUnavailable = errors.New("custody: the node cannot answer whether the cancelled batch this withdrawal is resent from paid it; call again")
 )
 
 // InTx runs fn in a transaction, retrying on Postgres deadlock (40P01) and

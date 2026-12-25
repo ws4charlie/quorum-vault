@@ -129,6 +129,10 @@ func (a *API) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrGateRegistry):
 		a.log.Error("request failed", "error", err.Error())
 		code, msg = http.StatusServiceUnavailable, "the Gate registry cannot be read; call again"
+	case errors.Is(err, ErrResendNodeUnavailable):
+		code, msg = http.StatusServiceUnavailable, err.Error()
+	case errors.Is(err, ErrResendUnproven):
+		code, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, ErrNotPending), errors.Is(err, ErrBatchLocked), errors.Is(err, ErrReorgRefused):
 		code, msg = http.StatusConflict, err.Error()
 	default:
@@ -385,6 +389,11 @@ func (a *API) reject(w http.ResponseWriter, r *http.Request) {
 		a.fail(w, err)
 		return
 	} else if queued && wd.Status != WdConfirmed && wd.Status != WdFailed {
+		// Resent from a cancelled batch: the chain must prove that batch did not pay it, before anything is recorded (PC0).
+		if err := a.svc.CheckResendVoid(r.Context(), id); err != nil {
+			a.fail(w, err)
+			return
+		}
 		if err := a.svc.RecordRejection(r.Context(), id, actor, body.Reason); err != nil {
 			a.fail(w, err)
 			return

@@ -896,8 +896,12 @@ func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason 
 
 // CancelWithdrawal cancels one withdrawal that is not signed yet and voids it (its hold is released). While it waits in the queue that removes it from
 // the queue. In a sealed batch that was not signed, the unsigned batch is discarded (its coins released) and the others return to the queue in the same
-// order. Once the batch is signed or broadcast it is refused (ErrBatchLocked): only the whole batch can be cancelled, see CancelBatch.
+// order. Once the batch is signed or broadcast it is refused (ErrBatchLocked): only the whole batch can be cancelled, see CancelBatch. A withdrawal resent
+// from a cancelled batch is voided only once the chain proves no version of that batch paid it (CheckResendVoid).
 func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *slog.Logger) error {
+	if err := s.CheckResendVoid(ctx, id); err != nil { // a cancelled batch it was in may have paid it: the chain must say no first
+		return err
+	}
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		w, err := scanWd(tx.QueryRow(ctx, `SELECT `+wdCols+` FROM withdrawals WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -929,6 +933,55 @@ func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *
 		return err
 	}
 	return s.VoidWithdrawal(ctx, id, "cancelled: "+reason, "")
+}
+
+// CheckResendVoid is the chain check before a withdrawal resent from a cancelled batch is voided (PC0): for every cancelled batch the withdrawal was in
+// (its resend_of, then that batch's item's resend_of, back to the first), the batch's settled cancel must be buried at the crediting depth and spend an
+// input of every version of the batch (chain.BatchGoneProver), so no version can have paid it. A withdrawal never in a cancelled batch passes. It
+// fails closed: no cancel recorded, a chain that cannot prove it, or a node that cannot answer.
+func (s *Service) CheckResendVoid(ctx context.Context, id string) error {
+	var resend string
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(resend_of,'') FROM withdrawals WHERE id=$1`, id).Scan(&resend); err != nil {
+		if isNoRows(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	seen := map[string]bool{}
+	for resend != "" {
+		if seen[resend] {
+			return fmt.Errorf("%w: withdrawal %s: the batches it was resent from loop at %s", ErrResendUnproven, id, resend)
+		}
+		seen[resend] = true
+		prover, ok := s.Chain.(chain.BatchGoneProver)
+		if !ok {
+			return fmt.Errorf("%w: withdrawal %s: resent from batch %s, and this chain cannot prove a batch is gone", ErrResendUnproven, id, resend)
+		}
+		var cancelTx string
+		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(cancel_tx,'') FROM btc_batches WHERE id=$1`, resend).Scan(&cancelTx); err != nil {
+			return err
+		}
+		if cancelTx == "" {
+			return fmt.Errorf("%w: withdrawal %s: batch %s has no settled cancel", ErrResendUnproven, id, resend)
+		}
+		if err := prover.BatchGone(ctx, resend, cancelTx); err != nil {
+			switch {
+			case errors.Is(err, chain.ErrNodeUnavailable):
+				return fmt.Errorf("%w: withdrawal %s: batch %s: %w", ErrResendNodeUnavailable, id, resend, err)
+			case errors.Is(err, chain.ErrBatchMayHavePaid):
+				return fmt.Errorf("%w: withdrawal %s: %w", ErrResendUnproven, id, err)
+			}
+			return err
+		}
+		// The batch before, if this one was itself a resend for the withdrawal.
+		var prev string
+		err := s.Pool.QueryRow(ctx, `SELECT COALESCE(resend_of,'') FROM btc_batch_items WHERE batch_id=$1 AND withdrawal_id=$2`, resend, id).Scan(&prev)
+		if err != nil && !isNoRows(err) {
+			return err
+		}
+		resend = prev
+	}
+	return nil
 }
 
 // CancelBatch is an operator's request to cancel a whole batch. An unsigned batch is discarded at once (coins released, members back in the queue). A

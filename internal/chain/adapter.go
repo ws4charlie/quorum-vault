@@ -664,6 +664,21 @@ var (
 	ErrCannotBump     = errors.New("chain: the transaction cannot be bumped")
 )
 
+// BatchGoneProver is implemented by a chain whose batch is cancelled by a transaction that spends the batch's inputs (Bitcoin). BatchGone returns nil
+// only when cancelTx, the batch's settled cancel, is in the best chain now at the crediting depth (Confirmations, not the spend depth), and spends at
+// least one input of every version of the batch (every send attempt and every sign job of the batch's send track, signed or not): then no version can
+// have paid. Otherwise ErrBatchMayHavePaid with why (a version the chain has is named by its txid); a node that cannot answer gives ErrNodeUnavailable.
+type BatchGoneProver interface {
+	BatchGone(ctx context.Context, batchID, cancelTx string) error
+}
+
+var (
+	// ErrBatchMayHavePaid: the chain does not prove that no version of a cancelled batch paid (BatchGoneProver).
+	ErrBatchMayHavePaid = errors.New("chain: a version of the cancelled batch may have paid")
+	// ErrNodeUnavailable: the node could not answer a question about the chain; ask again later.
+	ErrNodeUnavailable = errors.New("chain: the node cannot answer now")
+)
+
 // ErrNotEnoughOutputs is returned by BuildWithdrawal when the partition's available outputs cannot pay the amount and the fee now. It is
 // retryable: outputs may free up or arrive, so the withdrawal waits.
 var ErrNotEnoughOutputs = errors.New("chain: not enough available outputs")
