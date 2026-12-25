@@ -18,7 +18,7 @@ import (
 
 // The zone chain check in mode observe (VB4a, docs/runbooks/btc-zone-chain-check.md) on the real stack: each zone party (the gateway and party B's cosigner)
 // has its own regtest node, a compose service that follows the lane's bitcoind over P2P only, and its own config names it. The decider does not call the
-// check yet (VB4b), so the test feeds each party's observer, built from that party's own config file, the inputs of the sign jobs the real flow produced.
+// check yet (VB4b), so the test calls each party's observer directly, built from that party's own config file, with real outpoints of a withdrawal.
 
 // partyNode is one zone party's own bitcoind.
 type partyNode struct {
@@ -140,19 +140,27 @@ func metricsOf(o *chaincheck.Observer) string {
 	return b.String()
 }
 
+// TestWithdrawalZoneChainCheckObserve calls the check directly (VB4a-fix0: no flow calls it before VB4b, so a whole-flow "zero mismatches" would hold with
+// zero checks run). Per party, against that party's own node, with real outpoints a withdrawal produced: a good pin is ok, a pin one sat off is
+// value_mismatch, a spent outpoint is missing, and that party's node stopped is chain_unavailable; each result is asserted and so is the party's metric.
 func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 	s := withdrawalSystem(t, opts{chainCheck: true, anchorMode: true}, 5_000_000, 20_000_000)
-	s.fundHot(5_000_000) // two hot outputs: the withdrawal below needs both, the anchor and one more
+	s.fundHot(5_000_000) // two hot outputs: the withdrawal below spends both, the anchor and one more
 
-	// Both processes loaded their own section and started in observe, and their probe reaches their own node.
-	cosLog := filepath.Join(s.mpc.Dir, "cosigner.log")
-	for name, log := range map[string]string{"gateway": s.gateway.log, "cosigner-b": cosLog} {
+	// Both processes loaded their own section and started in observe; their probe reaches their own node.
+	logs := map[string]string{"gateway": s.gateway.log, "cosigner-b": filepath.Join(s.mpc.Dir, "cosigner.log")}
+	for name, log := range logs {
 		s.waitFor(30*time.Second, name+" logs the chain check mode", func() bool { return fileContains(log, "mode=observe") })
 		if fileContains(log, "ALERT zone chain check") {
 			t.Fatalf("%s's probe cannot reach its own node", name)
 		}
 	}
 	parties := s.zoneParties()
+	t.Cleanup(func() { // later tests of the lane find the nodes running (startPartyNode would start them too)
+		cmd := exec.Command("docker", "compose", "--profile", "btc", "start", "bitcoind-gateway", "bitcoind-cosigner-b")
+		cmd.Dir = filepath.Join("..", "..")
+		cmd.Run()
+	})
 
 	dest := s.node.fresh()
 	w := s.withdraw("ini", "k1", "c1", dest, 7_000_000)
@@ -160,58 +168,71 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 		t.Fatalf("request: %d %v", w.Code, w.Raw)
 	}
 	s.waitWd(w.ID, "broadcast", 60*time.Second)
-	ins := s.jobInputs(w.ID)
+	ins := s.jobInputs(w.ID) // real outpoints with their real pins; the spend is only in the mempool, which the check does not read
 	if len(ins) != 2 || !ins[0].Anchor || ins[1].Anchor {
 		t.Fatalf("inputs %+v: want the anchor and one more", ins)
 	}
+	want := func(p zoneParty, got []chaincheck.Result, reasons ...chaincheck.Reason) {
+		t.Helper()
+		if len(got) != len(reasons) {
+			t.Fatalf("%s: %d results, want %d", p.name, len(got), len(reasons))
+		}
+		for i, r := range got {
+			if r.Reason != reasons[i] {
+				t.Fatalf("%s: %s: %s, want %s (%v)", p.name, r.Input.Outpoint(), r.Reason, reasons[i], r.Err)
+			}
+		}
+	}
 
-	// The real pins pass on both parties' own nodes (the spend is only in the mempool, which the check does not read).
+	// 1. good pins: ok (both inputs, the anchor at anchor_min_conf). 2. the anchor's pin one sat off: value_mismatch.
+	bad := ins[0]
+	bad.ValueSats++
 	for _, p := range parties {
 		s.waitSynced(p.node)
-		for _, r := range p.obs.Observe(s.ctx, w.ID, ins) {
-			if r.Reason != chaincheck.ResultOK {
-				t.Fatalf("%s: %s: %s (%v)", p.name, r.Input.Outpoint(), r.Reason, r.Err)
-			}
-		}
+		want(p, p.obs.Observe(s.ctx, w.ID, ins), chaincheck.ResultOK, chaincheck.ResultOK)
+		want(p, p.obs.Observe(s.ctx, w.ID, []chaincheck.Input{bad}), chaincheck.ValueMismatch)
 	}
-	// A forced mismatch, test-only: the anchor's pinned value one sat off. It shows in each party's metric and is not refused.
-	bad := append([]chaincheck.Input(nil), ins...)
-	bad[0].ValueSats++
-	for _, p := range parties {
-		res := p.obs.Observe(s.ctx, w.ID, bad)
-		if len(res) != 2 || res[0].Reason != chaincheck.ValueMismatch || res[1].Reason != chaincheck.ResultOK {
-			t.Fatalf("%s: %+v", p.name, res)
-		}
-		m := metricsOf(p.obs)
-		for _, line := range []string{
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="value_mismatch"} 1`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 0`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="script_mismatch"} 0`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="too_few_confirmations"} 0`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="ok"} 3`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_unavailable{party=%q} 0`, p.name),
-		} {
-			if !strings.Contains(m, line+"\n") {
-				t.Fatalf("%s: no %q in\n%s", p.name, line, m)
-			}
-		}
-	}
-
-	// No refusal anywhere: the withdrawal confirms as always.
+	// 3. missing: once the withdrawal is in a block its inputs are spent, and each party's own node has followed the chain.
 	s.settle(w.ID)
 	if got := s.received(dest, 1); got != 7_000_000 {
 		t.Fatalf("the destination received %d", got)
 	}
-	// Once the spend is in a block, each party's own node has followed it: the inputs are gone (missing), the check reads the party's node, not the lane's.
 	for _, p := range parties {
 		s.waitSynced(p.node)
-		if r := p.obs.Observe(context.Background(), w.ID, ins[:1]); r[0].Reason != chaincheck.Missing {
-			t.Fatalf("%s: a spent anchor is %s", p.name, r[0].Reason)
-		}
+		want(p, p.obs.Observe(s.ctx, w.ID, ins[:1]), chaincheck.Missing)
 	}
-	for name, log := range map[string]string{"gateway": s.gateway.log, "cosigner-b": cosLog} {
-		if fileContains(log, "ALERT zone chain check") {
-			t.Fatalf("%s's probe lost its node during the test", name)
+	// 4. chain_unavailable: stop one party's node at a time. Only that party sees it (each checks its own node, none is shared); its process's probe raises
+	// the ALERT line too.
+	for i, p := range parties {
+		compose(t, "stop", p.node.svc)
+		want(p, p.obs.Observe(context.Background(), w.ID, ins[1:]), chaincheck.ChainUnavailable)
+		if i == 0 {
+			if err := parties[1].obs.Probe(s.ctx); err != nil {
+				t.Fatalf("%s's node is unavailable while only %s's is stopped: %v", parties[1].name, p.name, err)
+			}
+		}
+		log := logs[p.name]
+		s.waitFor(90*time.Second, p.name+"'s probe reports its stopped node", func() bool { return fileContains(log, "ALERT zone chain check: the party") })
+	}
+
+	// The metric of each party: one of each outcome above, and its node unavailable.
+	for _, p := range parties {
+		m := metricsOf(p.obs)
+		for _, line := range []string{
+			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="ok"} 2`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="value_mismatch"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="missing"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="chain_unavailable"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="script_mismatch"} 0`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="value_mismatch"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="script_mismatch"} 0`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="too_few_confirmations"} 0`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_unavailable{party=%q} 1`, p.name),
+		} {
+			if !strings.Contains(m, line+"\n") {
+				t.Fatalf("%s: no %q in\n%s", p.name, line, m)
+			}
 		}
 	}
 	s.ledgerOK()
