@@ -446,7 +446,7 @@ func driveTx(ctx workflow.Context, t Timings, o OwnerArg, track custody.Track, f
 					if rr.Status != custody.JobDone {
 						// Not signed: the replacement's attempt goes, so the newest send is again the one the zone signed, and a later replacement or
 						// the operator's cancel starts from it. Its free outputs are released if the gateway itself refused it; otherwise (the zone may
-						// hold them claimed) they stay reserved for the owner until it settles.
+						// hold them claimed) they stay reserved for the owner; at Settle they are held as claimed by the intent, or freed by a cancel (VB3b).
 						if err := call(ctx, opts(ctx), nil, a.DropRefusedReplacement, o, g.Job); err != nil {
 							return txResult{}, err
 						}

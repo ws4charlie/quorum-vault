@@ -306,10 +306,9 @@ func (a *Adapter) DropUnsentReplacement(ctx context.Context, tx pgx.Tx, ownerKin
 	return true, nil
 }
 
-// releaseUnspent makes every output reserved for the owner that no attempt of the owner spends available again: left by a replacement that was
-// dropped. If the zone still holds one claimed, the next owner that picks it is refused replay_nonce_taken, and the drain reserves it as claimed
-// (OwnerKindClaimed) with an ALERT for an operator: visible, not a silent wait.
-// releaseUnspentSince is releaseUnspent limited, when since is set, to the outputs whose reservation was made at or after since.
+// releaseUnspentSince makes the outputs reserved for the owner that no attempt of the owner spends available again, limited, when since is set, to
+// the outputs whose reservation was made at or after since: those a replacement the gateway itself refused reserved (DropUnsentReplacement). What the
+// zone may hold claimed is not released here: Settle holds it as claimed by the intent (settleLeftovers, VB3b).
 func (a *Adapter) releaseUnspentSince(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string, since *time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE btc_utxos u SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
 		WHERE u.chain=$1 AND u.owner_kind=$2 AND u.owner_id=$3 AND u.status='reserved' AND ($4::timestamptz IS NULL OR u.updated_at >= $4) AND NOT EXISTS (

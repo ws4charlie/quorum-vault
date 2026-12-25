@@ -2,7 +2,7 @@
 
 **Rule: every version of one Bitcoin payment spends the same first input (its anchor), so at most one version can ever confirm. Upgrade every zone party first; only then turn `anchor_mode` on.**
 
-> **Do not turn `anchor_mode` on outside test lanes until VB3b merges** (it is off by default). Before VB3b, an output a refused replacement left claimed in the zone can stay claimed for good, and the next payment that picks it is refused.
+> **Upgrade every zone party (the gateway, cosigners B and C) before the core**, for this release too. A zone party of the version before does not release a payment's claims when its cancel is signed, so an output the new core makes available after a release cancel is still claimed there, and the next payment that picks it is refused (`replay_nonce_taken`).
 
 ## Why
 Before this rule the zone signed a later version of a payment (a fee bump) only if it spent exactly the same inputs as the first. That keeps a payment from being paid twice, but it also means one input spent by something else (a leaked key, a row for an output that never confirmed) blocks the payment for good: no valid version can be built, and the withdrawal is parked as a possible key compromise.
@@ -18,7 +18,7 @@ A cancel of an anchored payment must spend the anchor, and its inputs must be a 
 |:---|:---|:---|
 | Withdrawal, hot-to-cold move, batch | yes | may swap inputs (anchor kept, fee higher) |
 | Batch that pays members of a cancelled batch again | yes: the cancel's output, or no rule | the cancel's output stays input 0 |
-| Drain | yes | the zone allows a swap for a free output of the draining generation (its amount stays the sum of its inputs); the worker does not build one and parks as drift |
+| Drain | yes | the zone allows a swap for a free output of the draining generation (its amount stays the sum of its inputs); the worker does not build one: a gone input means a cancel that leaves it out, then a new drain move |
 | Sweep, consolidation | yes | same inputs; a gone input means a cancel that leaves it out, then a new sweep or consolidation |
 | Cancel, child (CPFP) | no | unchanged |
 
@@ -28,10 +28,22 @@ A batch that pays members of a cancelled batch again must spend that cancel's ou
 
 While a generation is draining, a later version of a payment signed under it may still be signed, but takes no free output (`keyset_state`): those are the drain's to move. The worker then drops the refused version and parks the payment at once (`... refused by the zone: keyset_state: ...; the generation is draining: cancel the send`); an operator cancels it. The cancel spends the anchor and the inputs the zone signed, leaving out the quarantined one, so the zone signs it. Any version the zone does not sign is dropped the same way. Its free outputs:
 
-- **the gateway refused it** (it claims nothing then): available again at once;
-- **a cosigner refused it, a signer failed, or only part of the group signed:** reserved for the payment until it settles, since the zone may hold them claimed (the zone-side release is VB3b). The payment's next version takes them first. When the payment's send or cancel settles, they are available again.
+- **the gateway refused it** (it claims nothing then): available again at once. A retry of a digest the gateway had already reserved is refused with `[claims held]` in the reason: its outputs stay reserved, as below;
+- **a cosigner refused it, a signer failed, or only part of the group signed:** reserved for the payment, since the zone may hold them claimed. The payment's next version takes them first. Then:
+  - **its cancel settles:** available. The zone released the payment's other claims when the cancel was signed (the gateway as it stores the signature, each cosigner as it admits the cancel);
+  - **its send settles:** held as claimed by the payment (owner `claimed`, owner id the payment's intent id). No payment selects them. Free them with the [release cancel](#release-outputs-held-as-claimed).
 
-If the zone still holds such an output after that, the drain that picks it is refused `replay_nonce_taken`, holds it as claimed, and its state says `... the zone says it claimed ...: an operator must cancel it` (under a draining generation too). Cancel that payment's intent by hand. A drain itself may take a free output.
+A drain moves the free coins around held ones (a draining generation too): its state names them (`N coins held as claimed by intent <id> in the signing zone ...: an operator frees them with POST /v2/btc/claims/{intent}/release ...`), the core log has an `ALERT: a draining generation's coins are held as claimed ...`, and the generation is retired only after they are released and moved. A drain refused `replay_nonce_taken` for a coin the core did not know was claimed holds it the same way.
+
+## Release outputs held as claimed
+The release cancel is a cancel of the settled payment that spends its anchor alone. The settled send already spent the anchor, so the cancel can never confirm, and the core never broadcasts it. When the zone signs it, it releases the payment's other claims; then the core makes the held outputs available.
+
+1. Find the intent: the drain state or the ALERT names it, or `SELECT owner_id, txid, vout, value FROM btc_utxos WHERE owner_kind='claimed' AND status='reserved';` (an owner id that starts with `drift:` is a books vs chain quarantine of an older version, not a claim: see [books vs chain](btc-books-vs-chain.md)).
+2. As an admin with a fresh passkey login: `POST /v2/btc/claims/{intent}/release` with `{"reason": "<why>"}`. The answer is `{"state": "pending", "job": "claim-release:<intent>:a1", "outputs": [...]}`. It is refused 409 if the payment has no settled anchored send (a version of it may still confirm: wait for it to settle, or cancel it as usual), and 404 if nothing is held for it.
+3. The sign job goes through the zone like any cancel (no approval; it counts against `cancels_per_hour`).
+4. Call the same endpoint again. `"state": "released"` with the outputs: they are available, and the next drain or payment may take them. `"pending"`: not signed yet, call again later. `"refused"` or a new job with `reason`: the zone refused the last one (the reason says why); fix that, and the call builds the next attempt.
+
+Each request and each release writes an audit record (`btc_claims.release_requested`, `btc_claims.released`) with who and why.
 
 ## What the worker does
 When the outcome of a withdrawal, move or batch is *consumed* (an input of its newest version was spent by a transaction we did not make):
@@ -43,22 +55,23 @@ When the outcome of a withdrawal, move or batch is *consumed* (an input of its n
   - another version of the old batch's cancel confirmed: parked as drift, `... another version (<txid>) of the cancel of batch <old> confirmed in its place ...`;
   - nothing visible took the cancel's inputs: parked as drift, `... a reorganization or a double spend ...`; the old batch may still confirm, so reconcile by hand;
   - an input of the cancel is spent in a block and the old batch is not confirmed: a foreign spend, parked with "possible key compromise" (above).
-- **A sweep, consolidation or drain** (its amount is the sum of its inputs), **or a gone input that is the cancel output a resend batch spends:** not rebuilt. Parked with `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent; not replaced: ...`, without "possible key compromise". Resolve the drift by hand ([books vs chain](btc-books-vs-chain.md)). Cancelling a sweep or consolidation without the gone input, then planning it again, is not built yet.
+- **A sweep, consolidation or drain** (its amount is the sum of its inputs): not rebuilt. The gone inputs are quarantined, the core log says `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent ...; cancelling without it`, and the worker cancels it: the cancel spends the anchor and every good input back to the shard, and settles like the sweep, consolidation or drain. The planner then plans a new one. Resolve the quarantined input as drift ([books vs chain](btc-books-vs-chain.md)). A gone input another owner holds is not quarantined: parked as drift, naming the holder. A workflow that started before this release parks as before.
+- **A gone input that is the cancel output a resend batch spends:** not rebuilt. Parked with `ALERT: books vs chain drift: <outpoint> (...) gone, the anchor unspent; not replaced: ...`, without "possible key compromise". Resolve the drift by hand ([books vs chain](btc-books-vs-chain.md)).
 
 Each new version counts against `max_replacements`. Once that is used up, the workflow builds no new version: it ALERTs `the replacements are exhausted` and keeps looking, and an operator decides. The budget stops only a new version: a spent anchor still parks with the compromise ALERT, and drift still parks, however many versions were used.
 
 ## Rollout
 The payload of an anchored payment carries `anchor_rule`. A zone party of the version before decodes payloads strictly and refuses that field, so a zone of mixed versions refuses anchored payments (they stay unsigned, then are cancelled and retried as usual) and never signs them under the old rule.
 
-1. Upgrade the gateway and both cosigners (B and C). Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make the guard records immutable:
+1. Upgrade the gateway and both cosigners (B and C), before the core. Each applies the guard schema at start: the `signed_intents.anchor` column and the triggers that make the guard records immutable:
    - `signed_intents`: only the batch of a withdrawal row, and claims once over NULL;
-   - `exclusive_claims`: only a cancel taking a claim from a payment;
+   - `exclusive_claims`: only a cancel taking a claim from a payment, the release of an anchored payment's claim once a cancel holds its anchor, and a payment taking a released claim;
    - `signed_digests`: only `reserved_at` while unsigned, the signature once, fees once over NULL;
    - `signed_parents`: never changed.
 
    These triggers catch a bug in the guard's own code. They do not stop someone who controls a party's guard role: that role owns its tables and can drop a trigger. What protects the zone then is that the other parties keep their own records.
 2. Check that every party runs the new version.
-3. Only after VB3b has merged (see the note at the top): set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
+3. Upgrade the core. Then set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
 
 To turn it off, set `anchor_mode: false`. Payments already anchored keep the rule in the zone, and their versions keep spending the anchor.
 

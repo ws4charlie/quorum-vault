@@ -293,8 +293,13 @@ func TestConsumedSweepIsCancelledWithoutTheGoneInput(t *testing.T) {
 				return SweepState{Status: "planned", Part: "p", SettlesCancel: true}, nil
 			})
 			reg("BuildSweepJob", func(context.Context, string) (string, error) { return "sw:s1:a1", nil })
-			reg("WaitJob", func(context.Context, string, time.Duration) (JobResult, error) { return JobResult{Status: custody.JobDone}, nil })
-			reg("BroadcastJob", func(_ context.Context, _ OwnerArg, job string) (string, error) { rec("Broadcast:" + job); return "h-" + job, nil })
+			reg("WaitJob", func(context.Context, string, time.Duration) (JobResult, error) {
+				return JobResult{Status: custody.JobDone}, nil
+			})
+			reg("BroadcastJob", func(_ context.Context, _ OwnerArg, job string) (string, error) {
+				rec("Broadcast:" + job)
+				return "h-" + job, nil
+			})
 			reg("RecordBroadcast", func(context.Context, OwnerArg, string) error { return nil })
 			n := 0
 			reg("WaitNonce", func(context.Context, OwnerArg, time.Duration) (NonceResult, error) {

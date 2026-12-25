@@ -151,7 +151,7 @@ func (s *Service) quarantineForCancel(ctx context.Context, tx pgx.Tx, o Owner, g
 //
 // attempt is the replacement's sign job group. Its free outputs are released only when the gateway itself refused it, which it does before it
 // claims anything (gatewayRefusedOnly); after a cosigner's refusal, a signer failure or a partial group the zone may hold them claimed, so they stay
-// reserved for the owner until it settles.
+// reserved for the owner; when it settles they are held as claimed by the intent, or available after a cancel (VB3b: Settle).
 func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt string) (bool, error) {
 	ir, ok := s.Chain.(chain.InputReplacer)
 	if !ok {
