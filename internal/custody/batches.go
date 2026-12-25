@@ -189,18 +189,39 @@ type QueueState struct {
 	InBatch string
 }
 
-// QueueTick reads the state, voiding a queued withdrawal whose approval is about to lapse.
+// resendVoidAlertAfter: a lapsed resend member the chain cannot yet let go is an ALERT after this long past its approval.
+const resendVoidAlertAfter = time.Hour
+
+// QueueTick reads the state, voiding a queued withdrawal whose approval is about to lapse. A member resent from a cancelled batch is voided only once
+// CheckResendVoid passes; otherwise the state is returned unchanged with no error, and the workflow looks again at its next poll.
 func (s *Service) QueueTick(ctx context.Context, id string) (QueueState, error) {
 	w, err := s.GetWithdrawal(ctx, id)
 	if err != nil {
 		return QueueState{}, err
 	}
 	if w.Status != WdConfirmed && w.Status != WdFailed && !w.Parked() && w.BatchID == "" && s.Now().Add(s.batchMargin()).Unix() >= w.NotAfter {
-		if err := s.VoidWithdrawal(ctx, id, "approval window passed before the withdrawal was in a batch", ""); err != nil {
-			return QueueState{}, err
+		// Resent from a cancelled batch: voided only once the chain proves no version of that batch paid it (PC0-fix1), as on the reject route. Until
+		// then it waits for the next poll, out of every batch (the planner's lastOK filter takes no withdrawal whose approval is about to lapse).
+		void := true
+		if err := s.CheckResendVoid(ctx, id); err != nil {
+			if !errors.Is(err, ErrResendUnproven) && !errors.Is(err, ErrResendNodeUnavailable) {
+				return QueueState{}, err
+			}
+			void = false
+			if lapsed := s.Now().Sub(time.Unix(w.NotAfter, 0)); lapsed >= resendVoidAlertAfter {
+				if _, seen := s.resendAlerted.LoadOrStore(id, true); !seen {
+					slog.Error("ALERT: a queued withdrawal resent from a cancelled batch has lapsed, and the chain does not yet prove that batch did not pay it, so it is not voided and its hold is kept. Likely: a version of the batch was mined, the cancel is missing from the best chain or below depth, or the node is down (docs/runbooks/btc-deep-reorg.md)",
+						"withdrawal", id, "lapsed_for", lapsed.Round(time.Second).String(), "reason", err.Error())
+				}
+			}
 		}
-		if w, err = s.GetWithdrawal(ctx, id); err != nil {
-			return QueueState{}, err
+		if void {
+			if err := s.VoidWithdrawal(ctx, id, "approval window passed before the withdrawal was in a batch", ""); err != nil {
+				return QueueState{}, err
+			}
+			if w, err = s.GetWithdrawal(ctx, id); err != nil {
+				return QueueState{}, err
+			}
 		}
 	}
 	var queued bool
@@ -772,13 +793,22 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 		if b.Status == BatchBroadcast {
 			return nil
 		}
+		var refusals []string
 		if b.Status == BatchSigning {
-			if refused { // a refusal is decided only once every input's job is: the retry keeps its reason and flag (btcSiblingSigning)
+			// Every refused input counts, not only the first one the caller saw (groupStatus): the batch is refused unless every refusal was for
+			// another fee-cap change, and a member named by any input's refusal is parked.
+			if refusals, err = trackRefusals(ctx, tx, b.Owner()); err != nil {
+				return err
+			}
+			if refused || len(refusals) > 0 { // a refusal is decided only once every input's job is: the retry keeps its reason and flag (btcSiblingSigning)
 				if waiting, err := s.btcSiblingSigning(ctx, tx, b.Owner()); err != nil {
 					return err
 				} else if waiting {
 					return ErrSiblingSigning
 				}
+			}
+			if !allFeeCapsReasons(refusals) {
+				refused = true
 			}
 			released, err := s.releaseIfUnsignedTx(ctx, tx, b.Owner())
 			if err != nil || !released {
@@ -786,23 +816,47 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 			}
 		}
 		done = true
-		return s.discardLocked(ctx, tx, b, reason, refused, log)
+		return s.discardLocked(ctx, tx, b, reason, refusals, refused, log)
 	})
 	return done, err
 }
 
-// discardLocked returns the members of a locked batch (whose coins are already released, or never were taken) to the queue.
-func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason string, refused bool, log *slog.Logger) error {
+// trackRefusals reads the reason of every refused sign job of an owner's send track, input 0 first.
+func trackRefusals(ctx context.Context, tx pgx.Tx, o Owner) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT COALESCE(reject_reason, '') FROM sign_jobs WHERE starts_with(id, $1) AND status=$2 ORDER BY id`,
+		string(OwnerTrack(o))+":", signjob.StatusRejected)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// allFeeCapsReasons reports whether every refusal (none counts as all) was only for another fee-cap change.
+func allFeeCapsReasons(reasons []string) bool {
+	for _, r := range reasons {
+		if !IsFeeCapsRefusal(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// discardLocked returns the members of a locked batch (whose coins are already released, or never were taken) to the queue. refusals are the
+// reasons of every refused input (trackRefusals): a member named by any of them, or by reason, is parked with the reason that names it.
+func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason string, refusals []string, refused bool, log *slog.Logger) error {
 	bb, _ := s.Chain.(chain.BatchBuilder)
 	items, err := batchItems(ctx, tx, b.ID)
 	if err != nil {
 		return err
 	}
-	named := map[string]bool{}
+	named := map[string]string{} // member -> the refusal that names it
 	if refused {
 		for _, it := range items {
-			if strings.Contains(reason, "withdrawal "+it.WithdrawalID+":") || strings.Contains(reason, "withdrawal "+it.WithdrawalID+" ") {
-				named[it.WithdrawalID] = true
+			for _, r := range append([]string{reason}, refusals...) {
+				if strings.Contains(r, "withdrawal "+it.WithdrawalID+":") || strings.Contains(r, "withdrawal "+it.WithdrawalID+" ") {
+					named[it.WithdrawalID] = r
+					break
+				}
 			}
 		}
 	}
@@ -818,8 +872,8 @@ func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason 
 		}
 		park := ""
 		switch {
-		case named[it.WithdrawalID]:
-			park = "the signing zone refused it: " + reason
+		case named[it.WithdrawalID] != "":
+			park = "the signing zone refused it: " + named[it.WithdrawalID]
 		case refused && len(named) == 0:
 			refusals++
 			if refusals >= refusalsToPark {
@@ -863,8 +917,18 @@ func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason 
 
 // CancelWithdrawal cancels one withdrawal that is not signed yet and voids it (its hold is released). While it waits in the queue that removes it from
 // the queue. In a sealed batch that was not signed, the unsigned batch is discarded (its coins released) and the others return to the queue in the same
-// order. Once the batch is signed or broadcast it is refused (ErrBatchLocked): only the whole batch can be cancelled, see CancelBatch.
+// order. Once the batch is signed or broadcast it is refused (ErrBatchLocked): only the whole batch can be cancelled, see CancelBatch. A withdrawal resent
+// from a cancelled batch is voided only once the chain proves no version of that batch paid it (CheckResendVoid).
 func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *slog.Logger) error {
+	if err := s.CheckResendVoid(ctx, id); err != nil { // a cancelled batch it was in may have paid it: the chain must say no first
+		return err
+	}
+	return s.cancelWithdrawal(ctx, id, reason, log)
+}
+
+// cancelWithdrawal is CancelWithdrawal without the chain check, for the reject route alone, which runs CheckResendVoid itself before it records the
+// rejection (PC0-fix1 P3-1): a second check could refuse after the rejection is recorded. Every other caller uses CancelWithdrawal.
+func (s *Service) cancelWithdrawal(ctx context.Context, id, reason string, log *slog.Logger) error {
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		w, err := scanWd(tx.QueryRow(ctx, `SELECT `+wdCols+` FROM withdrawals WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {
@@ -890,12 +954,61 @@ func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *
 		default:
 			return ErrBatchLocked
 		}
-		return s.discardLocked(ctx, tx, b, "withdrawal "+id+" was cancelled", false, log)
+		return s.discardLocked(ctx, tx, b, "withdrawal "+id+" was cancelled", nil, false, log)
 	})
 	if err != nil {
 		return err
 	}
 	return s.VoidWithdrawal(ctx, id, "cancelled: "+reason, "")
+}
+
+// CheckResendVoid is the chain check before a withdrawal resent from a cancelled batch is voided (PC0): for every cancelled batch the withdrawal was in
+// (its resend_of, then that batch's item's resend_of, back to the first), the batch's settled cancel must be buried at the crediting depth and spend an
+// input of every version of the batch (chain.BatchGoneProver), so no version can have paid it. A withdrawal never in a cancelled batch passes. It
+// fails closed: no cancel recorded, a chain that cannot prove it, or a node that cannot answer.
+func (s *Service) CheckResendVoid(ctx context.Context, id string) error {
+	var resend string
+	if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(resend_of,'') FROM withdrawals WHERE id=$1`, id).Scan(&resend); err != nil {
+		if isNoRows(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	seen := map[string]bool{}
+	for resend != "" {
+		if seen[resend] {
+			return fmt.Errorf("%w: withdrawal %s: the batches it was resent from loop at %s", ErrResendUnproven, id, resend)
+		}
+		seen[resend] = true
+		prover, ok := s.Chain.(chain.BatchGoneProver)
+		if !ok {
+			return fmt.Errorf("%w: withdrawal %s: resent from batch %s, and this chain cannot prove a batch is gone", ErrResendUnproven, id, resend)
+		}
+		var cancelTx string
+		if err := s.Pool.QueryRow(ctx, `SELECT COALESCE(cancel_tx,'') FROM btc_batches WHERE id=$1`, resend).Scan(&cancelTx); err != nil {
+			return err
+		}
+		if cancelTx == "" {
+			return fmt.Errorf("%w: withdrawal %s: batch %s has no settled cancel", ErrResendUnproven, id, resend)
+		}
+		if err := prover.BatchGone(ctx, resend, cancelTx); err != nil {
+			switch {
+			case errors.Is(err, chain.ErrNodeUnavailable):
+				return fmt.Errorf("%w: withdrawal %s: batch %s: %w", ErrResendNodeUnavailable, id, resend, err)
+			case errors.Is(err, chain.ErrBatchMayHavePaid):
+				return fmt.Errorf("%w: withdrawal %s: %w", ErrResendUnproven, id, err)
+			}
+			return err
+		}
+		// The batch before, if this one was itself a resend for the withdrawal.
+		var prev string
+		err := s.Pool.QueryRow(ctx, `SELECT COALESCE(resend_of,'') FROM btc_batch_items WHERE batch_id=$1 AND withdrawal_id=$2`, resend, id).Scan(&prev)
+		if err != nil && !isNoRows(err) {
+			return err
+		}
+		resend = prev
+	}
+	return nil
 }
 
 // CancelBatch is an operator's request to cancel a whole batch. An unsigned batch is discarded at once (coins released, members back in the queue). A
@@ -912,14 +1025,14 @@ func (s *Service) CancelBatch(ctx context.Context, id string, log *slog.Logger) 
 		}
 		switch b.Status {
 		case BatchSealed:
-			return s.discardLocked(ctx, tx, b, "cancelled by an operator", false, log)
+			return s.discardLocked(ctx, tx, b, "cancelled by an operator", nil, false, log)
 		case BatchSigning:
 			released, err := s.releaseIfUnsignedTx(ctx, tx, b.Owner())
 			if err != nil {
 				return err
 			}
 			if released {
-				return s.discardLocked(ctx, tx, b, "cancelled by an operator", false, log)
+				return s.discardLocked(ctx, tx, b, "cancelled by an operator", nil, false, log)
 			}
 		case BatchBroadcast:
 		default:
