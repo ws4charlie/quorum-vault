@@ -114,32 +114,27 @@ func TestBTCHeldCoinExitEnumeration(t *testing.T) {
 		at, ok := order[c.fq]
 		return ok && at <= map[string]int{"K": 0, "K2": 1}[step]
 	}
-	// skip is the one-line reason a combination is not reachable or repeats another, with where the code makes it so; "" runs it.
+	// skip is the one-line reason a combination cannot happen, citing the production line that makes it so; "" runs it. A combination that only
+	// repeats another (the same steps) runs anyway.
 	skip := func(c combo) string {
 		switch {
-		case c.fq == "never" && c.restore == "after":
-			return "F never quarantined: nothing to restore (run once, as restore before)"
 		case c.k2 != "none" && c.k == "absent":
-			return "K2 is the next attempt of the cancel track (EnqueueReplacement, custody/txtrack.go:244); with no K there is no track"
-		case c.k == "absent" && c.fq == "before-K2":
-			return "no K: F quarantined before K2 is F quarantined before the settle (repeats it)"
-		case c.k2 == "none" && c.fq == "before-K2":
-			return "no K2: F quarantined before K2 is F quarantined before the settle (repeats it)"
-		case c.k == "partly" && quarantinedAt(c, "K"):
-			return "a partly signed cancel needs two inputs; F quarantined before it is built is left out (chain/btc/bump.go:206)"
-		case c.k2 == "partly" && quarantinedAt(c, "K2"):
-			return "a partly signed cancel needs two inputs; F quarantined before it is built is left out (chain/btc/bump.go:206)"
-		case c.settles == "K" && c.k != "signed":
-			return "only a cancel whose every job is done is sent (custody/txtrack.go:178); a deleted attempt is one the node refused; with no K there is none"
-		case c.settles == "K2" && c.k2 != "signed":
-			return "only a cancel whose every job is done is sent (custody/txtrack.go:178)"
+			return "K2 is the cancel track's next attempt: EnqueueReplacement reads the track's first job (custody/txtrack.go:254), which does not exist without K"
+		case c.k == "partly" && quarantinedAt(c, "K"), c.k2 == "partly" && quarantinedAt(c, "K2"):
+			return "a cancel built while F is quarantined leaves it out (chain/btc/bump.go:205): it has one input, one job, and cannot be partly signed"
+		case c.settles == "K" && c.k == "absent", c.settles == "K2" && c.k2 == "none":
+			return "no such cancel attempt to settle (chain/btc/tx.go:495)"
+		case c.settles == "K" && c.k == "deleted":
+			return "a cancel attempt is deleted only when the node refused it (chain/btc/tx.go:107): it was never accepted and cannot confirm"
+		case c.settles == "K" && c.k != "signed", c.settles == "K2" && c.k2 != "signed":
+			return "only an attempt whose every job is done is assembled and sent (custody/txtrack.go:178)"
 		case c.settles == "v2" && c.owner == "sweep":
-			return "a sweep is never rebuilt with other inputs (chain/btc/anchor.go:101): no v2"
+			return "a sweep takes no anchored replacement with other inputs (gateway/decider.go:985): the zone refuses such a v2 (gateway/decider.go:820)"
 		}
 		spendsF := c.settles == "v2" || (c.settles == "v1" && c.owner == "sweep") ||
 			(c.settles == "K" && !quarantinedAt(c, "K")) || (c.settles == "K2" && !quarantinedAt(c, "K2"))
 		if c.fq != "never" && c.restore == "after" && spendsF {
-			return "the settled transaction spends F: its settle closes F's quarantine (chain/btc/tx.go:508), nothing to restore after it"
+			return "the settle spends F and resolves its quarantine (chain/btc/tx.go:516); a restore after it is refused (chain/btc/booksdiff.go:286)"
 		}
 		return ""
 	}
