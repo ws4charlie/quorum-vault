@@ -333,3 +333,49 @@ func TestBuildBatchSpendsTheHeldOutputOfACancelledBatch(t *testing.T) {
 	}
 	tx.Commit(context.Background())
 }
+
+// The refusal of a group with no held output says what became of the output of its cancel: spent by the batch that paid the others, released, or
+// nothing when the books know no such output; only a quarantine of the hold is called drift, also once it is resolved spent.
+func TestAGoneHoldNamesTheCancelOutputAndWhereItIs(t *testing.T) {
+	e := newWEnvWith(t, func(c *Config) { c.MaxTxFeeSats = 100_000 })
+	ctx := context.Background()
+	cancel := e.fund(100_000)
+	e.fund(100_000)
+	refusal := func() string {
+		t.Helper()
+		_, err := e.buildBatch("new", []BatchMember{{ID: "a", To: e.dest, Amount: 10_000, ResendOf: "old"}}, true)
+		if !errors.Is(err, chain.ErrResendHoldGone) {
+			t.Fatalf("err %v, want ErrResendHoldGone", err)
+		}
+		return err.Error()
+	}
+	if got := refusal(); !strings.HasSuffix(got, "no output is held for the resend of a cancelled batch: batch old") {
+		t.Fatalf("no cancel in the books: %q", got)
+	}
+	e.attemptRow(OwnerKindBatch, cancel, "old", "cancel", "{}")
+	if got := refusal(); strings.Contains(got, cancel) {
+		t.Fatalf("a cancel that did not settle is named: %q", got)
+	}
+	for _, tc := range []struct{ set, now string }{
+		{`status='available', owner_kind=NULL, owner_id=NULL`, "(now available)"},
+		{`status='spent', owner_kind='batch', owner_id='b2'`, "(now spent batch/b2)"},
+	} {
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET settled_at=now() WHERE txid=$1`, cancel); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET `+tc.set+` WHERE txid=$1`, cancel); err != nil {
+			t.Fatal(err)
+		}
+		if got := refusal(); !strings.Contains(got, "its cancel's output "+cancel+":0 is not held for it any more "+tc.now) || strings.Contains(got, "quarantined") {
+			t.Fatalf("%s: %q", tc.now, got)
+		}
+	}
+	// A hold that was quarantined and resolved spent is still named as drift, by its record.
+	if _, err := e.a.pool.Exec(ctx, `INSERT INTO btc_books_chain_diffs (id, chain, outpoint, kind, source, status, held_for_resend, quarantined_at, resolution, resolved_by, reason, resolved_at)
+		VALUES ('bcd-1', 'btc-t', $1, 'presign_spent', 'presign', 'resolved', 'old', now(), 'spent', 'alice', 'r', now())`, cancel+":0"); err != nil {
+		t.Fatal(err)
+	}
+	if got := refusal(); !strings.HasSuffix(got, ": held output "+cancel+":0 quarantined as books vs chain drift (record bcd-1), resolved spent") {
+		t.Fatalf("resolved spent: %q", got)
+	}
+}

@@ -1129,7 +1129,7 @@ func (a *Activities) BuildBatchJob(ctx context.Context, id string) (string, erro
 	if errors.Is(err, custody.ErrMemberRemoved) {
 		what := "a withdrawal failed the destination check before its batch was signed; parked"
 		if errors.Is(err, chain.ErrResendHoldGone) {
-			what = "the members of a cancelled batch were parked: the output held for their resend is gone (books vs chain drift); an operator checks the chain"
+			what = "the members of a cancelled batch were parked: no output is held for their resend any more (the error says why); an operator checks the chain (docs/runbooks/btc-books-vs-chain.md)"
 		}
 		a.log().Error("ALERT: "+what, "batch", id, "error", err.Error())
 	}
