@@ -2,8 +2,9 @@
 // bitcoind whether the output exists unspent in a block, with the pinned value and script and enough confirmations. Each party (gateway, cosigner-b,
 // cosigner-c) has its own node; no node is shared, the same trust split as the parties themselves.
 //
-// VB4a ships the check, the per-party node client, the config and the observe plumbing: in mode observe the check only logs and counts
-// (qv_zone_chain_check_*), it never refuses. VB4b hooks it into the decider before the first claim of an outpoint and adds mode enforce.
+// VB4a shipped the check, the per-party node client, the config and the observe plumbing; VB4b hooks it into the decider before the first claim of
+// an outpoint (gateway.Decider, chaincheck_hook.go) and adds mode enforce. In mode observe the check only logs and counts (qv_zone_chain_check_*);
+// in mode enforce a mismatch refuses the digest and a node that cannot answer is a retryable refusal.
 // Runbook: docs/runbooks/btc-zone-chain-check.md.
 package chaincheck
 
@@ -22,18 +23,32 @@ const (
 	ModeOff Mode = "off"
 	// ModeObserve: the check runs and is logged and counted, and never refuses.
 	ModeObserve Mode = "observe"
+	// ModeEnforce: a mismatch refuses the digest (not retryable); a node that cannot answer refuses it as retryable, with an ALERT.
+	ModeEnforce Mode = "enforce"
 )
+
+// Modes is every mode, in the order the mode metric lists them.
+var Modes = []Mode{ModeOff, ModeObserve, ModeEnforce}
 
 // DefaultTimeout bounds one call to the party's node when the config names none.
 const DefaultTimeout = 5 * time.Second
 
+// DefaultBudget bounds the whole check of one job (every call to the node it makes) when the config names none. MaxBudget is the most a config may
+// set. The gateway's config check also keeps the budget below half the sign timeout (gateway.ParseConfig): a cosigner runs the check inside party A's
+// signing call, which the sign timeout bounds.
+const (
+	DefaultBudget = 10 * time.Second
+	MaxBudget     = time.Minute
+)
+
 // File is the config section btc_chain_check of one signing party's zone config (gateway.json, cosigner.json).
 type File struct {
-	// Mode is "off" (default) or "observe". "enforce" is refused until VB4b.
+	// Mode is "off" (default), "observe" or "enforce".
 	Mode string `json:"mode,omitempty"`
 	// RPCURL is this party's own bitcoind (http or https), wallet-free.
 	RPCURL string `json:"rpc_url,omitempty"`
-	// RPCAuthFile holds "user:password" on one line (the format of bitcoind's .cookie, or an rpcauth user). Read at start.
+	// RPCAuthFile holds "user:password" on one line (the format of bitcoind's .cookie, or an rpcauth user). Read at start and again whenever the node
+	// answers 401 (bitcoind writes a new .cookie at every start).
 	RPCAuthFile string `json:"rpc_auth_file,omitempty"`
 	// AnchorMinConf (N) is the confirmations the anchor input needs; required (at least 1) when the mode is not off.
 	AnchorMinConf int64 `json:"anchor_min_conf,omitempty"`
@@ -41,6 +56,9 @@ type File struct {
 	InputMinConf int64 `json:"input_min_conf,omitempty"`
 	// Timeout bounds one call to the node (Go duration, default 5s).
 	Timeout string `json:"timeout,omitempty"`
+	// Budget bounds the whole check of one job, every call it makes (Go duration, default 10s, at least the timeout, at most 1m). A check that
+	// runs out of it is chain_unavailable for the inputs not yet answered.
+	Budget string `json:"budget,omitempty"`
 }
 
 // Config is the validated section.
@@ -51,6 +69,23 @@ type Config struct {
 	AnchorMinConf int64
 	InputMinConf  int64
 	Timeout       time.Duration
+	Budget        time.Duration
+	// Network is the node's chain as getblockchaininfo names it (main, test, testnet4, signet, regtest), set from the zone's Bitcoin chain
+	// (gateway.ParseConfig, NodeChain). "" asks for no comparison (tests).
+	Network string
+}
+
+// NodeChain maps the zone's Bitcoin network name (gateway BTCFile.network) to the chain bitcoind reports in getblockchaininfo.
+func NodeChain(network string) (string, error) {
+	switch network {
+	case "mainnet":
+		return "main", nil
+	case "testnet3":
+		return "test", nil
+	case "testnet4", "signet", "regtest":
+		return network, nil
+	}
+	return "", fmt.Errorf("btc_chain_check: zone network %q has no bitcoind chain name", network)
 }
 
 // Build validates the section; nil (no section) is mode off.
@@ -58,16 +93,14 @@ func (f *File) Build() (Config, error) {
 	if f == nil {
 		return Config{Mode: ModeOff}, nil
 	}
-	c := Config{Mode: Mode(f.Mode), RPCURL: f.RPCURL, RPCAuthFile: f.RPCAuthFile, AnchorMinConf: f.AnchorMinConf, InputMinConf: f.InputMinConf, Timeout: DefaultTimeout}
+	c := Config{Mode: Mode(f.Mode), RPCURL: f.RPCURL, RPCAuthFile: f.RPCAuthFile, AnchorMinConf: f.AnchorMinConf, InputMinConf: f.InputMinConf, Timeout: DefaultTimeout, Budget: DefaultBudget}
 	switch c.Mode {
 	case "", ModeOff:
 		c.Mode = ModeOff
 		return c, nil
-	case ModeObserve:
-	case "enforce":
-		return Config{}, errors.New(`btc_chain_check: mode "enforce" is not accepted yet (it comes with the decider hook, VB4b); use "observe" or "off"`)
+	case ModeObserve, ModeEnforce:
 	default:
-		return Config{}, fmt.Errorf("btc_chain_check: mode %q: want \"off\" or \"observe\"", f.Mode)
+		return Config{}, fmt.Errorf("btc_chain_check: mode %q: want \"off\", \"observe\" or \"enforce\"", f.Mode)
 	}
 	u, err := url.Parse(f.RPCURL)
 	if f.RPCURL == "" || err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -95,6 +128,16 @@ func (f *File) Build() (Config, error) {
 		}
 		c.Timeout = d
 	}
+	if f.Budget != "" {
+		d, err := time.ParseDuration(f.Budget)
+		if err != nil || d <= 0 || d > MaxBudget {
+			return Config{}, fmt.Errorf("btc_chain_check: budget %q: want a Go duration above 0 and at most %s", f.Budget, MaxBudget)
+		}
+		c.Budget = d
+	}
+	if c.Budget < c.Timeout {
+		return Config{}, fmt.Errorf("btc_chain_check: budget %s is below the timeout %s of one call", c.Budget, c.Timeout)
+	}
 	return c, nil
 }
 
@@ -103,5 +146,6 @@ func (c Config) String() string {
 	if c.Mode == ModeOff {
 		return "mode=off"
 	}
-	return fmt.Sprintf("mode=%s rpc_url=%s anchor_min_conf=%d input_min_conf=%d timeout=%s", c.Mode, c.RPCURL, c.AnchorMinConf, c.InputMinConf, c.Timeout)
+	return fmt.Sprintf("mode=%s rpc_url=%s network=%s anchor_min_conf=%d input_min_conf=%d timeout=%s budget=%s", c.Mode, c.RPCURL, c.Network, c.AnchorMinConf,
+		c.InputMinConf, c.Timeout, c.Budget)
 }

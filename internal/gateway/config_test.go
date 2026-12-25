@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 )
 
 func TestExampleConfigParses(t *testing.T) {
@@ -220,8 +222,24 @@ func TestConfigBTCChainCheck(t *testing.T) {
 	if c := cfg.ChainCheck; c.Mode != "observe" || c.AnchorMinConf != 6 || c.InputMinConf != 1 || c.RPCAuthFile != "/etc/qv/btc-node-auth" {
 		t.Fatalf("observe: %+v", c)
 	}
-	if _, err := ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6})); err == nil || !strings.Contains(err.Error(), "VB4b") {
-		t.Fatalf("enforce: %v", err)
+	cfg, err = ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6}))
+	if err != nil || cfg.ChainCheck.Mode != "enforce" {
+		t.Fatalf("enforce: %+v %v", cfg.ChainCheck, err)
+	}
+	// the node must report the zone's Bitcoin network (getblockchaininfo's name for it)
+	var btcNet string
+	for _, cc := range cfg.Chains {
+		if cc.Family == FamilyBTC {
+			btcNet = cc.BTC.Network
+		}
+	}
+	if want, _ := chaincheck.NodeChain(btcNet); cfg.ChainCheck.Network != want || want == "" {
+		t.Fatalf("network %q for zone network %q", cfg.ChainCheck.Network, btcNet)
+	}
+	// the budget of one job's check stays at most half the sign timeout (a cosigner checks inside party A's signing call)
+	if _, err := ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6,
+		"budget": "20s"})); err == nil || !strings.Contains(err.Error(), "sign_timeout") {
+		t.Fatalf("budget over half the sign timeout: %v", err)
 	}
 	if _, err := ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6, "rpc_password": "x"})); err == nil {
 		t.Fatal("an unknown key in btc_chain_check was accepted")

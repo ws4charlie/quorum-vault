@@ -25,6 +25,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 	wire "github.com/ws4charlie/quorum-vault/mpc-party/api/cosigner"
 	pb "github.com/ws4charlie/quorum-vault/mpc-party/api/mpcparty/v1"
@@ -38,7 +39,17 @@ type Cosigner struct {
 	now          func() time.Time
 	shardVersion int64
 	shardHash    string
-	reloadMu     sync.Mutex // one reload at a time
+	reloadMu     sync.Mutex           // one reload at a time
+	chainCheck   *chaincheck.Observer // guarded by mu
+}
+
+// SetChainCheck installs the cosigner's own zone chain check (chaincheck.Open of its btc_chain_check) in its decider, and in every decider a shard
+// reload builds later. Call it before serving.
+func (c *Cosigner) SetChainCheck(o *chaincheck.Observer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.chainCheck = o
+	c.dec.SetChainCheck(o)
 }
 
 func (c *Cosigner) decider() *gateway.Decider {
@@ -69,6 +80,7 @@ func (c *Cosigner) ReloadShards(ctx context.Context, base *gateway.Config, guard
 	}
 	dec := gateway.NewDecider(eff, codecs, guard, gateway.ModeCosigner, c.now)
 	c.mu.Lock()
+	dec.SetChainCheck(c.chainCheck)
 	c.dec, c.shardVersion = dec, set.Version
 	_, c.shardHash = set.ShardHead()
 	c.mu.Unlock()

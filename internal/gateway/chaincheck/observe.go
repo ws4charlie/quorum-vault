@@ -9,13 +9,13 @@ import (
 	"time"
 )
 
-// Observer is one signing party's chain check as the decider uses it. In mode observe it runs the check of every input and only logs and counts:
-// it never refuses, and a node that is down only shows in the metrics. VB4b calls Observe from the decider before the first claim of an outpoint
-// and adds the enforce path.
+// Observer is one signing party's chain check as the decider uses it (gateway.Decider.SetChainCheck). The decider runs Evaluate before its guard
+// transaction (every call to the node happens there, never under the guard's lock) and Record for the inputs that turned out to be first claims.
+// Mode observe only logs and counts; mode enforce also makes the decider refuse (gateway chaincheck_hook.go). Mode off does nothing.
 //
 // Metrics (monitoring/btc-zone-chain-check.rules.yml), every series written from start at 0 so a first event is an increase Prometheus sees:
 //
-//	qv_zone_chain_check_mode{party,mode}               1 for the configured mode
+//	qv_zone_chain_check_mode{party,mode}               1 for the configured mode (off, observe, enforce)
 //	qv_zone_chain_check_total{party,result}            checks by outcome (Results)
 //	qv_zone_chain_check_mismatch_total{party,reason}   checks whose pin and chain disagree (Mismatches)
 //	qv_zone_chain_check_unavailable{party}             1 while the party's node cannot answer (last probe or check), else 0
@@ -40,9 +40,11 @@ func NewObserver(party string, cfg Config, node Node, log *slog.Logger) *Observe
 	return &Observer{party: party, cfg: cfg, node: node, log: log.With("chain_check_party", party), total: map[Reason]uint64{}}
 }
 
-// Open builds party's observer from its config: in mode observe it reads the node's auth file and logs the mode. A party with mode off gets an observer
-// that does nothing.
-func Open(party string, cfg Config, log *slog.Logger) (*Observer, error) {
+// Open builds party's observer from its config. In mode observe or enforce it reads the node's auth file, logs the mode and asks the node once: a
+// node on another network than the zone's is an ALERT, and in mode enforce an error (the process refuses to start); a node that cannot answer is an
+// ALERT and the process starts (enforce refuses its signings as retryable until the node answers). A party with mode off gets an observer that does
+// nothing.
+func Open(ctx context.Context, party string, cfg Config, log *slog.Logger) (*Observer, error) {
 	var node Node
 	if cfg.Mode != ModeOff {
 		c, err := NewClient(cfg)
@@ -53,49 +55,119 @@ func Open(party string, cfg Config, log *slog.Logger) (*Observer, error) {
 	}
 	o := NewObserver(party, cfg, node, log)
 	o.log.Info("zone chain check", "chain_check", cfg.String())
+	if err := o.Probe(ctx); err != nil && IsWrongNetwork(err) && cfg.Mode == ModeEnforce {
+		return nil, fmt.Errorf("btc_chain_check (enforce): %w: point rpc_url at this party's own node of the zone's network", err)
+	}
 	return o, nil
 }
 
 // Mode is the configured mode.
-func (o *Observer) Mode() Mode { return o.cfg.Mode }
+func (o *Observer) Mode() Mode {
+	if o == nil {
+		return ModeOff
+	}
+	return o.cfg.Mode
+}
+
+// Active reports whether the check runs (observe or enforce).
+func (o *Observer) Active() bool { return o != nil && o.cfg.Mode != ModeOff && o.node != nil }
+
+// Enforce reports whether the check refuses.
+func (o *Observer) Enforce() bool { return o.Active() && o.cfg.Mode == ModeEnforce }
+
+// Log is the observer's logger (its lines carry chain_check_party).
+func (o *Observer) Log() *slog.Logger { return o.log }
+
+// Party is the party name of the metrics and the log.
+func (o *Observer) Party() string { return o.party }
+
+// Config is the configuration (the time budget of the report and the runbook).
+func (o *Observer) Config() Config { return o.cfg }
 
 // Result is the outcome of one input.
 type Result struct {
 	Input  Input
 	Reason Reason
-	Err    error // nil for ResultOK and ResultExempt
+	Err    error // nil for ResultOK; Exempt for ResultExempt
 }
 
-// Observe checks every input against the party's node (mode observe) and logs and counts each outcome. It never refuses: it returns no error, only the
-// results, for the caller's log and for tests. In mode off it does nothing and returns nil.
-func (o *Observer) Observe(ctx context.Context, job string, inputs []Input) []Result {
-	if o == nil || o.cfg.Mode == ModeOff || o.node == nil {
+// Evaluate asks the node about every input and returns one result per input, in order; it logs and counts nothing (Record does, for the results the
+// caller uses). It asks getblockchaininfo once and gettxout once per input that is not exempt, each call within the timeout and all of them within
+// the budget: at most 1 + len(inputs) calls, each repeated once after a 401 that brought new credentials. An input not answered when the budget runs
+// out is ChainUnavailable. Mode off: nil.
+func (o *Observer) Evaluate(ctx context.Context, inputs []Input) []Result {
+	if !o.Active() {
 		return nil
 	}
 	p := ParamsOf(o.cfg)
-	out := make([]Result, 0, len(inputs))
-	for _, in := range inputs {
-		r := Result{Input: in}
+	bctx, cancel := withTimeout(ctx, o.cfg.Budget)
+	defer cancel()
+	out := make([]Result, len(inputs))
+	var ready error
+	asked := false
+	for i, in := range inputs {
+		out[i].Input = in
 		if in.OwnSignedParent {
-			r.Reason = ResultExempt
+			out[i].Err = Exempt
+		} else if err := staticCheck(in); err != nil {
+			out[i].Err = err
 		} else {
-			cctx, cancel := withTimeout(ctx, o.cfg.Timeout)
-			r.Err = Check(cctx, o.node, p, in)
-			cancel()
-			r.Reason = ReasonOf(r.Err)
+			if !asked {
+				cctx, ccancel := withTimeout(bctx, o.cfg.Timeout)
+				ready = Ready(cctx, o.node, p.Network)
+				ccancel()
+				asked = true
+			}
+			if ready != nil {
+				out[i].Err = &Error{Reason: ChainUnavailable, Outpoint: in.Outpoint(), Detail: ready.Error(), cause: ready}
+			} else {
+				cctx, ccancel := withTimeout(bctx, o.cfg.Timeout)
+				out[i].Err = checkOut(cctx, o.node, p, in)
+				ccancel()
+			}
 		}
+		out[i].Reason = ReasonOf(out[i].Err)
+	}
+	return out
+}
+
+// Record logs and counts results of Evaluate (the ones the caller used: the decider passes only the inputs that were first claims). The log line
+// of a result that is not ok says what the decider did with it: "observe: not refused" or "enforce: refused".
+func (o *Observer) Record(job string, results []Result) {
+	if !o.Active() {
+		return
+	}
+	what := "observe: not refused"
+	if o.cfg.Mode == ModeEnforce {
+		what = "enforce: refused"
+	}
+	for _, r := range results {
 		o.record(r.Reason)
+		in := r.Input
 		switch r.Reason {
 		case ResultOK, ResultExempt:
 			o.log.Debug("zone chain check passed", "job", job, "outpoint", in.Outpoint(), "result", string(r.Reason))
 		case ChainUnavailable:
-			o.log.Warn("zone chain check: the party's node cannot answer (observe: not refused)", "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
+			msg := "zone chain check: the party's node cannot answer (" + what + ")"
+			if IsWrongNetwork(r.Err) {
+				msg = "zone chain check: the party's node is on another network (" + what + ")"
+			}
+			if o.cfg.Mode == ModeEnforce {
+				o.log.Error("ALERT "+msg+", retryable", "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
+			} else {
+				o.log.Warn(msg, "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
+			}
 		default:
-			o.log.Error("ALERT zone chain check mismatch (observe: not refused)", "job", job, "outpoint", in.Outpoint(), "anchor", in.Anchor,
+			o.log.Error("ALERT zone chain check mismatch ("+what+")", "job", job, "outpoint", in.Outpoint(), "anchor", in.Anchor,
 				"result", string(r.Reason), "error", r.Err.Error())
 		}
-		out = append(out, r)
 	}
+}
+
+// Observe is Evaluate then Record of every result: the check of every input, logged and counted, never refused here. Mode off: nil.
+func (o *Observer) Observe(ctx context.Context, job string, inputs []Input) []Result {
+	out := o.Evaluate(ctx, inputs)
+	o.Record(job, out)
 	return out
 }
 
@@ -112,25 +184,24 @@ func (o *Observer) record(r Reason) {
 	}
 }
 
-// Probe asks the node getblockchaininfo and sets qv_zone_chain_check_unavailable from the answer (down, error or initial block download: 1). It is how
-// a node that went down shows between signings. Mode off: nothing.
+// Probe asks the node getblockchaininfo and sets qv_zone_chain_check_unavailable from the answer (down, error, initial block download or another
+// network than the zone's: 1). It is how a node that went down shows between signings. Mode off: nothing.
 func (o *Observer) Probe(ctx context.Context) error {
-	if o == nil || o.cfg.Mode == ModeOff || o.node == nil {
+	if !o.Active() {
 		return nil
 	}
 	cctx, cancel := withTimeout(ctx, o.cfg.Timeout)
 	defer cancel()
-	ci, err := o.node.ChainInfo(cctx)
-	if err == nil && ci.InitialBlockDownload {
-		err = fmt.Errorf("the node is in initial block download (blocks %d, headers %d)", ci.Blocks, ci.Headers)
-	}
+	err := Ready(cctx, o.node, o.cfg.Network)
 	o.mu.Lock()
 	was := o.unavailable
 	o.unavailable = err != nil
 	o.mu.Unlock()
 	switch {
+	case err != nil && IsWrongNetwork(err):
+		o.log.Error("ALERT zone chain check: the party's node is on another network", "mode", string(o.cfg.Mode), "error", err.Error())
 	case err != nil && !was:
-		o.log.Error("ALERT zone chain check: the party's node cannot answer", "error", err.Error())
+		o.log.Error("ALERT zone chain check: the party's node cannot answer", "mode", string(o.cfg.Mode), "error", err.Error())
 	case err == nil && was:
 		o.log.Info("zone chain check: the party's node answers again")
 	}
@@ -139,7 +210,7 @@ func (o *Observer) Probe(ctx context.Context) error {
 
 // RunProbe probes at once and then every interval until ctx ends.
 func (o *Observer) RunProbe(ctx context.Context, every time.Duration) {
-	if o == nil || o.cfg.Mode == ModeOff {
+	if !o.Active() {
 		return
 	}
 	for {
@@ -160,7 +231,7 @@ func (o *Observer) WriteMetrics(w io.Writer) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	fmt.Fprintln(w, "# TYPE qv_zone_chain_check_mode gauge")
-	for _, m := range []Mode{ModeOff, ModeObserve} {
+	for _, m := range Modes {
 		v := 0
 		if m == o.cfg.Mode {
 			v = 1

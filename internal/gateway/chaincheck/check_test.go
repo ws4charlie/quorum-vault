@@ -32,7 +32,9 @@ type fakeNode struct {
 	outs   map[string]*TxOut
 	err    error
 	ibd    bool
+	chain  string // "" is regtest
 	txouts int
+	infos  int
 }
 
 func (f *fakeNode) TxOut(_ context.Context, txid string, vout uint32) (*TxOut, error) {
@@ -44,14 +46,19 @@ func (f *fakeNode) TxOut(_ context.Context, txid string, vout uint32) (*TxOut, e
 }
 
 func (f *fakeNode) ChainInfo(context.Context) (ChainInfo, error) {
+	f.infos++
 	if f.err != nil {
 		return ChainInfo{}, f.err
 	}
-	return ChainInfo{Chain: "regtest", Blocks: 100, Headers: 100, InitialBlockDownload: f.ibd}, nil
+	chain := f.chain
+	if chain == "" {
+		chain = "regtest"
+	}
+	return ChainInfo{Chain: chain, Blocks: 100, Headers: 100, InitialBlockDownload: f.ibd}, nil
 }
 
 func TestCheckReasons(t *testing.T) {
-	p := Params{AnchorMinConf: 6, InputMinConf: 1}
+	p := Params{AnchorMinConf: 6, InputMinConf: 1, Network: "regtest"}
 	node := func(conf int64, value uint64, script []byte) *fakeNode {
 		return &fakeNode{outs: map[string]*TxOut{txidA + ":0": {Confirmations: conf, ValueSats: value, Script: script}}}
 	}
@@ -79,8 +86,10 @@ func TestCheckReasons(t *testing.T) {
 		{"node error", &fakeNode{err: errors.New("connection refused")}, in, ChainUnavailable},
 		{"initial block download", &fakeNode{ibd: true, outs: node(9, 50_000, scriptA).outs}, in, ChainUnavailable},
 		{"malformed txid", node(1, 50_000, scriptA), Input{Txid: "zz", ValueSats: 50_000, Script: scriptA}, Missing},
-		// the caller's own signed CPFP parent: exempt, the node is not asked (its change is not in a block yet)
-		{"own signed parent exempt", &fakeNode{err: errors.New("must not be asked")}, parent, ResultOK},
+		{"node on another network", &fakeNode{chain: "main", outs: node(9, 50_000, scriptA).outs}, in, ChainUnavailable},
+		// the caller's own signed CPFP parent: exempt, the node is not asked (its change is not in a block yet), and the result is a marker of its own,
+		// never nil: a direct caller reading nil as ok does not count it ok
+		{"own signed parent exempt", &fakeNode{err: errors.New("must not be asked")}, parent, ResultExempt},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -88,7 +97,13 @@ func TestCheckReasons(t *testing.T) {
 			if got := ReasonOf(err); got != c.want {
 				t.Fatalf("reason %s, want %s (err %v)", got, c.want, err)
 			}
-			if err != nil {
+			if (err == nil) != (c.want == ResultOK) {
+				t.Fatalf("err %v for %s", err, c.want)
+			}
+			if c.want == ResultExempt && err != Exempt {
+				t.Fatalf("exempt: got %v, want the Exempt marker", err)
+			}
+			if err != nil && err != Exempt {
 				var e *Error
 				if !errors.As(err, &e) || e.Outpoint != c.in.Outpoint() {
 					t.Fatalf("not an *Error of the outpoint: %#v", err)
@@ -97,8 +112,11 @@ func TestCheckReasons(t *testing.T) {
 					t.Fatalf("retryable %v for %s", e.Retryable(), c.want)
 				}
 			}
-			if c.in.OwnSignedParent && c.node.txouts != 0 {
+			if c.in.OwnSignedParent && (c.node.txouts != 0 || c.node.infos != 0) {
 				t.Fatal("the node was asked about the own signed parent")
+			}
+			if c.name == "node on another network" && !strings.Contains(err.Error(), "node on network main, zone on regtest") || c.name == "node on another network" && !IsWrongNetwork(err) {
+				t.Fatalf("wrong network text: %v", err)
 			}
 		})
 	}
@@ -272,29 +290,36 @@ func TestConfigBuild(t *testing.T) {
 		t.Fatalf("empty mode: %+v %v", c, err)
 	}
 	c, err = good().Build()
-	if err != nil || c.Mode != ModeObserve || c.InputMinConf != 1 || c.AnchorMinConf != 6 || c.Timeout != DefaultTimeout {
+	if err != nil || c.Mode != ModeObserve || c.InputMinConf != 1 || c.AnchorMinConf != 6 || c.Timeout != DefaultTimeout || c.Budget != DefaultBudget {
 		t.Fatalf("defaults: %+v %v", c, err)
 	}
 	f := good()
-	f.InputMinConf, f.Timeout = 3, "2s"
-	if c, err = f.Build(); err != nil || c.InputMinConf != 3 || c.Timeout != 2*time.Second {
+	f.InputMinConf, f.Timeout, f.Budget = 3, "2s", "6s"
+	if c, err = f.Build(); err != nil || c.InputMinConf != 3 || c.Timeout != 2*time.Second || c.Budget != 6*time.Second {
 		t.Fatalf("explicit: %+v %v", c, err)
 	}
-	if !strings.Contains(c.String(), "mode=observe") || strings.Contains(c.String(), "/x") {
+	if !strings.Contains(c.String(), "mode=observe") || !strings.Contains(c.String(), "budget=6s") || strings.Contains(c.String(), "/x") {
 		t.Fatalf("log string %q", c.String())
 	}
+	f = good()
+	f.Mode = "enforce"
+	if c, err = f.Build(); err != nil || c.Mode != ModeEnforce {
+		t.Fatalf("enforce: %+v %v", c, err)
+	}
 	for name, mut := range map[string]func(*File){
-		"enforce (VB4b)":      func(f *File) { f.Mode = "enforce" },
-		"unknown mode":        func(f *File) { f.Mode = "on" },
-		"no url":              func(f *File) { f.RPCURL = "" },
-		"not http":            func(f *File) { f.RPCURL = "tcp://127.0.0.1:1" },
-		"credentials in url":  func(f *File) { f.RPCURL = "http://u:p@127.0.0.1:1" },
-		"no auth file":        func(f *File) { f.RPCAuthFile = "" },
-		"no anchor_min_conf":  func(f *File) { f.AnchorMinConf = 0 },
-		"negative input conf": func(f *File) { f.InputMinConf = -1 },
-		"bad timeout":         func(f *File) { f.Timeout = "soon" },
-		"timeout above 1m":    func(f *File) { f.Timeout = "2m" },
-		"zero timeout":        func(f *File) { f.Timeout = "0s" },
+		"budget below timeout": func(f *File) { f.Timeout, f.Budget = "8s", "4s" },
+		"budget above 1m":      func(f *File) { f.Budget = "2m" },
+		"bad budget":           func(f *File) { f.Budget = "later" },
+		"unknown mode":         func(f *File) { f.Mode = "on" },
+		"no url":               func(f *File) { f.RPCURL = "" },
+		"not http":             func(f *File) { f.RPCURL = "tcp://127.0.0.1:1" },
+		"credentials in url":   func(f *File) { f.RPCURL = "http://u:p@127.0.0.1:1" },
+		"no auth file":         func(f *File) { f.RPCAuthFile = "" },
+		"no anchor_min_conf":   func(f *File) { f.AnchorMinConf = 0 },
+		"negative input conf":  func(f *File) { f.InputMinConf = -1 },
+		"bad timeout":          func(f *File) { f.Timeout = "soon" },
+		"timeout above 1m":     func(f *File) { f.Timeout = "2m" },
+		"zero timeout":         func(f *File) { f.Timeout = "0s" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := good()

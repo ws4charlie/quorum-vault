@@ -21,6 +21,7 @@ import (
 	"github.com/ws4charlie/quorum-vault/internal/chain/evm"
 	"github.com/ws4charlie/quorum-vault/internal/chain/sol"
 	"github.com/ws4charlie/quorum-vault/internal/gatecred"
+	"github.com/ws4charlie/quorum-vault/internal/gateway/chaincheck"
 	"github.com/ws4charlie/quorum-vault/internal/partition"
 	"github.com/ws4charlie/quorum-vault/internal/signjob"
 )
@@ -47,6 +48,8 @@ type Decider struct {
 	guard  *Guard
 	mode   Mode
 	now    func() time.Time
+	// chainCheck is this party's zone chain check (chaincheck_hook.go, SetChainCheck); nil: none.
+	chainCheck *chaincheck.Observer
 	// payments is the rule every payment from a Gate-governed wallet (a withdrawal, an eip3009 authorization) must pass, on top of the zone's own
 	// checks: the Gate credential rule (gaterule.go), installed by NewDecider. Never nil.
 	payments PaymentRule
@@ -288,6 +291,12 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 		return nil, reject(ReasonApprovals, "no valid approval from a configured, enabled approver")
 	}
 
+	// The zone chain check asks the party's node before the lock is taken (chaincheck_hook.go); the guard transaction judges the first claims with it.
+	pre, err := d.chainPrecheck(ctx, cc, codec, u)
+	if err != nil {
+		return nil, err
+	}
+
 	// Phase 1, reserve. Steps 4 and 5 run under the replay guard's chain lock,
 	// so a second instance sees our records before it decides. The transaction
 	// ends with the digest reserved (caps and nonce taken) and no signature
@@ -351,7 +360,7 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 		if err := anchorOf(intent.Kind, info, &rel); err != nil {
 			return err
 		}
-		return d.admit(ctx, gt, codec, job, intent, rec, &rel, info, key, v, arec, now)
+		return d.admit(ctx, gt, codec, job, intent, rec, &rel, info, key, v, arec, now, pre)
 	})
 	if err != nil {
 		return nil, err
@@ -389,7 +398,7 @@ func (d *Decider) checkCPFP(ctx context.Context, gt *GuardTx, codec ChainCodec, 
 // admit is step 5 and 6a for one job, inside the guard transaction: the replay rules against what the guard has recorded, then either the stored
 // signature (or a retry of a reservation) or the reservation of the digest. A single intent and a batch take the same path.
 func (d *Decider) admit(ctx context.Context, gt *GuardTx, codec ChainCodec, job signjob.Job, intent signjob.Intent, rec *IntentRecord, rel *Release,
-	info TxInfo, key SignerKey, v *Verdict, arec *auditRecord, now time.Time) error {
+	info TxInfo, key SignerKey, v *Verdict, arec *auditRecord, now time.Time, pre *chainPre) error {
 	guardKey := rel.Digest
 	prior, err := d.replay(ctx, gt, intent, rec, codec, rel)
 	if err != nil {
@@ -408,6 +417,11 @@ func (d *Decider) admit(ctx context.Context, gt *GuardTx, codec ChainCodec, job 
 			return err
 		}
 		return gt.audit(ctx, *arec, EventSignAllowed)
+	}
+
+	// 5a. The zone chain check of the inputs this digest claims first (Bitcoin; off unless the party configured it).
+	if err := d.chainDecide(ctx, gt, pre, rel, job.ID); err != nil {
+		return err
 	}
 
 	// 6a. Reserve.
