@@ -260,13 +260,17 @@ func TestReplaceGoneInputsBudgetStopsOnlyAReplacement(t *testing.T) {
 // VB3-fix5. A dropped replacement's outputs are released only when every job of its group was refused by the gateway itself (no claim committed).
 func TestGatewayRefusedOnly(t *testing.T) {
 	rej := func(r string) signjob.Job { return signjob.Job{Status: signjob.StatusRejected, RejectReason: r} }
-	keyset := rej("keyset_state: x is free and the inputs are under a draining generation")
+	marked := func(r string) signjob.Job { j := rej(r); j.NoClaim = true; return j }
+	keyset := marked("keyset_state: x is free and the inputs are under a draining generation")
 	for _, c := range []struct {
 		name string
 		jobs []signjob.Job
 		want bool
 	}{
-		{"the gateway refused every job", []signjob.Job{keyset, keyset}, true},
+		{"the gateway refused every job, with its no-claim mark", []signjob.Job{keyset, keyset}, true},
+		// VB3b-fix0 4: fail closed. The same refusal text without the structured mark (an older gateway, or one that could not read its guard) keeps.
+		{"the gateway's refusal text without the mark", []signjob.Job{rej("keyset_state: x is free"), keyset}, false},
+		{"a reworded or truncated reason without the mark", []signjob.Job{rej("keyset_st"), rej("")}, false},
 		{"a cosigner refused", []signjob.Job{rej("signer_refused: cosigner c2: keyset_state: ...")}, false},
 		{"a retry of an admitted digest refused (VB3b Z2)", []signjob.Job{rej("approvals: no valid approval from a configured, enabled approver " + signjob.ClaimsHeldNote)}, false},
 		{"a partial group", []signjob.Job{{Status: signjob.StatusDone}, keyset}, false},

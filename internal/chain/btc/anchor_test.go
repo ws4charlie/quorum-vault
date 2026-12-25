@@ -708,6 +708,13 @@ func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
 	var attempts int
 	e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_attempts`).Scan(&attempts)
 	var rel ClaimRelease
+	// VB3b-fix0 3: not before the settled send is at the safe depth.
+	if err := e.commit(func(tx pgx.Tx) error { _, err := e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); !errors.Is(err, ErrNotDeepEnough) {
+		t.Fatalf("a shallow settle: %v", err)
+	}
+	for i := 0; i < int(e.a.cfg.Confirmations); i++ {
+		e.node.mine()
+	}
 	if err := e.commit(func(tx pgx.Tx) (err error) { rel, err = e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); err != nil {
 		t.Fatal(err)
 	}
@@ -729,5 +736,35 @@ func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
 	}
 	if err := e.commit(func(tx pgx.Tx) error { _, err := e.a.BuildClaimRelease(ctx, tx, "w1"); return err }); !errors.Is(err, ErrNothingHeld) {
 		t.Fatalf("nothing held: %v", err)
+	}
+	// VB3b-fix0 2 and 5: another payment w2 takes the released output; then v0's block is reorganized out. The rollback reopens w1 on its paid
+	// version (its inputs reserved for it again, v0 to confirm again): the release cancel is no attempt of w1, so nothing resends or settles it.
+	// The released output stays w2's: it is no input of v0. w1 still holds its anchor, which v0 spends.
+	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind='withdrawal', owner_id='w2' WHERE txid=$1`, free); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.a.pool.QueryRow(ctx, `SELECT settled_height, settled_block_hash FROM btc_attempts WHERE txid=$1`, t0).Scan(&h, &hash); err != nil {
+		t.Fatal(err)
+	}
+	e.forget(t0)
+	var res []chain.SettleRollback
+	if err := e.commit(func(tx pgx.Tx) (err error) {
+		res, err = e.a.RollbackSettles(ctx, tx, "rb2", []chain.ReorgSettle{{OwnerKind: "withdrawal", OwnerID: "w1", TxID: t0, Height: uint64(h), Hash: hash}})
+		return err
+	}); err != nil || len(res) != 1 || res[0].Action != "rolled_back" || slices.ContainsFunc(append(res[0].InputsFlagged, res[0].InputsReserved...), func(x string) bool { return strings.HasPrefix(x, free) }) {
+		t.Fatalf("rollback: %+v %v", res, err)
+	}
+	var cancels int
+	var state string
+	e.a.pool.QueryRow(ctx, `SELECT count(*) FROM btc_attempts WHERE kind='cancel'`).Scan(&cancels)
+	e.a.pool.QueryRow(ctx, `SELECT COALESCE(reorg_state,'') FROM btc_attempts WHERE txid=$1`, t0).Scan(&state)
+	if cancels != 0 || state != "reconfirming" || e.status(a) != "reserved" || e.ownerOf(a) != "withdrawal w1" || e.ownerOf(free) != "withdrawal w2" {
+		t.Fatalf("after the rollback: %d cancels, v0 %q, anchor %s (%s), released output %s", cancels, state, e.status(a), e.ownerOf(a), e.ownerOf(free))
+	}
+	var reopened []string
+	rows, _ := e.a.pool.Query(ctx, `SELECT txid FROM btc_attempts WHERE reorg_state='reconfirming'`)
+	reopened, _ = pgx.CollectRows(rows, pgx.RowTo[string])
+	if len(reopened) != 1 || reopened[0] != t0 {
+		t.Fatalf("reopened %v, want the paid version %s alone", reopened, t0)
 	}
 }

@@ -53,6 +53,8 @@ type Job struct {
 	Status       string
 	Signature    []byte
 	RejectReason string
+	// NoClaim: rejected by the signing gateway, which had reserved nothing for the digest (RejectNoClaim). False for every other outcome.
+	NoClaim bool
 	LockedBy     string
 	LockedAt     *time.Time
 	CreatedAt    time.Time

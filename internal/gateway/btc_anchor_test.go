@@ -220,6 +220,13 @@ func TestBTCRefusalOfAReservedDigestSaysTheClaimsAreHeld(t *testing.T) {
 	if d := b.run(b.jobs("r2", in, r2)[0]); d.Outcome != OutcomeRejected || strings.Contains(d.Reason, signjob.ClaimsHeldNote) {
 		t.Fatalf("a fresh digest: %s %q", d.Outcome, d.Reason)
 	}
+	// VB3b-fix0 4: the structured mark on the job row, which alone lets the core release: on the fresh digest's refusal, not on the retry's.
+	for id, want := range map[string]bool{"r1b": false, "r2": true} {
+		j, err := signjob.Get(context.Background(), b.biz, id)
+		if err != nil || j.Status != signjob.StatusRejected || j.NoClaim != want {
+			t.Fatalf("job %s: %s no_claim %v (%v), want %v", id, j.Status, j.NoClaim, err, want)
+		}
+	}
 }
 
 // VB3b Z1. An anchored intent's replacement was admitted (its free input claimed) but never signed (the gateway's signer failed; a cosigner admits

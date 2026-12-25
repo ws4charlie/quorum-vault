@@ -20,6 +20,10 @@ import (
 // ErrNoSettledVersion: the intent has no settled anchored send, so a release cancel would not be safe (a version of it may still confirm).
 var ErrNoSettledVersion = errors.New("btc: the intent has no settled anchored send")
 
+// ErrNotDeepEnough: the intent's settled send is not yet as deep as the scanner's safe depth (Config.Confirmations): a reorganization could still take
+// it out, and a version of the intent the release lets the zone forget could then confirm in its place.
+var ErrNotDeepEnough = errors.New("btc: the intent's settled send is not at the safe depth yet")
+
 // ErrNothingHeld: no output is held as claimed by the intent.
 var ErrNothingHeld = errors.New("btc: no output is held as claimed by the intent")
 
@@ -38,13 +42,26 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 		return ClaimRelease{}, err
 	}
 	var raw []byte
-	err := tx.QueryRow(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_id=$2 AND kind='send' AND settled_at IS NOT NULL AND (payload->>'anchor_rule')::boolean
-		ORDER BY settled_at DESC, txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&raw)
+	var height *int64
+	err := tx.QueryRow(ctx, `SELECT payload, settled_height FROM btc_attempts WHERE chain=$1 AND owner_id=$2 AND kind='send' AND settled_at IS NOT NULL AND (payload->>'anchor_rule')::boolean
+		ORDER BY settled_at DESC, txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&raw, &height)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimRelease{}, ErrNoSettledVersion
 	}
 	if err != nil {
 		return ClaimRelease{}, err
+	}
+	// VB3b-fix0 3: only once the settled send is at the scanner's safe depth (a settle recorded without its height, before VB5, is not accepted).
+	tip, err := a.rpc.BlockCount(ctx)
+	if err != nil {
+		return ClaimRelease{}, err
+	}
+	if height == nil || *height < 0 || tip+1 < *height+int64(a.cfg.Confirmations) {
+		h := int64(-1)
+		if height != nil {
+			h = *height
+		}
+		return ClaimRelease{}, fmt.Errorf("%w: settled at height %d, the tip is %d, the safe depth %d", ErrNotDeepEnough, h, tip, a.cfg.Confirmations)
 	}
 	held, err := a.heldBy(ctx, tx, intentID, false)
 	if err != nil {

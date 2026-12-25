@@ -76,6 +76,7 @@ func TestReleaseBTCClaimRoute(t *testing.T) {
 		s.Pool.QueryRow(ctx, `SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'=$1 AND payload->>'by'='alice'`, typ).Scan(&n)
 		return n
 	}
+	before := tableDigests(t, s)
 	if w := do(h, "POST", path, admin, body); w.Code != 409 || jobs() != 0 {
 		t.Fatalf("no settled send: %d %s, %d jobs", w.Code, w.Body, jobs())
 	}
@@ -106,4 +107,38 @@ func TestReleaseBTCClaimRoute(t *testing.T) {
 	if w := do(h, "POST", path, admin, body); w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"released"`) || audits("btc_claims.released") != 1 || rc.built != 2 {
 		t.Fatalf("again: %d %s", w.Code, w.Body)
 	}
+	// VB3b-fix0 1: the release never changes the intent in the core. Across the whole flow only the release's sign jobs and the audit outbox changed:
+	// no withdrawal, batch, ledger entry, attempt or workflow row (the held outputs are the chain cell's, released by ReleaseClaimed alone).
+	after := tableDigests(t, s)
+	for tbl, d := range after {
+		if d != before[tbl] && tbl != "sign_jobs" && tbl != "outbox" {
+			t.Errorf("the release changed table %s", tbl)
+		}
+	}
+}
+
+// tableDigests is a digest of every table's rows in the service's schema.
+func tableDigests(t *testing.T, s *Service) map[string]string {
+	t.Helper()
+	ctx := context.Background()
+	rows, err := s.Pool.Query(ctx, `SELECT quote_ident(table_name) FROM information_schema.tables WHERE table_schema = current_schema() AND table_type='BASE TABLE'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(names) < 10 {
+		t.Fatalf("tables %v %v", names, err)
+	}
+	out := map[string]string{}
+	for _, n := range names {
+		var d *string
+		if err := s.Pool.QueryRow(ctx, `SELECT md5(string_agg(x::text, ',' ORDER BY x::text)) FROM `+n+` x`).Scan(&d); err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+		out[strings.Trim(n, `"`)] = ""
+		if d != nil {
+			out[strings.Trim(n, `"`)] = *d
+		}
+	}
+	return out
 }

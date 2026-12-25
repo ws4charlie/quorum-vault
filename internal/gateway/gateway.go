@@ -72,6 +72,8 @@ type Decision struct {
 	Outcome string
 	Reason  string // rejection code and detail, or error text
 	Sig     []byte // 64 bytes r||s, for signed and replayed
+	// NoClaim (rejected only): this guard holds no reservation of the digest, so the refusal claimed nothing in the zone (signjob.RejectNoClaim).
+	NoClaim bool
 }
 
 // rejection is a policy refusal; anything else returned from a step is operational.
@@ -212,7 +214,11 @@ func (g *Gateway) Process(ctx context.Context, job signjob.Job) Decision {
 	case OutcomeSigned, OutcomeReplayed:
 		err = signjob.Complete(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Sig)
 	case OutcomeRejected:
-		err = signjob.Reject(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		if d.NoClaim {
+			err = signjob.RejectNoClaim(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		} else {
+			err = signjob.Reject(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
+		}
 	case OutcomeFailed:
 		err = signjob.Fail(ctx, g.jobs, job.ID, g.opt.WorkerID, d.Reason)
 	}
@@ -243,6 +249,13 @@ func (g *Gateway) decide(ctx context.Context, job signjob.Job) Decision {
 	switch {
 	case errors.As(err, &rj):
 		d.Outcome, d.Reason = OutcomeRejected, rj.Error()
+		// VB3b Z2: the structured mark the core releases on. Set only when the guard positively reads no reservation of the digest: a refusal by
+		// the other party comes after this gateway reserved it, and an error reading the guard leaves the mark off (the core keeps the outputs).
+		if g.guard != nil {
+			if held, herr := g.guard.Reserved(ctx, job.Digest); herr == nil && !held {
+				d.NoClaim = true
+			}
+		}
 	case errors.Is(err, errSigner):
 		d.Outcome, d.Reason = OutcomeFailed, err.Error()
 	case err != nil:

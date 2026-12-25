@@ -67,14 +67,14 @@ func Enqueue(ctx context.Context, tx pgx.Tx, job Job) error {
 }
 
 const jobCols = `id, partition_id, key_ref, chain, intent, digest, payload, approvals, status,
-	signature, reject_reason, locked_by, locked_at, created_at, updated_at`
+	signature, reject_reason, locked_by, locked_at, created_at, updated_at, no_claim`
 
 func scanJob(row pgx.Row) (Job, error) {
 	var j Job
 	var intent, payload, approvals []byte
 	var reason, lockedBy *string
 	err := row.Scan(&j.ID, &j.PartitionID, &j.KeyRef, &j.Chain, &intent, &j.Digest, &payload, &approvals, &j.Status,
-		&j.Signature, &reason, &lockedBy, &j.LockedAt, &j.CreatedAt, &j.UpdatedAt)
+		&j.Signature, &reason, &lockedBy, &j.LockedAt, &j.CreatedAt, &j.UpdatedAt, &j.NoClaim)
 	if err != nil {
 		return Job{}, err
 	}
@@ -138,6 +138,24 @@ func Complete(ctx context.Context, q Querier, id, workerID string, sig []byte) e
 // Reject marks the job rejected with reason (a policy or verification refusal).
 func Reject(ctx context.Context, q Querier, id, workerID, reason string) error {
 	return finish(ctx, q, id, workerID, StatusRejected, nil, reason)
+}
+
+// RejectNoClaim is Reject with the gateway's mark that it reserved nothing for the job's digest (Job.NoClaim). On a business database not migrated
+// yet (no column) it rejects without the mark: the core then keeps what the job's transaction reserved (fail closed).
+func RejectNoClaim(ctx context.Context, q Querier, id, workerID, reason string) error {
+	tag, err := q.Exec(ctx, `UPDATE sign_jobs SET status='rejected', signature=NULL, reject_reason=$3, no_claim=true, locked_by=NULL, locked_at=NULL, updated_at=now()
+		WHERE id=$1 AND status='signing' AND locked_by=$2`, id, workerID, reason)
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "42703" { // undefined_column
+		return Reject(ctx, q, id, workerID, reason)
+	}
+	if err != nil {
+		return fmt.Errorf("signjob: rejected %s: %w", id, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("%w: %s", ErrNotHeld, id)
+	}
+	return nil
 }
 
 // Fail marks the job failed (an operational error, not a refusal).

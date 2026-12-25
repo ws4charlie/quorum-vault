@@ -170,12 +170,14 @@ func (s *Service) DropRefusedReplacement(ctx context.Context, o Owner, attempt s
 	return dropped, err
 }
 
-// gatewayRefusedOnly reports whether every job of the group was refused by the gateway's own decision (a refusal that is not signer_refused), so no
-// job reached the point where the gateway commits its claims. A refusal of a digest the gateway had already reserved (a retry: the reason ends with
-// signjob.ClaimsHeldNote) is not: the claims taken by the earlier attempt stand. A job signed, failed or still pending, or a cosigner's refusal, may have claims behind it.
+// gatewayRefusedOnly reports whether every job of the group was refused by the gateway with its structured mark that it had reserved nothing for the
+// digest (signjob.Job.NoClaim, VB3b Z2), so no job reached the point where the gateway commits its claims. Anything else keeps the outputs: a job
+// signed, failed or pending, a cosigner's refusal, a refusal of a digest the gateway had reserved (a retry: its reason ends with
+// signjob.ClaimsHeldNote, for the operator), and any refusal by a gateway that does not set the mark.
 func gatewayRefusedOnly(jobs []signjob.Job) bool {
 	for _, j := range jobs {
-		if j.Status != signjob.StatusRejected || strings.HasPrefix(j.RejectReason, signerRefused+":") || strings.Contains(j.RejectReason, signjob.ClaimsHeldNote) {
+		// Fail closed (VB3b Z2): only the gateway's structured mark says nothing was claimed. Reason text is never trusted to release.
+		if j.Status != signjob.StatusRejected || !j.NoClaim {
 			return false
 		}
 	}
