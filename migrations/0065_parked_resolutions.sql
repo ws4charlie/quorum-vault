@@ -97,7 +97,14 @@ END $$;
 CREATE TRIGGER parked_resolutions_update_guard BEFORE UPDATE OR DELETE ON parked_resolutions FOR EACH ROW EXECUTE FUNCTION parked_resolutions_update_guard();
 
 GRANT SELECT, INSERT ON parked_resolutions TO qv_core;
+-- the insert guard runs as the inserting role (qv_core) and calls this one (PC1-fix1: an e2e found it missing; TestZoneParkedMarkRules checks it)
+REVOKE ALL ON FUNCTION parked_owner_reason(text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION parked_owner_reason(text, text, text) TO qv_core;
 GRANT UPDATE (status, result, updated_at, ended_at) ON parked_resolutions TO qv_core;
+-- the worker runs ParkedResolve's activities (LoadResolution, EndResolution) and the park guard (custody.park records a park on the open resolution); it
+-- never creates a resolution (PC1-fix1: an e2e found these missing; TestZoneParkedMarkRules checks them)
+GRANT SELECT ON parked_resolutions TO qv_worker;
+GRANT UPDATE (status, result, updated_at, ended_at) ON parked_resolutions TO qv_worker;
 
 -- The change state machine (0063's change_requests_immutable), extended for parked_release exactly as for btc_writeoff:
 --   approved -> cancelled: the apply found the owner's park changed, or the zone refused, or the window ended unverified;

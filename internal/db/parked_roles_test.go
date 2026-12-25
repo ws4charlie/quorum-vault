@@ -48,6 +48,24 @@ func TestZoneParkedMarkRules(t *testing.T) {
 		!strings.Contains(err.Error(), "not approved and verified by the zone") {
 		t.Errorf("core insert before the mark: %v", err)
 	}
+	// the insert guard runs as qv_core and reads the owner through parked_owner_reason: the core may call it (an e2e found the grant missing: the tests
+	// here ran the guard only as far as the change check), the gateway and the worker may not
+	var r string
+	if err := as(t, pool, core).QueryRow(ctx, `SELECT parked_owner_reason('batch', 'B1', 'btc')`).Scan(&r); err != nil || r != "" {
+		t.Errorf("the core calls parked_owner_reason: %q %v", r, err)
+	}
+	for _, s := range []service{gateway, worker} {
+		denied(t, as(t, pool, s), s.role, `SELECT parked_owner_reason('batch', 'B1', 'btc')`)
+	}
+	// the worker reads and ends resolutions (ParkedResolve's activities, the park guard) but never creates one
+	if _, err := as(t, pool, worker).Exec(ctx, `SELECT count(*) FROM parked_resolutions`); err != nil {
+		t.Errorf("the worker reads parked_resolutions: %v", err)
+	}
+	if _, err := as(t, pool, worker).Exec(ctx, `UPDATE parked_resolutions SET result = 'x', updated_at = now() WHERE owner_id = 'none'`); err != nil {
+		t.Errorf("the worker ends a resolution: %v", err)
+	}
+	denied(t, as(t, pool, worker), worker.role, `INSERT INTO parked_resolutions (change_id, owner_kind, owner_id, chain, action, reason, tracks) VALUES ('`+pk+`', 'batch', 'B1', 'btc', 'cancel', 'parked: x', ARRAY['batch:B1'])`)
+	denied(t, as(t, pool, worker), worker.role, `UPDATE parked_resolutions SET reason = 'x' WHERE owner_id = 'none'`)
 	for _, q := range []string{
 		`UPDATE change_requests SET zone_applied_at = now() WHERE id = '` + pk + `'`,
 		`UPDATE change_requests SET zone_verdict_sig = decode(repeat('ab', 64), 'hex') WHERE id = '` + pk + `'`,

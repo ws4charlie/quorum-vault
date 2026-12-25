@@ -443,6 +443,8 @@ type opts struct {
 	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:
 	// a timer run and the test's own GET /v2/reconcile would collide in bitcoind (one scantxoutset at a time). min_gap stays 5m.
 	console bool
+	// parked (with console) turns on the core's parked_resolution (PC1: POST /v2/parked/..., the ParkedResolve workflow).
+	parked bool
 	// failpoint arms the first worker ("withdrawal.after_build", ...): it exits there, and the test restarts it without.
 	failpoint string
 	// maxFeeRate is the builder's fee rate ceiling in sat/vB (default 50, withdrawals only): the fee cap of a transaction is that times its size (a valid
@@ -664,6 +666,7 @@ func newSystem(t *testing.T, o opts) *system {
 	if o.console {
 		s.cf.Reconcile.Interval, s.cf.Reconcile.BooksChain.MinGap = "1h", "5m"
 		s.cf.WriteoffVerdictKeys = []custody.VerdictKeyFile{{Kid: "e2e-zone-1", PublicKey: s.verdictKey(t)}}
+		s.cf.ParkedResolution = o.parked
 	}
 	s.cf.Chain.BTC.SweepMaxFeeRate, s.cf.Chain.BTC.SweepUrgentValue = o.sweepMaxRate, o.sweepUrgent
 	if o.maxInputs > 0 {

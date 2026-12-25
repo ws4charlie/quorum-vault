@@ -73,7 +73,14 @@ func (s *system) walletPayment(pay map[string]int64, fee int64, from map[string]
 }
 
 func anchorDriftRun(t *testing.T, anchorMode bool) *anchorDrift {
-	s := withdrawalSystem(t, opts{anchorMode: anchorMode, noEstimate: true}, 4_000_000, 10_000_000)
+	return anchorDriftRunWith(t, opts{anchorMode: anchorMode, noEstimate: true}, nil)
+}
+
+// anchorDriftRunWith is anchorDriftRun with the system's opts, and beforeReplace run once the first attempt is broadcast, before the wallet replaces its
+// payment (the parked-resolution e2e marks the generation compromised in the cosigner there).
+func anchorDriftRunWith(t *testing.T, o opts, beforeReplace func(*anchorDrift)) *anchorDrift {
+	s := withdrawalSystem(t, o, 4_000_000, 10_000_000)
+	anchorMode := o.anchorMode
 	d := &anchorDrift{s: s, dest: s.node.fresh()}
 	d.anchor = s.newestHot()
 	s.fundHot(4_000_000)
@@ -141,6 +148,9 @@ func anchorDriftRun(t *testing.T, anchorMode bool) *anchorDrift {
 		t.Fatalf("the anchor %s is not input 0 of %v", d.anchor, ins)
 	}
 
+	if beforeReplace != nil {
+		beforeReplace(d)
+	}
 	// The wallet replaces its payment: the hot output never existed on the chain, and our transaction leaves the mempool.
 	s.walletPayment(map[string]int64{s.node.fresh(): fromValue - 200_000}, 200_000, from, fromValue)
 	s.node.mine(1, "")
