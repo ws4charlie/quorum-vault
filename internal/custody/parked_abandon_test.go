@@ -27,7 +27,7 @@ type abChain struct {
 	calls                map[string]int
 	applied              []string // the change ids ApplyAbandonReservation ran for
 	failApply            bool
-	part                 string // the partition of the release cancel
+	part                 string           // the partition of the release cancel
 	gone                 map[string]error // BatchGone's answer per batch (PC0's proof for the batches a member was resent from); missing: gone
 }
 
@@ -510,7 +510,9 @@ func TestParkedAbandonOptionC(t *testing.T) {
 		}
 		return e
 	}
-	release := func(e *abEnv) (ClaimRelease, error) { return e.s.ReleaseBTCClaim(e.ctx, "w1", "ops", "INC-11 option C") }
+	release := func(e *abEnv) (ClaimRelease, error) {
+		return e.s.ReleaseBTCClaim(e.ctx, "w1", "ops", "INC-11 option C")
+	}
 	t.Run("before the abandon ended: no release", func(t *testing.T) {
 		e := ended(t)
 		if _, err := release(e); err == nil || e.c.calls["build_release"] != 0 {
