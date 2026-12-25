@@ -1187,3 +1187,32 @@ func TestWriteoffZoneRefusalAfterTheWindowIsUnverifiedExpired(t *testing.T) {
 		t.Fatal("no change.cancelled with writeoff_unverified_expired")
 	}
 }
+
+// VW1b (a): a verified verdict dated after the approval window (the zone refuses those, so a wrong clock or a forger with its key) is never booked: the
+// change is cancelled as writeoff_unverified_expired, and the btc_writeoffs insert guard would refuse the row anyway (0063).
+func TestWriteoffVerifiedAfterTheWindowIsNotBooked(t *testing.T) {
+	e := newWoEnv(t)
+	hot := HotAccount(e.part)
+	rec, _ := e.lost(change.HoldingHot, 40_000)
+	_, out := e.request(rec, "k1")
+	id := out["change"].(string)
+	e.approve(id, "alice", "cred-a")
+	e.approve(id, "bob", "cred-b")
+	c, err := e.s.GetChange(e.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late := c.ExpiresAt.Add(time.Second).UTC()
+	e.zoneMark(id, true, "", func(signed, stored *change.Verdict, _ *string, _ *[]byte) {
+		signed.VerifiedAt, stored.VerifiedAt = late, late
+	})
+	if st := e.tick(id); st != ChangeCancelled {
+		t.Fatalf("status %s", st)
+	}
+	if e.count(`SELECT count(*) FROM outbox WHERE topic='qv.audit' AND payload->>'type'='change.cancelled' AND payload->>'change'=$1 AND payload->>'reason'='writeoff_unverified_expired'`, id) != 1 {
+		t.Fatal("no change.cancelled with writeoff_unverified_expired")
+	}
+	if e.posted(hot) != -40_000 || e.count(`SELECT count(*) FROM btc_writeoffs`) != 0 {
+		t.Fatal("booked")
+	}
+}

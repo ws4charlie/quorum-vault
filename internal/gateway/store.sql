@@ -220,6 +220,9 @@ CREATE TABLE IF NOT EXISTS audit_log (
     hash       bytea NOT NULL,
     source_id  uuid UNIQUE
 );
+-- The write-off verifier looks up the last verdict of each pending change every round (writeoff.go PriorWriteoffVerdict): a partial index keeps it off the
+-- whole chain.
+CREATE INDEX IF NOT EXISTS audit_log_writeoff_verdict ON audit_log ((payload ->> 'change_id'), seq) WHERE type IN ('writeoff.verified', 'writeoff.refused');
 
 CREATE OR REPLACE FUNCTION audit_log_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$

@@ -54,8 +54,8 @@ groups:
         expr: max by (chain) (qv_btc_writeoff_verdict_invalid) > 0
         labels: {severity: page}
         annotations:
-          summary: "A Bitcoin write-off's zone verdict does not verify"
-          description: "{{ $value }} write-offs carry a zone verdict that does not verify under the core's writeoff_verdict_keys: a verdict written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured. Nothing more is booked for them; Reconcile names them under writeoff_verdicts (docs/runbooks/btc-books-vs-chain.md)."
+          summary: "A Bitcoin write-off does not verify: its zone verdict, its row, or the loss account"
+          description: "{{ $value }} write-off failures. Under writeoff_verdicts: a zone verdict that does not verify under the core's writeoff_verdict_keys (written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured), or a btc_writeoffs row its applied change or its ledger transaction does not back. Under loss_account: the loss account is not the sum of the verified write-offs, or a ledger transaction on it (a stray writeoff:* post) has no verified row. Someone wrote to the business database outside the write-off flow: treat it as an incident (docs/runbooks/btc-books-vs-chain.md)."
       - alert: QVBtcWriteoffUnverified
         expr: max by (chain) (qv_btc_writeoff_unverified_seconds) > 3600
         for: 5m
