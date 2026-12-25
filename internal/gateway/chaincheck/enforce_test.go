@@ -356,8 +356,8 @@ func TestRecordLagBothModes(t *testing.T) {
 	}
 }
 
-// The lag clock does not outlive its grace (VB4b-fix1 P3): after a final verdict, or when another intent asks after the grace of one that never came
-// back, the next lag gets a fresh grace. Lag, recover, lag again: Pending again.
+// The lag clock does not hold another intent past its grace (VB4b-fix1 P3): another intent that asks after the grace of one that never came back gets a
+// fresh grace; the same intent's attempts (one intent id) stay final. Lag, recover, lag again: Pending again.
 func TestRecordLagClockFresh(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	o := NewObserver("gateway", Config{Mode: ModeEnforce, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second, Budget: time.Second, LagGrace: 20 * time.Minute},
@@ -374,16 +374,19 @@ func TestRecordLagClockFresh(t *testing.T) {
 	if !pending("jb", "B") {
 		t.Fatal("B, after A's grace ended: refused at once with no grace")
 	}
-	// B within its grace; then final for B once its grace ends; the final verdict drops the clock: C gets a fresh grace
+	// final for B once its grace ends; B's other attempts (same intent id, another job) stay final; another intent C gets a fresh grace
 	now = now.Add(20 * time.Minute)
 	if pending("jb", "B") {
 		t.Fatal("B after its own grace still pending")
 	}
-	if !pending("jc", "B") {
-		t.Fatal("after the final verdict the clock was kept")
+	if pending("jb.1", "B") {
+		t.Fatal("B's replacement attempt got a fresh grace after B's final verdict")
+	}
+	if !pending("jc", "C") {
+		t.Fatal("another intent after B's grace: refused at once")
 	}
 	// lag, recover, lag again: Pending again
-	o.RecordFor("jc", "B", []Result{{Input: in, Reason: ResultOK}})
+	o.RecordFor("jc", "C", []Result{{Input: in, Reason: ResultOK}})
 	now = now.Add(time.Hour)
 	if !pending("jd", "D") {
 		t.Fatal("lag after recovery not pending")

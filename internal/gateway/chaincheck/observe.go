@@ -33,8 +33,8 @@ type Observer struct {
 	mismatch    map[Reason]uint64
 	unavailable bool
 	// lagSince (enforce only) is when this party's node first answered missing or too_few_confirmations for an outpoint, and for which owner (the
-	// intent): the start of that outpoint's lag_grace. Another answer, the end of the grace (a final verdict), or another owner asking after the grace
-	// drops or restarts it. In memory: a restart starts the clock again, so the grace can only grow, never past the job's own expiry.
+	// intent): the start of that outpoint's lag_grace. Another answer from the node drops it; another owner asking after the grace restarts it; the
+	// same owner after the grace stays final (its attempts share the intent id). In memory: a restart starts the clock again, so the grace can only grow, never past the job's own expiry.
 	lagSince map[string]lagClock
 	now      func() time.Time
 }
@@ -232,9 +232,9 @@ func (o *Observer) judge(r Result, owner string) Result {
 		}
 		if end := c.since.Add(o.cfg.LagGrace); now.Before(end) {
 			r.Pending, r.FinalAt = true, end
-		} else {
-			delete(o.lagSince, op) // final: a later lag starts its own grace
 		}
+		// After the grace the clock stays for its intent: the intent's other attempts (a replacement of the same withdrawal, same intent id) at the
+		// same coin are final too. Another intent gets a fresh grace (above); the clock goes at the node's next other answer or an hour past its grace.
 	case r.Reason != ChainUnavailable && r.Reason != ChainRecheck:
 		delete(o.lagSince, op) // the node gave another answer (found, deep enough, or a mismatch): a later lag starts its own clock
 	}
