@@ -233,7 +233,8 @@ func (o *Observer) judge(r Result, owner string) Result {
 		if end := c.since.Add(o.cfg.LagGrace); now.Before(end) {
 			r.Pending, r.FinalAt = true, end
 		}
-		// After the grace the clock stays for its intent: the intent's other attempts (a replacement of the same withdrawal, same intent id) at the
+		// After the grace the clock stays for its intent: the intent's other jobs (the sign jobs of the same transaction's other inputs, a1.1 beside a1,
+		// and its replacements: one intent id) at the
 		// same coin are final too. Another intent gets a fresh grace (above); the clock goes at the node's next other answer or an hour past its grace.
 	case r.Reason != ChainUnavailable && r.Reason != ChainRecheck:
 		delete(o.lagSince, op) // the node gave another answer (found, deep enough, or a mismatch): a later lag starts its own clock

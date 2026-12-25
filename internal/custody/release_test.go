@@ -3,7 +3,9 @@ package custody
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -162,3 +164,83 @@ func (c *sendChain) Assemble(chain.UnsignedTx, []chain.Signature) (chain.SignedT
 	return chain.SignedTx{Raw: []byte{1}}, nil
 }
 func (c *sendChain) Broadcast(context.Context, chain.SignedTx) (string, error) { return "", c.err }
+
+// Bitcoin (VB4b-fix2): an attempt of several inputs is one sign job per input (JobAt: input 0, input 1). The gateway refuses input 0 with NoClaim
+// while it still retries input 1 (signing until its lease ends). EnqueueCancel decides nothing then: no cancel of coins nobody claimed (the zone would
+// refuse it and the owner would park), a retryable ErrSiblingSigning. Once input 1 is refused too: nothing to free (released, not parked); once it is
+// done: the cancel. A cosigner's refusal (the gateway reserved and holds the claim) is unchanged: the cancel is built at once.
+func TestEnqueueCancelWaitsForTheAttemptsOtherInputs(t *testing.T) {
+	s, fc := newSvc(t)
+	orig := s.Cfg.Family
+	s.Cfg.Family = FamilyBTC
+	cc := &cancelChain{releaseChain: &releaseChain{fakeChain: fc}}
+	s.Chain = cc
+	part := s.Cfg.PartitionKey("ETH", 0).String()
+	intent, _ := json.Marshal(signjob.Intent{Kind: "withdrawal", ID: "w1", PartitionID: part, Chain: testChain})
+	bg := context.Background()
+	type job struct{ status, why string }
+	mk := func(id string, jobs ...job) Owner {
+		o := Owner{Kind: "withdrawal", ID: id, PartitionID: part}
+		if err := InTx(bg, s.Pool, func(tx pgx.Tx) error {
+			for i, j := range jobs {
+				jid := JobAt(OwnerTrack(o).FirstJob(), i)
+				if err := signjob.Enqueue(bg, tx, signjob.Job{ID: jid, PartitionID: part, KeyRef: "k", Chain: testChain, Intent: intent, Digest: []byte{byte(i), 3}, Payload: []byte(`{}`)}); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(bg, `UPDATE sign_jobs SET status=$2, reject_reason=NULLIF($3, '') WHERE id=$1`, jid, j.status, j.why); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	set := func(o Owner, i int, st string) {
+		if _, err := s.Pool.Exec(bg, `UPDATE sign_jobs SET status=$2 WHERE id=$1`, JobAt(OwnerTrack(o).FirstJob(), i), st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// a deadline makes the call's own wait short (half of it): the test does not depend on how long the wait is
+	short := func() (context.Context, context.CancelFunc) { return context.WithTimeout(bg, 200*time.Millisecond) }
+	cancels := func() int {
+		var n int
+		s.Pool.QueryRow(bg, `SELECT count(*) FROM sign_jobs WHERE starts_with(id, 'cancel:')`).Scan(&n)
+		return n
+	}
+
+	refused := job{"rejected", "zone_chain_check: missing: ..."}
+	o := mk("w-a", refused, job{"signing", ""})
+	ctx, cancel := short()
+	id, err := s.EnqueueCancel(ctx, o)
+	cancel()
+	if !errors.Is(err, ErrSiblingSigning) || id != "" || cc.built != 0 || cancels() != 0 {
+		t.Fatalf("input 1 still signing: id %q err %v built %d", id, err, cc.built)
+	}
+	// input 1 refused too (NoClaim): nothing to free, the caller releases
+	set(o, 1, "rejected")
+	if id, err := s.EnqueueCancel(bg, o); err != nil || id != "" || cc.built != 0 {
+		t.Fatalf("both inputs refused: id %q err %v built %d", id, err, cc.built)
+	}
+	if ok, err := s.ReleaseIfUnsigned(bg, o); err != nil || !ok {
+		t.Fatalf("both refused, not released: %v %v", ok, err)
+	}
+	// input 1 done instead: a signature exists, the cancel is built
+	o = mk("w-b", refused, job{"signing", ""})
+	set(o, 1, "done")
+	if id, err := s.EnqueueCancel(bg, o); err != nil || id == "" || cc.built != 1 {
+		t.Fatalf("input 1 done: id %q err %v built %d", id, err, cc.built)
+	}
+	// a cosigner's refusal of input 0 while input 1 is signing: the gateway holds the claims, the cancel is built at once (unchanged)
+	o = mk("w-c", job{"rejected", "signer_refused: cosigner-b: zone_chain_check: missing"}, job{"signing", ""})
+	if id, err := s.EnqueueCancel(bg, o); err != nil || id == "" || cc.built != 2 {
+		t.Fatalf("cosigner refusal: id %q err %v built %d", id, err, cc.built)
+	}
+	// not Bitcoin (the service's own family in these tests): unchanged, a signing job means a signature may exist
+	s.Cfg.Family = orig
+	o = mk("w-d", refused, job{"signing", ""})
+	if id, err := s.EnqueueCancel(bg, o); err != nil || id == "" || cc.built != 3 {
+		t.Fatalf("not bitcoin: id %q err %v built %d", id, err, cc.built)
+	}
+}

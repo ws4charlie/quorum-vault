@@ -275,6 +275,71 @@ func (s *Service) EnqueueCancel(ctx context.Context, o Owner) (string, error) {
 	if err := s.settleSolJobs(ctx, o); err != nil {
 		return "", err
 	}
+	// Bitcoin: the same, but never decided before the sibling jobs are (btcSiblingWait): a retryable error instead.
+	wait := btcSiblingWait
+	if dl, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(dl)/2)
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		id, err := s.enqueueCancel(ctx, o)
+		left := time.Until(deadline)
+		if !errors.Is(err, ErrSiblingSigning) {
+			return id, err
+		}
+		if left <= 0 {
+			return "", err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(min(btcSiblingStep, left)):
+		}
+	}
+}
+
+// ErrSiblingSigning (Bitcoin) is EnqueueCancel's answer while another job of the refused attempt is still in the gateway's hands and nothing says a
+// signature or a claim exists: an attempt of several inputs is one sign job per input (JobAt: a1 is input 0, a1.1 input 1), and the gateway leaves a
+// job it retries (OutcomeRetry) in signing until its lease ends (2 minutes). Deciding then would build a cancel of coins nobody claimed, which the
+// zone refuses (strictCancel), and the owner would park. It is retryable: the activity runs again (its retry policy is unbounded), and once the
+// sibling is decided the ordinary rules apply (release when every job is rejected without a claim, a cancel when a signature may exist).
+var ErrSiblingSigning = errors.New("custody: another job of the refused attempt is still being decided by the gateway")
+
+const (
+	btcSiblingWait = 20 * time.Second
+	btcSiblingStep = 500 * time.Millisecond
+)
+
+// btcSiblingSigning reports whether the owner's track has a job in signing, none done or failed (a signature may exist), and none refused by a cosigner
+// (signer_refused: the gateway reserved and holds a claim, so a cancel is valid). The rows are locked.
+func (s *Service) btcSiblingSigning(ctx context.Context, tx pgx.Tx, o Owner) (bool, error) {
+	if s.Cfg.Family != FamilyBTC {
+		return false, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT status, COALESCE(reject_reason, '') FROM sign_jobs WHERE starts_with(id, $1) FOR UPDATE`, string(OwnerTrack(o))+":")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	signing, decided := false, false
+	for rows.Next() {
+		var st, why string
+		if err := rows.Scan(&st, &why); err != nil {
+			return false, err
+		}
+		switch {
+		case st == signjob.StatusSigning:
+			signing = true
+		case st == signjob.StatusDone, st == signjob.StatusFailed:
+			decided = true
+		case st == signjob.StatusRejected && strings.HasPrefix(why, "signer_refused"):
+			decided = true
+		}
+	}
+	return signing && !decided, rows.Err()
+}
+
+func (s *Service) enqueueCancel(ctx context.Context, o Owner) (string, error) {
 	t := CancelTrack(o)
 	id := t.FirstJob()
 	handed := false
@@ -326,6 +391,11 @@ func (s *Service) EnqueueCancel(ctx context.Context, o Owner) (string, error) {
 		// the reservation instead (ReleaseIfUnsigned), which is what "nothing to free" means there.
 		claimHeld := false
 		if _, ok := s.Chain.(chain.Releaser); ok {
+			if waiting, err := s.btcSiblingSigning(ctx, tx, o); err != nil {
+				return err
+			} else if waiting {
+				return ErrSiblingSigning
+			}
 			_, may, err := jobStates(ctx, tx, o)
 			if err != nil {
 				return err

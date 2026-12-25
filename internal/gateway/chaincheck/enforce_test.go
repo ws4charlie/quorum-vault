@@ -380,7 +380,7 @@ func TestRecordLagClockFresh(t *testing.T) {
 		t.Fatal("B after its own grace still pending")
 	}
 	if pending("jb.1", "B") {
-		t.Fatal("B's replacement attempt got a fresh grace after B's final verdict")
+		t.Fatal("another job of B (the same transaction's next input) got a fresh grace after B's final verdict")
 	}
 	if !pending("jc", "C") {
 		t.Fatal("another intent after B's grace: refused at once")
