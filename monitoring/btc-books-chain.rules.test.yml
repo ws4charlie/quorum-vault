@@ -147,6 +147,6 @@ tests:
         exp_alerts:
           - exp_labels: {severity: page, chain: btc}
             exp_annotations:
-              summary: "A Bitcoin write-off's zone verdict does not verify"
-              description: "1 write-offs carry a zone verdict that does not verify under the core's writeoff_verdict_keys: a verdict written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured. Nothing more is booked for them; Reconcile names them under writeoff_verdicts (docs/runbooks/btc-books-vs-chain.md)."
+              summary: "A Bitcoin write-off does not verify: its zone verdict, its row, or the loss account"
+              description: "1 write-off failures. Under writeoff_verdicts: a zone verdict that does not verify under the core's writeoff_verdict_keys (written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured), or a btc_writeoffs row its applied change or its ledger transaction does not back. Under loss_account: the loss account is not the sum of the verified write-offs, or a ledger transaction on it (a stray writeoff:* post) has no verified row. Someone wrote to the business database outside the write-off flow: treat it as an incident (docs/runbooks/btc-books-vs-chain.md)."
       - {eval_time: 14m, alertname: QVBtcWriteoffVerdictInvalid, exp_alerts: []}

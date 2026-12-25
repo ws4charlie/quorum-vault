@@ -100,7 +100,7 @@ gateway:
   startupFailureThreshold: 30    # x 5 s: the guard schema is applied at start
   lease: ""                      # -lease; empty = the binary's default (2m)
 # The zone's write-off verdict key (VW1-fix2a, docs/runbooks/btc-books-vs-chain.md): a Secret with key `key`, the 32-byte Ed25519 seed in hex, mounted at
-# /etc/qv/writeoff-verdict/key (mode 0440). The signing config's writeoff_verdict_key names that path and a kid; the business core holds the public key by
+# /etc/qv/writeoff-verdict/key (mode 0440: the gateway accepts group read for the fsGroup mount, never a group write or world bit). The signing config's writeoff_verdict_key names that path and a kid; the business core holds the public key by
 # kid (writeoff_verdict_keys). Empty: nothing is mounted (a config that names the key then fails at start).
 writeoffVerdictKey: { secretName: "" }
 podDisruptionBudget: { enabled: true }   # minAvailable 1 (only when replicas > 1)

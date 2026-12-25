@@ -263,6 +263,10 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 			}
 			switch {
 			case why != "":
+			case zoneErr == nil && zoneAt != nil && v.at != nil && v.at.After(c.ExpiresAt):
+				// a verified verdict signed after the window (the zone refuses those, so only a zone with a wrong clock or a forger with its key): never
+				// booked; the btc_writeoffs insert guard refuses it too (0063)
+				reason, why = "writeoff_unverified_expired", "the zone's verdict is dated "+v.at.UTC().Format(time.RFC3339)+", after the approval window ended at "+c.ExpiresAt.UTC().Format(time.RFC3339)
 			case zoneErr != nil && v.at != nil && v.at.After(c.ExpiresAt):
 				// the zone refused because it verified after the window ended (its signed time says so): the change expired unverified (VW1-fix3 P3-3)
 				reason, why = "writeoff_unverified_expired", "the zone did not verify the approvals by "+c.ExpiresAt.UTC().Format(time.RFC3339)+": "+*zoneErr
