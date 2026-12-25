@@ -1,0 +1,43 @@
+# Parked resolution: cancel a parked payment
+
+A **parked** owner (a withdrawal, a batch, a sweep, a hot-to-cold move, a consolidation, a drain or a rebalance whose reason starts with `parked:`) has stopped on purpose: its workflow ended, the customer's hold and what the chain reserved for it stay, and nothing acts on it until a person does. This runbook is the way out for the parked reasons that a **cancel** resolves. It needs the core's `parked_resolution` flag (off by default).
+
+## Alerts
+
+- `QVParkedOwner`: an owner has been parked for over an hour (ticket) or a day (page). `qv_parked_owners{chain,kind,reason_class}` says which kind and why; the core log has the `ALERT: parked for an operator` line with the owner and the reason.
+- `QVOwnerStalled`: an owner signing or broadcast has not moved for 6 hours and is not parked. Check that its workflow runs (Temporal, workflow id = the owner's id).
+- `qv_btc_reserved_outputs_of_parked{kind}`: Bitcoin outputs reserved to a parked owner, restored ones included. A cancel frees them at its settle.
+
+## Which reasons a cancel resolves
+
+| Reason (the text after `parked: `) | Action |
+|---|---|
+| `the replacement of an input spent by a transaction we did not make was refused by the zone: ...` (Bitcoin, the keyset rule; also on a whole batch) | cancel here |
+| `a cancel is needed and cannot be built: ...` | fix the cause first (usually fee caps too low for the cancel), then cancel here; if it still cannot be built, the resolution ends refused and you may propose again |
+| a batch member (a withdrawal in the batch queue, any reason) | `not resolvable here: use reject`: `POST /v2/withdrawals/{id}/rejections`. For a member resent from a cancelled batch, the reject route first proves from the chain that the batch paid nobody ([books vs chain](btc-books-vs-chain.md)) |
+| `the zone has refused fee caps ...` | not a cancel: apply the fee-cap change to the core and the zone ([fee caps](btc-fee-caps.md)) |
+| no cancel and not clean, the gateway refused the cancel, nonce consumed, foreign spend, books vs chain drift | not yet: these need proof that the payment can never happen (abandon, PC2). Follow [stolen hot key](stolen-hot-key.md) or [books vs chain](btc-books-vs-chain.md) |
+
+Any other reason answers `not resolvable: <reason>`.
+
+## Steps
+
+1. **Propose** (an admin, with a passkey step-up):
+   ```
+   POST /v2/parked/{owner_kind}/{id}/cancel      {"note": "what was fixed, or the incident"}
+   ```
+   `owner_kind` is one of `withdrawal`, `batch`, `sweep`, `to-cold`, `consolidate`, `drain`, `rebalance`. The core builds the change (`parked_release`) from its own records: the owner, the chain, the action, the parked reason as it is now, and the owner's tracks. The answer names the change. `abandon` answers `not yet (PC2)`.
+2. **Approve**: two people other than the requester approve the change (`POST /v2/changes/{id}/approvals`), within 24 hours.
+3. **The zone verifies** the approvals at the signature level against its own operators and signs its verdict (`qv-parked-verdict-v1`). A refusal or no verdict within the window cancels the change.
+4. **The core applies** it (within about 15 seconds): the owner's reason becomes `parked: resolving <change id>` and the `ParkedResolve` workflow (`parked-resolve:<change id>`) starts. If the owner's reason changed since the proposal, the change is cancelled (`parked_snapshot_changed`): propose again.
+5. **The workflow** cancels the owner on its cancel track and releases it only once the cancel settled:
+   - our cancel settled: the owner is released as its own workflow would have released it (a withdrawal voided with its hold released, a move settled as failed, a batch's members back to `approved` with `resend_of`). The resolution ends `settled`;
+   - a version of the owner's own send settled first: it settles as paid through its normal path and the hold is captured, not voided. The resolution ends `settled_as_paid`;
+   - the cancel is refused, cannot be built, or stops where the owner would have parked: the resolution ends `refused`, and the owner goes back to its parked reason with `[resolution <id> refused: <why>]` appended. Fix the cause and propose again;
+   - a batch with nothing signed is discarded at once (its members back in the queue), as `POST /v2/batches/{id}/cancel` does.
+
+   The audit log has `parked.resolution_started` and `parked.resolution_ended` for the owner. A worker that died in between is picked up by the core's sweep, which restarts the workflow for every open resolution.
+
+## Rollout
+
+The migration (0065), then the zone (gateway with its verdict key: it verifies `btc_writeoff` and `parked_release` with the same key), then the core with `"parked_resolution": true` (it needs `writeoff_verdict_keys`). Reconcile checks every resolution's verdict on every run (`parked_verdicts`).

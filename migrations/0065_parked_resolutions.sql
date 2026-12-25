@@ -8,7 +8,7 @@
 -- One row per applied parked_release; at most one open resolution per owner.
 CREATE TABLE parked_resolutions (
     change_id  uuid PRIMARY KEY REFERENCES change_requests (id),
-    owner_kind text NOT NULL CHECK (owner_kind IN ('withdrawal', 'batch', 'sweep', 'to_cold', 'consolidate', 'drain', 'rebalance')),
+    owner_kind text NOT NULL CHECK (owner_kind IN ('withdrawal', 'batch', 'sweep', 'to-cold', 'consolidate', 'drain', 'rebalance')),
     owner_id   text NOT NULL,
     chain      text NOT NULL,
     action     text NOT NULL CHECK (action IN ('cancel', 'abandon')),
@@ -32,7 +32,7 @@ BEGIN
         WHEN 'withdrawal'  THEN SELECT failure_reason INTO r FROM withdrawals WHERE id = p_id;
         WHEN 'batch'       THEN SELECT reason INTO r FROM btc_batches WHERE id = p_id;
         WHEN 'sweep'       THEN SELECT failure_reason INTO r FROM sweeps WHERE id = p_id;
-        WHEN 'to_cold'     THEN SELECT failure_reason INTO r FROM cold_moves WHERE id = p_id;
+        WHEN 'to-cold'     THEN SELECT failure_reason INTO r FROM cold_moves WHERE id = p_id;
         WHEN 'consolidate' THEN SELECT failure_reason INTO r FROM consolidations WHERE id = p_id;
         WHEN 'drain'       THEN SELECT failure_reason INTO r FROM drain_moves WHERE id = p_id;
         WHEN 'rebalance'   THEN SELECT failure_reason INTO r FROM rebalance_moves WHERE id = p_id;

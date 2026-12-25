@@ -506,6 +506,5 @@ func (s *Service) FailDrainBeforeBroadcast(ctx context.Context, id, reason, feeT
 
 // ParkDrain records that the move needs a person (see ParkWithdrawal).
 func (s *Service) ParkDrain(ctx context.Context, id, reason string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE drain_moves SET failure_reason=$2, updated_at=now() WHERE id=$1 AND status NOT IN ('confirmed','failed')`, id, ParkedPrefix+" "+reason)
-	return err
+	return s.park(ctx, OwnerKindDrain, id, reason) // never over a resolution (parked_resolve.go)
 }

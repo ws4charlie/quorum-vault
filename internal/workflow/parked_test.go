@@ -1,0 +1,258 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
+
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+)
+
+// pkRun is one ParkedResolve run against mocked activities.
+type pkRun struct {
+	kind      string
+	st        custody.ResolutionState // what LoadResolution answers (Open, Resolving and OwnerKind are filled in when zero)
+	discarded bool                    // DiscardBatch: the batch had nothing signed
+	cancel    string                  // EnqueueCancel: "job", "none" (no cancel on this chain), "cannot" (ErrCannotBump)
+	free      bool                    // NothingToFree with no cancel
+	job       string                  // the cancel job: "done", "rejected"
+	looks     []string                // what WaitNonce answers, in order (the last repeats)
+}
+
+type pkResult struct {
+	calls  []string
+	status string // EndResolution's status
+	result string
+	err    error
+}
+
+func (o pkRun) run(t *testing.T) pkResult {
+	t.Helper()
+	var ts testsuite.WorkflowTestSuite
+	ts.SetLogger(&errLog{})
+	env := ts.NewTestWorkflowEnvironment()
+	env.RegisterWorkflow(ParkedResolveWorkflow)
+	var mu sync.Mutex
+	var res pkResult
+	rec := func(c string) { mu.Lock(); res.calls = append(res.calls, c); mu.Unlock() }
+	reg := func(name string, fn any) { env.RegisterActivityWithOptions(fn, activity.RegisterOptions{Name: name}) }
+	st := o.st
+	if st.OwnerKind == "" {
+		st.OwnerKind, st.OwnerID, st.Part, st.Open, st.Resolving, st.OwnerStatus = o.kind, "o1", "p", true, true, "broadcast"
+	}
+	reg("LoadResolution", func(context.Context, string) (custody.ResolutionState, error) { return st, nil })
+	reg("EndResolution", func(_ context.Context, _ string, status, result string) error {
+		rec("End:" + status)
+		mu.Lock()
+		res.status, res.result = status, result
+		mu.Unlock()
+		return nil
+	})
+	freed := false // NothingToFree gave back what an unsigned attempt held: the batch can then be discarded
+	reg("DiscardBatch", func(_ context.Context, _ string, why string, refused bool) (bool, error) {
+		mu.Lock()
+		ok := o.discarded || freed
+		mu.Unlock()
+		rec(fmt.Sprintf("DiscardBatch:%v", ok))
+		return ok, nil
+	})
+	reg("EnqueueCancel", func(context.Context, OwnerArg) (string, error) {
+		rec("EnqueueCancel")
+		switch o.cancel {
+		case "none":
+			return "", nil
+		case "cannot":
+			return "", temporal.NewNonRetryableApplicationError("cannot bump: the inputs cannot pay the fee", errCannotBump, nil)
+		}
+		return "cancel:" + o.kind + ":o1:a1", nil
+	})
+	reg("NothingToFree", func(context.Context, OwnerArg) (FreeResult, error) {
+		mu.Lock()
+		freed = o.free
+		mu.Unlock()
+		return FreeResult{Free: o.free, Why: "an attempt was broadcast"}, nil
+	})
+	reg("WaitJob", func(_ context.Context, job string, _ time.Duration) (JobResult, error) {
+		if o.job == "rejected" {
+			return JobResult{Status: custody.JobRejected, Reason: "signer_refused: keyset_state: no successor"}, nil
+		}
+		return JobResult{Status: custody.JobDone}, nil
+	})
+	reg("BroadcastJob", func(_ context.Context, _ OwnerArg, job string) (string, error) {
+		rec("Broadcast:" + job)
+		return "k1", nil
+	})
+	reg("RecordBroadcast", func(context.Context, OwnerArg, string) error { rec("RecordBroadcast"); return nil })
+	n := 0
+	reg("WaitNonce", func(context.Context, OwnerArg, time.Duration) (NonceResult, error) {
+		mu.Lock()
+		k := min(n, len(o.looks)-1)
+		n++
+		mu.Unlock()
+		switch o.looks[k] {
+		case "cancel_settled":
+			return NonceResult{State: custody.AttemptCancelled, Hash: "k1"}, nil
+		case "send_settled":
+			return NonceResult{State: custody.AttemptMined, Hash: "v1"}, nil
+		case "send_reverted":
+			return NonceResult{State: custody.AttemptReverted, Hash: "v1"}, nil
+		case "consumed":
+			return NonceResult{State: custody.AttemptConsumed}, nil
+		}
+		return NonceResult{State: custody.AttemptPending}, nil // signed or in the mempool, below depth, or reorged out: not settled
+	})
+	reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: x:0", nil })
+	reg("Park", func(_ context.Context, _ OwnerArg, why string) error { rec("Park:" + why); return nil })
+	reg("EnqueueReplacement", func(context.Context, OwnerArg, string, int) (string, error) { return "", nil })
+	for _, name := range []string{"VoidWithdrawal", "FailSweep", "FailColdMove", "FailDrain", "FailRebalance"} {
+		name := name
+		reg(name, func(_ context.Context, _ string, why, h string) error { rec(name + ":" + h); return nil })
+	}
+	reg("FailConsolidation", func(_ context.Context, _ string, why string) error { rec("FailConsolidation"); return nil })
+	for _, name := range []string{"SettleWithdrawal", "SettleBatch", "SettleBatchCancel", "SettleConsolidation"} {
+		name := name
+		reg(name, func(_ context.Context, _ string, h string) error { rec(name + ":" + h); return nil })
+	}
+	for _, name := range []string{"SettleSweep", "SettleColdMove", "SettleDrain", "SettleRebalance"} {
+		name := name
+		reg(name, func(_ context.Context, _ string, h string, reverted bool) error {
+			rec(fmt.Sprintf("%s:%s:%v", name, h, reverted))
+			return nil
+		})
+	}
+	reg("TrueUp", func(context.Context, string) (bool, error) { return true, nil })
+	env.ExecuteWorkflow(ParkedResolveWorkflow, ParkedInput{ChangeID: "c1", T: Timings{SignTimeout: time.Second, StuckAfter: time.Hour, MaxReplacements: 0, HotPoll: time.Second}})
+	if !env.IsWorkflowCompleted() {
+		t.Fatal("workflow did not complete")
+	}
+	res.err = env.GetWorkflowError()
+	return res
+}
+
+// releases are the calls that release an owner's hold (void, fail, a batch's cancel settle or discard); captures are those that book it as paid.
+func releases(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "Void") || strings.HasPrefix(c, "Fail") || strings.HasPrefix(c, "SettleBatchCancel") || c == "DiscardBatch:true" ||
+			(strings.HasPrefix(c, "Settle") && strings.Contains(c, ":k1")) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func captures(calls []string) []string {
+	var out []string
+	for _, c := range calls {
+		if strings.HasPrefix(c, "Settle") && strings.Contains(c, ":v1") {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// PC1 enumeration (task Tests, Gate addition 1): owner kind × our cancel (absent / refused / cannot be built / signed and not settled / settled /
+// reorged then the send settled) × our send (not settled / settled / reverted). The one assertion: a hold is released only after our cancel settled, and
+// captured only when a version of the owner's send settled; nothing else releases or captures it, and nothing parks through the resolution.
+func TestParkedResolveReleasesOnlyAfterOurCancelSettled(t *testing.T) {
+	kinds := []string{"withdrawal", "sweep", custody.OwnerKindToCold, custody.OwnerKindConsolidate, custody.OwnerKindDrain, custody.OwnerKindRebalance, custody.OwnerKindBatch}
+	cases := []struct {
+		name    string
+		run     pkRun
+		status  string // the resolution's end
+		release bool
+		capture bool
+	}{
+		{"our cancel settled", pkRun{cancel: "job", job: "done", looks: []string{"pending", "cancel_settled"}}, custody.ResolutionSettled, true, false},
+		{"our cancel signed, the send settles first", pkRun{cancel: "job", job: "done", looks: []string{"pending", "send_settled"}}, custody.ResolutionSettledAsPaid, false, true},
+		{"our cancel reorged out, then the send settles", pkRun{cancel: "job", job: "done", looks: []string{"pending", "pending", "send_settled"}}, custody.ResolutionSettledAsPaid, false, true},
+		{"our cancel refused by the zone", pkRun{cancel: "job", job: "rejected", looks: []string{"pending"}}, custody.ResolutionRefused, false, false},
+		{"our cancel cannot be built", pkRun{cancel: "cannot", looks: []string{"pending"}}, custody.ResolutionRefused, false, false},
+		{"no cancel on the chain, not clean", pkRun{cancel: "none", free: false, looks: []string{"pending"}}, custody.ResolutionRefused, false, false},
+		{"no cancel on the chain, clean", pkRun{cancel: "none", free: true, looks: []string{"pending"}}, custody.ResolutionSettled, true, false},
+		{"our cancel's input taken by a foreign spend", pkRun{cancel: "job", job: "done", looks: []string{"consumed"}}, custody.ResolutionRefused, false, false},
+	}
+	for _, kind := range kinds {
+		for _, c := range cases {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				r := c.run
+				r.kind = kind
+				res := r.run(t)
+				if res.err != nil {
+					t.Fatalf("workflow error: %v (calls %v)", res.err, res.calls)
+				}
+				if res.status != c.status {
+					t.Fatalf("ended %q (%s), want %q; calls %v", res.status, res.result, c.status, res.calls)
+				}
+				rel, capt := releases(res.calls), captures(res.calls)
+				if c.release != (len(rel) > 0) || c.capture != (len(capt) > 0) {
+					t.Fatalf("released %v, captured %v; want release %v capture %v (calls %v)", rel, capt, c.release, c.capture, res.calls)
+				}
+				if c.release && kind == "withdrawal" && c.run.cancel == "job" && !has(res.calls, "VoidWithdrawal:k1") {
+					t.Fatalf("a withdrawal is voided with the cancel's fee: %v", res.calls)
+				}
+				if c.release && kind == custody.OwnerKindBatch && c.run.cancel == "job" && !has(res.calls, "SettleBatchCancel:k1") {
+					t.Fatalf("a batch's members go back with resend_of through SettleBatchCancel: %v", res.calls)
+				}
+				if has(res.calls, "RecordBroadcast") {
+					t.Fatalf("the cancel's hash is not recorded as the owner's send: %v", res.calls)
+				}
+			})
+		}
+	}
+}
+
+// A refused resolution says why (the zone's reason, the cannot-build error, the park the drive would have made).
+func TestParkedResolveRefusalSaysWhy(t *testing.T) {
+	for _, c := range []struct {
+		run  pkRun
+		want string
+	}{
+		{pkRun{kind: "withdrawal", cancel: "job", job: "rejected", looks: []string{"pending"}}, "the gateway refused the cancel: signer_refused: keyset_state"},
+		{pkRun{kind: "withdrawal", cancel: "cannot", looks: []string{"pending"}}, custody.ParkedReasonCannotBuildCancel + "cannot bump"},
+		{pkRun{kind: "withdrawal", cancel: "job", job: "done", looks: []string{"consumed"}}, "the cancel stopped: "},
+	} {
+		res := c.run.run(t)
+		if res.status != custody.ResolutionRefused || !strings.Contains(res.result, c.want) {
+			t.Errorf("%s %q, want refused with %q", res.status, res.result, c.want)
+		}
+	}
+}
+
+// A batch with nothing signed is discarded in one step (its members back in the queue), with no cancel.
+func TestParkedResolveDiscardsAnUnsignedBatch(t *testing.T) {
+	res := pkRun{kind: custody.OwnerKindBatch, discarded: true, looks: []string{"pending"}}.run(t)
+	if res.status != custody.ResolutionSettled || has(res.calls, "EnqueueCancel") {
+		t.Fatalf("%s %v", res.status, res.calls)
+	}
+}
+
+// Restart (Gate addition 2): a run that finds the owner already released (it died after the release, before the end) ends as the owner ended; a run on a
+// resolution already ended does nothing; one whose owner no longer carries this resolution's reason ends refused, touching nothing.
+func TestParkedResolveRestarts(t *testing.T) {
+	for _, c := range []struct {
+		st     custody.ResolutionState
+		status string
+	}{
+		{custody.ResolutionState{Open: true, OwnerKind: "withdrawal", OwnerID: "o1", OwnerStatus: "failed"}, custody.ResolutionSettled},
+		{custody.ResolutionState{Open: true, OwnerKind: "withdrawal", OwnerID: "o1", OwnerStatus: "confirmed"}, custody.ResolutionSettledAsPaid},
+		{custody.ResolutionState{Open: true, OwnerKind: custody.OwnerKindBatch, OwnerID: "o1", OwnerStatus: custody.BatchCancelled}, custody.ResolutionSettled},
+		{custody.ResolutionState{Open: false, OwnerKind: "withdrawal", OwnerID: "o1", OwnerStatus: "broadcast"}, ""},
+		{custody.ResolutionState{Open: true, OwnerKind: "withdrawal", OwnerID: "o1", OwnerStatus: "broadcast", Resolving: false}, custody.ResolutionRefused},
+	} {
+		res := pkRun{kind: c.st.OwnerKind, st: c.st, looks: []string{"pending"}}.run(t)
+		if res.err != nil || res.status != c.status || has(res.calls, "EnqueueCancel") || len(releases(res.calls)) > 0 {
+			t.Errorf("%+v: %q %v %v", c.st, res.status, res.calls, res.err)
+		}
+	}
+}
+
+var _ = errors.New

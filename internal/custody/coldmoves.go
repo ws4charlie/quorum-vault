@@ -411,6 +411,5 @@ func (s *Service) FailColdMoveBeforeBroadcast(ctx context.Context, id, reason, f
 
 // ParkColdMove records that the move needs a person (see ParkWithdrawal).
 func (s *Service) ParkColdMove(ctx context.Context, id, reason string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE cold_moves SET failure_reason=$2, updated_at=now() WHERE id=$1 AND status NOT IN ('confirmed','failed')`, id, ParkedPrefix+" "+reason)
-	return err
+	return s.park(ctx, OwnerKindToCold, id, reason) // never over a resolution (parked_resolve.go)
 }

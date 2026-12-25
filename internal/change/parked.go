@@ -20,7 +20,7 @@ const (
 )
 
 // ParkedOwnerKinds are the owner kinds a parked_release may name (custody's owner kinds that run a cancel).
-var ParkedOwnerKinds = []string{"withdrawal", "batch", "sweep", "to_cold", "consolidate", "drain", "rebalance"}
+var ParkedOwnerKinds = []string{"withdrawal", "batch", "sweep", "to-cold", "consolidate", "drain", "rebalance"}
 
 // Limits of a parked_release's text, in characters.
 const (

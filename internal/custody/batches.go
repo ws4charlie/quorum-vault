@@ -1052,8 +1052,7 @@ func (s *Service) BatchCancelRequested(ctx context.Context, id string) (bool, er
 
 // ParkBatch records that the batch needs a person (see ParkWithdrawal). Its members stay where they are.
 func (s *Service) ParkBatch(ctx context.Context, id, reason string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE btc_batches SET reason=$2, updated_at=now() WHERE id=$1 AND status IN ('sealed','signing','broadcast')`, id, ParkedPrefix+" "+reason)
-	return err
+	return s.park(ctx, OwnerKindBatch, id, reason) // never over a resolution (parked_resolve.go)
 }
 
 // InBatchQueue reports whether the withdrawal belongs to the batch queue (it was queued when its approval and hot liquidity were in place).

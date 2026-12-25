@@ -243,7 +243,6 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 		}
 		reason := "writeoff_recheck_failed"
 		var zoneAt *time.Time
-		var zoneErr *string
 		if why == "" {
 			// the zone's verdict, under the row lock lockChange took: only zone_writeoff_mark (the gateway's) writes it, and the zone's signature over it
 			// must verify under a key this core holds (VW1-fix2a) before anything in it counts
@@ -251,32 +250,17 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 			if err != nil {
 				return err
 			}
-			zoneAt, zoneErr = v.zoneAt, v.zoneErr
-			if v.present() {
-				if verr := s.checkVerdict(c, v); verr != nil {
-					if s.Now().Before(c.ExpiresAt) {
-						outcome, why = WriteoffVerdictInvalid, verr.Error()
-						return nil
-					}
-					reason, why = "writeoff_verdict_invalid", "the zone verdict does not verify: "+verr.Error()
-				}
-			}
+			zoneAt = v.zoneAt
+			d := s.zoneDecision(c, v, "writeoff")
 			switch {
-			case why != "":
-			case zoneErr == nil && zoneAt != nil && v.at != nil && v.at.After(c.ExpiresAt):
-				// a verified verdict signed after the window (the zone refuses those, so only a zone with a wrong clock or a forger with its key): never
-				// booked; the btc_writeoffs insert guard refuses it too (0063)
-				reason, why = "writeoff_unverified_expired", "the zone's verdict is dated "+v.at.UTC().Format(time.RFC3339)+", after the approval window ended at "+c.ExpiresAt.UTC().Format(time.RFC3339)
-			case zoneErr != nil && v.at != nil && v.at.After(c.ExpiresAt):
-				// the zone refused because it verified after the window ended (its signed time says so): the change expired unverified (VW1-fix3 P3-3)
-				reason, why = "writeoff_unverified_expired", "the zone did not verify the approvals by "+c.ExpiresAt.UTC().Format(time.RFC3339)+": "+*zoneErr
-			case zoneErr != nil:
-				reason, why = "writeoff_zone_refused", "the zone refused the approvals: "+*zoneErr
-			case zoneAt == nil && !s.Now().Before(c.ExpiresAt):
-				reason, why = "writeoff_unverified_expired", "the zone did not verify the approvals by "+c.ExpiresAt.UTC().Format(time.RFC3339)
-			case zoneAt == nil:
+			case d.invalid:
+				outcome, why = WriteoffVerdictInvalid, d.why
+				return nil
+			case d.await:
 				outcome = WriteoffAwaitingZone
 				return nil
+			case d.why != "":
+				reason, why = d.reason, d.why
 			}
 		}
 		if why == "" {
@@ -329,6 +313,44 @@ func (s *Service) ApplyBTCWriteoff(ctx context.Context, id string) (string, erro
 			"chain", s.Cfg.Chain, "change", id, "record", w.Record, "error", why)
 	}
 	return outcome, nil
+}
+
+// zoneDecision is what the stored zone verdict of an approved zone-verified change (btc_writeoff, parked_release) says at now:
+//   - invalid: a verdict is stored and does not verify, and the window is still open (nothing is done; ALERT);
+//   - await: no verdict yet, and the window is still open;
+//   - why != "": the change is cancelled with reason <prefix>_<cause> and this detail (a zone refusal, a verdict after the window, no verdict by the end
+//     of the window, or a verdict that does not verify at the end of the window);
+//   - otherwise: verified, within the window.
+type zoneDecision struct {
+	invalid, await bool
+	reason, why    string
+}
+
+func (s *Service) zoneDecision(c Change, v storedVerdict, prefix string) zoneDecision {
+	if v.present() {
+		if verr := s.checkVerdict(c, v); verr != nil {
+			if s.Now().Before(c.ExpiresAt) {
+				return zoneDecision{invalid: true, why: verr.Error()}
+			}
+			return zoneDecision{reason: prefix + "_verdict_invalid", why: "the zone verdict does not verify: " + verr.Error()}
+		}
+	}
+	switch {
+	case v.zoneErr == nil && v.zoneAt != nil && v.at != nil && v.at.After(c.ExpiresAt):
+		// a verified verdict signed after the window (the zone refuses those, so only a zone with a wrong clock or a forger with its key): never applied;
+		// the insert guards refuse it too (0063, 0065)
+		return zoneDecision{reason: prefix + "_unverified_expired", why: "the zone's verdict is dated " + v.at.UTC().Format(time.RFC3339) + ", after the approval window ended at " + c.ExpiresAt.UTC().Format(time.RFC3339)}
+	case v.zoneErr != nil && v.at != nil && v.at.After(c.ExpiresAt):
+		// the zone refused because it verified after the window ended (its signed time says so): the change expired unverified (VW1-fix3 P3-3)
+		return zoneDecision{reason: prefix + "_unverified_expired", why: "the zone did not verify the approvals by " + c.ExpiresAt.UTC().Format(time.RFC3339) + ": " + *v.zoneErr}
+	case v.zoneErr != nil:
+		return zoneDecision{reason: prefix + "_zone_refused", why: "the zone refused the approvals: " + *v.zoneErr}
+	case v.zoneAt == nil && !s.Now().Before(c.ExpiresAt):
+		return zoneDecision{reason: prefix + "_unverified_expired", why: "the zone did not verify the approvals by " + c.ExpiresAt.UTC().Format(time.RFC3339)}
+	case v.zoneAt == nil:
+		return zoneDecision{await: true}
+	}
+	return zoneDecision{}
 }
 
 // storedVerdict is a btc_writeoff change's zone markers and signed verdict, as stored.

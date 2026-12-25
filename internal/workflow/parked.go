@@ -1,0 +1,243 @@
+package workflow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/workflow"
+
+	"github.com/ws4charlie/quorum-vault/internal/chain"
+	"github.com/ws4charlie/quorum-vault/internal/custody"
+)
+
+// PC1: the ParkedResolve workflow, a new workflow type (no released workflow changes). It runs one applied parked_release (cancel) of a parked owner:
+// the owner's cancel on its existing cancel track, driven as cancelNonce drives it, then the owner's existing release (void, settle as failed, or the
+// batch's cancel settle) only once our cancel settled. If a version of the owner's own send settles first, the owner settles as paid through its normal
+// path and the hold is captured, never voided. It parks nothing: what would have parked the owner ends the resolution refused (the owner goes back to
+// its parked reason with the refusal appended). The core's sweep (custody.RunParkedResolutions) starts it for every open resolution, so a worker that
+// died after the apply, or in the middle, is picked up again; every step repeats safely.
+
+// ParkedInput is the input of ParkedResolveWorkflow.
+type ParkedInput struct {
+	ChangeID string
+	T        Timings
+}
+
+// ParkedResolveID is the workflow ID of a resolution.
+func ParkedResolveID(changeID string) string { return "parked-resolve:" + changeID }
+
+// StartParkedResolve starts the resolution's workflow, or finds it running (custody.ParkedResolveStarter).
+func (o Orch) StartParkedResolve(ctx context.Context, changeID string) error {
+	_, err := o.C.ExecuteWorkflow(ctx, o.opts(ParkedResolveID(changeID)), ParkedResolveWorkflow, ParkedInput{ChangeID: changeID, T: o.T})
+	return err
+}
+
+var _ custody.ParkedResolveStarter = Orch{}.StartParkedResolve
+
+// ParkedResolveWorkflow resolves one parked owner by its cancel (PC1).
+func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
+	ctx = withTimings(ctx, in.T)
+	t, cid := in.T, in.ChangeID
+	var st custody.ResolutionState
+	if err := call(ctx, opts(ctx), &st, a.LoadResolution, cid); err != nil {
+		return err
+	}
+	if !st.Open {
+		return nil
+	}
+	end := func(status, result string) error {
+		return call(ctx, opts(ctx), nil, a.EndResolution, cid, status, result)
+	}
+	if final, paid := ownerFinal(st.OwnerKind, st.OwnerStatus); final {
+		// the release already ran (a restart after it, before the end): end as it ended
+		if paid {
+			return end(custody.ResolutionSettledAsPaid, "the owner settled as paid ("+st.OwnerStatus+")")
+		}
+		return end(custody.ResolutionSettled, "the owner ended "+st.OwnerStatus)
+	}
+	if !st.Resolving {
+		return end(custody.ResolutionRefused, "the owner's reason is no longer this resolution's")
+	}
+	o := OwnerArg{Kind: st.OwnerKind, ID: st.OwnerID, Part: st.Part}
+	refused := func(why string) error { return end(custody.ResolutionRefused, why) }
+
+	// A batch with nothing signed is discarded in one step, as CancelBatch does (every refused input read, the shared sibling wait).
+	if o.Kind == custody.OwnerKindBatch {
+		var ok bool
+		if err := call(ctx, opts(ctx), &ok, a.DiscardBatch, o.ID, "cancelled by parked resolution "+cid, false); err != nil {
+			return err
+		}
+		if ok {
+			return end(custody.ResolutionSettled, "the unsigned batch was discarded; its members are back in the queue")
+		}
+	}
+
+	var cj string
+	if err := call(ctx, opts(ctx), &cj, a.EnqueueCancel, o); err != nil {
+		if isType(err, errCannotBump) {
+			// still cannot be built: the owner stays parked and a new change may be proposed once the cause is fixed
+			return refused(custody.ParkedReasonCannotBuildCancel + appMessage(err))
+		}
+		return err
+	}
+	var r txResult
+	if cj == "" {
+		var fr FreeResult
+		if err := call(ctx, opts(ctx), &fr, a.NothingToFree, o); err != nil {
+			return err
+		}
+		if !fr.Free {
+			return refused("the chain has no cancel and something may still confirm: " + fr.Why)
+		}
+		r = txResult{Kind: txCancelled}
+	} else {
+		var err error
+		ow := custody.Owner{Kind: o.Kind, ID: o.ID, PartitionID: o.Part}
+		if r, err = driveTx(ctx, t, o, custody.CancelTrack(ow), cj, false, false); err != nil {
+			var ae *temporal.ApplicationError
+			if errors.As(err, &ae) && ae.NonRetryable() {
+				// driveTx stopped where it would have parked the owner: the park was recorded on the resolution (custody.park)
+				why := appMessage(err)
+				var now custody.ResolutionState
+				if lerr := call(ctx, opts(ctx), &now, a.LoadResolution, cid); lerr == nil && now.LastParkWhy != "" {
+					why = now.LastParkWhy
+				}
+				return refused("the cancel stopped: " + why)
+			}
+			return err
+		}
+	}
+	if r.Kind == txRefused {
+		return refused("the gateway refused the cancel: " + r.Reason)
+	}
+	if err := releaseOwner(ctx, o, r, st.SettlesCancel, cid); err != nil {
+		return err
+	}
+	if r.Kind == txMined {
+		return end(custody.ResolutionSettledAsPaid, "a version of the owner's send settled first: "+r.Hash)
+	}
+	return end(custody.ResolutionSettled, string(r.Kind)+" "+r.Hash)
+}
+
+// appMessage is an activity's or workflow's application error message without its wrapping (the activity, the event ids), else the error's text.
+func appMessage(err error) string {
+	var ae *temporal.ApplicationError
+	if errors.As(err, &ae) {
+		return ae.Message()
+	}
+	return err.Error()
+}
+
+// ownerFinal says whether an owner's status is final, and whether it is final as paid.
+func ownerFinal(kind, status string) (final, paid bool) {
+	switch status {
+	case "confirmed":
+		return true, true
+	case "failed", custody.BatchDiscarded, custody.BatchCancelled:
+		return true, false
+	}
+	return false, false
+}
+
+// releaseOwner is the owner's existing settle or release for what our cancel's drive ended in, as each owner's workflow does after cancelNonce
+// (workflows.go): txMined/txReverted settle the owner as its own send did; txCancelled releases it (with the cancel's fee, and on Bitcoin the cancel's
+// output through the chain Settler's claim rule).
+func releaseOwner(ctx workflow.Context, o OwnerArg, r txResult, settles bool, cid string) error {
+	id, h := o.ID, r.Hash
+	reverted := r.Kind == txReverted
+	why := "cancelled by parked resolution " + cid
+	if r.Kind != txMined && r.Kind != txReverted && r.Kind != txCancelled {
+		return fmt.Errorf("unexpected outcome %q", r.Kind)
+	}
+	cancelled := r.Kind == txCancelled
+	switch o.Kind {
+	case "withdrawal":
+		switch {
+		case r.Kind == txMined:
+			return call(ctx, opts(ctx), nil, a.SettleWithdrawal, id, h)
+		case reverted:
+			return call(ctx, opts(ctx), nil, a.VoidWithdrawal, id, "transaction reverted", h)
+		}
+		return call(ctx, opts(ctx), nil, a.VoidWithdrawal, id, why, h)
+	case "sweep":
+		if cancelled && !(settles && h != "") {
+			return call(ctx, opts(ctx), nil, a.FailSweep, id, why, h)
+		}
+		if err := call(ctx, opts(ctx), nil, a.SettleSweep, id, h, reverted); err != nil {
+			return err
+		}
+		for i := 0; i < 600; i++ { // as SweepWorkflow: excess no deposit explains goes to suspense once the scan is past it
+			var done bool
+			if err := call(ctx, opts(ctx), &done, a.TrueUp, id); err != nil {
+				return err
+			}
+			if done {
+				return nil
+			}
+			if err := workflow.Sleep(ctx, 3*time.Second); err != nil {
+				return err
+			}
+		}
+		return errors.New("true-up did not finish: the deposit scan is not advancing")
+	case custody.OwnerKindToCold:
+		if !cancelled {
+			return call(ctx, opts(ctx), nil, a.SettleColdMove, id, h, reverted)
+		}
+		if settles && h != "" {
+			return call(ctx, opts(ctx), nil, a.SettleColdMove, id, h, true)
+		}
+		return call(ctx, opts(ctx), nil, a.FailColdMove, id, why, h)
+	case custody.OwnerKindConsolidate:
+		if !cancelled || (settles && h != "") {
+			return call(ctx, opts(ctx), nil, a.SettleConsolidation, id, h)
+		}
+		return call(ctx, opts(ctx), nil, a.FailConsolidation, id, why)
+	case custody.OwnerKindDrain:
+		if !cancelled {
+			return call(ctx, opts(ctx), nil, a.SettleDrain, id, h, reverted)
+		}
+		if settles && h != "" {
+			return call(ctx, opts(ctx), nil, a.SettleDrain, id, h, false)
+		}
+		return call(ctx, opts(ctx), nil, a.FailDrain, id, why, h)
+	case custody.OwnerKindRebalance:
+		if !cancelled {
+			return call(ctx, opts(ctx), nil, a.SettleRebalance, id, h, reverted)
+		}
+		return call(ctx, opts(ctx), nil, a.FailRebalance, id, why, h)
+	case custody.OwnerKindBatch:
+		if !cancelled {
+			return call(ctx, opts(ctx), nil, a.SettleBatch, id, h)
+		}
+		if h != "" {
+			return call(ctx, opts(ctx), nil, a.SettleBatchCancel, id, h) // every member back to approved with resend_of
+		}
+		var ok bool
+		if err := call(ctx, opts(ctx), &ok, a.DiscardBatch, id, why, false); err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("the batch could not be discarded after a cancel with no transaction")
+		}
+		return nil
+	}
+	return fmt.Errorf("owner kind %q has no release", o.Kind)
+}
+
+// ---- activities ----
+
+// LoadResolution reads a parked resolution and its owner.
+func (a *Activities) LoadResolution(ctx context.Context, changeID string) (custody.ResolutionState, error) {
+	st, err := a.D.Svc.GetResolution(ctx, changeID)
+	_, st.SettlesCancel = a.D.Svc.Chain.(chain.Settler)
+	return st, nonRetry(err)
+}
+
+// EndResolution ends a parked resolution (once).
+func (a *Activities) EndResolution(ctx context.Context, changeID, status, result string) error {
+	a.log().Info("parked resolution ended", "change", changeID, "status", status, "result", result)
+	return nonRetry(a.D.Svc.EndResolution(ctx, changeID, status, result))
+}

@@ -1,0 +1,47 @@
+rule_files:
+  - parked.rules.yml
+evaluation_interval: 1m
+tests:
+  # none parked, then one parked for longer than an hour, then a day: the ticket from an hour, the page from a day
+  - interval: 30m
+    input_series:
+      - series: 'qv_parked_oldest_seconds{job="qv-core",chain="btc"}'
+        values: '0 1800 3600 5400 86400 88200 0'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: QVParkedOwner, exp_alerts: []}
+      - eval_time: 60m
+        alertname: QVParkedOwner
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "An owner has been parked for an operator for more than an hour"
+              description: "The oldest has been parked for 1h 0m 0s. Its hold and reserved outputs stay until someone resolves it (docs/runbooks/parked-resolution.md)."
+      - eval_time: 120m
+        alertname: QVParkedOwner
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "An owner has been parked for an operator for more than an hour"
+              description: "The oldest has been parked for 1d 0h 0m 0s. Its hold and reserved outputs stay until someone resolves it (docs/runbooks/parked-resolution.md)."
+          - exp_labels: {severity: page, chain: btc}
+            exp_annotations:
+              summary: "An owner has been parked for an operator for more than a day"
+              description: "The oldest has been parked for 1d 0h 0m 0s. Its hold and reserved outputs stay until someone resolves it (docs/runbooks/parked-resolution.md)."
+      - {eval_time: 180m, alertname: QVParkedOwner, exp_alerts: []}
+  # a stalled owner opens a ticket after 30 minutes, with its kind
+  - interval: 5m
+    input_series:
+      - series: 'qv_owner_stalled{job="qv-core",chain="btc",kind="withdrawal"}'
+        values: '0 1x10 0x3'
+      - series: 'qv_owner_stalled{job="qv-core",chain="btc",kind="sweep"}'
+        values: '0x14'
+    alert_rule_test:
+      - {eval_time: 30m, alertname: QVOwnerStalled, exp_alerts: []}
+      - eval_time: 40m
+        alertname: QVOwnerStalled
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc, kind: withdrawal}
+            exp_annotations:
+              summary: "An owner in flight (withdrawal) has not moved for 6 hours and is not parked"
+              description: "1 owners are signing or broadcast with no change for 6 hours. Check that their workflow runs (docs/runbooks/parked-resolution.md)."
+      - {eval_time: 65m, alertname: QVOwnerStalled, exp_alerts: []}

@@ -63,6 +63,10 @@ type File struct {
 	// verdict signed under one of them, and Reconcile checks every applied write-off's verdict against them on every run. More than one: a rotation (add
 	// the new key, switch the zone, keep the old one while any kept verdict was signed under it). Absent: the core takes no write-off request.
 	WriteoffVerdictKeys []VerdictKeyFile `json:"writeoff_verdict_keys,omitempty"`
+	// ParkedResolution turns on POST /v2/parked/{owner_kind}/{id}/{action} and the resolution of parked owners (PC1, parked.go). Off by default. It
+	// needs writeoff_verdict_keys (the zone's verdict key signs a parked_release verdict too, under its own prefix). Rollout: the migration, then the
+	// zone's verifier, then this flag on the core.
+	ParkedResolution bool `json:"parked_resolution,omitempty"`
 }
 
 // VerdictKeyFile is one zone verdict public key: its kid and the 32-byte Ed25519 key in hex.
@@ -324,9 +328,11 @@ type Config struct {
 	WalletAlerts []WalletAlert // the console's low-balance thresholds (File.WalletAlerts)
 	// WriteoffVerdictKeys: see File.WriteoffVerdictKeys.
 	WriteoffVerdictKeys []change.VerdictKey
-	ColdPlanInterval    time.Duration
-	DrainWindow         time.Duration // the not_after of a drain intent, from now
-	DrainRetryAfter     time.Duration // how long a generation is left alone after the zone refused a drain move
+	// ParkedResolution: see File.ParkedResolution.
+	ParkedResolution bool
+	ColdPlanInterval time.Duration
+	DrainWindow      time.Duration // the not_after of a drain intent, from now
+	DrainRetryAfter  time.Duration // how long a generation is left alone after the zone refused a drain move
 	// RebalanceTargets: the target per hot partition ID; empty when rebalance is not configured.
 	RebalanceTargets map[string]*big.Int
 	RefillTokenGas   uint64
@@ -847,6 +853,10 @@ func (f File) Build() (*Config, error) {
 		}
 		c.WriteoffVerdictKeys = append(c.WriteoffVerdictKeys, change.VerdictKey{Kid: k.Kid, Key: pub})
 	}
+	if f.ParkedResolution && len(c.WriteoffVerdictKeys) == 0 {
+		return nil, errors.New("custody: config: parked_resolution needs writeoff_verdict_keys (a parked release is applied only on the zone's signed verdict)")
+	}
+	c.ParkedResolution = f.ParkedResolution
 	return c, nil
 }
 

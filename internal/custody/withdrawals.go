@@ -769,8 +769,7 @@ func (w Withdrawal) Parked() bool { return strings.HasPrefix(w.FailureReason, Pa
 
 // ParkWithdrawal records that the withdrawal needs a person. The hold is kept.
 func (s *Service) ParkWithdrawal(ctx context.Context, id, reason string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE withdrawals SET failure_reason=$2, updated_at=now() WHERE id=$1 AND status NOT IN ('confirmed','failed')`, id, ParkedPrefix+" "+reason)
-	return err
+	return s.park(ctx, "withdrawal", id, reason) // never over a resolution (parked_resolve.go)
 }
 
 // RecordRejection records that actor rejected the withdrawal, and why. The rejection itself reaches the workflow as a signal;
