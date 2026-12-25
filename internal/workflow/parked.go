@@ -144,8 +144,8 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 	// the old refusal is no bar: the operator fixed the cause and proposed again), never back through EnqueueCancel, whose cancelAttempt only knows the
 	// ":a" attempts. An empty track (and Solana) takes EnqueueCancel as before.
 	var rc custody.ResolutionCancel
-	for first := true; ; first = false { // the run's one real try is its first call; while it waits for the gateway, the loop's rules
-		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, first); err != nil {
+	for { // the run's one real try: first stays true until the answer is not Wait (a Wait enqueued nothing, so the try has not happened yet; PC1-fix3a)
+		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, true); err != nil {
 			return err
 		}
 		if rc.Final != "" {
@@ -227,6 +227,14 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		}
 		if rc.Wait {
 			continue // a job is still with the gateway; r stays the refusal, so the loop looks again
+		}
+		if rc.Expired {
+			// PC1-fix3a: the automatic renewal ends 72 h after the resolution started (custody.ResolutionRenewCap), so the one-open index does not block the
+			// owner for ever; a new proposal starts a new 72 h with a real try. decided() first: a send that settled meanwhile settles as paid.
+			if done, err := decided(); done || err != nil {
+				return err
+			}
+			return end(custody.ResolutionExpired, "the successor was not active for 72 h: "+rc.Final)
 		}
 		if rc.Final != "" {
 			return refused("the gateway refused the cancel: " + rc.Final)

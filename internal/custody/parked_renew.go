@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -49,7 +50,13 @@ type ResolutionCancel struct {
 	Final   string // the refusal cannot be renewed: why
 	NoTrack bool   // first try only: the cancel track has no job yet (or the chain is Solana): use EnqueueCancel
 	Handed  bool   // EVM: the nonce was handed over to the drain (or was before): nothing to free, as EnqueueCancel answers ""
+	Expired bool   // the automatic renewal is over (ResolutionRenewCap after the resolution started); Final is the last refusal
 }
+
+// ResolutionRenewCap is how long after a resolution started its automatic renewals (the lag, signing failed twice) go on (PC1-fix3a). Then it ends
+// expired: the open resolution would otherwise block the owner (one open resolution per owner) for ever. The start's one real try is always allowed, and
+// a new proposal starts a new cap.
+const ResolutionRenewCap = 72 * time.Hour
 
 // Renewal cases.
 const (
@@ -210,6 +217,19 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner, fi
 		}
 	}
 
+	// the cap on the automatic renewal, checked where a renewal would be enqueued, in this transaction: never while a job is with the gateway, and never
+	// for a fully signed attempt (both followed above)
+	if !first {
+		var started time.Time
+		err := tx.QueryRow(ctx, `SELECT created_at FROM parked_resolutions WHERE chain = $1 AND owner_kind = $2 AND owner_id = $3 AND status = 'open'`,
+			s.Cfg.Chain, o.Kind, o.ID).Scan(&started)
+		if err != nil && !isNoRows(err) {
+			return ResolutionCancel{}, err
+		}
+		if err == nil && s.Now().Sub(started) >= ResolutionRenewCap {
+			return ResolutionCancel{Expired: true, Final: newest.why}, nil
+		}
+	}
 	var src *renewAttempt
 	for _, id := range order {
 		if byID[id].pastGateway > 0 {

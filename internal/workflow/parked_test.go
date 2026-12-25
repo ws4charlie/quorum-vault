@@ -117,6 +117,8 @@ func (o pkRun) run(t *testing.T) pkResult {
 		mu.Unlock()
 		rc := o.renew[k]
 		switch {
+		case rc.Expired:
+			rec("Renew:expired")
 		case rc.Handed:
 			rec("Renew:handed")
 		case rc.Wait:
@@ -417,11 +419,18 @@ func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 			custody.ResolutionSettled, []string{"First:b:" + n2, "Broadcast:" + n2}},
 		{"(ii) a restart after a1 expired and n2 signer_refused: b with n2's intent", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n3)}, jobs: map[string]string{n3: "done"}},
 			custody.ResolutionSettled, []string{"First:b:" + n3, "Broadcast:" + n3}},
-		{"the start waits for a job with the gateway, then follows it (one real try: the next calls are the loop's)", pkRun{first: []custody.ResolutionCancel{{Wait: true}},
-			renew: []custody.ResolutionCancel{rc(custody.RenewFollow, n2)}, jobs: map[string]string{n2: "done"}},
-			custody.ResolutionSettled, []string{"First:wait", "Renew:follow:" + n2, "Broadcast:" + n2}},
-		{"the start waits, then the gateway's answer is not the lag: refused", pkRun{first: []custody.ResolutionCancel{{Wait: true}}},
-			custody.ResolutionRefused, []string{"First:wait", "Renew:final"}},
+		{"the start waits for a job with the gateway, then follows it", pkRun{first: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewFollow, n2)}, jobs: map[string]string{n2: "done"}},
+			custody.ResolutionSettled, []string{"First:wait", "First:follow:" + n2, "Broadcast:" + n2}},
+		{"fix3a: a1 replay_cancel_claims with a sibling signing: Wait, then (still the real try) case b, settles", pkRun{first: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewB, n2)}, jobs: map[string]string{n2: "done"}},
+			custody.ResolutionSettled, []string{"First:wait", "First:b:" + n2, "Broadcast:" + n2}},
+		{"fix3a: the lag past 72 h: expired, no release", pkRun{jobs: map[string]string{a1: "rejected"}, renew: []custody.ResolutionCancel{{Expired: true, Final: "keyset_state: x, and the intent has expired"}}},
+			custody.ResolutionExpired, []string{"Renew:expired"}},
+		{"fix3a: the send settled at the cap: settled_as_paid", pkRun{jobs: map[string]string{a1: "rejected"}, owner: []string{"pending", "pending", "send_settled"},
+			renew: []custody.ResolutionCancel{{Expired: true, Final: "keyset_state: x, and the intent has expired"}}},
+			custody.ResolutionSettledAsPaid, []string{"Renew:expired"}},
+		{"fix3a: past 72 h with a job signing: waits, then follows the signed attempt and settles", pkRun{jobs: map[string]string{a1: "rejected", n2: "done"},
+			renew: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewFollow, n2)}},
+			custody.ResolutionSettled, []string{"Renew:wait", "Renew:follow:" + n2, "Broadcast:" + n2}},
 		{"the start's real try refused for good: refused, no loop", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n2)}, jobs: map[string]string{n2: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n3)}},
 			custody.ResolutionRefused, []string{"First:b:" + n2}},
 		{"claimed by a drain: refused, no loop", pkRun{jobs: map[string]string{a1: "drain"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},

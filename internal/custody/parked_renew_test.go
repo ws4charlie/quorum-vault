@@ -3,6 +3,7 @@ package custody
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -285,4 +286,96 @@ func TestParkedRenewalEVMHandedOver(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d cancel renewals asked for", n)
 	}
+}
+
+// fix3a: the start's real try waits while a sibling is still signing (a Wait enqueues nothing, so it is still the real try), and once the sibling is
+// refused the next first call is case b, even though the old refusal (replay_cancel_claims) would be Final in the loop.
+func TestParkedRenewalStartWaitsForASibling(t *testing.T) {
+	e := newRnEnv(t)
+	a1 := rnTrack + ":a1"
+	e.put(t, rnJob{a1, "rejected", cosClaimless}, rnJob{a1 + ".1", "signing", ""})
+	if rc := e.start(t); !rc.Wait {
+		t.Fatalf("with a sibling signing: %+v", rc)
+	}
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE sign_jobs SET status='rejected', reject_reason=$2 WHERE id=$1`, a1+".1", cosClaimless); err != nil {
+		t.Fatal(err)
+	}
+	rc := e.start(t)
+	if rc.Case != RenewB || rc.Job != rnTrack+":n2:a1" {
+		t.Fatalf("after the sibling is refused: %+v", rc)
+	}
+	e.copied(t, rc, a1, 2)
+}
+
+// capEnv is an owner (withdrawal w1) with an open resolution, the clock 73 h after it started.
+func newCapEnv(t *testing.T) (*rnEnv, *prEnv, string) {
+	pe := newPrEnv(t)
+	pe.withdrawal("w1", "broadcast", reasonRow1, false)
+	cid := pe.proposeApproved("withdrawal", "w1", "cap-1")
+	if out, err := pe.s.ApplyParkedRelease(pe.ctx, cid); err != nil || out != ParkedApplied {
+		t.Fatalf("apply: %s %v", out, err)
+	}
+	e := &rnEnv{woEnv: pe.woEnv, part: pe.part, o: Owner{Kind: "withdrawal", ID: "w1", PartitionID: pe.part}}
+	e.s.Now = func() time.Time { return time.Now().Add(ResolutionRenewCap + time.Hour) }
+	return e, pe, cid
+}
+
+// fix3a: the automatic renewal ends 72 h after the resolution started, where a renewal would be enqueued: never while a job is with the gateway, never
+// for a fully signed attempt; the start's real try is always allowed, and a new proposal starts again.
+func TestParkedRenewalCap(t *testing.T) {
+	a1 := rnTrack + ":a1"
+	t.Run("before the cap the lag is renewed", func(t *testing.T) {
+		e, _, _ := newCapEnv(t)
+		e.s.Now = time.Now
+		e.put(t, rnJob{a1, "rejected", cosRefused})
+		if rc := e.renew(t); rc.Case != RenewB || rc.Expired {
+			t.Fatalf("%+v", rc)
+		}
+	})
+	t.Run("past the cap with the lag: expired, the owner parked again; a new proposal is case b", func(t *testing.T) {
+		e, pe, cid := newCapEnv(t)
+		e.put(t, rnJob{a1, "rejected", cosRefused})
+		rc := e.renew(t)
+		if !rc.Expired || rc.Final != cosRefused || rc.Job != "" {
+			t.Fatalf("%+v", rc)
+		}
+		if n := e.count(`SELECT count(*) FROM sign_jobs WHERE starts_with(id, $1)`, rnTrack+":n"); n != 0 {
+			t.Fatalf("%d renewal jobs past the cap", n)
+		}
+		if err := e.s.EndResolution(e.ctx, cid, ResolutionExpired, "the successor was not active for 72 h: "+rc.Final); err != nil {
+			t.Fatal(err)
+		}
+		r := pe.reasonOf("withdrawals", "failure_reason", "w1")
+		if !strings.HasPrefix(r, reasonRow1) || !strings.Contains(r, "[resolution "+cid+" expired: the successor was not active for 72 h: "+cosRefused) {
+			t.Fatalf("the owner's reason: %q", r)
+		}
+		cid2 := pe.proposeApproved("withdrawal", "w1", "cap-2")
+		if out, err := pe.s.ApplyParkedRelease(pe.ctx, cid2); err != nil || out != ParkedApplied {
+			t.Fatalf("the new proposal's apply: %s %v", out, err)
+		}
+		if rc := e.start(t); rc.Case != RenewB || rc.Job != rnTrack+":n2:a1" {
+			t.Fatalf("the new resolution's real try: %+v", rc)
+		}
+	})
+	t.Run("past the cap with a job signing: waits", func(t *testing.T) {
+		e, _, _ := newCapEnv(t)
+		e.put(t, rnJob{a1, "rejected", cosRefused}, rnJob{a1 + ".1", "signing", ""})
+		if rc := e.renew(t); !rc.Wait || rc.Expired {
+			t.Fatalf("%+v", rc)
+		}
+	})
+	t.Run("past the cap with all inputs signed: followed", func(t *testing.T) {
+		e, _, _ := newCapEnv(t)
+		e.put(t, rnJob{a1, "rejected", cosRefused}, rnJob{rnTrack + ":n2:a1", "done", ""})
+		if rc := e.renew(t); rc.Case != RenewFollow || rc.Job != rnTrack+":n2:a1" || rc.Expired {
+			t.Fatalf("%+v", rc)
+		}
+	})
+	t.Run("past the cap, the start's real try is allowed", func(t *testing.T) {
+		e, _, _ := newCapEnv(t)
+		e.put(t, rnJob{a1, "rejected", cosRefused})
+		if rc := e.start(t); rc.Case != RenewB || rc.Expired {
+			t.Fatalf("%+v", rc)
+		}
+	})
 }

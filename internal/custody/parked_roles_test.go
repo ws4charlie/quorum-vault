@@ -2,10 +2,12 @@ package custody
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ws4charlie/quorum-vault/internal/change"
@@ -30,6 +32,16 @@ func TestParkedResolutionAsTheRealRoles(t *testing.T) {
 			}
 			e.owner(kind, "o1", status, reasonRow1)
 			table, col, _, _ := ownerTable(kind)
+			// fix3a: the grant on the five move tables is the reason and updated_at only: qv_core still cannot change their status (or anything else)
+			if kind != "withdrawal" && kind != OwnerKindBatch {
+				for _, set := range []string{"status = status", "chain = chain"} {
+					_, err := corePool.Exec(e.ctx, `UPDATE `+table+` SET `+set+` WHERE false`)
+					var pe *pgconn.PgError
+					if !errors.As(err, &pe) || pe.Code != "42501" {
+						t.Fatalf("qv_core: UPDATE %s SET %s: %v, want permission denied", table, set, err)
+					}
+				}
+			}
 
 			// qv_core: the proposal (the route; RequestParkedRelease reads the owner with its row lock)
 			e.s.Pool = corePool
