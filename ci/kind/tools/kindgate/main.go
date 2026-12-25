@@ -110,6 +110,8 @@ func main() {
 		err = backupSeal(args)
 	case "backup-open":
 		err = backupOpen(args)
+	case "gate-history":
+		err = gateHistory(args)
 	case "pause":
 		err = pauseCmd(args)
 	case "passkey-assert":

@@ -283,11 +283,12 @@ approvers gate-show > "$G/tmp/show.txt"   # not in $(...): the forwards it opens
 show="$(cat "$G/tmp/show.txt")"
 # a paused lane (kind-gate-pause) stays paused: the setting kept in force is the pause, made again from the lane's wallets (a new KID or wallet changes nothing)
 SETTING="$G/setting.json"
-if gs_paused; then
+# a database that shows the pause counts as the mark does: whatever became of the mark, only kind-gate-resume lifts a pause
+if gs_paused || "$G/kindgate" pause -show "$G/tmp/show.txt" -check any-paused 2> /dev/null; then
   gs_mark_paused
   "$G/kindgate" pause -show "$G/tmp/show.txt" -setting "$G/setting.json" -out "$G/setting.paused.json"; SETTING="$G/setting.paused.json"
   echo "PAUSED: this lane was stopped with kind-gate-pause: the Gate wallet signs nothing, and this run does not lift it (make kind-gate-resume does)" >&2
-fi
+else gs_own; fi
 want="$(jq -cS . "$SETTING")"
 if [ -s "$G/applied.json" ] && [ "$(jq -cS .setting "$G/applied.json")" = "$want" ] && \
    [ "$(sed -n 's/.*(next version \([0-9]*\)).*/\1/p' <<< "$show" | sort -u)" = "$(( $(jq .version "$G/applied.json") + 1 ))" ]; then

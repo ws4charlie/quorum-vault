@@ -5,17 +5,25 @@ package main
 // (an asset not listed has all three limits at 0). It is an ordinary signed version, so resume is one more version; `retired` is not used, it is for good.
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/ws4charlie/quorum-vault/internal/gateway"
+	"github.com/ws4charlie/quorum-vault/internal/partition"
 )
 
 const pausedKID = "kind-gate-paused"
@@ -29,12 +37,15 @@ func pausedKey() string {
 // shownSetting is one line of `qv-approvers gate-show` (gateway.GateSetting.Describe).
 type shownSetting struct {
 	DB      string
+	Version int64
 	Keys    []string
 	Wallets map[string]string // wallet id -> partition
 }
 
+func (s shownSetting) paused() bool { return len(s.Keys) == 1 && s.Keys[0] == pausedKID }
+
 var (
-	reShown  = regexp.MustCompile(`^(\S+)\s+version \d+, audience "[^"]*", keys (\S*), wallets (.*) \(next version \d+\)$`)
+	reShown  = regexp.MustCompile(`^(\S+)\s+version (\d+), audience "[^"]*", keys (\S*), wallets (.*) \(next version \d+\)$`)
 	reWallet = regexp.MustCompile(`^(\S+) \(([^()]+)\)$`)
 )
 
@@ -48,8 +59,9 @@ func parseShown(text string) ([]shownSetting, error) {
 		if m == nil {
 			return nil, fmt.Errorf("gate-show line not understood: %q", l)
 		}
-		s := shownSetting{DB: m[1], Keys: strings.Split(m[2], ","), Wallets: map[string]string{}}
-		for _, w := range strings.Split(m[3], ", ") {
+		s := shownSetting{DB: m[1], Keys: strings.Split(m[3], ","), Wallets: map[string]string{}}
+		s.Version, _ = strconv.ParseInt(m[2], 10, 64)
+		for _, w := range strings.Split(m[4], ", ") {
 			if w == "" {
 				continue
 			}
@@ -65,31 +77,42 @@ func parseShown(text string) ([]shownSetting, error) {
 }
 
 // pauseSetting is the pause of setting in: the same audience, clocks and retired kids, every wallet of in and of the databases, none with a limit, and the dead key.
-func pauseSetting(in gateway.GateSettingFile, shown []shownSetting) (gateway.GateSettingFile, error) {
-	out := in
+// A stop never fails on a disagreement: when the databases put one wallet on two partitions, or two wallets on one hot shard (the zone refuses such a setting), the
+// database with the highest version wins, and notes says what lost.
+func pauseSetting(in gateway.GateSettingFile, shown []shownSetting) (out gateway.GateSettingFile, notes []string, err error) {
+	out = in
 	out.Keys = []gateway.GateKeyFile{{KID: pausedKID, PublicKey: pausedKey()}}
-	wallets := map[string]string{}
-	add := func(id, part string) error {
-		if p, ok := wallets[id]; ok && p != part {
-			return fmt.Errorf("wallet %s is on %s and on %s", id, p, part)
-		}
-		wallets[id] = part
-		return nil
-	}
-	for _, s := range shown {
-		for id, p := range s.Wallets {
-			if err := add(id, p); err != nil {
-				return out, err
+	wallets, shards := map[string]string{}, map[string]string{} // wallet -> partition, hot shard -> wallet
+	add := func(from, id, part string) {
+		if p, ok := wallets[id]; ok {
+			if p != part {
+				notes = append(notes, fmt.Sprintf("%s has wallet %s on %s: the pause keeps it on %s, so %s is no longer Gate-governed there", from, id, part, p, part))
 			}
+			return
+		}
+		if other, ok := shards[shardOf(part)]; ok {
+			notes = append(notes, fmt.Sprintf("%s has wallet %s on %s, which is wallet %s's shard: the pause keeps only wallet %s", from, id, part, other, other))
+			return
+		}
+		wallets[id], shards[shardOf(part)] = part, id
+	}
+	dbs := append([]shownSetting(nil), shown...)
+	sort.SliceStable(dbs, func(i, j int) bool { return dbs[i].Version > dbs[j].Version })
+	for _, s := range dbs {
+		ids := make([]string, 0, len(s.Wallets))
+		for id := range s.Wallets {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			add(s.DB, id, s.Wallets[id])
 		}
 	}
-	for _, w := range in.Wallets {
-		if _, ok := wallets[w.WalletID]; !ok { // a wallet the databases know keeps the partition they have
-			wallets[w.WalletID] = w.Partition
-		}
+	for _, w := range in.Wallets { // a wallet the databases know keeps the partition they have
+		add("kind-gate's setting", w.WalletID, w.Partition)
 	}
 	if len(wallets) == 0 {
-		return out, errors.New("no Gate wallet: nothing to pause")
+		return out, notes, errors.New("no Gate wallet: nothing to pause")
 	}
 	ids := make([]string, 0, len(wallets))
 	for id := range wallets {
@@ -100,7 +123,15 @@ func pauseSetting(in gateway.GateSettingFile, shown []shownSetting) (gateway.Gat
 	for _, id := range ids {
 		out.Wallets = append(out.Wallets, gateway.GateWalletFile{WalletID: id, Partition: wallets[id]})
 	}
-	return out, nil
+	return out, notes, nil
+}
+
+// shardOf is what the zone allows one wallet per: the hot shard of a partition, whatever its asset.
+func shardOf(part string) string {
+	if k, err := partition.Parse(part); err == nil {
+		return string(k.ShardID())
+	}
+	return part
 }
 
 var guardNames = []string{"gateway", "cosigner-b", "cosigner-c"}
@@ -109,7 +140,7 @@ var guardNames = []string{"gateway", "cosigner-b", "cosigner-c"}
 func checkShown(shown []shownSetting, paused bool) error {
 	state := map[string]bool{}
 	for _, s := range shown {
-		state[s.DB] = len(s.Keys) == 1 && s.Keys[0] == pausedKID
+		state[s.DB] = s.paused()
 	}
 	var bad []string
 	for _, n := range guardNames {
@@ -123,35 +154,177 @@ func checkShown(shown []shownSetting, paused bool) error {
 	return nil
 }
 
-// unknownWallets are the wallets of the databases that in does not name (added by the console): applying in would drop them.
-func unknownWallets(in gateway.GateSettingFile, shown []shownSetting) []string {
-	known := map[string]bool{}
-	for _, w := range in.Wallets {
-		known[w.WalletID] = true
+// pastSetting is one row of a guard database's append-only gate_setting_changes: a whole signed setting, limits included. Envelope: it came as a console change.
+type pastSetting struct {
+	Version  int64           `json:"version"`
+	Setting  json.RawMessage `json:"setting"`
+	Envelope bool            `json:"envelope"`
+}
+
+// canonSetting is a setting in one form, to compare two: what is empty or in another order means the same.
+func canonSetting(b []byte) (string, error) {
+	var f gateway.GateSettingFile
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&f); err != nil {
+		return "", err
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, s := range shown {
-		for id := range s.Wallets {
-			if !known[id] && !seen[id] {
-				seen[id] = true
-				out = append(out, id)
+	return canonFile(f), nil
+}
+
+func canonFile(f gateway.GateSettingFile) string {
+	f.Keys = append([]gateway.GateKeyFile(nil), f.Keys...)
+	f.Retired = append([]string(nil), f.Retired...)
+	f.Wallets = append([]gateway.GateWalletFile{}, f.Wallets...)
+	sort.Slice(f.Keys, func(i, j int) bool { return f.Keys[i].KID < f.Keys[j].KID })
+	sort.Strings(f.Retired)
+	sort.Slice(f.Wallets, func(i, j int) bool { return f.Wallets[i].WalletID < f.Wallets[j].WalletID })
+	j, _ := json.Marshal(f)
+	return string(j)
+}
+
+// onlyOurs is the rule of resume: walking back from the newest row, a database has only pauses of kind-gate's own settings until one of those settings itself (or
+// the start: a cluster restored while paused). Anything else is a change somebody signed, before the pause or during it, and putting kind-gate's setting back would undo it.
+// own are the settings kind-gate has put in force on this cluster and the one it would put back. A pause of a wallet kind-gate did not make is not a pause of these.
+func onlyOurs(hist map[string][]pastSetting, own []gateway.GateSettingFile) error {
+	live, paused := map[string]bool{}, map[string]bool{}
+	for _, f := range own {
+		live[canonFile(f)] = true
+		p, _, err := pauseSetting(f, nil)
+		if err != nil {
+			return err
+		}
+		paused[canonFile(p)] = true
+	}
+	var bad []string
+	for _, n := range guardNames {
+		rows, ok := hist[n]
+		if !ok {
+			return fmt.Errorf("%s: its settings were not read", n)
+		}
+		for i := len(rows) - 1; i >= 0; i-- {
+			c, err := canonSetting(rows[i].Setting)
+			if err == nil && live[c] && !rows[i].Envelope {
+				break
+			}
+			if err != nil || !paused[c] || rows[i].Envelope {
+				bad = append(bad, fmt.Sprintf("%s version %d", n, rows[i].Version))
+				break
 			}
 		}
 	}
-	sort.Strings(out)
-	return out
+	if len(bad) > 0 {
+		return fmt.Errorf("the Gate setting was changed by something other than kind-gate and kind-gate-pause (%s)", strings.Join(bad, ", "))
+	}
+	return nil
 }
 
-// pauseCmd: pause -show FILE -setting S -out F writes the pause of S; -check paused|resumed fails unless all three databases show it; -known fails when a database
-// has a wallet that S does not name.
+// inForce fails unless the newest row of every database is exactly in.
+func inForce(hist map[string][]pastSetting, in gateway.GateSettingFile) error {
+	var bad []string
+	for _, n := range guardNames {
+		rows := hist[n]
+		if len(rows) > 0 {
+			if c, err := canonSetting(rows[len(rows)-1].Setting); err == nil && c == canonFile(in) {
+				continue
+			}
+		}
+		bad = append(bad, n)
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%s: kind-gate's setting is not the newest one", strings.Join(bad, ", "))
+	}
+	return nil
+}
+
+type dsnFlags []string
+
+func (d *dsnFlags) String() string     { return "" }
+func (d *dsnFlags) Set(s string) error { *d = append(*d, s); return nil }
+
+// gateHistory prints every signed Gate setting of the guard databases, as JSON by database name. Read only.
+func gateHistory(args []string) error {
+	fs := flag.NewFlagSet("gate-history", flag.ExitOnError)
+	var guards dsnFlags
+	fs.Var(&guards, "guard-dsn", "name=DSN of a guard database (repeat)")
+	fs.String("config", "", "ignored (qv-approvers takes it)")
+	fs.Parse(args)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out := map[string][]pastSetting{}
+	for _, g := range guards {
+		name, dsn, _ := strings.Cut(g, "=")
+		rows, err := readHistory(ctx, dsn)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		out[name] = rows
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
+func readHistory(ctx context.Context, dsn string) ([]pastSetting, error) {
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close(ctx)
+	rows, err := conn.Query(ctx, `SELECT version, setting, envelope IS NOT NULL FROM gate_setting_changes ORDER BY version, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []pastSetting{}
+	for rows.Next() {
+		var p pastSetting
+		var b []byte
+		if err := rows.Scan(&p.Version, &b, &p.Envelope); err != nil {
+			return nil, err
+		}
+		p.Setting = b
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// readOwn reads -own (one setting per line; a missing file is none) and adds in.
+func readOwn(path string, in gateway.GateSettingFile) ([]gateway.GateSettingFile, error) {
+	own := []gateway.GateSettingFile{in}
+	if path == "" {
+		return own, nil
+	}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return own, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		var f gateway.GateSettingFile
+		if err := json.Unmarshal([]byte(l), &f); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		own = append(own, f)
+	}
+	return own, nil
+}
+
+// pauseCmd: pause -show FILE -setting S -out F writes the pause of S; -check paused|resumed fails unless all three databases show it (any-paused: unless one does);
+// -history H -setting S -only-ours is the rule of resume, -history H -setting S -in-force fails unless S is the newest setting everywhere.
 func pauseCmd(args []string) error {
 	fs := flag.NewFlagSet("pause", flag.ExitOnError)
 	show := fs.String("show", "", "output of qv-approvers gate-show")
+	history := fs.String("history", "", "output of kindgate gate-history")
 	setting := fs.String("setting", "", "the setting kind-gate made (setting.json)")
+	own := fs.String("own", "", "the settings kind-gate put in force on this cluster, one per line")
 	out := fs.String("out", "", "write the pause of -setting here")
-	check := fs.String("check", "", "paused or resumed: what every database must show")
-	known := fs.Bool("known", false, "fail when a database governs a wallet -setting does not name")
+	check := fs.String("check", "", "paused, resumed or any-paused: what the databases must show")
+	ours := fs.Bool("only-ours", false, "fail when -history has a change that is neither kind-gate's setting nor its pause")
+	force := fs.Bool("in-force", false, "fail unless -setting is the newest setting of every database in -history")
 	fs.Parse(args)
 	var shown []shownSetting
 	if *show != "" {
@@ -163,23 +336,42 @@ func pauseCmd(args []string) error {
 			return err
 		}
 	}
-	if *check != "" {
-		if *check != "paused" && *check != "resumed" {
-			return fmt.Errorf("-check %q: want paused or resumed", *check)
-		}
+	switch *check {
+	case "":
+	case "paused", "resumed":
 		return checkShown(shown, *check == "paused")
+	case "any-paused":
+		for _, s := range shown {
+			if s.paused() {
+				return nil
+			}
+		}
+		return errors.New("no database shows the pause")
+	default:
+		return fmt.Errorf("-check %q: want paused, resumed or any-paused", *check)
 	}
 	var in gateway.GateSettingFile
 	if err := readJSON(*setting, &in); err != nil {
 		return err
 	}
-	if *known {
-		if u := unknownWallets(in, shown); len(u) > 0 {
-			return fmt.Errorf("the zone governs wallets kind-gate did not make (%s): the setting before the pause is not only kind-gate's", strings.Join(u, ", "))
+	if *ours || *force {
+		hist := map[string][]pastSetting{}
+		if err := readJSON(*history, &hist); err != nil {
+			return err
 		}
-		return nil
+		if *force {
+			return inForce(hist, in)
+		}
+		all, err := readOwn(*own, in)
+		if err != nil {
+			return err
+		}
+		return onlyOurs(hist, all)
 	}
-	p, err := pauseSetting(in, shown)
+	p, notes, err := pauseSetting(in, shown)
+	for _, n := range notes {
+		fmt.Fprintln(os.Stderr, "WARNING: the databases disagree:", n)
+	}
 	if err != nil {
 		return err
 	}

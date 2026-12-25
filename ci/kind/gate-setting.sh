@@ -21,9 +21,10 @@ guards_up() {
     guards+=(-guard-dsn "$name=postgres://$role@127.0.0.1:$port/$db?sslmode=verify-full&sslrootcert=$d/ca.crt&sslcert=$d/tls.crt&sslkey=$d/tls.key")
   done
 }
-approvers() { # CMD [FILE...]: qv-approvers with the Gate zone config and the guard databases of $GS_ONLY; the forwards it opened are closed after
-  local cmd="$1" n="${#PF_PIDS[@]}" rc=0 i; shift
-  if guards_up; then "$G/qv-approvers" "$cmd" -config "$G/signing.json" "${guards[@]}" "$@" || rc=$?; else rc=1; fi
+approvers() { with_guards "$G/qv-approvers" "$@"; }   # CMD [FILE...]
+with_guards() { # TOOL CMD [FILE...]: the tool with the Gate zone config and the guard databases of $GS_ONLY; the forwards it opened are closed after
+  local tool="$1" cmd="$2" n="${#PF_PIDS[@]}" rc=0 i; shift 2
+  if guards_up; then "$tool" "$cmd" -config "$G/signing.json" "${guards[@]}" "$@" || rc=$?; else rc=1; fi
   for ((i = n; i < ${#PF_PIDS[@]}; i++)); do kill "${PF_PIDS[$i]}" 2>/dev/null || true; rm -f "${PF_LOGS[$i]:?}"; done
   PF_PIDS=("${PF_PIDS[@]:0:$n}") PF_LOGS=("${PF_LOGS[@]:0:$n}")
   return $rc
@@ -50,6 +51,11 @@ gs_keep_of_cluster() { # the keep dir that holds the key of this work dir, if an
   done
 }
 gs_paused() { [ -e "$G/$GS_PAUSED" ] || { [ -n "${KEEP:-}" ] && [ -e "$KEEP/$GS_PAUSED" ]; }; }
+# gs_marked: every place that should hold the mark does (the work dir, and the keep dir that holds this cluster's key)
+gs_marked() { local kd; kd="$(gs_keep_of_cluster)"; [ -e "$G/$GS_PAUSED" ] && { [ -z "$kd" ] || [ -e "$kd/$GS_PAUSED" ]; }; }
+# gs_own: records setting.json as one that kind-gate put in force on this cluster, before it is applied. resume compares the databases' history with these
+GS_OWN=own-settings
+gs_own() { local s; s="$(jq -cS . "$G/setting.json")" && { grep -qxF -- "$s" "$G/$GS_OWN" 2>/dev/null || printf '%s\n' "$s" >> "$G/$GS_OWN"; }; }
 gs_mark_paused() {
   local kd; kd="$(gs_keep_of_cluster)"
   [ -e "$G/$GS_PAUSED" ] || ( umask 077; date -u +%Y-%m-%dT%H:%M:%SZ > "$G/$GS_PAUSED" ) || return 1

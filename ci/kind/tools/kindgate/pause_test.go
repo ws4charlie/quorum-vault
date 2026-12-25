@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestPauseSetting(t *testing.T) {
 		return s
 	}
 
-	p, err := pauseSetting(in, parse(line("gateway", live)))
+	p, _, err := pauseSetting(in, parse(line("gateway", live)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +58,7 @@ func TestPauseSetting(t *testing.T) {
 	if _, err := gatecred.NewConfig("qv-kind", map[string]ed25519.PublicKey{pausedKID: k}, 30*time.Second, 600*time.Second); err != nil {
 		t.Error(err)
 	}
-	if _, err := pauseSetting(gateway.GateSettingFile{}, nil); err == nil {
+	if _, _, err := pauseSetting(gateway.GateSettingFile{}, nil); err == nil {
 		t.Error("a pause with no wallet was made")
 	}
 
@@ -80,7 +81,105 @@ func TestPauseSetting(t *testing.T) {
 	if _, err := parseShown("gateway something else"); err == nil {
 		t.Error("a line that is not gate-show's was accepted")
 	}
-	if u := unknownWallets(in, parse(line("gateway", live))); len(u) != 1 || u[0] != "w2" {
-		t.Errorf("unknown wallets %v", u)
+}
+
+// item 3 of the review: a stop is made whatever the databases disagree on. The one with the highest version wins.
+func TestPauseSettingOnADisagreement(t *testing.T) {
+	part := func(n int) string { return fmt.Sprintf("qv-us/base/USDC/hot/omnibus/%d", n) }
+	in := gateway.GateSettingFile{Audience: "a", Wallets: []gateway.GateWalletFile{{WalletID: "w1", Partition: part(1)}}}
+	for name, c := range map[string]struct {
+		shown []shownSetting
+		want  string
+	}{
+		"one wallet, two partitions": {[]shownSetting{{DB: "gateway", Version: 3, Wallets: map[string]string{"w1": part(1)}},
+			{DB: "cosigner-b", Version: 5, Wallets: map[string]string{"w1": part(2)}}}, "w1=" + part(2)},
+		"two wallets, one shard": {[]shownSetting{{DB: "gateway", Version: 5, Wallets: map[string]string{"w2": part(1)}},
+			{DB: "cosigner-b", Version: 3, Wallets: map[string]string{"w1": part(1)}}}, "w2=" + part(1)},
+		"two assets of one shard": {[]shownSetting{{DB: "gateway", Version: 5, Wallets: map[string]string{"w2": "qv-us/base/ETH/hot/omnibus/1"}},
+			{DB: "cosigner-b", Version: 3, Wallets: map[string]string{"w1": part(1)}}}, "w2=qv-us/base/ETH/hot/omnibus/1"},
+	} {
+		p, notes, err := pauseSetting(in, c.shown)
+		if err != nil {
+			t.Errorf("%s: %v: nothing would be paused", name, err)
+			continue
+		}
+		var got []string
+		for _, w := range p.Wallets {
+			got = append(got, w.WalletID+"="+w.Partition)
+		}
+		if strings.Join(got, ",") != c.want || len(notes) == 0 {
+			t.Errorf("%s: %v with notes %v, want %s and a warning", name, got, notes, c.want)
+		}
+	}
+}
+
+// item 2: resume goes ahead only over kind-gate's own settings and their pauses.
+func TestOnlyOurs(t *testing.T) {
+	mk := func(kid, perDay string, wallets ...string) gateway.GateSettingFile {
+		f := gateway.GateSettingFile{Audience: "a", Keys: []gateway.GateKeyFile{{KID: kid, PublicKey: "k"}}}
+		for i, w := range wallets {
+			f.Wallets = append(f.Wallets, gateway.GateWalletFile{WalletID: w, Partition: fmt.Sprintf("qv-us/base/USDC/hot/omnibus/%d", i+1),
+				Limits: map[string]gateway.GateLimitFile{"USDC": {PerPayment: "5", PerHour: "5", PerDay: perDay}}})
+		}
+		return f
+	}
+	pause := func(f gateway.GateSettingFile) gateway.GateSettingFile {
+		p, _, err := pauseSetting(f, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	s, s0 := mk("k1", "100", "w1"), mk("k0", "100", "w1") // the setting to put back; an earlier one of kind-gate
+	p := pause(s)
+	limit, noKey, wallet := mk("k1", "999", "w1"), mk("k2", "100", "w1"), mk("k1", "100", "w1", "w2")
+	pLimit := pause(s)
+	pLimit.Wallets = append([]gateway.GateWalletFile(nil), limit.Wallets...)
+	type S = []gateway.GateSettingFile
+	for name, c := range map[string]struct {
+		b  S // cosigner-b's history; the other two have s, p
+		ok bool
+	}{
+		"kind-gate, pause":                      {S{s, p}, true},
+		"pause not applied here":                {S{s}, true},
+		"resume half done":                      {S{s, p, s}, true},
+		"paused twice":                          {S{s, p, p}, true},
+		"a new key by kind-gate while paused":   {S{s0, p}, true},
+		"restored while paused":                 {S{p}, true},
+		"a change kind-gate then overwrote":     {S{s, limit, s, p}, true},
+		"a limit changed before the pause":      {S{s, limit, p}, false},
+		"a key changed before the pause":        {S{s, noKey, p}, false},
+		"a wallet added before the pause":       {S{s, wallet, pause(wallet)}, false},
+		"a limit changed during the pause":      {S{s, p, pLimit}, false},
+		"the same, then kind-gate paused again": {S{s, p, limit, p}, false},
+	} {
+		h := map[string][]pastSetting{}
+		for n, l := range map[string]S{"gateway": {s, p}, "cosigner-b": c.b, "cosigner-c": {s, p}} {
+			h[n] = []pastSetting{}
+			for i, f := range l {
+				b, _ := json.Marshal(f)
+				h[n] = append(h[n], pastSetting{Version: int64(i + 1), Setting: b})
+			}
+		}
+		if err := onlyOurs(h, S{s, s0}); (err == nil) != c.ok {
+			t.Errorf("%s: %v, want ok %v", name, err, c.ok)
+		} else if err != nil && !strings.Contains(err.Error(), "cosigner-b version") {
+			t.Errorf("%s: %v does not name the database", name, err)
+		}
+	}
+	b, _ := json.Marshal(s)
+	h := map[string][]pastSetting{"gateway": {{Version: 1, Setting: b}}, "cosigner-b": {{Version: 1, Setting: b}}, "cosigner-c": {{Version: 1, Setting: b, Envelope: true}}}
+	if err := onlyOurs(h, S{s}); err == nil {
+		t.Error("a console change passed as kind-gate's")
+	}
+	if err := inForce(h, s); err != nil {
+		t.Error(err)
+	}
+	if err := inForce(h, limit); err == nil {
+		t.Error("another setting passed as the one in force")
+	}
+	delete(h, "gateway")
+	if err := onlyOurs(h, S{s}); err == nil {
+		t.Error("a database that was not read passed")
 	}
 }

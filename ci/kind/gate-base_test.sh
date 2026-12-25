@@ -6,7 +6,7 @@
 #     mark, a keep dir's mark, an unmarked mainnet-named key, and the cluster's annotation (a stub kubectl)
 #   - the limits' ceiling; kind-gate-forget; the refusals of pause and backup
 # The parts that need a node or real key shares: kindgate's Go tests (token checks, backup) and smoke/gate-base.sh.
-# The sections share nothing (each has its own cluster name and home), so they run at the same time:   gate-base_test.sh [interface|marks|cluster|base|keep]
+# The sections share nothing (each has its own cluster name and home), so they run at the same time:   gate-base_test.sh [interface|marks|cluster|base|keep|pause]
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root="$PWD"
@@ -14,7 +14,7 @@ sec="${1:-}"
 if [ -z "$sec" ]; then
   o="$(mktemp -d)"; trap 'rm -rf "${o:?}"' EXIT
   go build -o "$o/kindgate" ./ci/kind/tools/kindgate || { echo "gate-base_test: cannot build kindgate"; exit 1; }
-  pids=(); secs="interface marks cluster base keep"
+  pids=(); secs="interface marks cluster base keep pause"
   for s in $secs; do KINDGATE_BUILT="$o/kindgate" "$0" "$s" > "$o/$s" 2>&1 & pids+=("$!"); done
   rc=0; i=0
   for s in $secs; do wait "${pids[$i]}" || rc=1; i=$((i + 1)); cat "$o/$s"; done
@@ -185,6 +185,78 @@ echo "{}" > "$t/junk"; refused "check: not a backup" "not a kind-gate backup fil
 refused "restore: over a keep dir" "never writes over one" bk restore "$t/junk"
 [ ! -e "$t/b" ] && ok || no "a refused backup wrote its file"
 fi   # keep
+
+if [ "$sec" = pause ]; then
+# ---- pause.sh itself, against three fake guard databases (files with one signed setting per line, append-only as the real table) and a stub kubectl
+S1='{"audience":"qv","keys":[{"kid":"k1","public_key":"x"}],"wallets":[{"wallet_id":"w1","partition":"qv-us/base/USDC/hot/omnibus/1","limits":{"USDC":{"per_payment":"50000","per_hour":"500000","per_day":"1000000"}}}]}'
+bin="$t/bin"; db="$t/db"; mkdir -p "$bin" "$db"
+cat > "$bin/kubectl" <<'X'
+#!/usr/bin/env bash
+case " $* " in *" port-forward "*) echo "Forwarding from 127.0.0.1:5432 -> 5432"; exec sleep 300;; *" get secret "*) echo eA==;; esac
+X
+printf '#!/bin/sh\nexit 1\n' > "$bin/go"   # pause.sh then uses the tools in $G: these
+cat > "$t/approvers" <<'X'
+#!/usr/bin/env bash
+cmd="$1"; shift; dbs=() files=()
+while [ $# -gt 0 ]; do case "$1" in -config) shift 2;; -guard-dsn) dbs+=("${2%%=*}"); shift 2;; -setting) set_="$2"; shift 2;; -version) v="$2"; shift 2;; -out) out="$2"; shift 2;; -*) shift 2;; *) files+=("$1"); shift;; esac; done
+cur() { tail -1 "$FAKE_DB/$1" | jq .version; }
+case "$cmd" in
+  gate-show) for d in "${dbs[@]}"; do tail -1 "$FAKE_DB/$d" | jq -r --arg d "$d" '"\($d) version \(.version), audience \"\(.setting.audience)\", keys \([.setting.keys[].kid]|join(",")), wallets \([.setting.wallets[]|"\(.wallet_id) (\(.partition))"]|join(", ")) (next version \(.version+1))"'; done;;
+  gate-sign) jq -c --argjson v "$v" '{version:$v,setting:.,envelope:false}' "$set_" > "$out";;
+  gate-apply) for d in "${dbs[@]}"; do [ "$(jq .version "${files[0]}")" -gt "$(cur "$d")" ] || { echo "not higher" >&2; exit 1; }; jq -c . "${files[0]}" >> "$FAKE_DB/$d"; done;;
+esac
+X
+cat > "$t/kindgate-fake" <<X
+#!/usr/bin/env bash
+case "\$1" in passkey-assert) exit 0;; gate-history) for d in gateway cosigner-b cosigner-c; do jq -cs --arg d \$d '{(\$d):.}' "\$FAKE_DB/\$d"; done | jq -cs add;; *) exec "$t/kindgate" "\$@";; esac
+X
+chmod +x "$bin"/* "$t/approvers" "$t/kindgate-fake"
+dbs="gateway cosigner-b cosigner-c"
+lane() { clean; cp "$t/kindgate-fake" "$G/kindgate"; cp "$t/approvers" "$G/qv-approvers"; echo '{}' > "$G/signing.json"; echo "$S1" > "$G/setting.json"
+  keepdir base-stand-in; key "$KD/hot-main-1.json" $A; key "$G/hot-main-1.json" $A
+  for d in $dbs; do echo "$S1" | jq -c '{version:1,setting:.,envelope:false}' > "$db/$d"; done; }
+ps_() { PATH="$bin:$PATH" FAKE_DB="$db" "$@"; }
+put_db() { local f="$1" d; shift; for d in ${*:-$dbs}; do tail -1 "$db/$d" | jq -c "{version:(.version+1),setting:(.setting|$f),envelope:true}" >> "$db/$d"; done; }   # a change signed in the console
+state() { local d; for d in $dbs; do tail -1 "$db/$d" | jq -r '.setting.keys[0].kid'; done | sort -u | tr '\n' ' '; }
+is() { [ "$2" = "$3" ] && ok || no "$1: '$2', want '$3'"; }
+marked() { [ -e "$G/paused" ] && [ -e "$KD/paused" ] && echo yes || echo no; }
+
+lane; says "pause" "PAUSED: the gateway and both cosigners" ps_ ci/kind/pause.sh pause; is "pause: databases" "$(state)" "kind-gate-paused "; is "pause: marks" "$(marked)" yes
+says "resume" "RESUMED:" ps_ ci/kind/pause.sh resume; is "resume: databases" "$(state)" "k1 "; is "resume: marks" "$(marked)" no
+says "a second resume" "nothing to resume" ps_ ci/kind/pause.sh resume
+
+# 1. a pause that starts while a resume is finishing: the test is that resume. It holds the lock until the pause has marked, applied and waits, then resumes and removes the marks
+ps_ ci/kind/pause.sh pause > /dev/null 2>&1
+mkdir "$G/lock"; echo $$ > "$G/lock/pid"
+ps_ ci/kind/pause.sh pause > "$t/race" 2>&1 & pp=$!
+until grep -q "holds .*; waiting" "$t/race" || ! kill -0 $pp 2>/dev/null; do sleep 0.1; done
+for d in $dbs; do jq -cn --argjson s "$S1" --argjson v "$(($(tail -1 "$db/$d" | jq .version) + 1))" '{version:$v,setting:$s,envelope:false}' >> "$db/$d"; done
+rm -f "${G:?}/paused" "${KD:?}/paused"; rm -rf "${G:?}/lock"
+wait $pp; grep -q "^PAUSED:" "$t/race" && ok || no "race: $(tail -3 "$t/race")"
+is "race: databases" "$(state)" "kind-gate-paused "; is "race: the marks are back" "$(marked)" yes
+# the mark cannot be written: paused all the same, but never reported as PAUSED
+lane; chmod 500 "$KD"; refused "no mark" "could not be written" ps_ ci/kind/pause.sh pause; chmod 700 "$KD"; is "no mark: databases" "$(state)" "kind-gate-paused "
+grep -q "^PAUSED:" <<< "$(tail -5 "$t/all-output")" && no "no mark: said PAUSED" || ok
+
+# 2. a change somebody signed is never undone silently
+for c in 'limit before|.wallets[0].limits.USDC.per_day="5"|' 'key before|.keys[0].kid="k9"|' 'limit during||.wallets[0].limits={"USDC":{"per_payment":"1","per_hour":"1","per_day":"1"}}'; do
+  IFS='|' read -r name before during <<< "$c"; lane
+  [ -z "$before" ] || put_db "$before"; says "$name: pause" "PAUSED:" ps_ ci/kind/pause.sh pause; [ -z "$during" ] || put_db "$during"
+  refused "$name: resume" "NOT RESUMED, still paused" ps_ ci/kind/pause.sh resume; is "$name: databases" "$(state)" "kind-gate-paused "; is "$name: marks" "$(marked)" yes
+done
+says "DROP_CHANGES" "RESUMED:" env DROP_CHANGES=1 PATH="$bin:$PATH" FAKE_DB="$db" make -s kind-gate-resume; is "DROP_CHANGES: databases" "$(state)" "k1 "
+# half-applied, then run again: a pause that reached only the gateway, a resume that reached only the gateway
+lane; ps_ ci/kind/pause.sh pause > /dev/null 2>&1; for d in cosigner-b cosigner-c; do sed -i.bak '$d' "$db/$d"; done
+says "half a pause, again" "PAUSED:" ps_ ci/kind/pause.sh pause; is "half a pause: databases" "$(state)" "kind-gate-paused "
+jq -cn --argjson s "$S1" --argjson v "$(($(tail -1 "$db/gateway" | jq .version) + 1))" '{version:$v,setting:$s,envelope:false}' >> "$db/gateway"
+says "half a resume, again" "RESUMED:" ps_ ci/kind/pause.sh resume; is "half a resume: databases" "$(state)" "k1 "
+
+# 3. the databases disagree about a wallet's partition: a stop is made, with a warning; resume refuses
+lane; put_db '.wallets[0].partition="qv-us/base/USDC/hot/omnibus/2"' cosigner-b
+says "disagreement: pause" "WARNING: the databases disagree" ps_ ci/kind/pause.sh pause; is "disagreement: databases" "$(state)" "kind-gate-paused "
+is "disagreement: the highest version's partition" "$(for d in $dbs; do tail -1 "$db/$d" | jq -r '.setting.wallets[].partition'; done | sort -u)" qv-us/base/USDC/hot/omnibus/2
+refused "disagreement: resume" "NOT RESUMED, still paused" ps_ ci/kind/pause.sh resume
+fi   # pause
 
 grep -q SECRETKEY "$t/all-output" && no "an output carries the URL's secret" || ok
 grep -q "a long passphrase" "$t/all-output" && no "an output carries the passphrase" || ok
