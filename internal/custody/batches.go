@@ -772,13 +772,22 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 		if b.Status == BatchBroadcast {
 			return nil
 		}
+		var refusals []string
 		if b.Status == BatchSigning {
-			if refused { // a refusal is decided only once every input's job is: the retry keeps its reason and flag (btcSiblingSigning)
+			// Every refused input counts, not only the first one the caller saw (groupStatus): the batch is refused unless every refusal was for
+			// another fee-cap change, and a member named by any input's refusal is parked.
+			if refusals, err = trackRefusals(ctx, tx, b.Owner()); err != nil {
+				return err
+			}
+			if refused || len(refusals) > 0 { // a refusal is decided only once every input's job is: the retry keeps its reason and flag (btcSiblingSigning)
 				if waiting, err := s.btcSiblingSigning(ctx, tx, b.Owner()); err != nil {
 					return err
 				} else if waiting {
 					return ErrSiblingSigning
 				}
+			}
+			if !allFeeCapsReasons(refusals) {
+				refused = true
 			}
 			released, err := s.releaseIfUnsignedTx(ctx, tx, b.Owner())
 			if err != nil || !released {
@@ -786,23 +795,47 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 			}
 		}
 		done = true
-		return s.discardLocked(ctx, tx, b, reason, refused, log)
+		return s.discardLocked(ctx, tx, b, reason, refusals, refused, log)
 	})
 	return done, err
 }
 
-// discardLocked returns the members of a locked batch (whose coins are already released, or never were taken) to the queue.
-func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason string, refused bool, log *slog.Logger) error {
+// trackRefusals reads the reason of every refused sign job of an owner's send track, input 0 first.
+func trackRefusals(ctx context.Context, tx pgx.Tx, o Owner) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT COALESCE(reject_reason, '') FROM sign_jobs WHERE starts_with(id, $1) AND status=$2 ORDER BY id`,
+		string(OwnerTrack(o))+":", signjob.StatusRejected)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// allFeeCapsReasons reports whether every refusal (none counts as all) was only for another fee-cap change.
+func allFeeCapsReasons(reasons []string) bool {
+	for _, r := range reasons {
+		if !IsFeeCapsRefusal(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// discardLocked returns the members of a locked batch (whose coins are already released, or never were taken) to the queue. refusals are the
+// reasons of every refused input (trackRefusals): a member named by any of them, or by reason, is parked with the reason that names it.
+func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason string, refusals []string, refused bool, log *slog.Logger) error {
 	bb, _ := s.Chain.(chain.BatchBuilder)
 	items, err := batchItems(ctx, tx, b.ID)
 	if err != nil {
 		return err
 	}
-	named := map[string]bool{}
+	named := map[string]string{} // member -> the refusal that names it
 	if refused {
 		for _, it := range items {
-			if strings.Contains(reason, "withdrawal "+it.WithdrawalID+":") || strings.Contains(reason, "withdrawal "+it.WithdrawalID+" ") {
-				named[it.WithdrawalID] = true
+			for _, r := range append([]string{reason}, refusals...) {
+				if strings.Contains(r, "withdrawal "+it.WithdrawalID+":") || strings.Contains(r, "withdrawal "+it.WithdrawalID+" ") {
+					named[it.WithdrawalID] = r
+					break
+				}
 			}
 		}
 	}
@@ -818,8 +851,8 @@ func (s *Service) discardLocked(ctx context.Context, tx pgx.Tx, b Batch, reason 
 		}
 		park := ""
 		switch {
-		case named[it.WithdrawalID]:
-			park = "the signing zone refused it: " + reason
+		case named[it.WithdrawalID] != "":
+			park = "the signing zone refused it: " + named[it.WithdrawalID]
 		case refused && len(named) == 0:
 			refusals++
 			if refusals >= refusalsToPark {
@@ -890,7 +923,7 @@ func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *
 		default:
 			return ErrBatchLocked
 		}
-		return s.discardLocked(ctx, tx, b, "withdrawal "+id+" was cancelled", false, log)
+		return s.discardLocked(ctx, tx, b, "withdrawal "+id+" was cancelled", nil, false, log)
 	})
 	if err != nil {
 		return err
@@ -912,14 +945,14 @@ func (s *Service) CancelBatch(ctx context.Context, id string, log *slog.Logger) 
 		}
 		switch b.Status {
 		case BatchSealed:
-			return s.discardLocked(ctx, tx, b, "cancelled by an operator", false, log)
+			return s.discardLocked(ctx, tx, b, "cancelled by an operator", nil, false, log)
 		case BatchSigning:
 			released, err := s.releaseIfUnsignedTx(ctx, tx, b.Owner())
 			if err != nil {
 				return err
 			}
 			if released {
-				return s.discardLocked(ctx, tx, b, "cancelled by an operator", false, log)
+				return s.discardLocked(ctx, tx, b, "cancelled by an operator", nil, false, log)
 			}
 		case BatchBroadcast:
 		default:
