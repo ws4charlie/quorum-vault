@@ -122,6 +122,9 @@ func (s *Service) Reconcile(ctx context.Context) (Report, error) {
 	if err := s.writeoffVerdictCheck(ctx, &rep); err != nil {
 		return rep, err
 	}
+	if err := s.parkedVerdictCheck(ctx, &rep); err != nil {
+		return rep, err
+	}
 
 	// Clearing residuals: Bitcoin books a sweep and a move at broadcast, so the clearing accounts hold exactly what is broadcast and not settled.
 	var open int

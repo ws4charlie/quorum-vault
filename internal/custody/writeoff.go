@@ -353,7 +353,8 @@ func readVerdict(ctx context.Context, q interface {
 	return v, err
 }
 
-// checkVerdict verifies the zone's signature over the stored verdict (change.VerifyVerdict) with the change's own org, id and hash, and checks what the
+// checkVerdict verifies the zone's signature over the stored verdict (change.VerifyVerdict) with the change's own org, id and hash (a parked_release under
+// its own prefix and with its payload's action), and checks what the
 // verdict says against the change: a verified one names at least two distinct approvers of the change, none of them its requester.
 func (s *Service) checkVerdict(c Change, v storedVerdict) error {
 	if v.at == nil || v.kid == nil || v.sig == nil {
@@ -363,8 +364,15 @@ func (s *Service) checkVerdict(c Change, v storedVerdict) error {
 		return errors.New("the zone markers say neither verified nor refused (or both)")
 	}
 	ok := v.zoneAt != nil
-	if err := change.VerifyVerdict(s.Cfg.WriteoffVerdictKeys, *v.kid, v.sig, change.Verdict{Org: c.Org, ChangeID: c.ID, ChangeHash: c.Hash[:], OK: ok,
-		Operators: v.operators, VerifiedAt: *v.at}); err != nil {
+	want := change.Verdict{Org: c.Org, ChangeID: c.ID, ChangeHash: c.Hash[:], OK: ok, Operators: v.operators, VerifiedAt: *v.at}
+	if c.Kind == change.KindParkedRelease { // its own prefix, and the action it was approved for (PC1)
+		r, err := change.ParseParkedRelease(c.Payload)
+		if err != nil {
+			return fmt.Errorf("the change's payload: %w", err)
+		}
+		want = change.ParkedVerdict(c.Org, c.ID, c.Hash[:], ok, v.operators, *v.at, r.Action)
+	}
+	if err := change.VerifyVerdict(s.Cfg.WriteoffVerdictKeys, *v.kid, v.sig, want); err != nil {
 		return err
 	}
 	if !ok {
@@ -387,7 +395,7 @@ func (s *Service) checkVerdict(c Change, v storedVerdict) error {
 		seen[o] = true
 	}
 	if len(seen) < 2 {
-		return fmt.Errorf("the verdict counts %d operators, a write-off needs 2", len(seen))
+		return fmt.Errorf("the verdict counts %d operators, a %s change needs 2", len(seen), c.Kind)
 	}
 	return nil
 }
