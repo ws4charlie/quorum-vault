@@ -29,6 +29,7 @@ type abChain struct {
 	failApply            bool
 	part                 string           // the partition of the release cancel
 	gone                 map[string]error // BatchGone's answer per batch (PC0's proof for the batches a member was resent from); missing: gone
+	onPlan               func()           // runs in PlanAbandonReservation: between the third check and the release's transaction
 }
 
 // option C: the claim release of the abandoned owner's intent (counted)
@@ -63,6 +64,9 @@ func (c *abChain) RecheckAbandon(context.Context, chain.AbandonQuery, chain.Aban
 }
 func (c *abChain) PlanAbandonReservation(context.Context, chain.AbandonQuery, chain.AbandonEvidence) (chain.AbandonPlan, error) {
 	c.calls["plan"]++
+	if c.onPlan != nil {
+		c.onPlan()
+	}
 	return chain.AbandonPlan{Inputs: []chain.AbandonInput{{Outpoint: "aa:0", Action: chain.AbandonSpentForeign, Spender: c.ev.Spender}}}, c.plan
 }
 func (c *abChain) ApplyAbandonReservation(ctx context.Context, tx pgx.Tx, _ chain.AbandonQuery, _ chain.AbandonEvidence, _ chain.AbandonPlan, changeID string) error {
@@ -383,6 +387,28 @@ func TestParkedAbandonRefusals(t *testing.T) {
 	})
 }
 
+// PC2-fix1b P3-1: the versions re-read under the owner's lock are compared with the ones the plan was made from: a change between (here a
+// new attempt, already ended) waits, nothing applied; the next run proves again and releases.
+func TestParkedAbandonVersionsChangedBeforeTheRelease(t *testing.T) {
+	e := newAbEnv(t)
+	e.signJob("wd:w1:a1.0", "failed")
+	cid := e.approved("k1")
+	if out, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || out != ParkedApplied {
+		t.Fatalf("apply: %s %v", out, err)
+	}
+	e.c.onPlan = func() {
+		e.signJob("wd:w1:a2.0", "failed")
+	}
+	out, err := e.s.ReleaseAbandon(e.ctx, cid)
+	if err != nil || out.Status != AbandonWait || !strings.Contains(out.Why, "versions changed") || len(e.c.applied) != 0 || e.holdStatus() != "pending" {
+		t.Fatalf("versions changed under the lock: %+v %v (applied %v, hold %s)", out, err, e.c.applied, e.holdStatus())
+	}
+	e.c.onPlan = nil
+	if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != ResolutionAbandoned || len(e.c.applied) != 1 {
+		t.Fatalf("the next run: %+v %v", out, err)
+	}
+}
+
 // signJob writes a sign job of the withdrawal's partition with the status.
 func (e *abEnv) signJob(id, status string) {
 	e.t.Helper()
@@ -597,4 +623,137 @@ func (s *Service) mustWdStatus(t *testing.T, id string) string {
 		t.Fatal(err)
 	}
 	return st
+}
+
+// PC2-fix1b (spec): the enumeration. For every owner kind and both parked reasons, over the owner's send and cancel track states and every answer of
+// the prover: the owner ends and its hold (a withdrawal's) is voided ONLY when no job is pending or signing and the prover names S at depth (of no owner
+// of ours, or of another owner of ours); never while a job is with the gateway, whether the job is there at the proposal or arrives after the approval.
+// Table-driven over the custody fake prover on the Bitcoin core: each prover's own chain answers (BTC, EVM, Solana) are tested in its package.
+func TestParkedAbandonEnumeration(t *testing.T) {
+	type answer struct {
+		name  string
+		err   error
+		job   string // SpenderJob: S is another owner's
+		named bool   // S named at depth: the abandon may end the owner
+	}
+	answers := []answer{
+		{"S of no owner of ours at depth", nil, "", true},
+		{"S of another owner of ours at depth", nil, "sweep:x9:a1.0", true},
+		{"S below depth", fmt.Errorf("%w: 1 of 3 confirmations", chain.ErrAbandonWait), "", false},
+		{"refused", fmt.Errorf("%w: no transaction spends it", chain.ErrAbandonRefused), "", false},
+		{"ours", &chain.AbandonOursError{TxID: "s1", Version: "wd:o:a1"}, "", false},
+		{"the common input unspent (cancel)", fmt.Errorf("%w: unspent", chain.ErrAbandonCancel), "", false},
+		{"node down", fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable), "", false},
+	}
+	states := []string{"", "done", "failed", "pending", "signing"}
+	live := func(s string) bool { return s == "pending" || s == "signing" }
+	for _, kind := range change.ParkedOwnerKinds {
+		t.Run(kind, func(t *testing.T) {
+			e := &abEnv{prEnv: newPrEnv(t), c: &abChain{calls: map[string]int{}, gone: map[string]error{}}}
+			e.s.Chain = e.c
+			e.c.part = e.part
+			n := 0
+			for _, reason := range []string{reasonRow1, reasonRow2} {
+				for _, send := range states {
+					for _, cancel := range []string{"", "done", "pending"} {
+						for _, late := range []bool{false, true} { // late: the live job arrives after the approval, before apply
+							for _, a := range answers {
+								if (live(send) || live(cancel)) && !a.named {
+									continue // with a job live the prover is not the deciding part: only the answer that would end the owner is tried
+								}
+								if late && !(live(send) || live(cancel)) {
+									continue
+								}
+								n++
+								id := fmt.Sprintf("o%d", n)
+								name := fmt.Sprintf("%s/send=%q/cancel=%q/late=%v/%s", reason[:20], send, cancel, late, a.name)
+								status := "broadcast"
+								if kind == OwnerKindBatch {
+									status = "signing"
+								}
+								e.owner(kind, id, status, reason)
+								hold := "wd-hold:" + id
+								if kind == "withdrawal" {
+									if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+										return e.s.Led.Hold(e.ctx, tx, ledger.HoldReq{ID: hold, Account: custAcct("c1", e.s.Cfg.Chain, btc.Native), CounterAccount: wdAcct(e.s.Cfg.Chain, btc.Native),
+											Amount: big.NewInt(10), Metadata: map[string]any{"withdrawal": id}})
+									}); err != nil {
+										t.Fatal(err)
+									}
+								}
+								o := Owner{Kind: kind, ID: id}
+								job := func(track Track, st string) {
+									if st == "" {
+										return
+									}
+									if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status) VALUES ($1, $2, '1/0', $3, $4::jsonb, '\x01', '{}', $5)`,
+										string(track)+":a1.0", e.part, e.s.Cfg.Chain, fmt.Sprintf(`{"ID":%q}`, id), st); err != nil {
+										t.Fatal(err)
+									}
+								}
+								jobs := func() { job(OwnerTrack(o), send); job(CancelTrack(o), cancel) }
+								if !late {
+									jobs()
+								}
+								e.c.prove, e.c.recheck, e.c.plan = a.err, a.err, nil
+								e.c.ev = chain.AbandonEvidence{Spender: "s-" + id, Block: "b1", Height: 4990, Consumed: "aa:0", SpenderJob: a.job}
+								ended := false
+								code, out := e.post(kind, id, "abandon", "k-"+id, map[string]any{"note": "INC-11: S found", "incident": "INC-11 stolen hot key"})
+								if code == 201 {
+									cid := out["change"].(string)
+									pk := &pkEnv{woEnv: e.woEnv, change: cid}
+									pk.approve("bob", "carol")
+									ops := []string{"bob", "carol"}
+									pk.mark(true, ops, time.Now().UTC().Truncate(time.Second), e.vkey, func(c Change, at time.Time) change.Verdict {
+										return change.ParkedVerdict(c.Org, c.ID, c.Hash[:], true, ops, at, change.ParkedActionAbandon)
+									})
+									if late {
+										jobs()
+									}
+									if res, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil {
+										t.Fatalf("%s: apply: %v", name, err)
+									} else if res == ParkedApplied {
+										if ro, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil {
+											t.Fatalf("%s: release: %v", name, err)
+										} else {
+											ended = ro.Status == ResolutionAbandoned
+										}
+									}
+								}
+								want := a.named && !live(send) && !live(cancel)
+								if ended != want {
+									t.Fatalf("%s: ended %v, want %v (propose %d %v)", name, ended, want, code, out)
+								}
+								table, _, _, _ := ownerTable(kind)
+								var st string
+								if err := e.s.Pool.QueryRow(e.ctx, `SELECT status FROM `+table+` WHERE id=$1`, id).Scan(&st); err != nil {
+									t.Fatal(err)
+								}
+								terminal := false
+								for _, x := range ownerSpecs[kind].terminal {
+									terminal = terminal || x == st
+								}
+								if terminal != want {
+									t.Fatalf("%s: the owner is %s (terminal %v), want terminal %v", name, st, terminal, want)
+								}
+								if kind == "withdrawal" {
+									var hs string
+									_ = e.s.Pool.QueryRow(e.ctx, `SELECT status FROM ledger_holds WHERE id=$1`, hold).Scan(&hs)
+									if (hs == "voided") != want {
+										t.Fatalf("%s: the hold is %s, want voided %v", name, hs, want)
+									}
+								}
+								if !terminal { // the kinds other than withdrawal and batch allow one open owner per partition: end this one before the next case
+									if _, err := e.s.Pool.Exec(e.ctx, `UPDATE `+table+` SET status=$2 WHERE id=$1`, id, ownerSpecs[kind].terminal[0]); err != nil {
+										t.Fatal(err)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			t.Logf("%s: %d cases", kind, n)
+		})
+	}
 }

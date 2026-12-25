@@ -47,6 +47,7 @@ Use abandon only when a cancel cannot free anything because a transaction **S** 
 
 1. **Propose**: `POST /v2/parked/{owner_kind}/{id}/abandon {"note": "...", "incident": "INC-..."}`. The core finds S and puts the proof in the change (`proof.spender`, `proof.block`, `proof.height`, `proof.consumed`, and `proof.spender_owner` when S is another owner's transaction of ours). `incident` (128 characters) is required when S is of no owner of ours: the input is then a loss, written off later with VW1.
    - `503 chain_unavailable` with `from`: the node could not answer, or the scan stopped at a bound (144 blocks without a hint). Call again with `"from": <from>`, or give the hint `"spender": "<txid>", "block": "<hash>"` (checked by the same rules, never trusted alone).
+   - Solana: the proof walks the last 5000 transactions of the nonce account; an S older than that is refused (409), and a hint does not extend the walk. Looking up an older S is not built.
    - `409 not yet`: S is below the safe depth, or a job of the owner is still with the gateway. Wait.
    - `409 ours: settle as <txid> (attempt <id>)`: S is the owner's **own** transaction. See below.
 2. **Approvers check S on an independent node** before approving: that `proof.spender` is in `proof.block` at `proof.height`, spends `proof.consumed`, and is not one of ours unless `proof.spender_owner` says so. The zone verifies the approvals as for a cancel.

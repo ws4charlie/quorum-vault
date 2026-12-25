@@ -189,6 +189,48 @@ func TestAbandonProofBTC(t *testing.T) {
 			t.Fatalf("a mined R: %v", err)
 		}
 	})
+	t.Run("S in the funding block itself: found (PC2-fix1b P3-3)", func(t *testing.T) {
+		e := &abEnv{wEnv: newWEnv(t), ctx: context.Background()}
+		f1, f2 := e.fund(100_000), e.fund(100_000)
+		u, err := e.build("w1", 150_000, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, in := range e.payload(u).Inputs {
+			e.ins = append(e.ins, opOf(in))
+		}
+		e.q = chain.AbandonQuery{OwnerKind: "withdrawal", OwnerID: "w1", PartitionID: wPart, IntentID: "w1",
+			Versions: []chain.AbandonVersion{{ID: "wd:w1:a1", Track: "wd:w1", Payloads: [][]byte{u.Payload, u.Payload}, MayExist: true}}}
+		txid, vout, _ := splitOutpoint(e.ins[0])
+		e.node.mu.Lock()
+		e.node.spent[e.ins[0]] = true
+		e.node.mu.Unlock()
+		e.node.mineTx(Tx{Txid: f1}, Tx{Txid: f2}, Tx{Txid: "s-same", Vin: []Vin{{Txid: txid, Vout: uint32(vout)}}}) // the fundings and S in one block
+		for i := 0; i < depth(e); i++ {
+			e.node.mineTx()
+		}
+		e.sync()
+		if ev, err := e.prove(t); err != nil || ev.Spender != "s-same" {
+			t.Fatalf("%+v %v", ev, err)
+		}
+	})
+	t.Run("fundingFrom: at or below the funding block, never negative", func(t *testing.T) {
+		if fundingFrom(10, 3) != 8 || fundingFrom(10, 11) != 0 || fundingFrom(10, 12) != 0 {
+			t.Fatal(fundingFrom(10, 3), fundingFrom(10, 11), fundingFrom(10, 12))
+		}
+	})
+	t.Run("S is a recorded attempt of THIS owner that no version builds: ours, never 'another owner's' (PC2-fix1b P3-2)", func(t *testing.T) {
+		e := newAbEnv(t)
+		if _, err := e.a.pool.Exec(e.ctx, `INSERT INTO btc_attempts (chain, txid, owner_kind, owner_id, kind, payload, fee) VALUES ($1,'s-self','withdrawal','w1','send','{}'::jsonb,1000)`,
+			e.a.cfg.Chain); err != nil {
+			t.Fatal(err)
+		}
+		e.spend("s-self", depth(e), e.ins[0])
+		var oe *chain.AbandonOursError
+		if ev, err := e.prove(t); !errors.As(err, &oe) || oe.TxID != "s-self" {
+			t.Fatalf("this owner's attempt: %+v %v", ev, err)
+		}
+	})
 	t.Run("S is another owner's transaction: named with its job, no incident needed", func(t *testing.T) {
 		e := newAbEnv(t)
 		// another owner's attempt that spends the common input
@@ -320,6 +362,52 @@ func TestAbandonReservationBTC(t *testing.T) {
 	}
 	if e.count("available") != 0 {
 		t.Fatalf("an input became available")
+	}
+}
+
+// PC2-fix1b P2-1: an input of the owner held as claimed/<its own intent> (an earlier version's input, freed and held by HoldClaimed) that S spent is the
+// owner's: quarantined with the abandon record. The neighbour: the same row claimed under ANOTHER intent is left alone.
+func TestAbandonReservationBTCClaimedInput(t *testing.T) {
+	for _, c := range []struct {
+		name, intent string
+		mine         bool
+	}{{"claimed under the owner's own intent: quarantined", "w1", true}, {"claimed under another intent: left alone", "i-other", false}} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newAbEnv(t)
+			e.spend("s1", depth(e), e.ins[0])
+			ev, err := e.prove(t)
+			if err != nil {
+				t.Fatal(err)
+			}
+			txid, vout, _ := splitOutpoint(e.ins[0])
+			if _, err := e.a.pool.Exec(e.ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$3, owner_id=$4 WHERE txid=$1 AND vout=$2`, txid, vout, OwnerKindClaimed, c.intent); err != nil {
+				t.Fatal(err)
+			}
+			p, err := e.a.PlanAbandonReservation(e.ctx, e.q, ev)
+			if err != nil || p.Inputs[0].Action != chain.AbandonSpentForeign {
+				t.Fatalf("plan %+v %v", p, err)
+			}
+			tx, err := e.a.pool.Begin(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.a.ApplyAbandonReservation(e.ctx, tx, e.q, ev, p, "chg-1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.Commit(e.ctx); err != nil {
+				t.Fatal(err)
+			}
+			var st, k, id string
+			var diffs int
+			e.a.pool.QueryRow(e.ctx, `SELECT status, COALESCE(owner_kind,''), COALESCE(owner_id,'') FROM btc_utxos WHERE txid=$1 AND vout=$2`, txid, vout).Scan(&st, &k, &id)
+			e.a.pool.QueryRow(e.ctx, `SELECT count(*) FROM btc_books_chain_diffs WHERE outpoint=$1 AND source='abandon'`, e.ins[0]).Scan(&diffs)
+			if c.mine && (st != "quarantined" || diffs != 1) {
+				t.Fatalf("own intent's claimed input S spent: %s/%s/%s, %d abandon records", st, k, id, diffs)
+			}
+			if !c.mine && (st != "reserved" || k != OwnerKindClaimed || id != c.intent || diffs != 0) {
+				t.Fatalf("another intent's claimed input was touched: %s/%s/%s, %d abandon records", st, k, id, diffs)
+			}
+		})
 	}
 }
 

@@ -204,6 +204,27 @@ func TestAbandonProofSOL(t *testing.T) {
 			}
 		})
 	}
+	t.Run("S older than the walk's window: refused, with no advice to give a hint (a hint is compared only after the walk found S)", func(t *testing.T) {
+		e := newSolAb(t)
+		sig := e.send(e.v, AdvanceNonceIx(e.acct, e.k.Pub), TransferIx(e.k.Pub, NonceAddress(e.k.Pub, 7), 1_000_000))
+		e.final(sig)
+		e.final(e.send(e.recent(), AdvanceNonceIx(e.acct, e.k.Pub))) // a newer transaction on A: S is now outside a window of 1
+		abandonWindow = 1
+		t.Cleanup(func() { abandonWindow = AbandonMaxSignatures })
+		for _, hint := range []string{"", sig} { // the hint names the real S: still refused, the same way
+			q := e.q
+			q.Spender = hint
+			_, err := e.a.ProveAbandon(e.ctx, q)
+			if !errors.Is(err, chain.ErrAbandonRefused) || errors.Is(err, chain.ErrNodeUnavailable) || !strings.Contains(err.Error(), "within the last 1 transactions") ||
+				strings.Contains(err.Error(), "hint") {
+				t.Fatalf("hint %q: %v", hint, err)
+			}
+		}
+		abandonWindow = AbandonMaxSignatures
+		if ev, err := e.a.ProveAbandon(e.ctx, e.q); err != nil || ev.Spender != sig { // inside the window: found
+			t.Fatalf("%+v %v", ev, err)
+		}
+	})
 	t.Run("the node cannot answer", func(t *testing.T) {
 		e := newSolAb(t)
 		e.a.rpc = NewRPC("http://127.0.0.1:1")

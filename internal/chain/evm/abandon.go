@@ -50,6 +50,23 @@ func (a *Adapter) allocationOf(ctx context.Context, q chain.Querier, kind, id st
 	return common.HexToAddress(addr), uint64(n), nil
 }
 
+// versionsAt checks that every version's payload is a transaction of addr at nonce n: the proof is about (addr, n), so a version elsewhere (another
+// address or nonce) is not one S could have replaced. It does not rely on the owner holding one open allocation.
+func versionsAt(q chain.AbandonQuery, addr common.Address, n uint64) error {
+	for _, v := range q.Versions {
+		for _, pl := range v.Payloads {
+			p, err := decodePayload(pl)
+			if err != nil {
+				return fmt.Errorf("%w: version %s: unreadable payload: %v", chain.ErrAbandonRefused, v.ID, err)
+			}
+			if !strings.EqualFold(p.From, addr.Hex()) || p.Nonce != n {
+				return fmt.Errorf("%w: version %s is a transaction of %s at nonce %d, not of the allocation %s at nonce %d", chain.ErrAbandonRefused, v.ID, p.From, p.Nonce, addr.Hex(), n)
+			}
+		}
+	}
+	return nil
+}
+
 func unavailable(what string, err error) error {
 	return fmt.Errorf("%w: %s: %v", chain.ErrNodeUnavailable, what, err)
 }
@@ -147,16 +164,21 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	if err != nil {
 		return chain.AbandonEvidence{}, err
 	}
+	if err := versionsAt(q, addr, n); err != nil {
+		return chain.AbandonEvidence{}, err
+	}
 	if err := a.noVersionMined(ctx, addr, n); err != nil {
+		return chain.AbandonEvidence{}, err
+	}
+	// the latest nonce BEFORE the tip: a nonce that passes between the two reads is then either not seen (not used yet) or passed at or below tip, so
+	// the search below never lands on a block above the pass (which would refuse "no transaction of the sender")
+	now, err := a.nonceAt(ctx, addr, nil)
+	if err != nil {
 		return chain.AbandonEvidence{}, err
 	}
 	tip, err := a.ec.BlockNumber(ctx)
 	if err != nil {
 		return chain.AbandonEvidence{}, unavailable("block number", err)
-	}
-	now, err := a.nonceAt(ctx, addr, nil)
-	if err != nil {
-		return chain.AbandonEvidence{}, err
 	}
 	if now <= n {
 		return chain.AbandonEvidence{}, fmt.Errorf("%w: the nonce %d of %s is not used yet (the address is at %d)", chain.ErrAbandonCancel, n, addr.Hex(), now)
@@ -236,6 +258,9 @@ func (a *Adapter) RecheckAbandon(ctx context.Context, q chain.AbandonQuery, e ch
 	}
 	if want := addr.Hex() + ":" + strconv.FormatUint(n, 10); !strings.EqualFold(want, e.Consumed) {
 		return fmt.Errorf("%w: the owner's nonce is now %s, the proof names %s", chain.ErrAbandonRefused, want, e.Consumed)
+	}
+	if err := versionsAt(q, addr, n); err != nil {
+		return err
 	}
 	if err := a.noVersionMined(ctx, addr, n); err != nil {
 		return err

@@ -33,6 +33,9 @@ var _ chain.AbandonProver = (*Adapter)(nil)
 // AbandonMaxSignatures bounds the walk over A's history (pages of 1000).
 const AbandonMaxSignatures = 5000
 
+// abandonWindow is AbandonMaxSignatures; a test lowers it to reach the bound without 5000 transactions.
+var abandonWindow = AbandonMaxSignatures
+
 type solAlloc struct {
 	id      int64
 	address string
@@ -99,8 +102,8 @@ func moves(t *Transaction, account string) bool {
 // findDurable walks the account's history at the commitment for a durable-nonce transaction on value; it also returns what moved the account otherwise.
 func (a *Adapter) findDurable(ctx context.Context, account, value, c string) (sig string, tx *Transaction, movers []string, exhausted bool, err error) {
 	before := ""
-	for seen := 0; seen < AbandonMaxSignatures; {
-		page, err := a.rpc.Signatures(ctx, account, c, before, 1000)
+	for seen := 0; seen < abandonWindow; {
+		page, err := a.rpc.Signatures(ctx, account, c, before, min(1000, abandonWindow-seen))
 		if err != nil {
 			return "", nil, nil, false, solUnavailable("signatures of "+account, err)
 		}
@@ -108,6 +111,9 @@ func (a *Adapter) findDurable(ctx context.Context, account, value, c string) (si
 			return "", nil, movers, true, nil
 		}
 		for _, s := range page {
+			if seen >= abandonWindow {
+				break
+			}
 			seen++
 			t, err := a.rpc.getTransactionAt(ctx, s.Signature, c)
 			if err != nil {
@@ -249,7 +255,7 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	}
 	if sig == "" {
 		if !exhausted {
-			return chain.AbandonEvidence{}, fmt.Errorf("%w: no durable-nonce transaction on %s within the last %d transactions of %s: give the hint", chain.ErrAbandonRefused, al.value, AbandonMaxSignatures, al.address)
+			return chain.AbandonEvidence{}, fmt.Errorf("%w: no durable-nonce transaction on %s within the last %d transactions of %s; an older one is not looked up", chain.ErrAbandonRefused, al.value, abandonWindow, al.address)
 		}
 		var first uint64
 		if err := a.rpc.Call(ctx, &first, "getFirstAvailableBlock"); err != nil {

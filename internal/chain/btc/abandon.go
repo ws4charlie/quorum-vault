@@ -136,6 +136,15 @@ func (a *Adapter) fundingInChain(ctx context.Context, op string) (int64, error) 
 	return n, nil
 }
 
+// fundingFrom is the height to scan from for a spender of an output whose funding has fc confirmations, with tip read before fc: at or below the funding
+// block (0 when blocks arrived between the reads and fc exceeds tip).
+func fundingFrom(tip, fc int64) uint64 {
+	if fc > tip {
+		return 0
+	}
+	return uint64(tip - fc + 1)
+}
+
 // unspentOnChain reads gettxout without the mempool: true when the output is still unspent in the best chain.
 func (a *Adapter) unspentOnChain(ctx context.Context, op string) (bool, error) {
 	txid, vout, _ := splitOutpoint(op)
@@ -221,10 +230,15 @@ func (a *Adapter) scanSpenders(ctx context.Context, ops map[string]bool, from ui
 }
 
 // oursSpending is a sign job of any owner of ours whose transaction (spending op) is txid, or a recorded attempt with that txid ("btc_attempts:<kind>:<id>").
-func (a *Adapter) oursSpending(ctx context.Context, op, txid string) (string, error) {
+// A recorded attempt of THIS owner (q) is the owner's own: ours, settle as it (*chain.AbandonOursError), never "another owner's".
+func (a *Adapter) oursSpending(ctx context.Context, q chain.AbandonQuery, op, txid string) (string, error) {
 	var kind, id string
-	err := a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_attempts WHERE chain=$1 AND txid=$2 LIMIT 1`, a.cfg.Chain, txid).Scan(&kind, &id)
+	err := a.pool.QueryRow(ctx, `SELECT owner_kind, owner_id FROM btc_attempts WHERE chain=$1 AND txid=$2 ORDER BY (owner_kind=$3 AND owner_id=$4) DESC LIMIT 1`,
+		a.cfg.Chain, txid, q.OwnerKind, q.OwnerID).Scan(&kind, &id)
 	if err == nil {
+		if kind == q.OwnerKind && id == q.OwnerID {
+			return "", &chain.AbandonOursError{TxID: txid, Version: "a recorded attempt"}
+		}
 		return "btc_attempts:" + kind + ":" + id, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
@@ -280,6 +294,12 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	if err != nil {
 		return chain.AbandonEvidence{}, err
 	}
+	// the tip BEFORE the funding's confirmations: a block arriving between the two reads can only move the scan's start lower (tip - fc + 1 is at
+	// or below the funding block), never past it, so an S in the funding block itself is not missed
+	tip, err := a.rpc.BlockCount(ctx)
+	if err != nil {
+		return chain.AbandonEvidence{}, fmt.Errorf("%w: %v", chain.ErrNodeUnavailable, err)
+	}
 	fc, err := a.fundingInChain(ctx, op)
 	if err != nil {
 		return chain.AbandonEvidence{}, err
@@ -288,10 +308,6 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 		return chain.AbandonEvidence{}, err
 	} else if un {
 		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s, spent by every version, is unspent on the chain", chain.ErrAbandonCancel, op)
-	}
-	tip, err := a.rpc.BlockCount(ctx)
-	if err != nil {
-		return chain.AbandonEvidence{}, fmt.Errorf("%w: %v", chain.ErrNodeUnavailable, err)
 	}
 	var s, blk string
 	var h uint64
@@ -319,7 +335,7 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	} else {
 		from := q.From
 		if from == 0 {
-			from = uint64(tip) - uint64(fc) + 1 // the funding block: S cannot be earlier
+			from = fundingFrom(tip, fc) // the funding block (or below): S cannot be earlier
 		}
 		found, heights, last, err := a.scanSpenders(ctx, map[string]bool{op: true}, from, uint64(tip), q.MaxBlocks)
 		if err != nil {
@@ -340,7 +356,7 @@ func (a *Adapter) ProveAbandon(ctx context.Context, q chain.AbandonQuery) (chain
 	if conf := uint64(tip) - h + 1; conf < a.cfg.Confirmations {
 		return chain.AbandonEvidence{}, fmt.Errorf("%w: %s spends %s with %d of %d confirmations", chain.ErrAbandonWait, s, op, conf, a.cfg.Confirmations)
 	}
-	job, err := a.oursSpending(ctx, op, s)
+	job, err := a.oursSpending(ctx, q, op, s)
 	if err != nil {
 		return chain.AbandonEvidence{}, err
 	}
@@ -380,7 +396,7 @@ func (a *Adapter) RecheckAbandon(ctx context.Context, q chain.AbandonQuery, e ch
 	} else if !ok {
 		return fmt.Errorf("%w: %s in block %s does not spend %s", chain.ErrAbandonRefused, e.Spender, e.Block, e.Consumed)
 	}
-	job, err := a.oursSpending(ctx, e.Consumed, e.Spender)
+	job, err := a.oursSpending(ctx, q, e.Consumed, e.Spender)
 	if err != nil {
 		return err
 	}
@@ -438,7 +454,7 @@ func (a *Adapter) PlanAbandonReservation(ctx context.Context, q chain.AbandonQue
 			return p, err
 		}
 		spent[op] = true
-		from = min(from, uint64(tip)-uint64(fc)+1)
+		from = min(from, fundingFrom(tip, fc))
 	}
 	found, heights, _, err := a.scanSpenders(ctx, spent, from, uint64(tip), 0)
 	if err != nil {
@@ -465,7 +481,7 @@ func (a *Adapter) PlanAbandonReservation(ctx context.Context, q chain.AbandonQue
 			if id, mine := own[sp[0]]; mine {
 				return p, &chain.AbandonOursError{TxID: sp[0], Version: id}
 			}
-			job, err := a.oursSpending(ctx, op, sp[0])
+			job, err := a.oursSpending(ctx, q, op, sp[0])
 			if err != nil {
 				return p, err
 			}
@@ -479,8 +495,8 @@ func (a *Adapter) PlanAbandonReservation(ctx context.Context, q chain.AbandonQue
 	return p, nil
 }
 
-// ApplyAbandonReservation writes the plan in the release's transaction (chain.AbandonProver). Only rows that are the owner's (reserved to it) or available are
-// touched; a row another owner holds, already spent or quarantined, is left alone. Never `available`: that would hand a coin S spent, or one the zone still
+// ApplyAbandonReservation writes the plan in the release's transaction (chain.AbandonProver). Only rows that are the owner's (reserved to it, or claimed under
+// its own intent q.IntentID) or available are touched; a row another owner holds, already spent or quarantined, is left alone. Never `available`: that would hand a coin S spent, or one the zone still
 // holds for the owner's intent, to the next payment.
 func (a *Adapter) ApplyAbandonReservation(ctx context.Context, tx pgx.Tx, q chain.AbandonQuery, e chain.AbandonEvidence, p chain.AbandonPlan, changeID string) error {
 	for _, in := range p.Inputs {
@@ -497,7 +513,10 @@ func (a *Adapter) ApplyAbandonReservation(ctx context.Context, tx pgx.Tx, q chai
 		if err != nil {
 			return err
 		}
-		mine := status == "available" || (status == "reserved" && okind == q.OwnerKind && oid == q.OwnerID)
+		// the owner's: reserved to it, or held under its OWN intent (claimed/<q.IntentID>: an input of an earlier version, freed and held by HoldClaimed).
+		// Never a row claimed under another intent.
+		mine := status == "available" || (status == "reserved" && okind == q.OwnerKind && oid == q.OwnerID) ||
+			(status == "reserved" && q.IntentID != "" && okind == OwnerKindClaimed && oid == q.IntentID)
 		if !mine {
 			continue
 		}

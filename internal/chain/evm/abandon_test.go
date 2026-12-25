@@ -168,6 +168,29 @@ func TestAbandonProofEVM(t *testing.T) {
 	for _, id := range []uint64{11155111, 84532} { // the test node's chain, and Base Sepolia's (anvil_setChainId; the adapter configured for it)
 		t.Run(fmt.Sprintf("an impersonated S (no signature of the hot key) is refused on chain %d", id), func(t *testing.T) { impersonatedRefused(t, id) })
 	}
+	t.Run("every version must be at (address, n): a version at another nonce or address is refused (PC2-fix1b P3-5)", func(t *testing.T) {
+		e := newEnv(t)
+		u, n := e.abBuild()
+		s := e.sendRaw(e.hotKey, &e.dest, big.NewInt(1), nil, 21000)
+		e.receipt(s.Hash())
+		e.mine(e.cfg.Confirmations)
+		q := e.abQuery()
+		q.Versions[0].Payloads = [][]byte{u.Payload}
+		if _, err := e.ad.ProveAbandon(e.ctx, q); err != nil {
+			t.Fatalf("the version at (hot, %d): %v", n, err)
+		}
+		p := payloadOf(t, u)
+		for _, bad := range []func(*Payload){func(p *Payload) { p.Nonce = n + 1 }, func(p *Payload) { p.From = e.dest.Hex() }} {
+			pp := p
+			bad(&pp)
+			raw, _ := json.Marshal(pp)
+			q := e.abQuery()
+			q.Versions = append(q.Versions, chain.AbandonVersion{ID: "wd:w1:a2", Track: "wd:w1", Payloads: [][]byte{raw}, MayExist: true})
+			if _, err := e.ad.ProveAbandon(e.ctx, q); !errors.Is(err, chain.ErrAbandonRefused) || !strings.Contains(err.Error(), "wd:w1:a2") {
+				t.Fatalf("a version at %s/%d: %v", pp.From, pp.Nonce, err)
+			}
+		}
+	})
 	t.Run("a node that answers a false from (S signed by another key) is refused, in prove and in recheck", func(t *testing.T) {
 		e := newEnv(t)
 		_, n := e.abBuild()

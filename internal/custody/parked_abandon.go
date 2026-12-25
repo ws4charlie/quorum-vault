@@ -1,6 +1,7 @@
 package custody
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -257,13 +258,19 @@ func (s *Service) ReleaseAbandon(ctx context.Context, changeID string) (AbandonO
 			out = AbandonOutcome{Status: AbandonRefused, Why: "the owner's reason is no longer this resolution's: " + now.reason}
 			return nil
 		}
-		// the versions again under the owner's row lock: a job enqueued since the re-check waits
-		if _, err := s.abandonQuery(ctx, tx, now); err != nil {
+		// the versions again under the owner's row lock: a job enqueued since the re-check waits, and so does any other change of the attempt set the plan
+		// was made from (a job that became done, a new attempt): the next run proves again
+		q2, err := s.abandonQuery(ctx, tx, now)
+		if err != nil {
 			if o2, done := abandonOutcomeOf(err); done {
 				out = o2
 				return nil
 			}
 			return err
+		}
+		if !sameVersions(q2.Versions, cq.Versions) {
+			out = AbandonOutcome{Status: AbandonWait, Why: "the owner's versions changed since the re-check: proved again at the next run"}
+			return nil
 		}
 		if err := pr.ApplyAbandonReservation(ctx, tx, cq, e, plan, changeID); err != nil {
 			return err
@@ -287,6 +294,30 @@ func (s *Service) ReleaseAbandon(ctx context.Context, changeID string) (AbandonO
 		slog.Info("parked abandon released: the owner ended, its holds released", "chain", s.Cfg.Chain, "owner", p.OwnerKind+" "+p.OwnerID, "change", changeID, "result", result)
 	}
 	return out, nil
+}
+
+// sameVersions says whether two reads of an owner's versions are the same attempt set (ids, tracks, whether a signature may exist, payloads, digests).
+func sameVersions(a, b []chain.AbandonVersion) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		x, y := a[i], b[i]
+		if x.ID != y.ID || x.Track != y.Track || x.MayExist != y.MayExist || len(x.Payloads) != len(y.Payloads) || len(x.Digests) != len(y.Digests) {
+			return false
+		}
+		for j := range x.Payloads {
+			if !bytes.Equal(x.Payloads[j], y.Payloads[j]) {
+				return false
+			}
+		}
+		for j := range x.Digests {
+			if !bytes.Equal(x.Digests[j], y.Digests[j]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // openAbandon reads an open abandon resolution and its change payload: "" when the resolution is no longer open (nothing to do).

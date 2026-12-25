@@ -58,7 +58,12 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 	}
 	t := ClaimReleaseTrack(intentID)
 	out := ClaimRelease{Intent: intentID}
-	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
+	// PC2 option C: S checked at depth on the node before the transaction (no row lock held during the node call); confirmed inside it
+	checked, err := s.abandonReleaseCheck(ctx, s.Pool, intentID)
+	if err != nil {
+		return ClaimRelease{}, err
+	}
+	err = InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		out = ClaimRelease{Intent: intentID}
 		last, n, err := lastTrackJob(ctx, tx, t)
 		if err != nil {
@@ -70,7 +75,7 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			case signjob.StatusDone:
 				// Signed: the zone released the intent's claims (the gateway as it stored this signature, each cosigner as it admitted the cancel).
 				// PC2 option C: for an abandoned owner's intent, S is checked at depth again before anything becomes available.
-				if err := s.abandonReleaseCheck(ctx, tx, intentID); err != nil {
+				if err := s.abandonReleaseConfirm(ctx, tx, intentID, checked); err != nil {
 					return err
 				}
 				if out.Outputs, err = cr.ReleaseClaimed(ctx, tx, intentID); err != nil {
@@ -104,7 +109,7 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			if ab, ok, aerr := s.abandonedOwnerOfIntent(ctx, tx, intentID); aerr != nil {
 				return aerr
 			} else if ok {
-				if err := s.abandonReleaseCheck(ctx, tx, intentID); err != nil {
+				if err := s.abandonReleaseConfirm(ctx, tx, intentID, checked); err != nil {
 					return err
 				}
 				ar, can := s.Chain.(btcAbandonReleaser)
@@ -213,7 +218,7 @@ type abandoned struct {
 }
 
 // abandonedOwnerOfIntent finds the ended ("abandoned") resolution of the owner whose send track signed the intent.
-func (s *Service) abandonedOwnerOfIntent(ctx context.Context, tx pgx.Tx, intentID string) (abandoned, bool, error) {
+func (s *Service) abandonedOwnerOfIntent(ctx context.Context, tx dbQuerier, intentID string) (abandoned, bool, error) {
 	rows, err := tx.Query(ctx, `SELECT r.change_id::text, c.payload FROM parked_resolutions r JOIN change_requests c ON c.id = r.change_id
 		WHERE r.chain = $1 AND r.status = 'abandoned' ORDER BY r.ended_at DESC`, s.Cfg.Chain)
 	if err != nil {
@@ -255,31 +260,65 @@ func (s *Service) abandonedOwnerOfIntent(ctx context.Context, tx pgx.Tx, intentI
 	return abandoned{}, false, nil
 }
 
-// abandonReleaseCheck: when the intent's owner was abandoned and no version of it settled, S must still be the consumer at depth (B5: at the build of
-// R/K' and again at ReleaseClaimed). Any failure refuses (a node that cannot answer: ask again later). An intent with a settled send is not concerned.
-func (s *Service) abandonReleaseCheck(ctx context.Context, tx pgx.Tx, intentID string) error {
-	ab, ok, err := s.abandonedOwnerOfIntent(ctx, tx, intentID)
+// dbQuerier reads in a transaction or in the pool.
+type dbQuerier interface {
+	querier
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// abandonConcern is the abandoned owner of the intent when the release is concerned by an abandon (its owner was abandoned and no version of it
+// settled); false otherwise. Database reads only.
+func (s *Service) abandonConcern(ctx context.Context, q dbQuerier, intentID string) (abandoned, bool, error) {
+	ab, ok, err := s.abandonedOwnerOfIntent(ctx, q, intentID)
 	if err != nil || !ok {
-		return err
+		return abandoned{}, false, err
 	}
 	var settled bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND settled_at IS NOT NULL)`,
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND settled_at IS NOT NULL)`,
 		s.Cfg.Chain, ab.kind, ab.id).Scan(&settled); err != nil || settled {
-		return err
+		return abandoned{}, false, err
 	}
-	o, err := s.loadParkedOwner(ctx, tx, ab.kind, ab.id, false)
+	return ab, true, nil
+}
+
+// abandonReleaseCheck: when the intent's owner was abandoned and no version of it settled, S must still be the consumer at depth (B5: at the build of
+// R/K' and again at ReleaseClaimed). Any failure refuses (a node that cannot answer: ask again later). An intent with a settled send is not concerned.
+// It reads the node, so it runs BEFORE the release's database transaction (PC2-fix1b P3-6: no row lock is held during a node call); it returns the
+// change of the abandon it checked ("" when not concerned), which abandonReleaseConfirm compares inside the transaction.
+func (s *Service) abandonReleaseCheck(ctx context.Context, q dbQuerier, intentID string) (string, error) {
+	ab, ok, err := s.abandonConcern(ctx, q, intentID)
+	if err != nil || !ok {
+		return "", err
+	}
+	o, err := s.loadParkedOwner(ctx, q, ab.kind, ab.id, false)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, _, _, err := s.recheckAbandon(ctx, tx, o, ab.p); err != nil {
+	if _, _, _, err := s.recheckAbandon(ctx, q, o, ab.p); err != nil {
 		var se *chain.AbandonOursError
 		switch {
 		case errors.As(err, &se):
-			return fmt.Errorf("%w: intent %s: %v: the owner settles as its own transaction", ErrNotPending, intentID, err)
+			return "", fmt.Errorf("%w: intent %s: %v: the owner settles as its own transaction", ErrNotPending, intentID, err)
 		case errors.Is(err, chain.ErrNodeUnavailable), errors.Is(err, chain.ErrAbandonWait):
-			return fmt.Errorf("%w: intent %s: the abandon's S cannot be checked now (%v); ask again later", ErrNotPending, intentID, err)
+			return "", fmt.Errorf("%w: intent %s: the abandon's S cannot be checked now (%v); ask again later", ErrNotPending, intentID, err)
 		}
-		return fmt.Errorf("%w: intent %s: the abandon's evidence no longer holds (%v): nothing is released", ErrNotPending, intentID, err)
+		return "", fmt.Errorf("%w: intent %s: the abandon's evidence no longer holds (%v): nothing is released", ErrNotPending, intentID, err)
+	}
+	return ab.change, nil
+}
+
+// abandonReleaseConfirm, inside the release's transaction: the abandon that concerns the intent is still the one checked before it (database reads only).
+func (s *Service) abandonReleaseConfirm(ctx context.Context, tx pgx.Tx, intentID, checked string) error {
+	ab, ok, err := s.abandonConcern(ctx, tx, intentID)
+	if err != nil {
+		return err
+	}
+	now := ""
+	if ok {
+		now = ab.change
+	}
+	if now != checked {
+		return fmt.Errorf("%w: intent %s: the abandon that concerns it changed while S was checked (%q, now %q); ask again", ErrNotPending, intentID, checked, now)
 	}
 	return nil
 }
