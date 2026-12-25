@@ -897,10 +897,11 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 
 // VB3b-fix1 P3-5. releaseUnspentSince tells a spare (left reserved by an earlier dropped version, possibly claimed in the zone) from what the refused
 // build reserved by updated_at. That holds only while no write refreshes updated_at of a reserved row and keeps its owner (see releaseUnspentSince).
-// Every write of btc_utxos was reviewed for that; a new one changes a count here and must be reviewed, then counted.
+// Every write of btc_utxos was reviewed for that; a new one changes a count here and must be reviewed, then counted. abandon.go (PC2): "spent" changes the
+// status; the hold under the intent changes the owner, and skips a row already held under it.
 func TestBTCUTXOWritesReviewedForTheSpareInvariant(t *testing.T) {
 	want := map[string]int{
-		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 7, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
+		"abandon.go": 2, "anchor.go": 2, "batch.go": 3, "booksdiff.go": 7, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
 		"drain.go": 1, "reorg.go": 2, "sweep.go": 1, "tx.go": 5, "undo.go": 1, "withdraw.go": 1,
 	}
 	files, err := filepath.Glob("*.go")

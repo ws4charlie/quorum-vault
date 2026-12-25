@@ -539,7 +539,9 @@ func (a *Adapter) ApplyAbandonReservation(ctx context.Context, tx pgx.Tx, q chai
 			if q.IntentID == "" {
 				return fmt.Errorf("btc: the abandon of %s %s has no intent to hold %s under", q.OwnerKind, q.OwnerID, in.Outpoint)
 			}
-			if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
+			// a row already held under the intent is left as it is (no updated_at refresh of a reserved row that keeps its owner: releaseUnspentSince)
+			if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3
+				AND NOT (status='reserved' AND owner_kind IS NOT DISTINCT FROM $4 AND owner_id IS NOT DISTINCT FROM $5)`,
 				a.cfg.Chain, txid, vout, OwnerKindClaimed, q.IntentID); err != nil {
 				return err
 			}
