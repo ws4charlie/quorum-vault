@@ -2,6 +2,8 @@
 
 **Rule: every version of one Bitcoin payment spends the same first input (its anchor), so at most one version can ever confirm. Upgrade every zone party first; only then turn `anchor_mode` on.**
 
+> **Do not turn `anchor_mode` on outside test lanes until VB3b merges** (it is off by default). Before VB3b, an output a refused replacement left claimed in the zone can stay claimed for good, and the next payment that picks it is refused.
+
 ## Why
 Before this rule the zone signed a later version of a payment (a fee bump) only if it spent exactly the same inputs as the first. That keeps a payment from being paid twice, but it also means one input spent by something else (a leaked key, a row for an output that never confirmed) blocks the payment for good: no valid version can be built, and the withdrawal is parked as a possible key compromise.
 
@@ -56,7 +58,7 @@ The payload of an anchored payment carries `anchor_rule`. A zone party of the ve
 
    These triggers catch a bug in the guard's own code. They do not stop someone who controls a party's guard role: that role owns its tables and can drop a trigger. What protects the zone then is that the other parties keep their own records.
 2. Check that every party runs the new version.
-3. Set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
+3. Only after VB3b has merged (see the note at the top): set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
 
 To turn it off, set `anchor_mode: false`. Payments already anchored keep the rule in the zone, and their versions keep spending the anchor.
 
