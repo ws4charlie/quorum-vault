@@ -4,9 +4,10 @@
 #
 #   qv_zone_chain_check_mode{party, mode="off"|"observe"|"enforce"}       1 for the configured mode
 #   qv_zone_chain_check_total{party, result}                              checks by outcome: ok, exempt, missing, value_mismatch, script_mismatch,
-#                                                                         too_few_confirmations, chain_unavailable
+#                                                                         too_few_confirmations, chain_unavailable, chain_recheck
 #   qv_zone_chain_check_mismatch_total{party, reason}                     the outcomes where the pin and the chain disagree (missing, value_mismatch,
-#                                                                         script_mismatch, too_few_confirmations): what enforce refuses
+#                                                                         script_mismatch, too_few_confirmations): what enforce refuses. In enforce,
+#                                                                         missing and too_few_confirmations count only once lag_grace has ended
 #   qv_zone_chain_check_unavailable{party}                                1 while the party's node cannot answer (down, timeout, error, initial block download)
 #
 # The gateway writes them to its textfile (<mpc-metrics-file>-chaincheck.prom), the cosigner serves them on its metrics port. A party in mode off has only the mode

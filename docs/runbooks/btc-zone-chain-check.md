@@ -51,18 +51,20 @@ Each party's zone config (`gateway.json`, `cosigner.json`) has its own section:
 | Mode | What the party does |
 |---|---|
 | `off` (default; no section) | nothing. No node, no check. Only `qv_zone_chain_check_mode` is published |
-| `observe` | checks every first claim, logs each mismatch as an ALERT line, counts every outcome. **Never refuses, for any reason.** A node that is down only shows in the metrics |
+| `observe` | checks every first claim, logs each mismatch as an ALERT line, counts every outcome. **Never refuses, for any reason.** `missing` and `too_few_confirmations` are mismatches at once here (no `lag_grace`: the job signs and never comes back, so a grace would hide them); their ALERT line adds "the node may be behind". A node that is down only shows in the metrics |
 | `enforce` | checks every first claim. `value_mismatch` and `script_mismatch` refuse the digest at once: `zone_chain_check: <reason>: ...`, not retried. `missing` and `too_few_confirmations` are a **retry** while the outpoint's `lag_grace` runs, then refused. `chain_unavailable` and `chain_recheck` are a **retry**, `chain_unavailable` with an ALERT. On a retry the gateway leaves the job to its lease; a cosigner answers unavailable. That party's Bitcoin signing pauses until its node answers |
 
 At start, in observe and enforce, the party asks its node once. A node on another network logs `ALERT zone chain check: the party's node is on another network`, and **in enforce the party refuses to start**. A node that is only down logs an ALERT and the party starts (in enforce its signings retry until the node answers).
 
 ### Rollout, per party
-1. `observe`. Watch `qv_zone_chain_check_total` grow and `qv_zone_chain_check_mismatch_total` stay at 0 for at least a week of normal traffic, with the node alert quiet.
+1. `observe`, for at least a week of normal traffic, with the node alert quiet. Watch `qv_zone_chain_check_total` grow. Every `qv_zone_chain_check_mismatch_total` increase needs an answer before enforce:
+   - each `value_mismatch` or `script_mismatch` is explained as an incident ("When a mismatch fires");
+   - each `missing` or `too_few_confirmations` is traced to node lag (the same outpoint passes on that party's node later: `gettxout <txid> <vout> false` there), or else treated as an incident. A node one block behind counts here in observe; in enforce `lag_grace` absorbs it.
 2. `enforce`, by config, one party at a time, with a restart of that party.
 3. A party in enforce pages on a node down (`QVZoneChainCheckNodeUnavailableEnforce`). To get signing back fast without the node, set that party to `observe` and restart it.
 
 ### Why `missing` and `too_few_confirmations` wait (`lag_grace`)
-Each party asks its own node, and a node one block behind the core's answers exactly these two for a good coin. A cosigner's refusal comes after the gateway has reserved and claimed, so it would drop the version and leave the coins held (the VB3b problem). So in enforce these two are a retry for `lag_grace` (default 20 m, about two blocks; `0s` makes them final at once; at most 24 h and at most `max_intent_age`, what a job may wait), counted from the first time this party's node gave either answer for that outpoint. After it they are final. The party never compares its node's height with anything from the core: the zone does not trust the core for this. The clock is in memory: a party restart starts it again. While it runs, the party logs `zone chain check: the party's node may be behind (enforce: retried until lag_grace ends)` with `final_at`, and the result is counted in `qv_zone_chain_check_total` but not as a mismatch.
+Each party asks its own node, and a node one block behind the core's answers exactly these two for a good coin. A cosigner's refusal comes after the gateway has reserved and claimed, so it would drop the version and leave the coins held (the VB3b problem). So in enforce (only) these two are a retry for `lag_grace` (default 20 m, about two blocks; `0s` makes them final at once; at most 24 h and at most `max_intent_age`, what a job may wait), counted from the first time this party's node gave either answer for that outpoint. After it they are final, and the clock is dropped: a later lag of the same outpoint gets a fresh grace, as does another intent that asks after the grace of one that never came back. Any other answer from the node (found, deep enough, a mismatch) drops the clock too. The party never compares its node's height with anything from the core: the zone does not trust the core for this. The clock is in memory: a party restart starts it again. While it runs, the party logs `zone chain check: the party's node may be behind (enforce: retried until lag_grace ends)` with `final_at`, and the result is counted in `qv_zone_chain_check_total` but not as a mismatch.
 
 ## Time budget (enforce)
 Per job, the check makes at most `1 + inputs` calls before the guard transaction: one `getblockchaininfo` and one `gettxout` per first-claim input. Each call is bounded by `timeout`, and is repeated once only after a 401 that brought new credentials. All of them together are bounded by `budget`: an input not answered when it runs out is `chain_unavailable` (a retry in enforce).
@@ -70,7 +72,7 @@ Per job, the check makes at most `1 + inputs` calls before the guard transaction
 | | Default | Bound |
 |---|---|---|
 | `timeout` (one call) | 5 s | at most 1 m, at most `budget` |
-| `budget` (the whole check of a job) | 10 s | at most 1 m; at most half of `sign_timeout`; the gateway also at most half of `-lease` |
+| `budget` (the whole check of a job) | 10 s | at most 1 m; at most half of `sign_timeout`; the gateway also at most half of `-lease`, and `budget + sign_timeout` less than `-lease` (it refuses to start otherwise) |
 | `sign_timeout` | 30 s | a cosigner runs the check inside party A's signing call, which the sign timeout bounds |
 | gateway job lease (`-lease`) | 2 m | |
 
@@ -117,7 +119,7 @@ The rules are in `monitoring/btc-zone-chain-check.rules.yml`. The gateway writes
 ## When a mismatch fires (`QVZoneChainCheckMismatch`)
 1. The ALERT line `zone chain check mismatch (observe: not refused)` or `(enforce: refused)` in the party's log has the job, the outpoint, the anchor flag and the detail (the chain's value or script against the pin).
 2. Ask a second party's node, and the business node, about the same outpoint (`gettxout <txid> <vout> false`).
-   - **Only this party's node disagrees:** that node is behind, forked or broken. Fix the node. In enforce the withdrawal was refused: the core releases its outputs and the request can be made again.
+   - **Only this party's node disagrees:** that node is behind, forked or broken. Fix the node. In enforce the withdrawal was refused. **A refusal by the gateway** comes before any reservation (NoClaim): the core releases its outputs and the request can be made again. **A refusal by a cosigner** comes after the gateway reserved and claimed: the outputs stay held until the cancel or release path frees them ([btc-anchor-rule.md](btc-anchor-rule.md), VB3b).
    - **Every node disagrees with the pin:** the business zone pinned a wrong input. Treat it as an incident: find the job's origin in the core, and move no further party to enforce until the cause is known.
 3. `too_few_confirmations` or `missing` on one party only, after `lag_grace`, means that node stayed behind for the whole grace: a stuck or slow node, not a block of lag.
 
