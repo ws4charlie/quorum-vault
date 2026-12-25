@@ -38,6 +38,10 @@ Any other reason answers `not resolvable: <reason>`.
 
    The audit log has `parked.resolution_started` and `parked.resolution_ended` for the owner. A worker that died in between is picked up by the core's sweep, which restarts the workflow for every open resolution.
 
+## Turning it off
+
+With `parked_resolution` off the core refuses new proposals and applies nothing, but it still drives every open resolution to its end (the sweep keeps starting `ParkedResolve`). **Never clear `failure_reason` (or a batch's `reason`) by hand while it says `parked: resolving <change>`**: the resolution would lose its owner, and a cancel in flight may still settle.
+
 ## Rollout
 
 The migration (0065), then the zone (gateway with its verdict key: it verifies `btc_writeoff` and `parked_release` with the same key), then the core with `"parked_resolution": true` (it needs `writeoff_verdict_keys`). Reconcile checks every resolution's verdict on every run (`parked_verdicts`).

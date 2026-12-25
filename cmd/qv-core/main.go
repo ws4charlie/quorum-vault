@@ -318,7 +318,7 @@ func run(log *slog.Logger) error {
 	// Reconcile on a timer, whether or not the console runs (reconcile.interval, default 5m; runs never overlap): the books-vs-chain
 	// auto-quarantine and its alerts need it (docs/runbooks/btc-books-vs-chain.md).
 	go svc.RunReconcileTimer(ctx, log)
-	// PC1: applies approved parked releases and keeps a ParkedResolve workflow on every open resolution (returns at once with parked_resolution off)
+	// PC1: applies approved parked releases and keeps a ParkedResolve workflow on every open resolution (with parked_resolution off it only drives the open resolutions)
 	go svc.RunParkedResolutions(ctx, orch.StartParkedResolve, custody.ParkedSweepEvery, log)
 	if *metricsListen != "" {
 		if err := pki.CheckMetricsAddr(*metricsListen, pki.ZoneBusiness); err != nil {

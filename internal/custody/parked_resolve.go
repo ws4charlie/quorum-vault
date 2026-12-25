@@ -360,7 +360,9 @@ type ParkedResolveStarter func(ctx context.Context, changeID string) error
 // died after the apply, or a workflow that stopped, is picked up here (Gate addition 2).
 func (s *Service) parkedTick(ctx context.Context, start ParkedResolveStarter) error {
 	var errs []error
-	if n, err := s.ApplyApprovedParked(ctx); err != nil {
+	if !s.Cfg.ParkedResolution {
+		// off: no apply; the open resolutions below still run
+	} else if n, err := s.ApplyApprovedParked(ctx); err != nil {
 		errs = append(errs, err)
 	} else if n > 0 {
 		slog.Info("parked resolutions: applied or cancelled approved parked releases", "chain", s.Cfg.Chain, "changed", n)
@@ -380,11 +382,10 @@ func (s *Service) parkedTick(ctx context.Context, start ParkedResolveStarter) er
 // ParkedSweepEvery is how often RunParkedResolutions runs.
 const ParkedSweepEvery = 15 * time.Second
 
-// RunParkedResolutions runs the resolution sweep every interval until ctx ends; it returns at once when the parked_resolution flag is off.
+// RunParkedResolutions runs the resolution sweep every interval until ctx ends, whatever the parked_resolution flag says (off: no applies, the open resolutions still run).
 func (s *Service) RunParkedResolutions(ctx context.Context, start ParkedResolveStarter, every time.Duration, log *slog.Logger) {
-	if !s.Cfg.ParkedResolution {
-		return
-	}
+	// PC1-fix1 item 4: with the flag off nothing new is proposed or applied, but the open resolutions are still driven to their end (an owner left
+	// "resolving" would be stranded: nothing else acts on it).
 	t := time.NewTicker(every)
 	defer t.Stop()
 	for {

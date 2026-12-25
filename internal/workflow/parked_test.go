@@ -25,6 +25,7 @@ type pkRun struct {
 	free      bool                    // NothingToFree with no cancel
 	job       string                  // the cancel job: "done", "rejected"
 	looks     []string                // what WaitNonce answers, in order (the last repeats)
+	owner     []string                // what OwnerOutcome answers, in order (the last repeats): "pending" (default), "mined" (below depth), "send_settled", "cancel_settled"
 }
 
 type pkResult struct {
@@ -108,6 +109,27 @@ func (o pkRun) run(t *testing.T) pkResult {
 			return NonceResult{State: custody.AttemptConsumed}, nil
 		}
 		return NonceResult{State: custody.AttemptPending}, nil // signed or in the mempool, below depth, or reorged out: not settled
+	})
+	no := 0
+	reg("OwnerOutcome", func(context.Context, OwnerArg) (OwnerLook, error) {
+		seq := o.owner
+		if len(seq) == 0 {
+			seq = []string{"pending"}
+		}
+		mu.Lock()
+		k := min(no, len(seq)-1)
+		no++
+		mu.Unlock()
+		rec("Look:" + seq[k])
+		switch seq[k] {
+		case "send_settled":
+			return OwnerLook{State: custody.AttemptMined, Hash: "v1"}, nil
+		case "cancel_settled":
+			return OwnerLook{State: custody.AttemptCancelled, Hash: "k0"}, nil
+		case "mined":
+			return OwnerLook{State: custody.AttemptPending, Mined: true}, nil
+		}
+		return OwnerLook{State: custody.AttemptPending}, nil
 	})
 	reg("ConsumedInfo", func(context.Context, OwnerArg) (string, error) { return "foreign_spend: x:0", nil })
 	reg("Park", func(_ context.Context, _ OwnerArg, why string) error { rec("Park:" + why); return nil })
@@ -256,3 +278,55 @@ func TestParkedResolveRestarts(t *testing.T) {
 }
 
 var _ = errors.New
+
+// PC1-fix1 item 3: the send can win before ParkedResolve starts, or while it runs up to a refused end. For each of the three ends that refuse (cannot build,
+// nothing to free and not clean, the gateway refused the cancel), a send settled before the start, or settled by the time of the refused end, or mined
+// below depth and then settled, ends settled_as_paid with the hold captured and nothing released; a send mined below depth that falls out of its block
+// (reorged) leaves the refusal as it was.
+func TestParkedResolveSendWonBeforeTheStart(t *testing.T) {
+	ends := map[string]pkRun{
+		"cannot build":               {cancel: "cannot", looks: []string{"pending"}},
+		"nothing to free, not clean": {cancel: "none", free: false, looks: []string{"pending"}},
+		"gateway refused the cancel": {cancel: "job", job: "rejected", looks: []string{"pending"}},
+	}
+	sends := []struct {
+		name    string
+		owner   []string
+		status  string
+		enqueue bool // the cancel was built
+	}{
+		{"settled before the start", []string{"send_settled"}, custody.ResolutionSettledAsPaid, false},
+		{"settled before the refused end", []string{"pending", "send_settled"}, custody.ResolutionSettledAsPaid, true},
+		{"mined below depth, then settled", []string{"pending", "mined", "mined", "send_settled"}, custody.ResolutionSettledAsPaid, true},
+		{"mined below depth, then reorged out", []string{"pending", "mined", "pending"}, custody.ResolutionRefused, true},
+	}
+	for _, kind := range []string{"withdrawal", "sweep", custody.OwnerKindToCold, custody.OwnerKindConsolidate, custody.OwnerKindDrain, custody.OwnerKindRebalance} {
+		for en, run := range ends {
+			for _, sd := range sends {
+				t.Run(kind+"/"+en+"/"+sd.name, func(t *testing.T) {
+					r := run
+					r.kind, r.owner = kind, sd.owner
+					res := r.run(t)
+					if res.err != nil || res.status != sd.status {
+						t.Fatalf("%q %q %v; calls %v", res.status, res.result, res.err, res.calls)
+					}
+					if has(res.calls, "EnqueueCancel") != sd.enqueue {
+						t.Fatalf("cancel built %v, want %v: %v", has(res.calls, "EnqueueCancel"), sd.enqueue, res.calls)
+					}
+					paid := sd.status == custody.ResolutionSettledAsPaid
+					if rel, capt := releases(res.calls), captures(res.calls); len(rel) > 0 || paid != (len(capt) == 1) {
+						t.Fatalf("released %v, captured %v: %v", rel, capt, res.calls)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A cancel of ours that settled while the owner was parked (the owner's own workflow had sent it) is released as a cancel, without building another.
+func TestParkedResolveOurEarlierCancelSettled(t *testing.T) {
+	res := pkRun{kind: "withdrawal", owner: []string{"cancel_settled"}, looks: []string{"pending"}}.run(t)
+	if res.status != custody.ResolutionSettled || has(res.calls, "EnqueueCancel") || !has(res.calls, "VoidWithdrawal:k0") {
+		t.Fatalf("%s %v", res.status, res.calls)
+	}
+}

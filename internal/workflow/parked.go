@@ -62,7 +62,49 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		return end(custody.ResolutionRefused, "the owner's reason is no longer this resolution's")
 	}
 	o := OwnerArg{Kind: st.OwnerKind, ID: st.OwnerID, Part: st.Part}
-	refused := func(why string) error { return end(custody.ResolutionRefused, why) }
+	// PC1-fix1 item 3: nobody watched the owner's send while it was parked, so a version may have settled (or be mined below depth) by now. Before the
+	// cancel is built and before any refused end, look: a settled send settles as paid; a mined one is waited for; a cancel of ours that settled is released.
+	decided := func() (bool, error) {
+		for {
+			var l OwnerLook
+			if err := call(ctx, opts(ctx), &l, a.OwnerOutcome, o); err != nil {
+				return false, err
+			}
+			var r txResult
+			switch l.State {
+			case custody.AttemptMined:
+				r = txResult{Kind: txMined, Hash: l.Hash}
+			case custody.AttemptReverted:
+				r = txResult{Kind: txReverted, Hash: l.Hash}
+			case custody.AttemptCancelled:
+				r = txResult{Kind: txCancelled, Hash: l.Hash}
+			default:
+				if l.Mined {
+					if err := workflow.Sleep(ctx, lookEvery(ctx)); err != nil {
+						return false, err
+					}
+					continue
+				}
+				return false, nil
+			}
+			if err := releaseOwner(ctx, o, r, st.SettlesCancel, cid); err != nil {
+				return false, err
+			}
+			if r.Kind == txCancelled {
+				return true, end(custody.ResolutionSettled, "a cancel of the owner settled: "+r.Hash)
+			}
+			return true, end(custody.ResolutionSettledAsPaid, "a version of the owner's send settled: "+r.Hash)
+		}
+	}
+	refused := func(why string) error {
+		if done, err := decided(); done || err != nil {
+			return err
+		}
+		return end(custody.ResolutionRefused, why)
+	}
+	if done, err := decided(); done || err != nil {
+		return err
+	}
 
 	// A batch with nothing signed is discarded in one step, as CancelBatch does (every refused input read, the shared sibling wait).
 	if o.Kind == custody.OwnerKindBatch {
@@ -120,6 +162,14 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		return end(custody.ResolutionSettledAsPaid, "a version of the owner's send settled first: "+r.Hash)
 	}
 	return end(custody.ResolutionSettled, string(r.Kind)+" "+r.Hash)
+}
+
+// lookEvery is how often a resolution looks again at a send mined below depth.
+func lookEvery(ctx workflow.Context) time.Duration {
+	if _, _, _, _, short := act(ctx); short {
+		return 2 * time.Second
+	}
+	return time.Minute
 }
 
 // appMessage is an activity's or workflow's application error message without its wrapping (the activity, the event ids), else the error's text.
@@ -234,6 +284,19 @@ func (a *Activities) LoadResolution(ctx context.Context, changeID string) (custo
 	st, err := a.D.Svc.GetResolution(ctx, changeID)
 	_, st.SettlesCancel = a.D.Svc.Chain.(chain.Settler)
 	return st, nonRetry(err)
+}
+
+// OwnerLook is the owner's own outcome now (PC1-fix1 item 3): the attempt state, the deciding hash, and whether an attempt is mined below the safe depth.
+type OwnerLook struct {
+	State string
+	Hash  string
+	Mined bool
+}
+
+// OwnerOutcome looks at the owner's attempts once (custody.AttemptState), without waiting.
+func (a *Activities) OwnerOutcome(ctx context.Context, o OwnerArg) (OwnerLook, error) {
+	n, err := a.D.Svc.AttemptState(ctx, o.owner())
+	return OwnerLook{State: n.State, Hash: n.Hash, Mined: n.Mined}, err
 }
 
 // EndResolution ends a parked resolution (once).

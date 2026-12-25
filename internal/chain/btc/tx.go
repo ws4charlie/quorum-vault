@@ -349,6 +349,11 @@ func (a *Adapter) Outcome(ctx context.Context, ownerKind, ownerID string) (chain
 	}
 	waitingForChild := false
 	for _, t := range atts {
+		if t.conf > 0 && t.conf < depth {
+			out.Mined = true
+		}
+	}
+	for _, t := range atts {
 		if t.conf < depth || t.kind == "cpfp" {
 			continue
 		}

@@ -517,3 +517,30 @@ func TestParkedOtherChainLeftAlone(t *testing.T) {
 func (s *Service) inTxRecord(id string) error {
 	return InTx(context.Background(), s.Pool, func(tx pgx.Tx) error { _, err := s.recordResolution(context.Background(), tx, id); return err })
 }
+
+// PC1-fix1 item 4: with the flag off the sweep applies nothing new but still starts the open resolutions.
+func TestParkedFlagOffStillDrivesOpenResolutions(t *testing.T) {
+	e := newPrEnv(t)
+	e.batch("B1", "broadcast", reasonRow1)
+	e.batch("B2", "broadcast", reasonRow2)
+	open := e.proposeApproved("batch", "B1", "k1")
+	if out, err := e.s.ApplyParkedRelease(e.ctx, open); err != nil || out != ParkedApplied {
+		t.Fatalf("%s %v", out, err)
+	}
+	waiting := e.proposeApproved("batch", "B2", "k2")
+	e.s.Cfg.ParkedResolution = false
+	var started []string
+	if err := e.s.parkedTick(e.ctx, func(_ context.Context, id string) error { started = append(started, id); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(started) != 1 || started[0] != open {
+		t.Fatalf("started %v, want only %s", started, open)
+	}
+	var st string
+	if err := e.s.Pool.QueryRow(e.ctx, `SELECT status FROM change_requests WHERE id = $1`, waiting).Scan(&st); err != nil || st != "approved" || e.reasonOf("btc_batches", "reason", "B2") != reasonRow2 {
+		t.Fatalf("an approved change was applied with the flag off: %q %v", st, err)
+	}
+	if code, out := e.post("batch", "B2", "cancel", "k3", map[string]any{"note": "n"}); code != 503 {
+		t.Fatalf("propose with the flag off: %d %v", code, out)
+	}
+}
