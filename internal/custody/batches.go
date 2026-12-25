@@ -189,18 +189,39 @@ type QueueState struct {
 	InBatch string
 }
 
-// QueueTick reads the state, voiding a queued withdrawal whose approval is about to lapse.
+// resendVoidAlertAfter: a lapsed resend member the chain cannot yet let go is an ALERT after this long past its approval.
+const resendVoidAlertAfter = time.Hour
+
+// QueueTick reads the state, voiding a queued withdrawal whose approval is about to lapse. A member resent from a cancelled batch is voided only once
+// CheckResendVoid passes; otherwise the state is returned unchanged with no error, and the workflow looks again at its next poll.
 func (s *Service) QueueTick(ctx context.Context, id string) (QueueState, error) {
 	w, err := s.GetWithdrawal(ctx, id)
 	if err != nil {
 		return QueueState{}, err
 	}
 	if w.Status != WdConfirmed && w.Status != WdFailed && !w.Parked() && w.BatchID == "" && s.Now().Add(s.batchMargin()).Unix() >= w.NotAfter {
-		if err := s.VoidWithdrawal(ctx, id, "approval window passed before the withdrawal was in a batch", ""); err != nil {
-			return QueueState{}, err
+		// Resent from a cancelled batch: voided only once the chain proves no version of that batch paid it (PC0-fix1), as on the reject route. Until
+		// then it waits for the next poll, out of every batch (the planner's lastOK filter takes no withdrawal whose approval is about to lapse).
+		void := true
+		if err := s.CheckResendVoid(ctx, id); err != nil {
+			if !errors.Is(err, ErrResendUnproven) && !errors.Is(err, ErrResendNodeUnavailable) {
+				return QueueState{}, err
+			}
+			void = false
+			if lapsed := s.Now().Sub(time.Unix(w.NotAfter, 0)); lapsed >= resendVoidAlertAfter {
+				if _, seen := s.resendAlerted.LoadOrStore(id, true); !seen {
+					slog.Error("ALERT: a queued withdrawal resent from a cancelled batch has lapsed, and the chain does not yet prove that batch did not pay it, so it is not voided and its hold is kept. Likely: a version of the batch was mined, the cancel is missing from the best chain or below depth, or the node is down (docs/runbooks/btc-deep-reorg.md)",
+						"withdrawal", id, "lapsed_for", lapsed.Round(time.Second).String(), "reason", err.Error())
+				}
+			}
 		}
-		if w, err = s.GetWithdrawal(ctx, id); err != nil {
-			return QueueState{}, err
+		if void {
+			if err := s.VoidWithdrawal(ctx, id, "approval window passed before the withdrawal was in a batch", ""); err != nil {
+				return QueueState{}, err
+			}
+			if w, err = s.GetWithdrawal(ctx, id); err != nil {
+				return QueueState{}, err
+			}
 		}
 	}
 	var queued bool
@@ -902,6 +923,12 @@ func (s *Service) CancelWithdrawal(ctx context.Context, id, reason string, log *
 	if err := s.CheckResendVoid(ctx, id); err != nil { // a cancelled batch it was in may have paid it: the chain must say no first
 		return err
 	}
+	return s.cancelWithdrawal(ctx, id, reason, log)
+}
+
+// cancelWithdrawal is CancelWithdrawal without the chain check, for the reject route alone, which runs CheckResendVoid itself before it records the
+// rejection (PC0-fix1 P3-1): a second check could refuse after the rejection is recorded. Every other caller uses CancelWithdrawal.
+func (s *Service) cancelWithdrawal(ctx context.Context, id, reason string, log *slog.Logger) error {
 	err := InTx(ctx, s.Pool, func(tx pgx.Tx) error {
 		w, err := scanWd(tx.QueryRow(ctx, `SELECT `+wdCols+` FROM withdrawals WHERE id=$1 FOR UPDATE`, id))
 		if err != nil {

@@ -398,7 +398,8 @@ func (a *API) reject(w http.ResponseWriter, r *http.Request) {
 			a.fail(w, err)
 			return
 		}
-		if err := a.svc.CancelWithdrawal(r.Context(), id, actor+": "+body.Reason, a.log); err != nil {
+		// checked above, before the rejection was recorded: not again (PC0-fix1 P3-1)
+		if err := a.svc.cancelWithdrawal(r.Context(), id, actor+": "+body.Reason, a.log); err != nil {
 			a.fail(w, err)
 			return
 		}

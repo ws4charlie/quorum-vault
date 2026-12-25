@@ -25,7 +25,29 @@ func TestBatchGone(t *testing.T) {
 		{"cancel below depth", func(e *wEnv, v, k, _ string) { e.node.txs[k] = int64(e.a.cfg.Confirmations) - 1 }, false, false, "confirmations"},
 		{"cancel in the mempool", func(e *wEnv, v, k, _ string) { e.node.txs[k] = 0 }, false, false, "mempool"},
 		{"cancel missing", func(e *wEnv, v, k, _ string) {}, false, false, "not known to the node"},
-		{"a version mined", func(e *wEnv, v, k, _ string) { e.node.txs[v] = 3 }, false, false, "btc-deep-reorg.md"},
+		{"a version mined", func(e *wEnv, v, k, _ string) { e.node.txs[v] = 3 }, false, false, "btc-deep-reorg"},
+		{"cancel at depth, the version also in a sign job per input (a1, a1.1)", func(e *wEnv, v, k, _ string) {
+			e.node.txs[k] = int64(e.a.cfg.Confirmations)
+			for _, q := range []string{
+				`INSERT INTO assets (chain, symbol, decimals) VALUES ('btc-t','BTC',8) ON CONFLICT DO NOTHING`,
+				`INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) VALUES ('` + wPart + `','qv-us','btc-t','BTC','hot','omnibus',0) ON CONFLICT DO NOTHING`,
+				`INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status) SELECT 'batch:B1:' || j, '` + wPart + `', '1/0', 'btc-t', '{}', '\x01', payload, 'rejected'
+					FROM btc_attempts, unnest(ARRAY['a1', 'a1.1']) j WHERE txid = '` + v + `'`,
+			} {
+				if _, err := e.a.pool.Exec(context.Background(), q); err != nil {
+					e.t.Fatal(q, err)
+				}
+			}
+		}, true, false, ""},
+		{"a version mined, also in a sign job per input", func(e *wEnv, v, k, _ string) {
+			e.node.txs[v] = 3
+			if _, err := e.a.pool.Exec(context.Background(), `INSERT INTO assets (chain, symbol, decimals) VALUES ('btc-t','BTC',8) ON CONFLICT DO NOTHING;
+				INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) VALUES ('`+wPart+`','qv-us','btc-t','BTC','hot','omnibus',0) ON CONFLICT DO NOTHING;
+				INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status) SELECT 'batch:B1:' || j, '`+wPart+`', '1/0', 'btc-t', '{}', '\x01', payload, 'rejected'
+					FROM btc_attempts, unnest(ARRAY['a1', 'a1.1']) j WHERE txid = '`+v+`'`); err != nil {
+				e.t.Fatal(err)
+			}
+		}, false, false, "btc-deep-reorg"},
 		{"node down", func(e *wEnv, v, k, _ string) { e.node.srv.Close() }, false, true, ""},
 		{"a version (sign job only) shares no input with the cancel", func(e *wEnv, v, k, other string) {
 			e.node.txs[k] = int64(e.a.cfg.Confirmations)

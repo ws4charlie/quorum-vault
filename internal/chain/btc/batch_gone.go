@@ -34,7 +34,7 @@ func (a *Adapter) BatchGone(ctx context.Context, batchID, cancelTx string) error
 		spent[fmt.Sprintf("%s:%d", in.TxID, in.Vout)] = true
 	}
 	rows, err := a.pool.Query(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_kind='batch' AND owner_id=$2 AND kind='send'
-		UNION SELECT payload FROM sign_jobs WHERE chain=$1 AND starts_with(id, $3) AND payload IS NOT NULL`, a.cfg.Chain, batchID, batchJobPrefix(batchID))
+		UNION ALL SELECT payload FROM sign_jobs WHERE chain=$1 AND starts_with(id, $3) AND payload IS NOT NULL`, a.cfg.Chain, batchID, batchJobPrefix(batchID))
 	if err != nil {
 		return err
 	}
@@ -53,7 +53,7 @@ func (a *Adapter) BatchGone(ctx context.Context, batchID, cancelTx string) error
 		if err != nil {
 			return err
 		}
-		if seen[built.TxID] {
+		if seen[built.TxID] { // one version is in its attempt row and in one sign job per input (a1, a1.1, ...): asked once
 			continue
 		}
 		seen[built.TxID] = true

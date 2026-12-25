@@ -79,7 +79,7 @@ func TestRejectOfAResendMemberChecksTheChain(t *testing.T) {
 			{"cancel at depth", nil, 200},
 			{"cancel below depth", fmt.Errorf("%w: batch B1: its cancel k1 is 5 confirmations, 6 needed", chain.ErrBatchMayHavePaid), 409},
 			{"cancel missing", fmt.Errorf("%w: batch B1: its cancel k1 is not known to the node", chain.ErrBatchMayHavePaid), 409},
-			{"a version mined", fmt.Errorf("%w: batch B1: its version v1 is in the chain (3 confirmations): it may have paid; see docs/runbooks/btc-deep-reorg.md", chain.ErrBatchMayHavePaid), 409},
+			{"a version mined", fmt.Errorf("%w: batch B1: its version v1 is in the chain (3 confirmations): it may have paid; see the btc-deep-reorg runbook", chain.ErrBatchMayHavePaid), 409},
 			{"a version shares no input", fmt.Errorf("%w: batch B1: version v2 shares no input with the cancel k1", chain.ErrBatchMayHavePaid), 409},
 			{"node down", fmt.Errorf("%w: connection refused", chain.ErrNodeUnavailable), 503},
 		} {
