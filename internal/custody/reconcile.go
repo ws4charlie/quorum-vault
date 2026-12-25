@@ -443,6 +443,11 @@ func (s *Service) btcChecks(ctx context.Context, v chain.ChainView, hots, colds,
 		return nil, writeoffPending{}, err
 	}
 	wp := writeoffPending{n: len(pendW)}
+	// VB3b-fix1 P2-3: outputs a settled payment left held as claimed for its intent (btc.OwnerKindClaimed, not a legacy drift: quarantine).
+	if err := s.Pool.QueryRow(ctx, `SELECT count(*), COALESCE(EXTRACT(epoch FROM $3::timestamptz - min(updated_at)), 0)::float8 FROM btc_utxos
+		WHERE chain=$1 AND owner_kind=$2 AND status='reserved' AND NOT starts_with(owner_id, 'drift:')`, s.Cfg.Chain, btc.OwnerKindClaimed, s.Now()).Scan(&wp.claimed, &wp.claimedSecs); err != nil {
+		return nil, writeoffPending{}, err
+	}
 	hotW, coldW, depW := map[string]*big.Int{}, map[string]*big.Int{}, new(big.Int)
 	for _, p := range pendW {
 		val := big.NewInt(p.value)

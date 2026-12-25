@@ -13,6 +13,8 @@
 # A quarantined output the chain has after all (quarantined_on_chain) opens a ticket at the first read: an operator verifies and restores it.
 # No consistent read for 20 minutes (4 timer intervals; 0 from start counts as none) pages: the books are not being checked, and nothing is
 # quarantined (a node behind the books, reads that keep being skipped, the timer stopped).
+# An output a settled payment left held as claimed for its intent (VB3b: qv_btc_claimed_outputs, qv_btc_claimed_oldest_seconds) for 6 hours opens a ticket: the
+# release cancel is accepted once the send is at the safe depth (about an hour), so nobody has freed it.
 # An output resolved spent and not written off for 24 hours opens a ticket: the loss is still in the ledger and Reconcile is not Clean until two people approve
 # the write-off (POST /v2/btc/writeoffs, then the change's approvals).
 groups:
@@ -63,3 +65,9 @@ groups:
         annotations:
           summary: "An approved Bitcoin write-off has waited more than an hour for the zone to verify it"
           description: "The oldest approved write-off has waited {{ $value | humanizeDuration }} for the signing zone's verdict, so nothing is booked. Check that qv-gateway runs with an operators section and a change_org, and its log for the write-off verifier (docs/runbooks/btc-books-vs-chain.md)."
+      - alert: QVBtcClaimedHeld
+        expr: max by (chain) (qv_btc_claimed_oldest_seconds) > 21600
+        labels: {severity: ticket}
+        annotations:
+          summary: "Bitcoin outputs a settled payment left have been held as claimed for more than 6 hours"
+          description: "Outputs are held for their payment's intent (qv_btc_claimed_outputs; the signing zone may still hold them), so no payment selects them; the oldest for {{ $value | humanizeDuration }}. The core log names each (ALERT 'a settled payment left coins'). Free them per intent with POST /v2/btc/claims/{intent}/release (docs/runbooks/btc-anchor-rule.md)."

@@ -24,6 +24,10 @@ var ErrNoSettledVersion = errors.New("btc: the intent has no settled anchored se
 // it out, and a version of the intent the release lets the zone forget could then confirm in its place.
 var ErrNotDeepEnough = errors.New("btc: the intent's settled send is not at the safe depth yet")
 
+// ErrHeldByCancel: a cancel of the intent was fully signed before its send settled (VB3b-fix1 P2-2). That cancel holds the anchor in the signing zone
+// for good, so a release cancel is refused there every time; the coins it spends are resolved as drift.
+var ErrHeldByCancel = errors.New("btc: a signed cancel of the intent holds its anchor in the signing zone")
+
 // ErrNothingHeld: no output is held as claimed by the intent.
 var ErrNothingHeld = errors.New("btc: no output is held as claimed by the intent")
 
@@ -43,8 +47,9 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	}
 	var raw []byte
 	var height *int64
-	err := tx.QueryRow(ctx, `SELECT payload, settled_height FROM btc_attempts WHERE chain=$1 AND owner_id=$2 AND kind='send' AND settled_at IS NOT NULL AND (payload->>'anchor_rule')::boolean
-		ORDER BY settled_at DESC, txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&raw, &height)
+	var ownerKind string
+	err := tx.QueryRow(ctx, `SELECT payload, settled_height, owner_kind FROM btc_attempts WHERE chain=$1 AND owner_id=$2 AND kind='send' AND settled_at IS NOT NULL AND (payload->>'anchor_rule')::boolean
+		ORDER BY settled_at DESC, txid LIMIT 1`, a.cfg.Chain, intentID).Scan(&raw, &height, &ownerKind)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ClaimRelease{}, ErrNoSettledVersion
 	}
@@ -69,6 +74,11 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	}
 	if len(held) == 0 {
 		return ClaimRelease{}, ErrNothingHeld
+	}
+	if signed, _, err := a.signedCancelInputs(ctx, tx, ownerKind, intentID); err != nil {
+		return ClaimRelease{}, err
+	} else if signed {
+		return ClaimRelease{}, ErrHeldByCancel
 	}
 	p, err := DecodePayload(raw)
 	if err != nil {

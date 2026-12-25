@@ -66,15 +66,23 @@ func Enqueue(ctx context.Context, tx pgx.Tx, job Job) error {
 	return nil
 }
 
+// jobCols are the columns every reader reads. The gateway's Claim reads only these: a gateway upgraded before its business database is migrated
+// (migration 0064 adds no_claim) still claims and signs. The core's Get adds no_claim (jobColsCore): the core runs only on a migrated database.
 const jobCols = `id, partition_id, key_ref, chain, intent, digest, payload, approvals, status,
-	signature, reject_reason, locked_by, locked_at, created_at, updated_at, no_claim`
+	signature, reject_reason, locked_by, locked_at, created_at, updated_at`
 
-func scanJob(row pgx.Row) (Job, error) {
+const jobColsCore = jobCols + `, no_claim`
+
+func scanJob(row pgx.Row, withMark bool) (Job, error) {
 	var j Job
 	var intent, payload, approvals []byte
 	var reason, lockedBy *string
-	err := row.Scan(&j.ID, &j.PartitionID, &j.KeyRef, &j.Chain, &intent, &j.Digest, &payload, &approvals, &j.Status,
-		&j.Signature, &reason, &lockedBy, &j.LockedAt, &j.CreatedAt, &j.UpdatedAt, &j.NoClaim)
+	dst := []any{&j.ID, &j.PartitionID, &j.KeyRef, &j.Chain, &intent, &j.Digest, &payload, &approvals, &j.Status,
+		&j.Signature, &reason, &lockedBy, &j.LockedAt, &j.CreatedAt, &j.UpdatedAt}
+	if withMark {
+		dst = append(dst, &j.NoClaim)
+	}
+	err := row.Scan(dst...)
 	if err != nil {
 		return Job{}, err
 	}
@@ -100,7 +108,7 @@ func Claim(ctx context.Context, q Querier, workerID string, lease time.Duration)
 		WHERE id = (SELECT id FROM sign_jobs
 			WHERE status='pending' OR (status='signing' AND locked_at < now() - $2::interval)
 			ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED)
-		RETURNING `+jobCols, workerID, fmt.Sprintf("%d microseconds", lease.Microseconds())))
+		RETURNING `+jobCols, workerID, fmt.Sprintf("%d microseconds", lease.Microseconds())), false)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Job{}, ErrNoJob
 	}
@@ -165,7 +173,7 @@ func Fail(ctx context.Context, q Querier, id, workerID, reason string) error {
 
 // Get reads one job.
 func Get(ctx context.Context, q Querier, id string) (Job, error) {
-	j, err := scanJob(q.QueryRow(ctx, `SELECT `+jobCols+` FROM sign_jobs WHERE id=$1`, id))
+	j, err := scanJob(q.QueryRow(ctx, `SELECT `+jobColsCore+` FROM sign_jobs WHERE id=$1`, id), true)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Job{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}

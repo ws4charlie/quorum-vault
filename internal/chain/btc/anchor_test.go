@@ -1,10 +1,12 @@
 package btc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -679,7 +681,14 @@ func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
 	if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved' WHERE txid=$1`, b); err != nil { // the books had quarantined b
 		t.Fatal(err)
 	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
 	e.settleAttempt("withdrawal", "w1", t0)
+	if l := logs.String(); !strings.Contains(l, "ALERT: a settled payment left coins") || !strings.Contains(l, free+":0") || !strings.Contains(l, "POST /v2/btc/claims/w1/release") {
+		t.Fatalf("VB3b-fix1 P2-3: no ALERT naming the held output and the route:\n%s", l)
+	}
 	if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" || e.status(a) != "spent" || e.reservedUnder() != 1 {
 		t.Fatalf("after v0 settled: free %s (%s), anchor %s, %d reserved", e.status(free), e.ownerOf(free), e.status(a), e.reservedUnder())
 	}
@@ -766,5 +775,113 @@ func TestSettleOfASendHoldsTheLeftoverAsClaimed(t *testing.T) {
 	reopened, _ = pgx.CollectRows(rows, pgx.RowTo[string])
 	if len(reopened) != 1 || reopened[0] != t0 {
 		t.Fatalf("reopened %v, want the paid version %s alone", reopened, t0)
+	}
+}
+
+// markSigned records the cancel's every digest as a done sign job (the gateway stored every signature, so the zone ran Z1 for it).
+func (e *wEnv) markSigned(u chain.UnsignedTx) {
+	e.t.Helper()
+	ctx := context.Background()
+	for _, q := range []string{
+		`INSERT INTO assets (chain, symbol, decimals) VALUES ('btc-t','BTC',8) ON CONFLICT DO NOTHING`,
+		`INSERT INTO partitions (id, entity, chain, asset, tier, pool, shard) VALUES ('` + wPart + `','qv-us','btc-t','BTC','hot','omnibus',0) ON CONFLICT DO NOTHING`,
+	} {
+		if _, err := e.a.pool.Exec(ctx, q); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	digests := [][]byte{u.Digest}
+	for _, m := range u.More {
+		digests = append(digests, m.Digest)
+	}
+	for i, d := range digests {
+		if _, err := e.a.pool.Exec(ctx, `INSERT INTO sign_jobs (id, partition_id, key_ref, chain, intent, digest, payload, status, signature)
+			VALUES ($1,$2,'k','btc-t','{"Kind":"cancel"}',$3,$4::jsonb,'done','\x01')`, fmt.Sprintf("cancel-%x-%d", u.Digest[:4], i), wPart, d, string(u.Payload)); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+}
+
+// VB3b-fix1 P2-2. The cosigner refused a replacement (dropped, its free output kept for the owner); the operator's cancel K is fully signed, so the
+// zone released the intent's other claims (Z1); then the first version, already broadcast, confirms before K. Its Settle frees the free output
+// (available), since K does not spend it. When K spends an output (built from a signed version that held it), K holds it in the zone for good:
+// it stays held as claimed, and the release cancel is refused with ErrHeldByCancel instead of looping.
+func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
+	for _, dropFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replacement dropped %v", dropFirst), func(t *testing.T) {
+			ctx := context.Background()
+			e := anchorEnv(t)
+			a, b := e.fund(100_000), e.fund(100_000)
+			free := e.fund(100_000)
+			e.node.depth[a+":0"] = 30
+			u0, err := e.build("w1", 150_000, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t0 := mustTxID(t, e, u0)
+			if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, t0); err != nil {
+				t.Fatal(err)
+			}
+			e.node.spent[b+":0"] = true
+			if _, _, err := e.replaceGone("withdrawal", "w1"); err != nil {
+				t.Fatal(err)
+			}
+			if dropFirst && !e.drop("w1", false) {
+				t.Fatal("nothing dropped")
+			}
+			var k chain.UnsignedTx
+			if err := e.commit(func(tx pgx.Tx) (err error) { k, err = e.a.buildCancel(ctx, tx, "withdrawal", "w1"); return }); err != nil {
+				t.Fatal(err)
+			}
+			spendsFree := false
+			for _, in := range e.payload(k).Inputs {
+				spendsFree = spendsFree || in.TxID == free
+			}
+			if spendsFree == dropFirst {
+				t.Fatalf("cancel inputs %+v", e.payload(k).Inputs)
+			}
+			e.markSigned(k)
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			// v0 confirms first (b was only in a mempool conflict).
+			delete(e.node.spent, b+":0")
+			if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved' WHERE txid=$1`, b); err != nil {
+				t.Fatal(err)
+			}
+			e.settleAttempt("withdrawal", "w1", t0)
+			if e.status(a) != "spent" {
+				t.Fatalf("anchor %s", e.status(a))
+			}
+			for i := 0; i < int(e.a.cfg.Confirmations); i++ {
+				e.node.mine()
+			}
+			release := func() error {
+				return e.commit(func(tx pgx.Tx) error { _, err := e.a.BuildClaimRelease(ctx, tx, "w1"); return err })
+			}
+			if dropFirst {
+				if e.status(free) != "available" || e.ownerOf(free) != "" {
+					t.Fatalf("free %s (%s), want available: K released it in the zone", e.status(free), e.ownerOf(free))
+				}
+				if err := release(); !errors.Is(err, ErrNothingHeld) {
+					t.Fatalf("release: %v", err)
+				}
+				if strings.Contains(logs.String(), "ALERT") {
+					t.Fatalf("an ALERT with nothing held:\n%s", logs.String())
+				}
+				return
+			}
+			// VB3b-fix1 P2-3: the held output is named in an ALERT, with what the operator does.
+			if l := logs.String(); !strings.Contains(l, "ALERT: a settled payment left coins") || !strings.Contains(l, free+":0") || !strings.Contains(l, "a signed cancel of the intent holds them") {
+				t.Fatalf("no ALERT naming the held output:\n%s", l)
+			}
+			if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
+				t.Fatalf("free %s (%s), want held: K holds it in the zone", e.status(free), e.ownerOf(free))
+			}
+			if err := release(); !errors.Is(err, ErrHeldByCancel) {
+				t.Fatalf("release: %v", err)
+			}
+		})
 	}
 }

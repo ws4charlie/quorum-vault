@@ -150,3 +150,18 @@ tests:
               summary: "A Bitcoin write-off does not verify: its zone verdict, its row, or the loss account"
               description: "1 write-off failures. Under writeoff_verdicts: a zone verdict that does not verify under the core's writeoff_verdict_keys (written without the signing zone's key, a field changed since the zone signed, or a kid no longer configured), or a btc_writeoffs row its applied change or its ledger transaction does not back. Under loss_account: the loss account is not the sum of the verified write-offs, or a ledger transaction on it (a stray writeoff:* post) has no verified row. Someone wrote to the business database outside the write-off flow: treat it as an incident (docs/runbooks/btc-books-vs-chain.md)."
       - {eval_time: 14m, alertname: QVBtcWriteoffVerdictInvalid, exp_alerts: []}
+  # VB3b: an output held as claimed by a settled payment's intent: a ticket once the oldest is held for more than 6 hours, gone once it is released
+  - interval: 1h
+    input_series:
+      - series: 'qv_btc_claimed_oldest_seconds{job="qv-core",chain="btc"}'
+        values: '0 3600 7200 10800 14400 18000 21600 25200 0'
+    alert_rule_test:
+      - {eval_time: 6h, alertname: QVBtcClaimedHeld, exp_alerts: []}
+      - eval_time: 7h
+        alertname: QVBtcClaimedHeld
+        exp_alerts:
+          - exp_labels: {severity: ticket, chain: btc}
+            exp_annotations:
+              summary: "Bitcoin outputs a settled payment left have been held as claimed for more than 6 hours"
+              description: "Outputs are held for their payment's intent (qv_btc_claimed_outputs; the signing zone may still hold them), so no payment selects them; the oldest for 7h 0m 0s. The core log names each (ALERT 'a settled payment left coins'). Free them per intent with POST /v2/btc/claims/{intent}/release (docs/runbooks/btc-anchor-rule.md)."
+      - {eval_time: 8h, alertname: QVBtcClaimedHeld, exp_alerts: []}

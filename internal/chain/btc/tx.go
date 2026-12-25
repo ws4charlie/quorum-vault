@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"strings"
 	"time"
@@ -572,6 +573,10 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 //     signed version), and it never learns that the send confirmed. They are held as claimed by the intent (OwnerKindClaimed, owner id the intent
 //     id, which is the owner's id): no payment selects them, so one cannot be refused for them after another. An operator frees them with the
 //     release cancel (docs/runbooks/btc-anchor-rule.md).
+//     Except when a cancel of the owner was fully signed before the send won (VB3b-fix1 P2-2): the zone released the intent's other claims at that
+//     signature (Z1), so a leftover the cancel does not spend is available. One the cancel spends is held by the cancel in the zone for good (it can
+//     never confirm: the send spent the anchor); it is held as claimed too, and the release cancel refuses it (ErrHeldByCancel).
+//     Every coin held this way is named in an ALERT (P2-3) and counted by the reconciliation (btc_claimed_outputs).
 //   - Otherwise (no anchor rule: every version spent the same inputs): available.
 func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, settledKind string) error {
 	anchored := false
@@ -581,14 +586,77 @@ func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, own
 			return err
 		}
 	}
-	if anchored {
-		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
-			a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed)
+	if !anchored {
+		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
+			a.cfg.Chain, ownerKind, ownerID)
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
-		a.cfg.Chain, ownerKind, ownerID)
-	return err
+	signed, heldByCancel, err := a.signedCancelInputs(ctx, tx, ownerKind, ownerID)
+	if err != nil {
+		return err
+	}
+	if signed {
+		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
+			WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND NOT (txid || ':' || vout::text = ANY($4))`,
+			a.cfg.Chain, ownerKind, ownerID, heldByCancel); err != nil {
+			return err
+		}
+	}
+	rows, err := tx.Query(ctx, `UPDATE btc_utxos SET owner_kind=$4, owner_id=$3, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'
+		RETURNING txid || ':' || vout::text`, a.cfg.Chain, ownerKind, ownerID, OwnerKindClaimed)
+	if err != nil {
+		return err
+	}
+	held, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if len(held) > 0 {
+		route := "an operator frees them with POST /v2/btc/claims/" + ownerID + "/release once the send is at the safe depth"
+		if signed {
+			route = "a signed cancel of the intent holds them in the signing zone, which never frees them: resolve them as drift (docs/runbooks/btc-anchor-rule.md)"
+		}
+		slog.Error("ALERT: a settled payment left coins the signing zone may still hold for its intent; they are held as claimed and no payment selects them: "+route,
+			"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "outpoints", held)
+	}
+	return nil
+}
+
+// signedCancelInputs reports whether a cancel attempt of the owner is fully signed (every digest of it has a done sign job: the gateway stored every
+// signature, so the zone ran Z1), and the outpoints such cancels spend.
+func (a *Adapter) signedCancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, []string, error) {
+	rows, err := tx.Query(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='cancel'`, a.cfg.Chain, ownerKind, ownerID)
+	if err != nil {
+		return false, nil, err
+	}
+	payloads, err := pgx.CollectRows(rows, pgx.RowTo[[]byte])
+	if err != nil {
+		return false, nil, err
+	}
+	signed := false
+	var spends []string
+	for _, raw := range payloads {
+		p, err := DecodePayload(raw)
+		if err != nil {
+			return false, nil, err
+		}
+		built, err := BuildUnsigned(p, a.acct)
+		if err != nil {
+			return false, nil, err
+		}
+		var done int
+		if err := tx.QueryRow(ctx, `SELECT count(DISTINCT digest) FROM sign_jobs WHERE chain=$1 AND status='done' AND digest = ANY($2)`, a.cfg.Chain, built.Digests).Scan(&done); err != nil {
+			return false, nil, err
+		}
+		if done < len(built.Digests) {
+			continue
+		}
+		signed = true
+		for _, in := range p.Inputs {
+			spends = append(spends, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
+		}
+	}
+	return signed, spends, nil
 }
 
 // ReleaseUnsigned gives the owner's reserved outputs back. The caller has checked that no signature of the attempt can exist. If the chain no

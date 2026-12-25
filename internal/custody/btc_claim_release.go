@@ -84,6 +84,8 @@ func (s *Service) ReleaseBTCClaim(ctx context.Context, intentID, actor, reason s
 			return fmt.Errorf("%w: intent %s has no settled anchored send: a release cancel is only for an intent whose payment settled", ErrNotPending, intentID)
 		case errors.Is(err, btc.ErrNotDeepEnough):
 			return fmt.Errorf("%w: intent %s: %v; ask again later", ErrNotPending, intentID, err)
+		case errors.Is(err, btc.ErrHeldByCancel):
+			return fmt.Errorf("%w: intent %s: a cancel of it was signed before its send settled; that cancel holds the coins in the signing zone for good: resolve them as drift (docs/runbooks/btc-anchor-rule.md)", ErrNotPending, intentID)
 		case errors.Is(err, btc.ErrNothingHeld):
 			if last != nil {
 				out.State, out.Reason = "refused", last.RejectReason

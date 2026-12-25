@@ -125,6 +125,10 @@ type writeoffPending struct {
 	sats int64
 	// unverifiedSecs is the age of the oldest approved write-off the zone has not verified yet (0: none): the zone is down or behind (VW2).
 	unverifiedSecs float64
+	// claimed, claimedSecs: outputs held as claimed by a settled payment's intent (VB3b C1, not a legacy drift: quarantine) and how long the oldest has
+	// been held (VB3b-fix1 P2-3): an operator frees them with the release cancel.
+	claimed     int
+	claimedSecs float64
 }
 
 var writeoffGauge = struct {
@@ -256,6 +260,16 @@ func writeWriteoffMetrics(w io.Writer) {
 	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_pending_sats gauge")
 	for _, c := range chains {
 		fmt.Fprintf(w, "qv_btc_writeoff_pending_sats{chain=%q} %d\n", c, writeoffGauge.byChain[c].sats)
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_claimed_outputs Bitcoin outputs held as claimed by a settled payment's intent (the signing zone may still hold them), at the last consistent Reconcile read.")
+	fmt.Fprintln(w, "# TYPE qv_btc_claimed_outputs gauge")
+	for _, c := range chains {
+		fmt.Fprintf(w, "qv_btc_claimed_outputs{chain=%q} %d\n", c, writeoffGauge.byChain[c].claimed)
+	}
+	fmt.Fprintln(w, "# HELP qv_btc_claimed_oldest_seconds How long the oldest Bitcoin output held as claimed by a settled payment's intent has been held (0: none).")
+	fmt.Fprintln(w, "# TYPE qv_btc_claimed_oldest_seconds gauge")
+	for _, c := range chains {
+		fmt.Fprintf(w, "qv_btc_claimed_oldest_seconds{chain=%q} %g\n", c, writeoffGauge.byChain[c].claimedSecs)
 	}
 	fmt.Fprintln(w, "# HELP qv_btc_writeoff_unverified_seconds How long the oldest approved Bitcoin write-off has waited for the zone to verify its approvals (0: none waits).")
 	fmt.Fprintln(w, "# TYPE qv_btc_writeoff_unverified_seconds gauge")
