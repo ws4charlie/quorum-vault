@@ -24,7 +24,6 @@ var ErrNoSettledVersion = errors.New("btc: the intent has no settled anchored se
 // it out, and a version of the intent the release lets the zone forget could then confirm in its place.
 var ErrNotDeepEnough = errors.New("btc: the intent's settled send is not at the safe depth yet")
 
-
 // ErrNothingHeld: no output is held as claimed by the intent.
 var ErrNothingHeld = errors.New("btc: no output is held as claimed by the intent")
 
