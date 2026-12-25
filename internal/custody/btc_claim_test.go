@@ -313,7 +313,7 @@ func TestBTCHeldNoteNamesDriftQuarantine(t *testing.T) {
 		{Kind: btc.OwnerKindClaimed, ID: "drift:spent:withdrawal w1", Coins: 1}, // a worker of the version before VB2, during a rolling deploy
 	}
 	note := s.btcHeldNote(context.Background(), fc, "p", 1)
-	if !strings.Contains(note, "3 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held by a payment the zone says it claimed") {
+	if !strings.Contains(note, "3 coins quarantined as books vs chain drift") || !strings.Contains(note, "1 coins held as claimed by intent intent-9") {
 		t.Fatalf("note %q", note)
 	}
 }
@@ -340,11 +340,59 @@ func TestBTCDrainingDrainNamesACoinTheZoneStillHolds(t *testing.T) {
 		t.Fatalf("after the refusal: %s %q", st, why)
 	}
 	fc.reserved = []btc.ReservedOwner{{Kind: btc.OwnerKindClaimed, ID: "wd-9", Coins: 1}} // what HoldClaimed did in the books
-	if mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler)); err != nil || len(mv) != 0 {
+	// VB3b C4: the held coin does not stop the drain of the free ones; the state names it, with the route that frees it.
+	if mv, err := s.PlanDrains(ctx, slog.New(slog.DiscardHandler)); err != nil || len(mv) != 1 {
 		t.Fatalf("the next plan: %v %+v", err, mv)
 	}
-	if st, why := driveState(t, s); st != "waiting" || !strings.Contains(why, "an operator must cancel it") {
+	if st, why := driveState(t, s); st != "moving" || !strings.Contains(why, "1 coins held as claimed by intent wd-9") || !strings.Contains(why, "POST /v2/btc/claims/{intent}/release") {
 		t.Fatalf("the next plan: %s %q", st, why)
+	}
+}
+
+// VB3b C4. A draining generation whose only reserved coins are held as claimed (by a payment that settled, C1): the free coins move, with an ALERT
+// that names the held ones; once nothing free is left, the generation waits only on the held coins, named with the release route; once an operator
+// released them (available again, then moved), it is drained. A payment still in flight keeps the old wait.
+func TestBTCDrainingDrainMovesAroundHeldCoins(t *testing.T) {
+	ctx := context.Background()
+	s, fc := btcClaimWorld(t, "draining")
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	fc.reserved = []btc.ReservedOwner{{Kind: btc.OwnerKindClaimed, ID: "w1", Coins: 2, Sats: 200_000}}
+	fc.plan = btc.DrainPlan{Amount: big.NewInt(25_000_000), Inputs: 3}
+	if mv, err := s.PlanDrains(ctx, log); err != nil || len(mv) != 1 {
+		t.Fatalf("free coins: %v %+v", err, mv)
+	}
+	if st, why := driveState(t, s); st != "moving" || !strings.Contains(why, "2 coins held as claimed by intent w1") {
+		t.Fatalf("free coins: %s %q", st, why)
+	}
+	if !strings.Contains(logs.String(), "ALERT") || !strings.Contains(logs.String(), "intent w1") {
+		t.Fatalf("no alert: %s", logs.String())
+	}
+	if _, err := s.Pool.Exec(ctx, `UPDATE drain_moves SET status='confirmed'`); err != nil {
+		t.Fatal(err)
+	}
+	fc.plan = btc.DrainPlan{Amount: new(big.Int)}
+	if _, err := s.PlanDrains(ctx, log); err != nil {
+		t.Fatal(err)
+	}
+	if st, why := driveState(t, s); st != "waiting" || !strings.Contains(why, "POST /v2/btc/claims/{intent}/release") {
+		t.Fatalf("only held coins: %s %q", st, why)
+	}
+	// A payment in flight next to the held coins: the draining generation waits for it, as before.
+	fc.reserved = append(fc.reserved, btc.ReservedOwner{Kind: "withdrawal", ID: "w2", Coins: 1})
+	fc.plan = btc.DrainPlan{Amount: big.NewInt(25_000_000), Inputs: 1}
+	if mv, err := s.PlanDrains(ctx, log); err != nil || len(mv) != 0 {
+		t.Fatalf("in flight: %v %+v", err, mv)
+	}
+	if st, why := driveState(t, s); st != "waiting" || !strings.Contains(why, "reserved by transactions that are not final") {
+		t.Fatalf("in flight: %s %q", st, why)
+	}
+	fc.reserved, fc.plan = nil, btc.DrainPlan{Amount: new(big.Int)}
+	if _, err := s.PlanDrains(ctx, log); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := driveState(t, s); st != "drained" {
+		t.Fatalf("released and moved: %s", st)
 	}
 }
 
