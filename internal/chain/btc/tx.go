@@ -567,38 +567,37 @@ func (a *Adapter) Settle(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, txi
 }
 
 // settleLeftovers decides the outputs still reserved for the owner once one of its transactions settled: ones the settled transaction did not spend
-// (a free input of a dropped replacement, or of another version, VB3b).
-//   - A cancel settled: available. The zone released the intent's other claims when the cancel was signed (VB3b Z1).
-//   - A send of an anchored owner settled: the zone may still hold them claimed for the intent (a replacement it admitted and did not sign, or another
-//     signed version), and it never learns that the send confirmed. They are held as claimed by the intent (OwnerKindClaimed, owner id the intent
-//     id, which is the owner's id): no payment selects them, so one cannot be refused for them after another. An operator frees them with the
-//     release cancel (docs/runbooks/btc-anchor-rule.md).
-//     Except when a cancel of the owner was fully signed before the send won (VB3b-fix1 P2-2): the zone released the intent's other claims at that
-//     signature (Z1), so a leftover the cancel does not spend is available. One the cancel spends is held by the cancel in the zone for good (it can
-//     never confirm: the send spent the anchor); it is held as claimed too, and the release cancel refuses it (ErrHeldByCancel).
-//     Every coin held this way is named in an ALERT (P2-3) and counted by the reconciliation (btc_claimed_outputs).
-//   - Otherwise (no anchor rule: every version spent the same inputs): available.
+// (a free input of a dropped replacement, of another version, or of another cancel version, VB3b).
+//   - No anchor rule (every version spent the same inputs): available.
+//   - Anchored, and the zone ran Z1 (the settled transaction is a cancel, or a cancel version of the owner is fully signed: every digest has a done
+//     sign job, so the gateway stored every signature): the intent's claims were released, except what a cancel version itself took (kind cancel in
+//     the zone, never released by Z1). So a leftover no cancel version spends is available; one a cancel version spends, signed or not (its state is
+//     not known: VB3b-fix1a rule b), is held as claimed by the intent.
+//   - Anchored, and no cancel version is known to be signed: the zone may hold every leftover claimed for the intent (a replacement it admitted and
+//     did not sign, another signed version, a cancel submitted and not yet signed) and never learns that the send confirmed: all held as claimed.
+//
+// Held as claimed: OwnerKindClaimed, owner id the intent id, so no payment selects them. An operator frees them with the release cancel
+// (docs/runbooks/btc-anchor-rule.md). Every coin held this way is named in an ALERT (VB3b-fix1 P2-3) and counted by Reconcile (qv_btc_claimed_outputs).
 func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, ownerID, settledKind string) error {
 	anchored := false
-	if settledKind != "cancel" {
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND (payload->>'anchor_rule')::boolean)`,
-			a.cfg.Chain, ownerKind, ownerID).Scan(&anchored); err != nil {
-			return err
-		}
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND (payload->>'anchor_rule')::boolean)`,
+		a.cfg.Chain, ownerKind, ownerID).Scan(&anchored); err != nil {
+		return err
 	}
 	if !anchored {
 		_, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved'`,
 			a.cfg.Chain, ownerKind, ownerID)
 		return err
 	}
-	signed, heldByCancel, err := a.signedCancelInputs(ctx, tx, ownerKind, ownerID)
+	signed, cancelSpends, err := a.cancelInputs(ctx, tx, ownerKind, ownerID)
 	if err != nil {
 		return err
 	}
-	if signed {
+	released := signed || settledKind == "cancel"
+	if released {
 		if _, err := tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now()
 			WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND status='reserved' AND NOT (txid || ':' || vout::text = ANY($4))`,
-			a.cfg.Chain, ownerKind, ownerID, heldByCancel); err != nil {
+			a.cfg.Chain, ownerKind, ownerID, cancelSpends); err != nil {
 			return err
 		}
 	}
@@ -612,19 +611,19 @@ func (a *Adapter) settleLeftovers(ctx context.Context, tx pgx.Tx, ownerKind, own
 		return err
 	}
 	if len(held) > 0 {
-		route := "an operator frees them with POST /v2/btc/claims/" + ownerID + "/release once the send is at the safe depth"
-		if signed {
-			route = "a signed cancel of the intent holds them in the signing zone, which never frees them: resolve them as drift (docs/runbooks/btc-anchor-rule.md)"
+		why := "the signing zone may still hold them for the intent"
+		if released {
+			why = "a cancel version of the intent spends them, so the signing zone holds them for that cancel"
 		}
-		slog.Error("ALERT: a settled payment left coins the signing zone may still hold for its intent; they are held as claimed and no payment selects them: "+route,
-			"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "outpoints", held)
+		slog.Error("ALERT: a settled payment left coins held as claimed ("+why+"); no payment selects them: an operator frees them with POST /v2/btc/claims/"+ownerID+"/release once the payment is at the safe depth (docs/runbooks/btc-anchor-rule.md)",
+			"chain", a.cfg.Chain, "owner", ownerKind, "intent", ownerID, "settled", settledKind, "outpoints", held)
 	}
 	return nil
 }
 
-// signedCancelInputs reports whether a cancel attempt of the owner is fully signed (every digest of it has a done sign job: the gateway stored every
-// signature, so the zone ran Z1), and the outpoints such cancels spend.
-func (a *Adapter) signedCancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, []string, error) {
+// cancelInputs reports whether a cancel version of the owner is fully signed (every digest of it has a done sign job: the gateway stored every
+// signature, so the zone ran Z1), and the outpoints every cancel version of the owner spends, signed or not.
+func (a *Adapter) cancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, ownerID string) (bool, []string, error) {
 	rows, err := tx.Query(ctx, `SELECT payload FROM btc_attempts WHERE chain=$1 AND owner_kind=$2 AND owner_id=$3 AND kind='cancel'`, a.cfg.Chain, ownerKind, ownerID)
 	if err != nil {
 		return false, nil, err
@@ -640,6 +639,12 @@ func (a *Adapter) signedCancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, 
 		if err != nil {
 			return false, nil, err
 		}
+		for _, in := range p.Inputs {
+			spends = append(spends, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
+		}
+		if signed {
+			continue
+		}
 		built, err := BuildUnsigned(p, a.acct)
 		if err != nil {
 			return false, nil, err
@@ -648,13 +653,7 @@ func (a *Adapter) signedCancelInputs(ctx context.Context, tx pgx.Tx, ownerKind, 
 		if err := tx.QueryRow(ctx, `SELECT count(DISTINCT digest) FROM sign_jobs WHERE chain=$1 AND status='done' AND digest = ANY($2)`, a.cfg.Chain, built.Digests).Scan(&done); err != nil {
 			return false, nil, err
 		}
-		if done < len(built.Digests) {
-			continue
-		}
-		signed = true
-		for _, in := range p.Inputs {
-			spends = append(spends, fmt.Sprintf("%s:%d", in.TxID, in.Vout))
-		}
+		signed = done >= len(built.Digests)
 	}
 	return signed, spends, nil
 }

@@ -292,6 +292,18 @@ func (a *Adapter) ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, a
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(held_for_resend,'') FROM btc_books_chain_diffs WHERE id=$1 FOR UPDATE`, oid).Scan(&heldFor); err != nil {
 		return chain.Resolution{}, fmt.Errorf("btc: the diff record %s of %s: %w", oid, outpoint, err)
 	}
+	// VB3b-fix1a row 4: an output an attempt of an anchored owner spends (a version or a cancel version) may still be claimed in the signing zone for
+	// that intent, or held there by its cancel: restored, it is held as claimed by the intent (the release cancel frees it), never offered.
+	var claimedBy string
+	if action == chain.ResolveRestore && heldFor == "" {
+		err := tx.QueryRow(ctx, `SELECT t.owner_id FROM btc_attempts t, jsonb_array_elements(t.payload->'inputs') i
+			WHERE t.chain=$1 AND i->>'txid' = $2 AND (i->>'vout')::bigint = $3 AND EXISTS (
+				SELECT 1 FROM btc_attempts x WHERE x.chain=$1 AND x.owner_kind=t.owner_kind AND x.owner_id=t.owner_id AND (x.payload->>'anchor_rule')::boolean)
+			ORDER BY t.created_at DESC LIMIT 1`, a.cfg.Chain, txid, int64(vout)).Scan(&claimedBy)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return chain.Resolution{}, err
+		}
+	}
 	var after string
 	switch {
 	case action == chain.ResolveSpent:
@@ -301,6 +313,10 @@ func (a *Adapter) ResolveQuarantined(ctx context.Context, tx pgx.Tx, outpoint, a
 		_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
 			a.cfg.Chain, txid, vout, ownerKindResend, heldFor)
 		after = "reserved " + ownerKindResend + "/" + heldFor
+	case claimedBy != "":
+		_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='reserved', owner_kind=$4, owner_id=$5, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`,
+			a.cfg.Chain, txid, vout, OwnerKindClaimed, claimedBy)
+		after = "reserved " + OwnerKindClaimed + "/" + claimedBy
 	default:
 		_, err = tx.Exec(ctx, `UPDATE btc_utxos SET status='available', owner_kind=NULL, owner_id=NULL, updated_at=now() WHERE chain=$1 AND txid=$2 AND vout=$3`, a.cfg.Chain, txid, vout)
 		after = "available /"

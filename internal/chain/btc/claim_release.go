@@ -24,8 +24,8 @@ var ErrNoSettledVersion = errors.New("btc: the intent has no settled anchored se
 // it out, and a version of the intent the release lets the zone forget could then confirm in its place.
 var ErrNotDeepEnough = errors.New("btc: the intent's settled send is not at the safe depth yet")
 
-// ErrHeldByCancel: a cancel of the intent was fully signed before its send settled (VB3b-fix1 P2-2). That cancel holds the anchor in the signing zone
-// for good, so a release cancel is refused there every time; the coins it spends are resolved as drift.
+// ErrHeldByCancel: the intent has a cancel version (VB3b-fix1 P2-2, fix1a). That cancel holds the anchor in the signing zone (the gateway takes it
+// at its decision), so a new cancel of the intent spending the anchor is refused there every time.
 var ErrHeldByCancel = errors.New("btc: a signed cancel of the intent holds its anchor in the signing zone")
 
 // ErrNothingHeld: no output is held as claimed by the intent.
@@ -75,9 +75,11 @@ func (a *Adapter) BuildClaimRelease(ctx context.Context, tx pgx.Tx, intentID str
 	if len(held) == 0 {
 		return ClaimRelease{}, ErrNothingHeld
 	}
-	if signed, _, err := a.signedCancelInputs(ctx, tx, ownerKind, intentID); err != nil {
+	// A cancel version of the intent, signed or not (the gateway takes the anchor for it at its decision): a new cancel of the intent spending the
+	// anchor would be refused there (the anchor is consumed by that cancel).
+	if _, spends, err := a.cancelInputs(ctx, tx, ownerKind, intentID); err != nil {
 		return ClaimRelease{}, err
-	} else if signed {
+	} else if len(spends) > 0 {
 		return ClaimRelease{}, ErrHeldByCancel
 	}
 	p, err := DecodePayload(raw)

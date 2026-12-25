@@ -876,7 +876,7 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 				return
 			}
 			// VB3b-fix1 P2-3: the held output is named in an ALERT, with what the operator does.
-			if l := logs.String(); !strings.Contains(l, "ALERT: a settled payment left coins") || !strings.Contains(l, free+":0") || !strings.Contains(l, "a signed cancel of the intent holds them") {
+			if l := logs.String(); !strings.Contains(l, "ALERT: a settled payment left coins") || !strings.Contains(l, free+":0") || !strings.Contains(l, "a cancel version of the intent spends them") {
 				t.Fatalf("no ALERT naming the held output:\n%s", l)
 			}
 			if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
@@ -894,7 +894,7 @@ func TestSettleAfterASignedCancelFreesWhatTheCancelReleased(t *testing.T) {
 // Every write of btc_utxos was reviewed for that; a new one changes a count here and must be reviewed, then counted.
 func TestBTCUTXOWritesReviewedForTheSpareInvariant(t *testing.T) {
 	want := map[string]int{
-		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 5, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
+		"anchor.go": 2, "batch.go": 3, "booksdiff.go": 6, "claim_release.go": 1, "claimed.go": 1, "cold.go": 1, "consolidate.go": 1,
 		"drain.go": 1, "reorg.go": 2, "sweep.go": 1, "tx.go": 5, "undo.go": 1, "withdraw.go": 1,
 	}
 	files, err := filepath.Glob("*.go")
@@ -917,4 +917,93 @@ func TestBTCUTXOWritesReviewedForTheSpareInvariant(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("writes of btc_utxos per file %v, reviewed %v: review the changed file's new write against the invariant of releaseUnspentSince (anchor.go), then update this count", got, want)
 	}
+}
+
+// VB3b-fix1a, core side of rows 3 and 4.
+//   - Row 3: a cancel K of the owner was built (submitted) and is not known to be signed when v0 settles: the free output K spends stays held as
+//     claimed (rule b: in doubt, keep).
+//   - Row 4: K1 spends the anchor and the free output; the free output then goes (quarantined) and K2 leaves it out; K2 settles (C2). The free output
+//     is not offered: it stays quarantined, and restored it is held as claimed by the intent (K1 may hold it in the zone), never available.
+func TestCancelVersionsKeepWhatTheyMayHold(t *testing.T) {
+	setup := func(t *testing.T) (*wEnv, string, string, string) {
+		ctx := context.Background()
+		e := anchorEnv(t)
+		a, b := e.fund(100_000), e.fund(100_000)
+		free := e.fund(100_000)
+		e.node.depth[a+":0"] = 30
+		u0, err := e.build("w1", 150_000, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t0 := mustTxID(t, e, u0)
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, t0); err != nil {
+			t.Fatal(err)
+		}
+		e.node.spent[b+":0"] = true
+		u1, _, err := e.replaceGone("withdrawal", "w1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_attempts SET broadcast_at=now() WHERE txid=$1`, mustTxID(t, e, u1)); err != nil {
+			t.Fatal(err)
+		}
+		return e, a, b, free
+	}
+	t.Run("row 3: cancel not known signed", func(t *testing.T) {
+		ctx := context.Background()
+		e, a, b, free := setup(t)
+		var k chain.UnsignedTx
+		if err := e.commit(func(tx pgx.Tx) (err error) { k, err = e.a.buildCancel(ctx, tx, "withdrawal", "w1"); return }); err != nil {
+			t.Fatal(err)
+		}
+		if ins := e.payload(k).Inputs; len(ins) != 2 || ins[1].TxID != free {
+			t.Fatalf("K inputs %+v", ins)
+		}
+		delete(e.node.spent, b+":0")
+		if _, err := e.a.pool.Exec(ctx, `UPDATE btc_utxos SET status='reserved' WHERE txid=$1`, b); err != nil {
+			t.Fatal(err)
+		}
+		var t0 string
+		e.a.pool.QueryRow(ctx, `SELECT txid FROM btc_attempts WHERE owner_id='w1' AND kind='send' ORDER BY created_at LIMIT 1`).Scan(&t0)
+		e.settleAttempt("withdrawal", "w1", t0)
+		if e.status(a) != "spent" || e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" {
+			t.Fatalf("free %s (%s), want held: K may hold it", e.status(free), e.ownerOf(free))
+		}
+	})
+	t.Run("row 4: an earlier cancel version spends it", func(t *testing.T) {
+		ctx := context.Background()
+		e, a, _, free := setup(t)
+		var k1, k2 chain.UnsignedTx
+		if err := e.commit(func(tx pgx.Tx) (err error) { k1, err = e.a.buildCancel(ctx, tx, "withdrawal", "w1"); return }); err != nil {
+			t.Fatal(err)
+		}
+		e.markSigned(k1)
+		if err := e.commit(func(tx pgx.Tx) error {
+			_, _, err := e.a.QuarantineInput(ctx, tx, chain.MissingInput{Outpoint: free + ":0", Why: "spent"}, "withdrawal", "w1")
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.commit(func(tx pgx.Tx) (err error) { k2, err = e.a.buildCancel(ctx, tx, "withdrawal", "w1"); return }); err != nil {
+			t.Fatal(err)
+		}
+		if ins := e.payload(k2).Inputs; slices.ContainsFunc(ins, func(in PayloadInput) bool { return in.TxID == free }) || ins[0].TxID != a {
+			t.Fatalf("K2 inputs %+v", ins)
+		}
+		_ = k1
+		e.settleAttempt("withdrawal", "w1", mustTxID(t, e, k2))
+		if e.status(a) != "spent" || e.status(free) != StatusQuarantined {
+			t.Fatalf("after K2 settled: anchor %s, free %s", e.status(a), e.status(free))
+		}
+		var r chain.Resolution
+		if err := e.commit(func(tx pgx.Tx) (err error) {
+			r, err = e.a.ResolveQuarantined(ctx, tx, free+":0", chain.ResolveRestore, "alice", "on chain after all", true)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if e.status(free) != "reserved" || e.ownerOf(free) != OwnerKindClaimed+" w1" || r.After != "reserved "+OwnerKindClaimed+"/w1" {
+			t.Fatalf("restored: %s (%s) %+v, want held as claimed by w1", e.status(free), e.ownerOf(free), r)
+		}
+	})
 }
