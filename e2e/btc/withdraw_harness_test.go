@@ -149,6 +149,7 @@ func (s *system) setupWithdrawals(o opts) {
 	if o.chainCheck { // each party's config names that party's own node (VB4a); the decider checks first claims against it (VB4b)
 		s.gwNode, s.cosNode = s.startPartyNode("bitcoind-gateway"), s.startPartyNode("bitcoind-cosigner-b")
 		gf.BTCChainCheck = s.gwNode.chainCheckFile()
+		gf.BTCChainCheck.LagGrace = o.gwLagGrace
 		if o.gwChainCheck != "" {
 			gf.BTCChainCheck.Mode = o.gwChainCheck
 		}

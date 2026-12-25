@@ -152,7 +152,7 @@ func (d *Decider) decideBatch(ctx context.Context, job signjob.Job, key SignerKe
 	// The batch as the replay guard knows it: one intent under the batch's id, for the sum of its payments.
 	intent := signjob.Intent{Kind: signjob.KindBatch, ID: b.ID, PartitionID: b.PartitionID, Chain: b.Chain, Asset: b.Asset, Amount: total.String()}
 	v := &Verdict{Intent: intent, Info: info, GuardKey: guardKey}
-	pre, err := d.chainPrecheck(ctx, cc, codec, u) // the zone chain check, before the lock (chaincheck_hook.go)
+	pre, err := d.chainPrecheck(ctx, cc, codec, u, intent.Kind) // the zone chain check, before the lock (chaincheck_hook.go)
 	if err != nil {
 		return nil, err
 	}

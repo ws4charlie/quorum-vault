@@ -77,12 +77,15 @@ type hookSide struct {
 	runs   int
 }
 
-func newHookSide(t *testing.T, name string, mode chaincheck.Mode) *hookSide {
+func newHookSide(t *testing.T, name string, mode chaincheck.Mode, opts ...func(*chaincheck.Config)) *hookSide {
 	t.Helper()
 	b := newBTCHarnessSoft(t)
 	node := &fakeChain{outs: map[string]*chaincheck.TxOut{}}
-	obs := chaincheck.NewObserver(name, chaincheck.Config{Mode: mode, AnchorMinConf: 2, InputMinConf: 1, Timeout: time.Second, Budget: 2 * time.Second,
-		Network: "regtest"}, node, nil)
+	cfg := chaincheck.Config{Mode: mode, AnchorMinConf: 2, InputMinConf: 1, Timeout: time.Second, Budget: 2 * time.Second, Network: "regtest"}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	obs := chaincheck.NewObserver(name, cfg, node, nil)
 	s := &hookSide{t: t, b: b, name: name, node: node, obs: obs, guard: b.guard}
 	if name == "gateway" {
 		b.gw.dec.SetChainCheck(obs)
@@ -266,8 +269,9 @@ func TestChainCheckHookReleasedClaimTakenOver(t *testing.T) {
 	}
 }
 
-// Each reason: observe signs and counts it, enforce refuses with it (a mismatch, not retryable) or as a retry (chain_unavailable), and nothing is
-// signed or claimed by a refusal. A node that comes back lets the same job sign.
+// Each reason: observe signs and counts it, enforce refuses with it (a mismatch, not retryable; here lag_grace is 0, so missing and
+// too_few_confirmations are final at once: TestChainCheckHookLagGrace has the grace) or as a retry (chain_unavailable), and nothing is signed or
+// claimed by a refusal. A node that comes back lets the same job sign.
 func TestChainCheckHookReasons(t *testing.T) {
 	type tc struct {
 		reason chaincheck.Reason
@@ -368,53 +372,66 @@ func TestChainCheckHookExemptParent(t *testing.T) {
 // checks it.
 func TestChainCheckHookChangeBeforeGuard(t *testing.T) {
 	for _, side := range hookSides {
-		t.Run(side, func(t *testing.T) {
-			s := newHookSide(t, side, chaincheck.ModeEnforce)
-			b := s.b
-			in := wdIntent("w1", b.other, 100_000)
-			a, x, free, y := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0), btcIn(9, 0, 160_000, 1, 0), btcIn(3, 0, 150_000, 1, 0)
-			s.fund(3, a, x, free, y)
-			p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
-			s.sign(b.jobs("w1", in, p, "auto"))
-			r1 := b.jobs("r1", in, anchored(b.withInputs(p, 25_000, a, free)), "auto")
-			if side == "gateway" {
-				b.tree.fail.Store(true) // r1 reserved, never signed: free is w1's
-				if o, _ := s.decide(r1[0]); o == "signed" {
-					t.Fatal("the failing signer signed")
+		for _, mode := range []chaincheck.Mode{chaincheck.ModeEnforce, chaincheck.ModeObserve} {
+			t.Run(side+"/"+string(mode), func(t *testing.T) {
+				s := newHookSide(t, side, mode)
+				b := s.b
+				in := wdIntent("w1", b.other, 100_000)
+				a, x, free, y := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0), btcIn(9, 0, 160_000, 1, 0), btcIn(3, 0, 150_000, 1, 0)
+				s.fund(3, a, x, free, y)
+				p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+				s.sign(b.jobs("w1", in, p, "auto"))
+				r1 := b.jobs("r1", in, anchored(b.withInputs(p, 25_000, a, free)), "auto")
+				if side == "gateway" {
+					b.tree.fail.Store(true) // r1 reserved, never signed: free is w1's
+					if o, _ := s.decide(r1[0]); o == "signed" {
+						t.Fatal("the failing signer signed")
+					}
+					b.tree.fail.Store(false)
+				} else {
+					s.sign(r1[:1])
 				}
-				b.tree.fail.Store(false)
-			} else {
-				s.sign(r1[:1])
-			}
-			// w2 spends y (free) and free (w1's at the snapshot). Between the check and the lock, w1's cancel is signed: free is released.
-			cp := btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a, x}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 290_000}}}
-			k1 := b.jobs("k1", signjob.Intent{Kind: "cancel", ID: "cancel-w1", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp)
-			chainCheckAfterPrecheck = func() {
-				chainCheckAfterPrecheck = nil
-				s.sign(k1)
-			}
-			defer func() { chainCheckAfterPrecheck = nil }()
-			w2 := b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(p, 20_000, y, free)), "auto")
-			before := s.node.askedN()
-			s.want(w2[:1], "retry", ChainRecheck)
-			if asked := s.node.asked[before:]; len(asked) != 1 || asked[0] != op(y) {
-				t.Fatalf("asked %v, want only y (free was held at the snapshot)", asked)
-			}
-			if id, kind := s.owner(op(free)); id != "w1" || kind != ClaimReleased {
-				t.Fatalf("free is %s/%s after the retry, want released by w1 (not taken unchecked)", id, kind)
-			}
-			if id, _ := s.owner(op(y)); id != "" {
-				t.Fatalf("the retry claimed y for %s", id)
-			}
-			before = s.node.askedN()
-			s.sign(w2)
-			if asked := s.node.asked[before:]; len(asked) != 2 {
-				t.Fatalf("the next decision asked %v, want y and free", asked)
-			}
-			if id, _ := s.owner(op(free)); id != "w2" {
-				t.Fatalf("free is %s's, want w2's", id)
-			}
-		})
+				// w2 spends y (free) and free (w1's at the snapshot). Between the check and the lock, w1's cancel is signed: free is released.
+				cp := btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a, x}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 290_000}}}
+				k1 := b.jobs("k1", signjob.Intent{Kind: "cancel", ID: "cancel-w1", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp)
+				chainCheckAfterPrecheck = func() {
+					chainCheckAfterPrecheck = nil
+					s.sign(k1)
+				}
+				defer func() { chainCheckAfterPrecheck = nil }()
+				w2 := b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(p, 20_000, y, free)), "auto")
+				before := s.node.askedN()
+				if mode == chaincheck.ModeObserve {
+					// observe never refuses: signed, counted under its own result
+					s.sign(w2)
+					if got := s.total(chaincheck.ChainRecheck); got != "1" {
+						t.Fatalf("chain_recheck %s, want 1", got)
+					}
+					if id, _ := s.owner(op(free)); id != "w2" {
+						t.Fatalf("free is %s's, want w2's", id)
+					}
+					return
+				}
+				s.want(w2[:1], "retry", ChainRecheck)
+				if asked := s.node.asked[before:]; len(asked) != 1 || asked[0] != op(y) {
+					t.Fatalf("asked %v, want only y (free was held at the snapshot)", asked)
+				}
+				if id, kind := s.owner(op(free)); id != "w1" || kind != ClaimReleased {
+					t.Fatalf("free is %s/%s after the retry, want released by w1 (not taken unchecked)", id, kind)
+				}
+				if id, _ := s.owner(op(y)); id != "" {
+					t.Fatalf("the retry claimed y for %s", id)
+				}
+				before = s.node.askedN()
+				s.sign(w2)
+				if asked := s.node.asked[before:]; len(asked) != 2 {
+					t.Fatalf("the next decision asked %v, want y and free", asked)
+				}
+				if id, _ := s.owner(op(free)); id != "w2" {
+					t.Fatalf("free is %s's, want w2's", id)
+				}
+			})
+		}
 	}
 }
 
@@ -463,5 +480,125 @@ func TestBTCCodecChainInputs(t *testing.T) {
 		if !bytes.Equal(in.Script, want) || in.ValueSats != p.Inputs[i].Value || in.Anchor != (i == 0) {
 			t.Fatalf("input %d: %+v, want script %x", i, in, want)
 		}
+	}
+}
+
+// A party's node one block behind (VB4b-fix0): the anchor is not in its chain yet (missing), then has one confirmation of the two it needs
+// (too_few_confirmations). Within lag_grace both are a retry in enforce, not a refusal: nothing is claimed, nothing dropped, no coin held; once the
+// block arrives the same job signs. After lag_grace they are final. value_mismatch is final at once.
+func TestChainCheckHookLagGrace(t *testing.T) {
+	for _, side := range hookSides {
+		t.Run(side, func(t *testing.T) {
+			s := newHookSide(t, side, chaincheck.ModeEnforce, func(c *chaincheck.Config) { c.LagGrace = 20 * time.Minute })
+			now := time.Unix(1_800_000_000, 0)
+			s.obs.SetClock(func() time.Time { return now })
+			b := s.b
+			a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+			s.fund(3, x) // the anchor's block has not reached this node
+			js := b.jobs("w1", wdIntent("w1", b.other, 100_000), anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x)), "auto")
+			calls := b.tree.calls.Load()
+			s.want(js[:1], "retry", string(chaincheck.Missing))
+			now = now.Add(10 * time.Minute)
+			s.fund(1, a) // one block: the anchor needs two
+			s.want(js[:1], "retry", string(chaincheck.TooFewConfirmations))
+			for _, in := range []btc.PayloadInput{a, x} {
+				if id, _ := s.owner(op(in)); id != "" {
+					t.Fatalf("a retry claimed %s for %s", op(in), id)
+				}
+			}
+			if side == "gateway" && b.tree.calls.Load() != calls {
+				t.Fatal("a retried job was signed")
+			}
+			if got := s.metric("qv_zone_chain_check_mismatch_total", "reason", string(chaincheck.Missing)); got != "0" {
+				t.Fatalf("a pending missing counted as a mismatch: %s", got)
+			}
+			now = now.Add(5 * time.Minute)
+			s.fund(2, a) // the next block: the same job signs
+			s.sign(js)
+			if id, _ := s.owner(op(a)); id != "w1" {
+				t.Fatalf("the anchor is %q's after signing, want w1's", id)
+			}
+			// after lag_grace the lag answers are final
+			c, y := btcIn(5, 0, 150_000, 1, 0), btcIn(6, 0, 150_000, 1, 0)
+			s.fund(3, y)
+			j2 := b.jobs("w2", wdIntent("w2", b.other, 100_000), anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, c, y)), "auto")
+			s.want(j2[:1], "retry", string(chaincheck.Missing))
+			now = now.Add(20 * time.Minute)
+			s.want(j2[:1], "refused", ReasonChainCheck+": "+string(chaincheck.Missing))
+			// value_mismatch: final at once, whatever the grace
+			d, z := btcIn(7, 0, 150_000, 1, 0), btcIn(8, 0, 150_000, 1, 0)
+			s.fund(3, d)
+			s.fund(3, btc.PayloadInput{TxID: z.TxID, Vout: z.Vout, Value: z.Value + 1, Path: z.Path})
+			j3 := b.jobs("w3", wdIntent("w3", b.other, 100_000), anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, d, z)), "auto")
+			s.want(j3[:1], "refused", ReasonChainCheck+": "+string(chaincheck.ValueMismatch))
+		})
+	}
+}
+
+// Cancels are exempt (VB4b-fix0): with the party's node down in enforce, a cancel of an anchored intent (K) and the release cancel R (the anchor
+// alone, already spent on chain) are signed, never asked of the node, and counted exempt.
+func TestChainCheckHookCancelsExempt(t *testing.T) {
+	for _, side := range hookSides {
+		for _, shape := range []string{"K", "R"} {
+			t.Run(side+"/"+shape, func(t *testing.T) {
+				s := newHookSide(t, side, chaincheck.ModeEnforce)
+				b := s.b
+				in := wdIntent("w1", b.other, 100_000)
+				a, x := btcIn(1, 0, 150_000, 1, 0), btcIn(2, 0, 150_000, 1, 0)
+				s.fund(3, a, x)
+				p := anchored(b.withInputs(b.twoInputs(150_000, 150_000, b.other, 0), 20_000, a, x))
+				s.sign(b.jobs("w1", in, p, "auto"))
+				s.node.set(func() { s.node.down = true; s.node.outs = map[string]*chaincheck.TxOut{} }) // down; and the anchor is spent anyway
+				before := s.node.askedN()
+				cp := btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a, x}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 290_000}}}
+				if shape == "R" {
+					cp = btc.Payload{Version: 2, Inputs: []btc.PayloadInput{a}, Outputs: []btc.PayloadOutput{{Address: b.hot0, Value: 149_000}}}
+				}
+				s.sign(b.jobs("k1", signjob.Intent{Kind: "cancel", ID: "cancel-w1", PartitionID: btcPartition, To: b.hot0, Amount: "0"}, cp))
+				if s.node.askedN() != before {
+					t.Fatalf("a cancel asked the node: %v", s.node.asked[before:])
+				}
+				if id, kind := s.owner(op(a)); id != "cancel-w1" || kind != "cancel" {
+					t.Fatalf("the anchor is %s/%s", id, kind)
+				}
+			})
+		}
+	}
+}
+
+// The cosigner-free cancel of a compromised generation (the cosigner never recorded the claim, so its inputs are new claims there) is signed by a
+// cosigner in enforce whose node is down; the gateway, in enforce with its node down too, signs it.
+func TestChainCheckHookCosignerFreeCancelExempt(t *testing.T) {
+	r := newBTCGenRig(t)
+	ins := coins100(1, 2)
+	r.signs(r.wd1("w0", ins), 1) // the gateway claimed them before the check was on; the cosigner never saw w0
+	down := func(party string) *chaincheck.Observer {
+		return chaincheck.NewObserver(party, chaincheck.Config{Mode: chaincheck.ModeEnforce, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second,
+			Budget: time.Second, LagGrace: time.Hour, Network: "regtest"}, &fakeChain{down: true}, nil)
+	}
+	gobs, cobs := down("gateway"), down("cosigner-b")
+	r.gw.dec.SetChainCheck(gobs)
+	cosGuard := mustGuard(t, r.harness)
+	cos := NewDecider(r.cfg, r.gw.codecs, cosGuard, ModeCosigner, r.clock)
+	cos.SetChainCheck(cobs)
+	pub := mustParseCompressed(t, func() []byte { p, _ := r.acct.PubAt(1, []uint32{1, 0}); return p }())
+	r.compromisedActive(r.guard, cosGuard)
+	cj := r.cancelOf("n0", ins, r.hot0)
+	v, err := cos.Decide(context.Background(), cj[0], pub)
+	if err != nil || !v.NeedSign {
+		t.Fatalf("cosigner, node down, cosigner-free cancel: %v", err)
+	}
+	r.signs(cj, 1)
+	// the cosigner's two inputs were new claims there: exempt; the gateway took claims w0 held: not first claims, nothing judged
+	for o, exempt := range map[*chaincheck.Observer]string{gobs: "0", cobs: "2"} {
+		var m bytes.Buffer
+		o.WriteMetrics(&m)
+		if !strings.Contains(m.String(), `result="exempt"} `+exempt) || !strings.Contains(m.String(), `result="chain_unavailable"} 0`) {
+			t.Fatalf("%s:\n%s", o.Party(), m.String())
+		}
+	}
+	// a drain is not exempt: with the node down it is a retry, not a signature
+	if _, err := cos.Decide(context.Background(), r.drainOf("d0", coins100(5))[0], pub); err == nil || !errors.Is(err, ErrChainCheckRetry) {
+		t.Fatalf("a drain with the cosigner's node down: %v", err)
 	}
 }

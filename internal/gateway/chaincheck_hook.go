@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/btcsuite/btcd/btcutil"
 
@@ -28,9 +30,16 @@ import (
 //   - The change of the zone's own signed CPFP parent (signed_parents, vout = its change) is exempt: it is not in a block yet, and the zone signed the
 //     transaction that creates it.
 //
-// Mode observe logs and counts every result and never refuses. Mode enforce refuses a mismatch (missing, value_mismatch, script_mismatch,
-// too_few_confirmations) with ReasonChainCheck, and a node that cannot answer (chain_unavailable: down, slow, in initial block download, on another
-// network) as a retryable error with an ALERT.
+//   - A cancel (intent kind "cancel": K, K2, K' and the release cancel R) is exempt, never asked of the node (VB4b-fix0): on a cosigner that never
+//     recorded the claim (CosignerFreeCancel) its inputs are new claims there; R's anchor is already spent on chain, so the node would answer missing
+//     for ever and close the VB3b exit; and a node that is down must not block an emergency cancel. A cancel pays only the zone's own shard. An
+//     emergency drain is not exempt.
+//
+// Mode observe logs and counts every result and never refuses, for any reason. Mode enforce:
+//   - value_mismatch and script_mismatch: refused at once (ReasonChainCheck).
+//   - missing and too_few_confirmations: a retry while the outpoint's lag_grace runs (a party's node one block behind gives exactly these for a good
+//     coin, and a cosigner's refusal after the gateway reserved would drop the version and leave held coins), refused after it.
+//   - chain_unavailable (down, slow, in initial block download, on another network) and chain_recheck: a retry with an ALERT.
 
 // ErrChainCheckRetry marks a decision the zone chain check could not make now (mode enforce): the party's node could not answer, or an input became
 // a first claim after the check ran. It is a retry, never a refusal: the gateway leaves the job to its lease, a cosigner answers unavailable.
@@ -42,7 +51,9 @@ func (d *Decider) SetChainCheck(o *chaincheck.Observer) { d.chainCheck = o }
 
 // chainPre is the check of one job's inputs made before the guard transaction.
 type chainPre struct {
-	obs     *chaincheck.Observer
+	obs    *chaincheck.Observer
+	cancel bool // a cancel: every first claim is exempt, nothing was asked
+
 	inputs  map[string]chaincheck.Input  // every input of the job, by claim ("txid:vout")
 	results map[string]chaincheck.Result // the inputs nobody held at the snapshot, asked of the node
 }
@@ -53,10 +64,13 @@ type chainInputsCodec interface {
 }
 
 // chainPrecheck runs before guard.Do: nil when the check is off or the chain is not Bitcoin.
-func (d *Decider) chainPrecheck(ctx context.Context, cc *ChainConfig, codec ChainCodec, u chain.UnsignedTx) (*chainPre, error) {
+func (d *Decider) chainPrecheck(ctx context.Context, cc *ChainConfig, codec ChainCodec, u chain.UnsignedTx, kind string) (*chainPre, error) {
 	o := d.chainCheck
 	if !o.Active() || cc.Family != FamilyBTC {
 		return nil, nil
+	}
+	if kind == "cancel" {
+		return &chainPre{obs: o, cancel: true}, nil // exempt: nothing is built or asked of the node
 	}
 	ic, ok := codec.(chainInputsCodec)
 	if !ok {
@@ -103,9 +117,21 @@ func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, r
 	if pre == nil || len(rel.NewClaims) == 0 {
 		return nil
 	}
-	enforce := pre.obs.Enforce()
+	if pre.cancel {
+		used := make([]chaincheck.Result, len(rel.NewClaims))
+		for i, c := range rel.NewClaims {
+			in := chaincheck.Input{Txid: c}
+			if k := strings.LastIndexByte(c, ':'); k > 0 {
+				if v, err := strconv.ParseUint(c[k+1:], 10, 32); err == nil {
+					in = chaincheck.Input{Txid: c[:k], Vout: uint32(v)}
+				}
+			}
+			used[i] = chaincheck.Result{Input: in, Reason: chaincheck.ResultExempt, Err: chaincheck.Exempt}
+		}
+		pre.obs.Record(job, used)
+		return nil
+	}
 	var used []chaincheck.Result
-	var late []string
 	for _, c := range rel.NewClaims {
 		in, known := pre.inputs[c]
 		if !known {
@@ -121,42 +147,37 @@ func (d *Decider) chainDecide(ctx context.Context, gt *GuardTx, pre *chainPre, r
 		}
 		r, ok := pre.results[c]
 		if !ok || r.Input.OwnSignedParent {
-			late = append(late, c) // a first claim now, held (or exempt) at the snapshot: never asked of the node
+			// a first claim now, held (or exempt) at the snapshot: never asked of the node
+			used = append(used, chaincheck.Result{Input: in, Reason: chaincheck.ChainRecheck,
+				Err: fmt.Errorf("%s became a first claim after the check ran", c)})
 			continue
 		}
 		used = append(used, r)
 	}
-	pre.obs.Record(job, used)
-	if len(late) > 0 && !enforce {
-		pre.obs.Log().Warn("zone chain check: inputs became first claims after the check ran and were not checked (observe: not refused)", "job", job, "claims", late)
+	used = pre.obs.Record(job, used)
+	if !pre.obs.Enforce() {
+		return nil // observe never refuses, for any reason
 	}
-	if !enforce {
-		return nil
-	}
-	var unavailable error
+	var retry []string
 	for _, r := range used {
-		switch r.Reason {
-		case chaincheck.ResultOK, chaincheck.ResultExempt:
-		case chaincheck.ChainUnavailable:
-			if unavailable == nil {
-				unavailable = r.Err
-			}
+		switch {
+		case r.Reason == chaincheck.ResultOK || r.Reason == chaincheck.ResultExempt:
+		case r.Pending:
+			retry = append(retry, fmt.Sprintf("%s: %s until %s: %v", r.Input.Outpoint(), r.Reason, r.FinalAt.UTC().Format(time.RFC3339), r.Err))
+		case r.Reason == chaincheck.ChainUnavailable || r.Reason == chaincheck.ChainRecheck:
+			retry = append(retry, fmt.Sprintf("%s: %s: %v", r.Input.Outpoint(), r.Reason, r.Err))
 		default:
-			return reject(ReasonChainCheck, "%s: %v", r.Reason, r.Err) // a mismatch: refused, whatever else the other inputs say
+			return reject(ReasonChainCheck, "%s: %v", r.Reason, r.Err) // a final mismatch: refused, whatever else the other inputs say
 		}
 	}
-	if unavailable != nil {
-		return fmt.Errorf("%w: %s: %v", ErrChainCheckRetry, chaincheck.ChainUnavailable, unavailable)
-	}
-	if len(late) > 0 {
-		pre.obs.Log().Warn("zone chain check: inputs became first claims after the check ran (enforce: retry)", "job", job, "claims", late)
-		return fmt.Errorf("%w: %s: %s became first claims after the check ran: the job is decided again", ErrChainCheckRetry, ChainRecheck, strings.Join(late, ", "))
+	if len(retry) > 0 {
+		return fmt.Errorf("%w: %s", ErrChainCheckRetry, strings.Join(retry, "; "))
 	}
 	return nil
 }
 
-// ChainRecheck is the text of the retry of an input that became a first claim between the check and the guard transaction.
-const ChainRecheck = "chain_recheck"
+// ChainRecheck is the result of an input that became a first claim between the check and the guard transaction.
+const ChainRecheck = string(chaincheck.ChainRecheck)
 
 // chainSnapshot reads, outside the guard's lock, which of claims nobody holds on chain (no claim row, or a released one) and the change outputs of
 // the zone's own signed parents among their transactions (txid -> change vout). A snapshot: chainDecide judges again under the lock.

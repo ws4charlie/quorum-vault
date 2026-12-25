@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
@@ -29,7 +30,12 @@ type Observer struct {
 
 	mu          sync.Mutex
 	total       map[Reason]uint64
+	mismatch    map[Reason]uint64
 	unavailable bool
+	// lagSince is when this party's node first answered missing or too_few_confirmations for an outpoint (since its last other answer): the start of
+	// that outpoint's lag_grace. In memory: a restart starts the clock again, so the grace can only grow, never past the job's own expiry.
+	lagSince map[string]time.Time
+	now      func() time.Time
 }
 
 // NewObserver returns party's observer. node may be nil in mode off.
@@ -37,8 +43,12 @@ func NewObserver(party string, cfg Config, node Node, log *slog.Logger) *Observe
 	if log == nil {
 		log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	return &Observer{party: party, cfg: cfg, node: node, log: log.With("chain_check_party", party), total: map[Reason]uint64{}}
+	return &Observer{party: party, cfg: cfg, node: node, log: log.With("chain_check_party", party), total: map[Reason]uint64{}, mismatch: map[Reason]uint64{},
+		lagSince: map[string]time.Time{}, now: time.Now}
 }
+
+// SetClock replaces the observer's clock (tests).
+func (o *Observer) SetClock(now func() time.Time) { o.now = now }
 
 // Open builds party's observer from its config. In mode observe or enforce it reads the node's auth file, logs the mode and asks the node once: a
 // node on another network than the zone's is an ALERT, and in mode enforce an error (the process refuses to start); a node that cannot answer is an
@@ -89,6 +99,10 @@ type Result struct {
 	Input  Input
 	Reason Reason
 	Err    error // nil for ResultOK; Exempt for ResultExempt
+	// Pending (set by Record): missing or too_few_confirmations within the outpoint's lag_grace. A retry, not a refusal, and not counted as a mismatch.
+	Pending bool
+	// FinalAt (with Pending): when the outpoint's lag_grace ends.
+	FinalAt time.Time
 }
 
 // Evaluate asks the node about every input and returns one result per input, in order; it logs and counts nothing (Record does, for the results the
@@ -131,57 +145,98 @@ func (o *Observer) Evaluate(ctx context.Context, inputs []Input) []Result {
 	return out
 }
 
-// Record logs and counts results of Evaluate (the ones the caller used: the decider passes only the inputs that were first claims). The log line
-// of a result that is not ok says what the decider did with it: "observe: not refused" or "enforce: refused".
-func (o *Observer) Record(job string, results []Result) {
+// Record judges, logs and counts results of Evaluate (the ones the caller used: the decider passes only the inputs that were first claims) and returns
+// them with Pending set: missing or too_few_confirmations for an outpoint whose lag_grace has not run out since this node first gave that answer. Every
+// result counts in qv_zone_chain_check_total; only a final mismatch counts in qv_zone_chain_check_mismatch_total and is an ALERT line. The log line of
+// a result that is not ok says what the decider does with it in this mode.
+func (o *Observer) Record(job string, results []Result) []Result {
 	if !o.Active() {
-		return
+		return results
 	}
-	what := "observe: not refused"
-	if o.cfg.Mode == ModeEnforce {
-		what = "enforce: refused"
-	}
-	for _, r := range results {
-		o.record(r.Reason)
+	enforce := o.cfg.Mode == ModeEnforce
+	out := make([]Result, len(results))
+	for i, r := range results {
 		in := r.Input
-		switch r.Reason {
-		case ResultOK, ResultExempt:
+		r = o.judge(r)
+		out[i] = r
+		switch {
+		case r.Reason == ResultOK || r.Reason == ResultExempt:
 			o.log.Debug("zone chain check passed", "job", job, "outpoint", in.Outpoint(), "result", string(r.Reason))
-		case ChainUnavailable:
-			msg := "zone chain check: the party's node cannot answer (" + what + ")"
+		case r.Pending:
+			what := "observe: not refused"
+			if enforce {
+				what = "enforce: retried"
+			}
+			o.log.Warn("zone chain check: the party's node may be behind ("+what+" until lag_grace ends)", "job", job, "outpoint", in.Outpoint(),
+				"result", string(r.Reason), "final_at", r.FinalAt.UTC().Format(time.RFC3339), "error", r.Err.Error())
+		case r.Reason == ChainUnavailable:
+			msg := "zone chain check: the party's node cannot answer"
 			if IsWrongNetwork(r.Err) {
-				msg = "zone chain check: the party's node is on another network (" + what + ")"
+				msg = "zone chain check: the party's node is on another network"
 			}
-			if o.cfg.Mode == ModeEnforce {
-				o.log.Error("ALERT "+msg+", retryable", "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
+			if enforce {
+				o.log.Error("ALERT "+msg+" (enforce: retried)", "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
 			} else {
-				o.log.Warn(msg, "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
+				o.log.Warn(msg+" (observe: not refused)", "job", job, "outpoint", in.Outpoint(), "error", r.Err.Error())
 			}
+		case r.Reason == ChainRecheck:
+			what := "observe: signed unchecked"
+			if enforce {
+				what = "enforce: retried"
+			}
+			o.log.Warn("zone chain check: the input became a first claim after the check ran ("+what+")", "job", job, "outpoint", in.Outpoint())
 		default:
+			what := "observe: not refused"
+			if enforce {
+				what = "enforce: refused"
+			}
 			o.log.Error("ALERT zone chain check mismatch ("+what+")", "job", job, "outpoint", in.Outpoint(), "anchor", in.Anchor,
 				"result", string(r.Reason), "error", r.Err.Error())
 		}
 	}
+	return out
+}
+
+// judge counts r and decides Pending from the outpoint's lag clock.
+func (o *Observer) judge(r Result) Result {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	op := r.Input.Outpoint()
+	now := o.now()
+	o.total[r.Reason]++
+	switch r.Reason {
+	case ChainUnavailable:
+		o.unavailable = true
+	case ResultExempt, ChainRecheck:
+	default:
+		o.unavailable = false // the node answered
+	}
+	if Lagging(r.Reason) {
+		since, ok := o.lagSince[op]
+		if !ok {
+			since = now
+			o.lagSince[op] = since
+		}
+		if end := since.Add(o.cfg.LagGrace); now.Before(end) {
+			r.Pending, r.FinalAt = true, end
+		}
+	} else if r.Reason != ChainUnavailable && r.Reason != ChainRecheck {
+		delete(o.lagSince, op) // the node gave another answer: a later lag starts its own clock
+	}
+	if !r.Pending && slices.Contains(Mismatches, r.Reason) {
+		o.mismatch[r.Reason]++
+	}
+	for k, t := range o.lagSince { // forget clocks long past their grace (a job that never came back)
+		if now.Sub(t) > 4*o.cfg.LagGrace+time.Hour {
+			delete(o.lagSince, k)
+		}
+	}
+	return r
 }
 
 // Observe is Evaluate then Record of every result: the check of every input, logged and counted, never refused here. Mode off: nil.
 func (o *Observer) Observe(ctx context.Context, job string, inputs []Input) []Result {
-	out := o.Evaluate(ctx, inputs)
-	o.Record(job, out)
-	return out
-}
-
-func (o *Observer) record(r Reason) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.total[r]++
-	switch r {
-	case ChainUnavailable:
-		o.unavailable = true
-	case ResultExempt:
-	default:
-		o.unavailable = false // the node answered
-	}
+	return o.Record(job, o.Evaluate(ctx, inputs))
 }
 
 // Probe asks the node getblockchaininfo and sets qv_zone_chain_check_unavailable from the answer (down, error, initial block download or another
@@ -247,7 +302,7 @@ func (o *Observer) WriteMetrics(w io.Writer) {
 	}
 	fmt.Fprintln(w, "# TYPE qv_zone_chain_check_mismatch_total counter")
 	for _, r := range Mismatches {
-		fmt.Fprintf(w, "qv_zone_chain_check_mismatch_total{party=%q,reason=%q} %d\n", o.party, r, o.total[r])
+		fmt.Fprintf(w, "qv_zone_chain_check_mismatch_total{party=%q,reason=%q} %d\n", o.party, r, o.mismatch[r])
 	}
 	u := 0
 	if o.unavailable {

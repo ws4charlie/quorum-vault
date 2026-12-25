@@ -286,7 +286,11 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 	}
 	for _, p := range parties {
 		s.waitSynced(p.node)
-		want(p, p.obs.Observe(s.ctx, w.ID, ins[:1]), chaincheck.Missing)
+		res := p.obs.Observe(s.ctx, w.ID, ins[:1])
+		want(p, res, chaincheck.Missing)
+		if !res[0].Pending { // within lag_grace (default 20m): a retry in enforce, not yet a mismatch
+			t.Fatalf("%s: missing not pending within lag_grace: %+v", p.name, res[0])
+		}
 	}
 	// 4. chain_unavailable: stop one party's node at a time. Only that party sees it (each checks its own node, none is shared); its process's probe raises
 	// the ALERT line too.
@@ -312,7 +316,7 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="chain_unavailable"} 1`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_total{party=%q,result="script_mismatch"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="value_mismatch"} 1`, p.name),
-			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 1`, p.name),
+			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="missing"} 0`, p.name), // pending within lag_grace
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="script_mismatch"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_mismatch_total{party=%q,reason="too_few_confirmations"} 0`, p.name),
 			fmt.Sprintf(`qv_zone_chain_check_unavailable{party=%q} 1`, p.name),
@@ -325,37 +329,71 @@ func TestWithdrawalZoneChainCheckObserve(t *testing.T) {
 	s.ledgerOK()
 }
 
-// TestWithdrawalZoneChainCheckEnforce: the gateway in enforce (its cosigner in observe).
-//   - A forced mismatch: the gateway's node is cut off from the network while the hot wallet is funded, so it has no such outputs. The withdrawal is
-//     refused with zone_chain_check: missing, nothing is signed, the money is released.
+// TestWithdrawalZoneChainCheckEnforce: the gateway in enforce with lag_grace 60s (its cosigner in observe).
+//   - The gateway's node behind: cut off from the network while the hot wallet is funded, it has no such outputs (missing). The withdrawal waits (a
+//     retry within lag_grace), nothing is refused or dropped; the node catches up and the same withdrawal is signed and confirmed.
+//   - The node behind past lag_grace: the withdrawal is refused with zone_chain_check: missing, nothing is signed, the money is released.
 //   - The gateway's node stopped: the next withdrawal is a retry (chain_unavailable), never a refusal, with an ALERT. The node starts again (with a new
 //     cookie, which the gateway reads on the 401) and the same withdrawal is signed and confirmed.
 func TestWithdrawalZoneChainCheckEnforce(t *testing.T) {
-	s := newSystem(t, opts{withdraw: true, chainCheck: true, anchorMode: true, gwChainCheck: "enforce"})
+	s := newSystem(t, opts{withdraw: true, chainCheck: true, anchorMode: true, gwChainCheck: "enforce", gwLagGrace: "60s"})
 	s.cf.Withdrawal.HotWait = "3m"
 	gw := s.gwNode
 	s.waitFor(30*time.Second, "the gateway logs mode enforce", func() bool { return fileContains(s.gateway.log, "mode=enforce") })
-
-	// 1. The forced mismatch.
-	if err := gw.rpc.Call(s.ctx, nil, "setnetworkactive", false); err != nil {
-		t.Fatal(err)
+	offline := func(on bool) {
+		t.Helper()
+		if err := gw.rpc.Call(s.ctx, nil, "setnetworkactive", !on); err != nil {
+			t.Fatal(err)
+		}
+		if on {
+			s.waitFor(30*time.Second, "the gateway's node is offline", func() bool {
+				var n int
+				return gw.rpc.Call(s.ctx, &n, "getconnectioncount") == nil && n == 0
+			})
+		} else {
+			s.waitSynced(gw)
+		}
 	}
-	s.waitFor(30*time.Second, "the gateway's node is offline", func() bool {
-		var n int
-		return gw.rpc.Call(s.ctx, &n, "getconnectioncount") == nil && n == 0
-	})
+
+	// 1. The node behind within lag_grace: a wait, then signed.
+	offline(true)
 	s.fundHot(5_000_000)
 	s.deposit("c1", 20_000_000)
-	w1 := s.withdraw("ini", "k1", "c1", s.node.fresh(), 3_000_000)
+	dest1 := s.node.fresh()
+	w1 := s.withdraw("ini", "k1", "c1", dest1, 3_000_000)
 	if w1.Code != 201 {
 		t.Fatalf("request: %d %v", w1.Code, w1.Raw)
 	}
-	got := s.waitWd(w1.ID, "failed", 90*time.Second)
+	s.waitFor(60*time.Second, "the gateway retries the job (missing, within lag_grace)", func() bool {
+		return logHas(s.gateway.log, `"outcome":"retry"`, "missing until")
+	})
+	if !logHas(s.gateway.log, "the party's node may be behind (enforce: retried until lag_grace ends)") {
+		t.Fatal("no log line for the lagging node")
+	}
+	offline(false)
+	s.waitWd(w1.ID, "broadcast", 120*time.Second)
+	s.settle(w1.ID)
+	if got := s.received(dest1, 1); got != 3_000_000 {
+		t.Fatalf("the destination received %d", got)
+	}
+	if n := s.count(`SELECT count(*) FROM sign_jobs WHERE status='rejected'`); n != 0 {
+		t.Fatalf("%d jobs refused while the node was behind", n)
+	}
+	if v := seriesValue(s.processMetrics("gateway"), `qv_zone_chain_check_mismatch_total{party="gateway",reason="missing"}`); v != 0 {
+		t.Fatalf("a pending missing counted as a mismatch: %v", v)
+	}
+
+	// 2. The node behind past lag_grace: refused. The withdrawal needs the new coin (more than w1's change), which the cut-off node does not have.
+	offline(true)
+	s.fundHot(5_000_000)
+	avail := s.available("c1").Int64()
+	wf := s.withdraw("ini", "kf", "c1", s.node.fresh(), 4_000_000)
+	if wf.Code != 201 {
+		t.Fatalf("request: %d %v", wf.Code, wf.Raw)
+	}
+	got := s.waitWd(wf.ID, "failed", 180*time.Second)
 	if !strings.Contains(got.Reason, "zone_chain_check: missing") {
 		t.Fatalf("refused for another reason: %q", got.Reason)
-	}
-	if n := s.count(`SELECT count(*) FROM sign_jobs WHERE status='done'`); n != 0 {
-		t.Fatalf("%d jobs were signed", n)
 	}
 	if !logHas(s.gateway.log, "ALERT zone chain check mismatch (enforce: refused)", "missing") {
 		t.Fatal("no ALERT line for the refusal")
@@ -363,15 +401,12 @@ func TestWithdrawalZoneChainCheckEnforce(t *testing.T) {
 	s.waitFor(30*time.Second, "the gateway's process counts the mismatch", func() bool {
 		return seriesValue(s.processMetrics("gateway"), `qv_zone_chain_check_mismatch_total{party="gateway",reason="missing"}`) >= 1
 	})
-	if a := s.available("c1").Int64(); a != 20_000_000 {
-		t.Fatalf("customer has %d after the refusal", a)
+	if a := s.available("c1").Int64(); a != avail {
+		t.Fatalf("customer has %d after the refusal, had %d", a, avail)
 	}
 
-	// 2. The node back on the network; then stopped: a retry, not a refusal.
-	if err := gw.rpc.Call(s.ctx, nil, "setnetworkactive", true); err != nil {
-		t.Fatal(err)
-	}
-	s.waitSynced(gw)
+	// 3. The node back on the network; then stopped: a retry, not a refusal.
+	offline(false)
 	compose(t, "stop", gw.svc)
 	t.Cleanup(func() { // later tests of the lane find the node running
 		composeCmd(nil, "start", gw.svc).Run()
@@ -394,7 +429,7 @@ func TestWithdrawalZoneChainCheckEnforce(t *testing.T) {
 		t.Fatalf("%d jobs refused for chain_unavailable: it is a retry", n)
 	}
 
-	// 3. The node starts again (a new cookie); the gateway reads the auth file again on the 401 and the job signs at its next try.
+	// 4. The node starts again (a new cookie); the gateway reads the auth file again on the 401 and the job signs at its next try.
 	compose(t, "start", gw.svc)
 	s.refreshCookie(&gw)
 	s.waitSynced(gw)

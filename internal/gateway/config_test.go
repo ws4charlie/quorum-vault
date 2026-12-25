@@ -241,6 +241,18 @@ func TestConfigBTCChainCheck(t *testing.T) {
 		"budget": "20s"})); err == nil || !strings.Contains(err.Error(), "sign_timeout") {
 		t.Fatalf("budget over half the sign timeout: %v", err)
 	}
+	// lag_grace (missing/too_few_confirmations retried) defaults to about two blocks and stays within what a job may wait
+	if cfg.ChainCheck.LagGrace != chaincheck.DefaultLagGrace {
+		t.Fatalf("lag_grace default %s", cfg.ChainCheck.LagGrace)
+	}
+	if _, err := ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6,
+		"lag_grace": "25h"})); err == nil {
+		t.Fatal("lag_grace over 24h accepted")
+	}
+	if c, err := ParseConfig(build(map[string]any{"mode": "enforce", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6,
+		"lag_grace": "0s"})); err != nil || c.ChainCheck.LagGrace != 0 {
+		t.Fatalf("lag_grace 0s: %v", err)
+	}
 	if _, err := ParseConfig(build(map[string]any{"mode": "observe", "rpc_url": "http://127.0.0.1:18443", "rpc_auth_file": "/x", "anchor_min_conf": 6, "rpc_password": "x"})); err == nil {
 		t.Fatal("an unknown key in btc_chain_check was accepted")
 	}

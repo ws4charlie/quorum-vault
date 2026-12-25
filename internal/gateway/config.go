@@ -643,6 +643,9 @@ func bindChainCheck(c *Config) error {
 		return fmt.Errorf("gateway: config: btc_chain_check budget %s must be at most half of sign_timeout %s (a cosigner checks inside party A's signing call)",
 			c.ChainCheck.Budget, c.SignTimeout)
 	}
+	if c.ChainCheck.LagGrace > c.MaxIntentAge {
+		return fmt.Errorf("gateway: config: btc_chain_check lag_grace %s must be at most max_intent_age %s (what a job may wait)", c.ChainCheck.LagGrace, c.MaxIntentAge)
+	}
 	return nil
 }
 

@@ -292,7 +292,7 @@ func (d *Decider) decide(ctx context.Context, job signjob.Job, key SignerKey, ar
 	}
 
 	// The zone chain check asks the party's node before the lock is taken (chaincheck_hook.go); the guard transaction judges the first claims with it.
-	pre, err := d.chainPrecheck(ctx, cc, codec, u)
+	pre, err := d.chainPrecheck(ctx, cc, codec, u, intent.Kind)
 	if err != nil {
 		return nil, err
 	}

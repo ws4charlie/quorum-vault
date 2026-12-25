@@ -436,6 +436,8 @@ type opts struct {
 	chainCheck bool
 	// gwChainCheck is the gateway's btc_chain_check mode with chainCheck (default observe; the cosigner stays in observe).
 	gwChainCheck string
+	// gwLagGrace is the gateway's btc_chain_check lag_grace with chainCheck ("": the default).
+	gwLagGrace string
 	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one). With withdraw it
 	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2). The core's Reconcile timer
 	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:

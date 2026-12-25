@@ -41,6 +41,14 @@ const (
 	MaxBudget     = time.Minute
 )
 
+// DefaultLagGrace is how long missing and too_few_confirmations stay retryable for one outpoint when the config names no lag_grace: about two block
+// intervals, the time a party's node one block behind needs to catch up. MaxLagGrace is the most a config may set; the gateway's config check also keeps it
+// at most max_intent_age, what a job may wait (gateway.ParseConfig).
+const (
+	DefaultLagGrace = 20 * time.Minute
+	MaxLagGrace     = 24 * time.Hour
+)
+
 // File is the config section btc_chain_check of one signing party's zone config (gateway.json, cosigner.json).
 type File struct {
 	// Mode is "off" (default), "observe" or "enforce".
@@ -59,6 +67,10 @@ type File struct {
 	// Budget bounds the whole check of one job, every call it makes (Go duration, default 10s, at least the timeout, at most 1m). A check that
 	// runs out of it is chain_unavailable for the inputs not yet answered.
 	Budget string `json:"budget,omitempty"`
+	// LagGrace is how long, from the first time this party's node answered missing or too_few_confirmations for an outpoint, those answers are a
+	// retry and not a refusal (Go duration, default 20m, "0s" final at once, at most 24h and at most max_intent_age). A node one block behind gives
+	// exactly these two for a good coin. value_mismatch and script_mismatch are final at once.
+	LagGrace string `json:"lag_grace,omitempty"`
 }
 
 // Config is the validated section.
@@ -70,6 +82,7 @@ type Config struct {
 	InputMinConf  int64
 	Timeout       time.Duration
 	Budget        time.Duration
+	LagGrace      time.Duration
 	// Network is the node's chain as getblockchaininfo names it (main, test, testnet4, signet, regtest), set from the zone's Bitcoin chain
 	// (gateway.ParseConfig, NodeChain). "" asks for no comparison (tests).
 	Network string
@@ -93,7 +106,7 @@ func (f *File) Build() (Config, error) {
 	if f == nil {
 		return Config{Mode: ModeOff}, nil
 	}
-	c := Config{Mode: Mode(f.Mode), RPCURL: f.RPCURL, RPCAuthFile: f.RPCAuthFile, AnchorMinConf: f.AnchorMinConf, InputMinConf: f.InputMinConf, Timeout: DefaultTimeout, Budget: DefaultBudget}
+	c := Config{Mode: Mode(f.Mode), RPCURL: f.RPCURL, RPCAuthFile: f.RPCAuthFile, AnchorMinConf: f.AnchorMinConf, InputMinConf: f.InputMinConf, Timeout: DefaultTimeout, Budget: DefaultBudget, LagGrace: DefaultLagGrace}
 	switch c.Mode {
 	case "", ModeOff:
 		c.Mode = ModeOff
@@ -135,6 +148,13 @@ func (f *File) Build() (Config, error) {
 		}
 		c.Budget = d
 	}
+	if f.LagGrace != "" {
+		d, err := time.ParseDuration(f.LagGrace)
+		if err != nil || d < 0 || d > MaxLagGrace {
+			return Config{}, fmt.Errorf("btc_chain_check: lag_grace %q: want a Go duration from 0 to %s", f.LagGrace, MaxLagGrace)
+		}
+		c.LagGrace = d
+	}
 	if c.Budget < c.Timeout {
 		return Config{}, fmt.Errorf("btc_chain_check: budget %s is below the timeout %s of one call", c.Budget, c.Timeout)
 	}
@@ -146,6 +166,6 @@ func (c Config) String() string {
 	if c.Mode == ModeOff {
 		return "mode=off"
 	}
-	return fmt.Sprintf("mode=%s rpc_url=%s network=%s anchor_min_conf=%d input_min_conf=%d timeout=%s budget=%s", c.Mode, c.RPCURL, c.Network, c.AnchorMinConf,
-		c.InputMinConf, c.Timeout, c.Budget)
+	return fmt.Sprintf("mode=%s rpc_url=%s network=%s anchor_min_conf=%d input_min_conf=%d timeout=%s budget=%s lag_grace=%s", c.Mode, c.RPCURL, c.Network,
+		c.AnchorMinConf, c.InputMinConf, c.Timeout, c.Budget, c.LagGrace)
 }

@@ -28,12 +28,19 @@ const (
 	TooFewConfirmations Reason = "too_few_confirmations"
 	// ChainUnavailable: the node is down, timed out, answered an error or is in initial block download. Retryable.
 	ChainUnavailable Reason = "chain_unavailable"
+	// ChainRecheck: the decider found an input to be a first claim under the guard's lock that was held when the check ran, so it has no answer for it
+	// (gateway chaincheck_hook.go). Enforce retries; observe signs and counts it.
+	ChainRecheck Reason = "chain_recheck"
 )
 
 // Results is every outcome, in the order the metrics list them.
-var Results = []Reason{ResultOK, ResultExempt, Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations, ChainUnavailable}
+var Results = []Reason{ResultOK, ResultExempt, Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations, ChainUnavailable, ChainRecheck}
 
-// Mismatches are the outcomes that say the pin and the chain disagree: what enforce refuses without retry.
+// Lagging reports whether r is an answer a node behind the chain gives for a good coin (missing, too_few_confirmations): a retry within lag_grace.
+func Lagging(r Reason) bool { return r == Missing || r == TooFewConfirmations }
+
+// Mismatches are the outcomes that say the pin and the chain disagree. value_mismatch and script_mismatch are final at once; missing and
+// too_few_confirmations become final once lag_grace has passed for the outpoint (before that they are a retry, and not counted here).
 var Mismatches = []Reason{Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations}
 
 // Input is one outpoint a signing would claim, with what the job pins for it.

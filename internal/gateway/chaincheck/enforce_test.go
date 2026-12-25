@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -210,9 +211,69 @@ func TestRecordEnforceLog(t *testing.T) {
 	in := Input{Txid: txidA, ValueSats: 1, Script: scriptA}
 	o.Record("j", []Result{{Input: in, Reason: ValueMismatch, Err: &Error{Reason: ValueMismatch, Outpoint: in.Outpoint(), Detail: "x"}},
 		{Input: in, Reason: ChainUnavailable, Err: &Error{Reason: ChainUnavailable, Outpoint: in.Outpoint(), Detail: "down"}}})
-	for _, want := range []string{"ALERT zone chain check mismatch (enforce: refused)", "ALERT zone chain check: the party's node cannot answer (enforce: refused), retryable"} {
+	for _, want := range []string{"ALERT zone chain check mismatch (enforce: refused)", "ALERT zone chain check: the party's node cannot answer (enforce: retried)"} {
 		if !strings.Contains(logs.String(), want) {
 			t.Fatalf("missing %q:\n%s", want, logs.String())
 		}
+	}
+}
+
+// missing and too_few_confirmations are Pending (a retry) for one outpoint while its lag_grace runs from this node's first such answer, and final after
+// it; value and script mismatches are final at once. Only a final mismatch counts in the mismatch series. Another answer resets the outpoint's clock.
+func TestRecordLagGrace(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	o := NewObserver("gateway", Config{Mode: ModeEnforce, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second, Budget: time.Second, LagGrace: 20 * time.Minute},
+		&fakeNode{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	o.SetClock(func() time.Time { return now })
+	a := Input{Txid: txidA, ValueSats: 1, Script: scriptA}
+	b := Input{Txid: txidA, Vout: 1, ValueSats: 1, Script: scriptA}
+	res := func(in Input, r Reason) Result {
+		return Result{Input: in, Reason: r, Err: &Error{Reason: r, Outpoint: in.Outpoint()}}
+	}
+	mism := func() string {
+		var m bytes.Buffer
+		o.WriteMetrics(&m)
+		var out []string
+		for _, l := range strings.Split(m.String(), "\n") {
+			if strings.HasPrefix(l, "qv_zone_chain_check_mismatch_total") && !strings.HasSuffix(l, " 0") {
+				out = append(out, l)
+			}
+		}
+		return strings.Join(out, ";")
+	}
+	got := o.Record("j", []Result{res(a, Missing), res(b, ValueMismatch)})
+	if !got[0].Pending || !got[0].FinalAt.Equal(now.Add(20*time.Minute)) || got[1].Pending {
+		t.Fatalf("first answer: %+v", got)
+	}
+	if m := mism(); !strings.Contains(m, `reason="value_mismatch"} 1`) || strings.Contains(m, "missing") {
+		t.Fatalf("mismatch series: %s", m)
+	}
+	now = now.Add(19 * time.Minute)
+	if got = o.Record("j", []Result{res(a, TooFewConfirmations)}); !got[0].Pending { // the clock is the outpoint's, not the reason's
+		t.Fatalf("within grace: %+v", got)
+	}
+	now = now.Add(time.Minute)
+	if got = o.Record("j", []Result{res(a, Missing)}); got[0].Pending {
+		t.Fatalf("after grace still pending: %+v", got)
+	}
+	if m := mism(); !strings.Contains(m, `reason="missing"} 1`) {
+		t.Fatalf("final missing not counted: %s", m)
+	}
+	// ok resets: a later lag on the same outpoint gets a fresh grace
+	o.Record("j", []Result{{Input: a, Reason: ResultOK}})
+	if got = o.Record("j", []Result{res(a, Missing)}); !got[0].Pending {
+		t.Fatalf("after ok, a new lag: %+v", got)
+	}
+	// chain_unavailable does not reset the clock nor start one
+	now = now.Add(21 * time.Minute)
+	o.Record("j", []Result{res(a, ChainUnavailable)})
+	if got = o.Record("j", []Result{res(a, Missing)}); got[0].Pending {
+		t.Fatalf("chain_unavailable reset the clock: %+v", got)
+	}
+	// lag_grace 0: final at once
+	o0 := NewObserver("gateway", Config{Mode: ModeEnforce, AnchorMinConf: 1, InputMinConf: 1, Timeout: time.Second, Budget: time.Second},
+		&fakeNode{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if got = o0.Record("j", []Result{res(a, Missing)}); got[0].Pending {
+		t.Fatalf("lag_grace 0: %+v", got)
 	}
 }
