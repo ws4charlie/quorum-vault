@@ -268,6 +268,13 @@ func TestParkedRenewalEVMHandedOver(t *testing.T) {
 			t.Fatalf("first=%v: %+v %v", first, rc, err)
 		}
 	}
+	// PC1-fix3: the hand-over comes before the loop's Final check: a cancel refused for a reason that is not the lag, on a nonce the drain can take, is
+	// nothing to free, not refused
+	put("sweep", "sw2", 4, "allocated", "own=rejected", "cancel=rejected")
+	s.Pool.Exec(ctx, `UPDATE sign_jobs SET reject_reason='keyset_state: compromised' WHERE id IN ('sweep:sw2:a1', 'cancel:sweep:sw2:a1')`)
+	if rc, err := s.EnqueueResolutionCancel(ctx, Owner{Kind: "sweep", ID: "sw2", PartitionID: o.PartitionID}, false); err != nil || !rc.Handed || rc.Final != "" {
+		t.Fatalf("a non-lag refusal on a nonce the drain can take: %+v %v", rc, err)
+	}
 	var kind string
 	s.Pool.QueryRow(ctx, `SELECT owner_kind FROM evm_nonce_allocations WHERE nonce=3`).Scan(&kind)
 	if kind != "hole" {

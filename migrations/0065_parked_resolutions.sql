@@ -103,6 +103,10 @@ GRANT EXECUTE ON FUNCTION parked_owner_reason(text, text, text) TO qv_core;
 GRANT UPDATE (status, result, updated_at, ended_at) ON parked_resolutions TO qv_core;
 -- the worker runs ParkedResolve's activities (LoadResolution, EndResolution) and the park guard (custody.park records a park on the open resolution); it
 -- never creates a resolution (PC1-fix1: an e2e found these missing; TestZoneParkedMarkRules checks them)
+-- the core locks a parked owner (SELECT ... FOR UPDATE: the proposal's guard, the apply) and sets its reason to "parked: resolving <change>" (the apply).
+-- It had only SELECT on these five owner tables (0030, 0031); withdrawals and btc_batches it may already update. The narrowest grant: the reason column
+-- and updated_at, the two columns the apply writes (PC1-fix3; TestParkedResolutionAsTheRealRoles runs every owner kind as the real roles)
+GRANT UPDATE (failure_reason, updated_at) ON sweeps, cold_moves, consolidations, drain_moves, rebalance_moves TO qv_core;
 GRANT SELECT ON parked_resolutions TO qv_worker;
 GRANT UPDATE (status, result, updated_at, ended_at) ON parked_resolutions TO qv_worker;
 

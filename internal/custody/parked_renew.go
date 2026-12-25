@@ -190,13 +190,6 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner, fi
 	if s.Cfg.Family == FamilySOL {
 		return ResolutionCancel{Final: "a Solana cancel is not renewed (its nonce account rules): " + newest.why}, nil
 	}
-	if !first {
-		for _, why := range newest.whys {
-			if !RenewableCancelRefusal(why) {
-				return ResolutionCancel{Final: why}, nil
-			}
-		}
-	}
 	// EVM: a nonce whose attempts can no longer be signed is handed over to the drain (or was before): nothing to free, as EnqueueCancel answers. Checked
 	// before every renewal, so a cancel is never asked for a nonce the drain owns ("claimed by a drain").
 	if s.evmFamily() {
@@ -207,6 +200,16 @@ func (s *Service) resolutionCancelTx(ctx context.Context, tx pgx.Tx, o Owner, fi
 			return ResolutionCancel{Handed: ok}, err
 		}
 	}
+	// within a run (not its first try) only the lag is renewed, every refused job's reason being it; checked after the hand-over (PC1-fix3), so a nonce
+	// the drain took ends "nothing to free", not refused
+	if !first {
+		for _, why := range newest.whys {
+			if !RenewableCancelRefusal(why) {
+				return ResolutionCancel{Final: why}, nil
+			}
+		}
+	}
+
 	var src *renewAttempt
 	for _, id := range order {
 		if byID[id].pastGateway > 0 {

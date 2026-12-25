@@ -417,8 +417,11 @@ func TestParkedResolveRenewsARefusedCancel(t *testing.T) {
 			custody.ResolutionSettled, []string{"First:b:" + n2, "Broadcast:" + n2}},
 		{"(ii) a restart after a1 expired and n2 signer_refused: b with n2's intent", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n3)}, jobs: map[string]string{n3: "done"}},
 			custody.ResolutionSettled, []string{"First:b:" + n3, "Broadcast:" + n3}},
-		{"the start waits for a job with the gateway, then follows it", pkRun{first: []custody.ResolutionCancel{{Wait: true}, rc(custody.RenewFollow, n2)}, jobs: map[string]string{n2: "done"}},
-			custody.ResolutionSettled, []string{"First:wait", "First:follow:" + n2, "Broadcast:" + n2}},
+		{"the start waits for a job with the gateway, then follows it (one real try: the next calls are the loop's)", pkRun{first: []custody.ResolutionCancel{{Wait: true}},
+			renew: []custody.ResolutionCancel{rc(custody.RenewFollow, n2)}, jobs: map[string]string{n2: "done"}},
+			custody.ResolutionSettled, []string{"First:wait", "Renew:follow:" + n2, "Broadcast:" + n2}},
+		{"the start waits, then the gateway's answer is not the lag: refused", pkRun{first: []custody.ResolutionCancel{{Wait: true}}},
+			custody.ResolutionRefused, []string{"First:wait", "Renew:final"}},
 		{"the start's real try refused for good: refused, no loop", pkRun{first: []custody.ResolutionCancel{rc(custody.RenewB, n2)}, jobs: map[string]string{n2: "final"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n3)}},
 			custody.ResolutionRefused, []string{"First:b:" + n2}},
 		{"claimed by a drain: refused, no loop", pkRun{jobs: map[string]string{a1: "drain"}, renew: []custody.ResolutionCancel{rc(custody.RenewB, n2)}},
@@ -488,5 +491,31 @@ func TestParkedResolveContinuesAsNew(t *testing.T) {
 	}
 	if n != maxResolveTurns-1 || res.status != "" {
 		t.Fatalf("%d looks before continue-as-new, end %q", n, res.status)
+	}
+}
+
+// PC1-fix3 (P3): a restart after the release and before the end decides the end from which transaction settled the owner, not from its status: on Bitcoin
+// our cancel settles a sweep, a consolidation or a drain as "confirmed".
+func TestParkedResolveRestartAfterTheRelease(t *testing.T) {
+	for _, kind := range []string{"sweep", custody.OwnerKindConsolidate, custody.OwnerKindDrain, "withdrawal"} {
+		for _, c := range []struct {
+			status, look, want string
+		}{
+			{"confirmed", "cancel_settled", custody.ResolutionSettled},
+			{"confirmed", "send_settled", custody.ResolutionSettledAsPaid},
+			{"failed", "pending", custody.ResolutionSettled},
+			{"confirmed", "pending", custody.ResolutionSettledAsPaid},
+		} {
+			t.Run(kind+" "+c.status+" "+c.look, func(t *testing.T) {
+				res := pkRun{kind: kind, st: custody.ResolutionState{OwnerKind: kind, OwnerID: "o1", Part: "p", Open: true, Resolving: true, OwnerStatus: c.status},
+					owner: []string{c.look}}.run(t)
+				if res.err != nil || res.status != c.want {
+					t.Fatalf("end %q (%s) %v, want %s; calls %v", res.status, res.result, res.err, c.want, res.calls)
+				}
+				if len(releases(res.calls))+len(captures(res.calls)) != 0 {
+					t.Fatalf("released again: %v", res.calls)
+				}
+			})
+		}
 	}
 }

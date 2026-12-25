@@ -52,7 +52,18 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 		return call(ctx, opts(ctx), nil, a.EndResolution, cid, status, result)
 	}
 	if final, paid := ownerFinal(st.OwnerKind, st.OwnerStatus); final {
-		// the release already ran (a restart after it, before the end): end as it ended
+		// the release already ran (a restart after it, before the end): end as it ended. PC1-fix3: the owner's status does not say which transaction
+		// settled it (on Bitcoin our cancel settles a sweep, a consolidation or a drain as "confirmed"), so ask the chain: our cancel, or a send version.
+		var l OwnerLook
+		if err := call(ctx, opts(ctx), &l, a.OwnerOutcome, OwnerArg{Kind: st.OwnerKind, ID: st.OwnerID, Part: st.Part}); err != nil {
+			return err
+		}
+		switch l.State {
+		case custody.AttemptCancelled:
+			return end(custody.ResolutionSettled, "a cancel of the owner settled: "+l.Hash+" (the owner ended "+st.OwnerStatus+")")
+		case custody.AttemptMined, custody.AttemptReverted:
+			return end(custody.ResolutionSettledAsPaid, "a version of the owner's send settled: "+l.Hash+" (the owner ended "+st.OwnerStatus+")")
+		}
 		if paid {
 			return end(custody.ResolutionSettledAsPaid, "the owner settled as paid ("+st.OwnerStatus+")")
 		}
@@ -133,9 +144,12 @@ func ParkedResolveWorkflow(ctx workflow.Context, in ParkedInput) error {
 	// the old refusal is no bar: the operator fixed the cause and proposed again), never back through EnqueueCancel, whose cancelAttempt only knows the
 	// ":a" attempts. An empty track (and Solana) takes EnqueueCancel as before.
 	var rc custody.ResolutionCancel
-	for {
-		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, true); err != nil {
+	for first := true; ; first = false { // the run's one real try is its first call; while it waits for the gateway, the loop's rules
+		if err := call(ctx, opts(ctx), &rc, a.EnqueueResolutionCancel, o, first); err != nil {
 			return err
+		}
+		if rc.Final != "" {
+			return refused("the gateway refused the cancel: " + rc.Final)
 		}
 		if !rc.Wait {
 			break
