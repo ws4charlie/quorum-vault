@@ -136,8 +136,9 @@ type Transaction struct {
 	} `json:"meta"`
 	Transaction struct {
 		Message struct {
-			Instructions []Instruction `json:"instructions"`
-			AccountKeys  []struct {
+			RecentBlockhash string        `json:"recentBlockhash"` // PC2: a durable-nonce transaction's blockhash is the nonce value it signed
+			Instructions    []Instruction `json:"instructions"`
+			AccountKeys     []struct {
 				Pubkey string `json:"pubkey"`
 				Signer bool   `json:"signer"`
 			} `json:"accountKeys"`

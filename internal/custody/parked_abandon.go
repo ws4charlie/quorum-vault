@@ -96,8 +96,10 @@ func (s *Service) abandonQuery(ctx context.Context, q querier, o parkedOwner) (c
 
 // ownerOfJob is "<kind>:<id>" of the owner a sign job (or "btc_attempts:<kind>:<id>") belongs to, as far as its track says.
 func ownerOfJob(job string) string {
-	if rest, ok := strings.CutPrefix(job, "btc_attempts:"); ok {
-		return rest
+	for _, p := range []string{"btc_attempts:", "sol_attempts:"} { // a recorded attempt of another owner: "<chain>_attempts:<kind>:<id>"
+		if rest, ok := strings.CutPrefix(job, p); ok {
+			return rest
+		}
 	}
 	trim := func(s string) string {
 		return attemptSuffix.ReplaceAllString(jobInputSuffix.ReplaceAllString(s, ""), "")

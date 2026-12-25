@@ -36,3 +36,8 @@ END $$;
 -- (the counter never goes back, and no reader treats it as open). Only the owner's own row changes; a hole (owner_kind 'hole') is never touched.
 ALTER TABLE evm_nonce_allocations DROP CONSTRAINT evm_nonce_allocations_status_check;
 ALTER TABLE evm_nonce_allocations ADD CONSTRAINT evm_nonce_allocations_status_check CHECK (status IN ('allocated', 'broadcast', 'confirmed', 'replaced', 'cancelled', 'abandoned'));
+
+-- Solana: the allocation of an abandoned owner. Its value V was consumed by S (a durable-nonce transaction on V that is none of the owner's versions):
+-- "abandoned" is a landed value (the allocator waits while a node still shows V, as after confirmed or cancelled), and the account is free again.
+ALTER TABLE sol_nonce_allocations DROP CONSTRAINT sol_nonce_allocations_status_check;
+ALTER TABLE sol_nonce_allocations ADD CONSTRAINT sol_nonce_allocations_status_check CHECK (status IN ('allocated', 'broadcast', 'confirmed', 'cancelled', 'released', 'abandoned'));
