@@ -67,7 +67,8 @@ pays() { # WHEN: 0.01 USDC is signed by the wallet's key and mines
   local r; r="$(pay -amount 10000)" && [ "$(jq -r .recovered <<< "$r" 2>/dev/null | tr A-Z a-z)" = "$(tr A-Z a-z <<< "$W")" ] && echo "$1: signed, tx $(jq -r .tx <<< "$r")" || bad "$1: the payment failed: $r"; }
 refuses() { local r; r="$(pay -amount 10000 -refuse paused 2>&1)" && echo "$1: refused: $r" || bad "$1: a valid request was not refused as paused: $r"; }
 pays "before the pause"
-r="$(pay -amount 50001 2>&1)" && bad "0.050001 USDC was signed" || echo "above 0.05 USDC: $(tail -1 <<< "$r" | cut -c1-160)"
+r="$(pay -amount 50001 2>&1)" && bad "0.050001 USDC was signed"
+grep -q '"code":"fast_lane_cap"' <<< "$r" && echo "0.050001 USDC refused: $(grep -o '"message":"[^"]*"' <<< "$r")" || bad "0.050001 USDC: refused for another reason: $r"
 
 echo "-- pause"
 make -s kind-gate-pause > "$d/pause.log" 2>&1 || { cat "$d/pause.log"; bad "kind-gate-pause failed"; }
@@ -76,19 +77,23 @@ refuses "paused"
 gate > "$d/run3.log" 2>&1 || { cat "$d/run3.log"; bad "kind-gate on a paused lane failed"; }
 grep -q "^PAUSED: the Gate wallet signs nothing" "$d/run3.log" && grep -q "nothing to apply" "$d/run3.log" || bad "kind-gate on a paused lane did not keep the pause: $(tail -3 "$d/run3.log")"
 refuses "after another kind-gate"
+# the gateway, the pods of parties B and C (each cosigner runs in its party's pod), and the three guard databases that hold the setting
 kn "$NS_SIGN" rollout restart deploy/qv-signing-core-gateway > /dev/null || bad "restart the gateway"
-for x in b c; do ns="$NS_B"; [ $x = c ] && ns="$NS_C"; for o in $(kn "$ns" get deploy -o name | grep cosigner); do kn "$ns" rollout restart "$o" > /dev/null || bad "restart $o"; done; done
+kn "$NS_B" rollout restart statefulset/qv-party-b > /dev/null || bad "restart party B and its cosigner"
+kn "$NS_C" rollout restart statefulset/qv-party-c > /dev/null || bad "restart party C and its cosigner"
 for ns in $NS_SIGN $NS_B $NS_C; do kn "$ns" delete pod -l cnpg.io/cluster=qv-guard --wait=true --timeout=120s > /dev/null || bad "restart the guard database in $ns"; done
 for ns in $NS_SIGN $NS_B $NS_C; do
   for _ in $(seq 60); do [ -n "$(kn "$ns" get pod -l cnpg.io/cluster=qv-guard -o name)" ] && break; sleep 2; done
   kn "$ns" wait --for=condition=Ready pod -l cnpg.io/cluster=qv-guard --timeout=180s > /dev/null || bad "the guard database in $ns is not back"
-  for o in $(kn "$ns" get deploy -o name | grep -E 'gateway|cosigner'); do kn "$ns" rollout status "$o" --timeout=180s > /dev/null || bad "$o is not back"; done
 done
+kn "$NS_SIGN" rollout status deploy/qv-signing-core-gateway --timeout=180s > /dev/null || bad "the gateway is not back"
+kn "$NS_B" rollout status statefulset/qv-party-b --timeout=240s > /dev/null || bad "party B is not back"
+kn "$NS_C" rollout status statefulset/qv-party-c --timeout=240s > /dev/null || bad "party C is not back"
 refuses "after the gateway, the cosigners and their guard databases restarted"
 make -s kind-gate-resume > "$d/resume.log" 2>&1 || { cat "$d/resume.log"; bad "kind-gate-resume failed"; }
 grep RESUMED "$d/resume.log"
 pays "after the resume"
-make -s kind-gate-resume 2> /dev/null | grep -q "not paused: nothing to resume" || bad "a second resume did something"
+r="$(make -s kind-gate-resume 2> /dev/null)"; grep -q "not paused: nothing to resume" <<< "$r" || bad "a second resume did something: $r"
 
 echo "-- backup"
 ( umask 077; openssl rand -hex 16 > "$kd/pass"; openssl rand -hex 16 > "$kd/other" )
@@ -98,9 +103,12 @@ make -s kind-gate-backup OUT="$kd/wallet.backup" || bad "kind-gate-backup failed
 make -s kind-gate-backup-check IN="$kd/wallet.backup" > "$d/check.log" 2>&1 || bad "kind-gate-backup-check failed"
 cat "$d/check.log"
 grep -qi "OK: the backup is the key of wallet $W" "$d/check.log" && [ "$(grep -c '^party [abc]: OK: backup of keyset hot-main-1' "$d/check.log")" = 3 ] || bad "the check did not prove the wallet and its three shares"
-PASSPHRASE_FILE="$kd/other" make -s kind-gate-backup-check IN="$kd/wallet.backup" 2>&1 | grep -q "a wrong passphrase" || bad "a wrong passphrase was not refused"
+# not in a pipe with grep: pipefail (lib.sh) would take the refusal wanted here for a failure of the check
+r="$(PASSPHRASE_FILE="$kd/other" make -s kind-gate-backup-check IN="$kd/wallet.backup" 2>&1)" && bad "a wrong passphrase was accepted"
+grep -q "a wrong passphrase" <<< "$r" || bad "a wrong passphrase: refused for another reason: $r"
 jq -c '.ct |= .[0:40] + (if .[40:41] == "A" then "B" else "A" end) + .[41:]' "$kd/wallet.backup" > "$kd/damaged"
-make -s kind-gate-backup-check IN="$kd/damaged" 2>&1 | grep -q "the file is damaged" || bad "a damaged file was not refused"
+r="$(make -s kind-gate-backup-check IN="$kd/damaged" 2>&1)" && bad "a damaged file was accepted"
+grep -q "the file is damaged" <<< "$r" || bad "a damaged file: refused for another reason: $r"
 QV_KIND_KEEP_DIR="$kd/keep2" make -s kind-gate-restore IN="$kd/wallet.backup" > "$d/restore.log" 2>&1 || { cat "$d/restore.log"; bad "kind-gate-restore failed"; }
 for f in hot-main-1.json hot-main-1-a.backup hot-main-1-b.backup hot-main-1-c.backup recovery.private recovery.public wallet_id chain; do cmp -s "$kd/keep/$f" "$kd/keep2/$f" || bad "the restored $f differs"; done
 [ -e "$kd/keep2/paused" ] || bad "a restored keep dir is not marked paused"
