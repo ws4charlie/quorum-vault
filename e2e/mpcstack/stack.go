@@ -408,6 +408,8 @@ type Stack struct {
 
 	A, B *Proc
 	Cos  *Proc
+	// CosignerArgs are more arguments of the cosigner (StartCosigner), e.g. -metrics-listen.
+	CosignerArgs []string
 
 	cfgA, cfgB string
 	Client     pb.MpcPartyClient // gateway identity -> party A
@@ -556,8 +558,8 @@ func (s *Stack) StartCosigner(cfgPath, guardDSN, gatewayGuardDSN string) {
 	s.t.Helper()
 	crt, key := s.CertCosB.Write(s.t, s.Dir)
 	s.Cos = NewCosignerProc(s.t, "cosigner", filepath.Join(s.Dir, "cosigner.log"), s.Bin.Cosigner, "b",
-		"-config", cfgPath, "-guard-dsn", guardDSN, "-gateway-guard-dsn", gatewayGuardDSN, "-socket", s.Sock,
-		"-socket-cert", crt, "-socket-key", key, "-party-pins", s.CertB.Pin)
+		append([]string{"-config", cfgPath, "-guard-dsn", guardDSN, "-gateway-guard-dsn", gatewayGuardDSN, "-socket", s.Sock,
+			"-socket-cert", crt, "-socket-key", key, "-party-pins", s.CertB.Pin}, s.CosignerArgs...)...)
 	s.StartCosignerAgain()
 }
 

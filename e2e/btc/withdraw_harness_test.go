@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -145,9 +146,16 @@ func (s *system) setupWithdrawals(o opts) {
 		s.verdictKey(t)
 		gf.WriteoffVerdictKey = &gateway.VerdictKeyFile{Kid: "e2e-zone-1", PrivateKeyFile: s.verdictKeyPath}
 	}
-	if o.chainCheck { // each party's config names that party's own node (VB4a)
+	if o.chainCheck { // each party's config names that party's own node (VB4a); the decider checks first claims against it (VB4b)
 		s.gwNode, s.cosNode = s.startPartyNode("bitcoind-gateway"), s.startPartyNode("bitcoind-cosigner-b")
 		gf.BTCChainCheck = s.gwNode.chainCheckFile()
+		if o.gwChainCheck != "" {
+			gf.BTCChainCheck.Mode = o.gwChainCheck
+		}
+		s.gwMetrics = filepath.Join(s.dir, "gateway-mpc.prom")
+		port := strconv.Itoa(freePort(t))
+		s.cosMetrics = "http://127.0.0.1:" + port + "/metrics"
+		s.mpc.CosignerArgs = []string{"-metrics-listen", "127.0.0.1:" + port}
 	}
 	s.gwFile = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")
@@ -242,7 +250,11 @@ func (s *system) startGateway() {
 		}
 	})
 	jobs := dbtest.GatewayJobsDSN(s.bizDSN)
-	s.gateway = s.spawn("qv-gateway", "-config", s.gwPath, "-jobs-dsn", jobs, "-guard-dsn", s.gwGuard, "-interval", "200ms", "-lease", s.lease, "-worker-id", "gw-"+uuid.NewString()[:6])
+	args := []string{"-config", s.gwPath, "-jobs-dsn", jobs, "-guard-dsn", s.gwGuard, "-interval", "200ms", "-lease", s.lease, "-worker-id", "gw-" + uuid.NewString()[:6]}
+	if s.gwMetrics != "" {
+		args = append(args, "-mpc-metrics-file", s.gwMetrics)
+	}
+	s.gateway = s.spawn("qv-gateway", args...)
 	p := s.gateway
 	s.waitFor(30*time.Second, "gateway started", func() bool { return fileContains(p.log, "gateway") })
 }
