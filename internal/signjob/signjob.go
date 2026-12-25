@@ -54,11 +54,11 @@ type Job struct {
 	Signature    []byte
 	RejectReason string
 	// NoClaim: rejected by the signing gateway, which had reserved nothing for the digest (RejectNoClaim). False for every other outcome.
-	NoClaim bool
-	LockedBy     string
-	LockedAt     *time.Time
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	NoClaim   bool
+	LockedBy  string
+	LockedAt  *time.Time
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // Intent is the human-readable statement approvers sign: what moves, from

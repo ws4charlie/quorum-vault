@@ -101,9 +101,9 @@ func TestGuardRecordsAreImmutable(t *testing.T) {
 				}
 			}
 			for _, q := range []string{
-				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'released' WHERE claim = 'd:0'`, // released stays under its holder
+				`UPDATE exclusive_claims SET intent_id = 'b1', kind = 'released' WHERE claim = 'd:0'`,   // released stays under its holder
 				`UPDATE exclusive_claims SET intent_id = 'w1', kind = 'withdrawal' WHERE claim = 'd:0'`, // not taken back by its own holder
-				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'a:0'`,                   // the cancel's claim is not released
+				`UPDATE exclusive_claims SET kind = 'released' WHERE claim = 'a:0'`,                     // the cancel's claim is not released
 			} {
 				if _, err := p.Exec(ctx, q); err == nil {
 					t.Errorf("%s: allowed", q)
