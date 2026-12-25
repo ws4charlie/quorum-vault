@@ -35,6 +35,23 @@ The zone decodes the payment into `TxInfo.Payment` (`chain` as `eip155:<id>`, `a
 
 Check them again before a deployment: `cast call <token> "name()(string)" --rpc-url <rpc>`, then `version()` and `DOMAIN_SEPARATOR()`. A wrong name or version makes every signature useless (the token recovers another address), and the zone refuses a domain that differs from its config.
 
+## The USDC on Base mainnet (chain 8453)
+
+Used by the kind lane's small, capped mainnet pilot ([README](../../ci/kind/README.md#gate-on-base-mainnet-pilot)).
+
+| Field | Value | Source |
+|:---|:---|:---|
+| Token | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | Circle, USDC contract addresses: https://developers.circle.com/stablecoins/usdc-contract-addresses; the address has code on the chain |
+| EIP-712 name | `USD Coin` (not `USDC`) | `name()` of the contract, read with `eth_call` against `https://mainnet.base.org` on 2026-12-25 |
+| EIP-712 version | `2` | `version()`, same read |
+| Chain id | `8453` | `eth_chainId`, same read |
+| Domain separator | `0x02fa7265e7c5d81118673727957699e4d68f74cd74b7db77da710fe8a2c7834f` | `DOMAIN_SEPARATOR()`, same read; it equals the one recomputed from the three values above |
+| Decimals | 6 | `decimals()`, same read |
+
+`kind-gate CHAIN=base` reads and recomputes all of this at each run and hard-codes only the address.
+
+**No ETH on Base is needed for x402.** The facilitator submits `transferWithAuthorization` and pays the gas, including the L1 data fee. The Vault sends no transaction: it has no `cancelAuthorization` (an unused authorization expires), and the pilot has no deposits to sweep and no refill of its own. ETH, and then the L1 data fee, matter only if the Vault itself sends a transaction from the wallet, such as an ordinary withdrawal.
+
 ## Configuration
 
 Signing zone (`chains.<name>.evm`; the token also needs its `tokens` entry and an asset policy):

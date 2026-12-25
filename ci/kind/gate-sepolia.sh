@@ -12,6 +12,8 @@
 SEP_CHAIN=base-sepolia SEP_USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e SEP_DEFAULT_RPC=https://sepolia.base.org
 SEP_REL=qv-business-base-sepolia          # the second release of chart qv-business (its pods: $SEP_REL-core, -worker, -relay)
 SEP_SECRET=qv-custody-config-base-sepolia # its custody config (holds the RPC URL, which may carry an API key: a Secret, never a ConfigMap)
+SEP_TITLE="Base Sepolia" SEP_KEEP_MARK=$SEP_CHAIN SEP_SHARD0=sep-0 SEP_CONFIRMATIONS=2 SEP_START=sep-start-height
+GATE_KEYSET=hot-1                         # the keyset of Gate's shard; these names are this mode's (and GATE_KEYSET anvil's), gate-base.sh base_profile sets Base mainnet's
 SEP_MARK_FILE=chain                       # in a keep dir: "base-sepolia" marks the key a real-mode run kept (funded on the real chain)
 SEP_REAL_MARK=real-chain                  # in the cluster's gate work dir ($G): the address of the real-mode key the parties hold. kind-gate-forget cannot
                                           # clear it (only kind-down does, together with the parties), so the guard holds while the cluster lives
@@ -24,10 +26,12 @@ sep_init() {
   local src="$1" info
   ( umask 077; if [ -n "$src" ]; then tr -d '\r' < "$src" | sed -n '/./{p;q;}' | tr -d ' \t' > "$G/rpc_url"; else echo "$SEP_DEFAULT_RPC" > "$G/rpc_url"; fi )
   SEP_URL_FILE="$G/rpc_url"
-  info="$("$G/kindgate" urlinfo -file "$SEP_URL_FILE")" || return 2
+  info="$("$G/kindgate" urlinfo -chain "$SEP_CHAIN" -file "$SEP_URL_FILE")" || return 2
   SEP_HOST="$(jq -r .host <<< "$info")"; SEP_PORT="$(jq -r .port <<< "$info")"; SEP_SIM=""
   [ "$(jq -r .stand_in <<< "$info")" != true ] || SEP_SIM=1
-  if [ -n "$SEP_SIM" ]; then SEP_CHAIN_ID="$QV_KIND_SEPOLIA_SIM_CHAIN_ID"; else SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID"; fi
+  if [ "$SEP_CHAIN" = base ]; then
+    if [ -n "$SEP_SIM" ]; then SEP_CHAIN_ID="$QV_KIND_BASE_SIM_CHAIN_ID"; else SEP_CHAIN_ID="$QV_KIND_BASE_CHAIN_ID"; fi
+  elif [ -n "$SEP_SIM" ]; then SEP_CHAIN_ID="$QV_KIND_SEPOLIA_SIM_CHAIN_ID"; else SEP_CHAIN_ID="$QV_KIND_SEPOLIA_CHAIN_ID"; fi
 }
 
 # sep_host_url FILE: writes the URL this machine reaches the chain at (the real URL, or a port-forward to the stand-in) into FILE (0600)
@@ -66,7 +70,7 @@ sep_guard_real_key() {
 # sep_mark_work ADDR: a real-mode run marks the cluster's work dir as soon as the parties hold its hot-1 (before the backup), and sep_mark_keep its keep
 # dir: the kept hot-1 is the funded key (sep_guard_real_key, forget.sh)
 sep_mark_work() { ( umask 077; echo "$1" > "$G/$SEP_REAL_MARK" ); }
-sep_mark_keep() { [ "$(cat "$KEEP/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_CHAIN" ] || ( umask 077; echo "$SEP_CHAIN" > "$KEEP/$SEP_MARK_FILE" ); }   # an existing mark is left as it is
+sep_mark_keep() { [ "$(cat "$KEEP/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_KEEP_MARK" ] || ( umask 077; echo "$SEP_KEEP_MARK" > "$KEEP/$SEP_MARK_FILE" ); }   # an existing mark is left as it is
 USED_KEY_MSG="was made by another mode (anvil or the stand-in) and has signed there; it never becomes the funded key. Run make kind-down and make kind-up first"
 
 # sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed there
@@ -118,7 +122,7 @@ EOF
 # sep_idp_policy: the lane admits only release qv-business to Keycloak (install.sh, kind-chain-idp-archive-in); the second release's core verifies
 # tokens too, so it gets Keycloak's port, and nothing else of the lane's stubs (not anvil, not the archive store)
 sep_idp_policy() {
-  jq -n --arg ns "$NS_BIZ" --arg rel "$SEP_REL" '{apiVersion:"networking.k8s.io/v1",kind:"NetworkPolicy",metadata:{name:"kind-idp-in-base-sepolia",namespace:$ns},
+  jq -n --arg ns "$NS_BIZ" --arg rel "$SEP_REL" --arg n "kind-idp-in-$SEP_CHAIN" '{apiVersion:"networking.k8s.io/v1",kind:"NetworkPolicy",metadata:{name:$n,namespace:$ns},
     spec:{podSelector:{matchLabels:{app:"keycloak"}},policyTypes:["Ingress"],ingress:[{from:[{podSelector:{matchLabels:{"app.kubernetes.io/instance":$rel}}}],ports:[{port:8443,protocol:"TCP"}]}]}}' \
     | k apply -f - > /dev/null
 }
@@ -143,10 +147,11 @@ sep_restart() { # RELEASE RECORD: after the release exists (helm), the restart s
   for d in core worker relay; do kn "$NS_BIZ" rollout status "deploy/$rel-$d" --timeout=180s > /dev/null; done
 }
 
-# sep_remove_release: anvil mode on a cluster that ran base-sepolia mode: the second release goes (it would keep polling the chain), with its Secret
+# sep_remove_release CHAIN: a cluster that ran another chain's mode (base-sepolia, or base's stand-in): that second release goes (it would keep polling the
+# chain), with its Secret
 sep_remove_release() {
-  hm uninstall "$SEP_REL" -n "$NS_BIZ" --ignore-not-found --wait --timeout 3m > /dev/null
-  kn "$NS_BIZ" delete secret "$SEP_SECRET" --ignore-not-found > /dev/null
-  kn "$NS_BIZ" delete networkpolicy kind-idp-in-base-sepolia --ignore-not-found > /dev/null
-  rm -f "$G/custody-base-sepolia.restarted-hash"
+  hm uninstall "qv-business-$1" -n "$NS_BIZ" --ignore-not-found --wait --timeout 3m > /dev/null
+  kn "$NS_BIZ" delete secret "qv-custody-config-$1" --ignore-not-found > /dev/null
+  kn "$NS_BIZ" delete networkpolicy "kind-idp-in-$1" --ignore-not-found > /dev/null
+  rm -f "$G/custody-$1.restarted-hash"
 }

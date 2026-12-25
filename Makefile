@@ -364,7 +364,7 @@ helm-check:
 	ci/helm/check.sh
 
 # The kind lane (ci/kind/README.md): a local cluster for THIS checkout with the dependencies and the charts installed; `kind-smoke` runs the checks against it; `kind-down` removes it.
-.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-flow kind-gate-forget kind-console kind-console-forward
+.PHONY: kind-up kind-smoke kind-down kind-gate kind-gate-flow kind-gate-forget kind-gate-pause kind-gate-resume kind-gate-backup kind-gate-backup-check kind-gate-restore kind-console kind-console-forward
 # QV_KIND_PROFILE=small (environment or command line: make hands both to the scripts): lower CPU requests for a 2-vCPU machine
 # (ci/kind/README.md, "Small machines"); ci/kind/lib.sh reads and checks it
 # KEEP=1 (or QV_KIND_KEEP_GATE=1 in the environment): keep mode, Gate's keyset hot-1 survives kind-down in ~/.qv-kind-keep/<cluster> (ci/kind/README.md, "Keep mode")
@@ -380,9 +380,15 @@ kind-down:
 #   make kind-gate PUBKEY=gate.pub KID=gate-1 FUND=1000000 OUT=/abs/out [NAMESPACE=agentgate] [KEEP=1]   (with make -C, give absolute paths)
 #   make kind-gate CHAIN=base-sepolia PUBKEY=gate.pub KID=gate-1 OUT=/abs/out [NAMESPACE=agentgate] [RPC_URL_FILE=/abs/url]   Gate's shard 1 on the real Base
 #     Sepolia (README "Gate on Base Sepolia"): no FUND (it prints the address to fund from Circle's faucet), keep mode implied
+#   make kind-gate CHAIN=base PUBKEY=gate.pub KID=gate-1 OUT=/abs/out RPC_URL_FILE=/abs/url [NAMESPACE=agentgate]   Base MAINNET, a small, capped pilot (README
+#     "Gate on Base mainnet (pilot)"): RPC_URL_FILE is required (https), no FUND, a cluster of its own
 NAMESPACE ?= agentgate
 kind-gate:
-	@if [ -n "$(CHAIN)" ] && [ "$(CHAIN)" != evm-kind ]; then \
+	@if [ "$(CHAIN)" = base ]; then \
+	  test -z "$(FUND)" || { echo "kind-gate: FUND is refused with CHAIN=base: nothing is minted on Base mainnet; send USDC yourself to the address it prints" >&2; exit 2; }; \
+	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" -a -n "$(RPC_URL_FILE)" || { echo "usage: make kind-gate CHAIN=base PUBKEY=<file> KID=<kid> OUT=<dir> RPC_URL_FILE=<file with an https URL> [NAMESPACE=agentgate]   (RPC_URL_FILE is required: no default)" >&2; exit 2; }; \
+	  ci/kind/gate.sh --chain base --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" --rpc-url-file "$(RPC_URL_FILE)"; \
+	elif [ -n "$(CHAIN)" ] && [ "$(CHAIN)" != evm-kind ]; then \
 	  test -z "$(FUND)" || { echo "kind-gate: FUND is refused with CHAIN=$(CHAIN): nothing is minted there; fund the address it prints from Circle's faucet" >&2; exit 2; }; \
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" || { echo "usage: make kind-gate CHAIN=base-sepolia PUBKEY=<file> KID=<kid> OUT=<dir> [NAMESPACE=agentgate] [RPC_URL_FILE=<file>]" >&2; exit 2; }; \
 	  ci/kind/gate.sh --chain "$(CHAIN)" --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" $(if $(RPC_URL_FILE),--rpc-url-file "$(RPC_URL_FILE)"); \
@@ -412,9 +418,23 @@ kind-console:
 kind-console-forward:
 	ci/kind/console.sh --forward
 # Deletes this cluster's keep dir (a new Gate key and address on the next kind-gate). Asks first unless YES=1. A keep dir of the real Base Sepolia
-# (kind-gate CHAIN=base-sepolia) is refused unless REAL=1 too: its key is funded.
+# (kind-gate CHAIN=base-sepolia) is refused unless REAL=1 too: its key is funded. One of Base mainnet (CHAIN=base) is refused unless MAINNET=<its wallet address>.
 kind-gate-forget:
-	YES="$(YES)" REAL="$(REAL)" ci/kind/forget.sh
+	YES="$(YES)" REAL="$(REAL)" MAINNET="$(MAINNET)" ci/kind/forget.sh
+# Stop and resume the wallet of kind-gate's Gate (ci/kind/README.md, "Stop and resume"): pause returns when the gateway and both cosigners sign nothing for it.
+# It survives pod restarts, a node restart and a further kind-gate; only kind-gate-resume lifts it. Name the cluster with QV_KIND_NAME.
+kind-gate-pause:
+	ci/kind/pause.sh pause
+kind-gate-resume:
+	ci/kind/pause.sh resume
+# The Base mainnet wallet's key as ONE encrypted file (ci/kind/README.md, "Backup and restore"). The passphrase: a prompt, or PASSPHRASE_FILE=<0600 file>.
+#   make kind-gate-backup OUT=/abs/file ; make kind-gate-backup-check IN=/abs/file [ADDRESS=0x...] ; make kind-gate-restore IN=/abs/file
+kind-gate-backup:
+	@PASSPHRASE_FILE="$(PASSPHRASE_FILE)" ci/kind/backup.sh backup "$(OUT)"
+kind-gate-backup-check:
+	@PASSPHRASE_FILE="$(PASSPHRASE_FILE)" ADDRESS="$(ADDRESS)" ci/kind/backup.sh check "$(IN)"
+kind-gate-restore:
+	@PASSPHRASE_FILE="$(PASSPHRASE_FILE)" ADDRESS="$(ADDRESS)" ci/kind/backup.sh restore "$(IN)"
 
 # ---- The local load test (loadtest/README.md, docs/measurements/load-local.md). Not a CI gate: a real run takes minutes and its numbers depend on the machine.
 # Needs what test-e2e-evm needs (`make setup infra-up softhsm mpc-build`). The stack is the e2e stack of this checkout's lane; the generator drives the core's API.

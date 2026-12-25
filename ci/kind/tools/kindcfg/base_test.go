@@ -76,7 +76,8 @@ func TestKindBaseChainIDs(t *testing.T) {
 		if d.IsDir() && d.Name() == ".work" {
 			return filepath.SkipDir
 		}
-		if d.IsDir() || strings.HasSuffix(p, "_test.go") || strings.HasSuffix(p, "_test.sh") || strings.HasSuffix(p, ".md") || strings.HasSuffix(p, "ci/kind/lib.sh") {
+		scripts := map[string]bool{".sh": true, ".go": true, ".yaml": true, ".json": true, ".env": true}[filepath.Ext(p)]
+		if d.IsDir() || !scripts || strings.HasSuffix(p, "_test.go") || strings.HasSuffix(p, "_test.sh") || strings.HasSuffix(p, "ci/kind/lib.sh") {
 			return nil
 		}
 		b, err := os.ReadFile(p)

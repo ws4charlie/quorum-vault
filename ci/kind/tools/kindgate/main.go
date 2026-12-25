@@ -76,7 +76,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|cfg-base|book|direct|chaininfo|simchain|cfg-sepolia|seed|urlinfo|backup-seal|backup-open ...")
+		fmt.Fprintln(os.Stderr, "usage: kindgate keygen|usdc|cfg|cfg-base|book|direct|chaininfo|simchain|cfg-sepolia|seed|urlinfo|backup-seal|backup-open|pause ...")
 		os.Exit(2)
 	}
 	var err error
@@ -110,6 +110,8 @@ func main() {
 		err = backupSeal(args)
 	case "backup-open":
 		err = backupOpen(args)
+	case "pause":
+		err = pauseCmd(args)
 	case "passkey-assert":
 		err = passkeyAssert(args)
 	default:

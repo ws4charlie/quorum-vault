@@ -7,5 +7,5 @@
 # without crash before it (2 of 2) and none after it. Every case (a smoke/*.sh that is not run.sh or a *-lib.sh) is in exactly one group: run.sh and ci/kind/groups_test.sh fail otherwise.
 base    install console netpol withdraw admission gate gate-change gate-cert zone
 shards  certs gate-onboarding shard-record hot-shard
-gates   crash upgrade gate-client dkg-flow gate-sepolia teesim
-@all    install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim
+gates   crash upgrade gate-client dkg-flow gate-sepolia gate-base teesim
+@all    install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia gate-base teesim

@@ -38,6 +38,8 @@ else
   cases=(); while read -r c; do cases+=("$c"); done <<< "$names"
 fi
 if [ "$list" = 1 ]; then printf '%s\n' "${cases[@]}"; exit 0; fi
+# never on a cluster that holds the Base mainnet wallet's key (gate-base.sh): the cases change the zone, onboard other Gates and end with teesim, which replaces the parties
+( . "$here/../lib.sh"; . "$here/../gate-base.sh"; main_refuse_other run.sh kind-smoke sim && main_refuse_cluster run.sh kind-smoke ) || exit 1
 logs="${QV_KIND_SMOKE_LOGS:-}"
 if [ -z "$logs" ]; then logs="$(. "$here/../lib.sh" && echo "$WORK/smoke-logs")"; fi
 mkdir -p "$logs"

@@ -6,12 +6,13 @@ This page lists what QuorumVault cannot do yet, so you don't have to find out th
 
 **Not run for real**
 - **Local chains only.** Tests run against a local EVM node, Bitcoin regtest and a local Solana validator. Nothing has met a real fee market, a deep reorganisation or a congested network.
-- **No testnet or mainnet use.** Do not point it at real funds or real keys.
+- **No production use.** Do not point it at real funds or real keys, with one exception: the small, capped mainnet pilot below, whose whole balance you must be ready to lose.
+- **The Base mainnet pilot is a small, capped mainnet pilot.** The kind lane can put one Gate wallet on Base mainnet ([README](../ci/kind/README.md#gate-on-base-mainnet-pilot)): at most 0.05 USDC per payment, 0.50 per hour, 1.00 per day. It runs on a single-node kind cluster on one machine, so all three key shares are on that machine. The HSM is SoftHSM, the certificates are self-signed, and there has been no external audit. It has been tested on a local stand-in chain only.
 - **Load tested on one laptop only.** A local load test exists ([results](measurements/load-local.md)), with local chains, SoftHSM and every process on one machine. There is no run on a cluster, with real network delay, with a hardware HSM or on a real chain, so no figure is a capacity plan.
 - **No real cluster has run the charts.** The four-cluster shape is a design, checked by tests ([Deployment](deployment.md)).
 - **The first image release has not been made.** Images are built and checked, not published.
 - **Restore is drilled on one machine,** not across sites.
-- **x402 permits and Gate payments have run only on a local node of chain 84532.** The two-party MPC signer signs them in CI; nothing has run on the public Base Sepolia ([runbook](runbooks/x402-hot-wallet.md)).
+- **x402 Gate payments have run on public Base Sepolia, in small numbers.** Two examples: [`0x5f44…40ce`](https://sepolia.basescan.org/tx/0x5f444709722c569902ad135fdb17e122a8b8584f60d88ca97b4e099dca5340ce) and [`0x9859…b65b`](https://sepolia.basescan.org/tx/0x98595c4ca67db1daf0b32ad90770d49b7f2e62f4638ef3ae225fc4b0a556b65b). CI signs them with the two-party MPC signer on local nodes only, and none has run on Base mainnet ([runbook](runbooks/x402-hot-wallet.md)).
 - **Local chains do not simulate Base's L1 data fee.** Base also charges each transaction an L1 data fee; the local nodes either do not charge it or hide it, so the kind lane runs its chain 84532 with Ethereum fee rules. Only unit tests on recorded Base receipts check that custody books that fee.
 
 **Simulated parts**
@@ -40,7 +41,7 @@ This page lists what QuorumVault cannot do yet, so you don't have to find out th
 - **Some rollbacks cannot be detected.** If both parties are restored to the same older generation, nothing notices. A party restored to an older state of the same generation may sign a repeated job again. The broker cannot destroy the keys of old generations ([Enclaves](enclaves.md)).
 - **A new key is not test-signed before it takes over.** The first real signature after activation is the first proof that it works ([Key replacement](key-replacement.md)).
 - **cb-mpc has had no external review here.** That is why a key freezes on any cryptographic failure.
-- **The Gate credential is a contract that only one side has built.** The [spec](gate-credential.md), the shared test vectors and the zone's checks exist; AgentGate has not implemented its side or run the vectors.
+- **The Gate credential is built on both sides, by the same team.** The [spec](gate-credential.md), the shared test vectors and the zone's checks are here; AgentGate implements its side in its own `internal/gatecred`. Nobody outside has reviewed either.
 - **A rebalance can move money out of a Gate-governed wallet to another hot shard without a credential.** Internal moves keep their own rules by decision; a wallet that is not Gate-governed can then pay it out with human approvals.
 - **A freeze can reach a member late.** Freeze notices between the three parties are best effort. If a member finds tampering, its verdict to the coordinator is lost, the notice to the third member is lost, and the coordinator cannot ask the member either, the coordinator and the third member can still sign together until one of them meets a frozen member ([runbook](runbooks/mpc-keyset-freeze.md)).
 - **A cosigner started against an empty guard database cannot tell it from a new install.** It starts without replay history or audit chain, so after a wrong database setting or a restore from nothing the checks are silently weaker until noticed ([Certificates](runbooks/certificates.md)).

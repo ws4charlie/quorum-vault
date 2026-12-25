@@ -67,11 +67,11 @@ func pay(args []string) (err error) {
 	keyPath := fs.String("key", "", "Gate's Ed25519 seed (hex)")
 	kid := fs.String("kid", "", "Gate's key id")
 	amount := fs.Int64("amount", 10000, "the payment, USDC base units (10000 = 0.01 USDC)")
-	refuse := fs.String("refuse", "", "no-cert, no-credential, binding (403 wallet_not_gate_governed: the request got as far as the Gate registry's binding check) or tls-refused (the TLS layer refuses the certificate): expect the core to refuse the request (see the command's doc)")
+	refuse := fs.String("refuse", "", "no-cert, no-credential, binding (403 wallet_not_gate_governed: the request got as far as the Gate registry's binding check), paused (a complete, valid request: 403 kid_unknown while kind-gate-pause holds) or tls-refused (the TLS layer refuses the certificate): expect the core to refuse the request (see the command's doc)")
 	facKey := fs.String("facilitator-key", "", "file with the facilitator's funded key (hex); default: a fresh account funded by anvil_setBalance (anvil only)")
 	fs.Parse(args)
-	if *refuse != "" && *refuse != "no-cert" && *refuse != "no-credential" && *refuse != "binding" && *refuse != "tls-refused" {
-		return fmt.Errorf("-refuse %q: want no-cert, no-credential, binding or tls-refused", *refuse)
+	if *refuse != "" && *refuse != "no-cert" && *refuse != "no-credential" && *refuse != "binding" && *refuse != "paused" && *refuse != "tls-refused" {
+		return fmt.Errorf("-refuse %q: want no-cert, no-credential, binding, paused or tls-refused", *refuse)
 	}
 	rd := func(n string) string {
 		b, err := os.ReadFile(filepath.Join(*dir, n))
@@ -414,7 +414,7 @@ func expectRefused(ctx context.Context, c *http.Client, vaultURL, token string, 
 	want := map[string]struct {
 		status int
 		code   string
-	}{"no-cert": {403, "client_not_authorized"}, "no-credential": {400, "credential_missing"}, "binding": {403, "wallet_not_gate_governed"}}[mode]
+	}{"no-cert": {403, "client_not_authorized"}, "no-credential": {400, "credential_missing"}, "binding": {403, "wallet_not_gate_governed"}, "paused": {403, "kid_unknown"}}[mode]
 	if resp.StatusCode != want.status || rf.Code != want.code {
 		return fmt.Errorf("%s: want %d %s, got %d %s", mode, want.status, want.code, resp.StatusCode, raw)
 	}

@@ -50,6 +50,7 @@ Solana is **not** in the kind lane (the validator image is 778 MB and not needed
 | `hot-shard` | a hot shard for withdrawals added by ONE flow (V14c `hot_shard`): no assisted step, no restart; the flow's DKG (two admin signatures, the runner), `verify_key`, the shard record (bob, carol and the lane's approver approve), the zone applies it, the core registers it (index = the core's next); a second shard flow is refused while this one is unfinished; the address is funded from anvil and in the books (`kindcfg fundshard`), the flow finishes; a customer's real withdrawal through the core is pinned to the new shard and paid from its address on the chain |
 | `zone` | the signing zone's status in `GET /console/v1/health` (`signing_zone`, `guards_setting_version`) and `/console/v1/gate-settings`: the gateway and both cosigners report (the cosigners on their own Kafka topics, read by the worker), the zone is up and the Gate setting versions agree; party B is scaled to 0 and cosigner-b shows down within 90 s while the gateway and cosigner-c stay up; party B is scaled back and everything is up again. Runs after `gate` |
 | `gate-sepolia` | `kind-gate CHAIN=base-sepolia` against an in-cluster stand-in for Base Sepolia ("Gate on Base Sepolia" below). Runs after `gate` or alone; a later `gate` case removes its release |
+| `gate-base` | `kind-gate CHAIN=base` against an in-cluster stand-in for Base mainnet ("Gate on Base mainnet (pilot)" below): the token checks before any key, a payment, 0.050001 USDC refused, pause (kept through pod and guard database restarts and another `kind-gate`), resume, the encrypted backup and its check |
 | `console` | the console login (below): `console.sh` sets up the client and users, then by HTTP only (no browser) a real authorization code flow with PKCE for `console-admin-1` (login form, credentials, redirect with `code`, exchange with `code_verifier`); both tokens carry `roles` `["console-admin"]`, `org`, `aud` `allowra-console` and not `qv-core` (the access token also `qv-console`, the ID token not), and the core answers the console's access token 401 on `/v2` like no token but takes it on `/console/v1/health` (200; 401 without a token). Refused: the exchange without `code_verifier`, a request without `code_challenge`, a redirect not listed (another host, a longer path), a password grant, a wrong password. A second run changes nothing; new `REDIRECTS` change only the client; a missing `users.json` resets the passwords; a loosened `org` attribute and a stray `direct_grant` flow override are put back. The core's 401 body names the reason (`wrong audience`). No password is in any run's output, in any argv of the commands `console.sh` ran (PATH shims log them), or in a ConfigMap. About 10 s |
 | `teesim` | **simulated enclave**; run last because it replaces the three parties (new keys). A broker per party in its own namespace (chart `qv-attest-broker`), the parties in attested mode with sealed TLS keys and no HSM, the enrolment Jobs, signed allowlists made by the lane, a DKG through party A, and a restarted party that attests again. Not shown: a signature (the gateway's config would need the new pins), isolation (the evidence is a mock) |
 
@@ -61,11 +62,11 @@ The cases are split into groups in `ci/kind/smoke/groups`, one line per group: i
 |---|---|---|
 | `base` | `install console netpol withdraw admission gate gate-change gate-cert zone` | the lane's basics, then `gate` and the cases that need it before them. CI runs the keep-mode `gate` before it, in this job only |
 | `shards` | `certs gate-onboarding shard-record hot-shard` | the cases that add a shard by a DKG (each runs `gate.sh` itself) |
-| `gates` | `crash upgrade gate-client dkg-flow gate-sepolia teesim` | cases that stand alone (`upgrade` after `crash`, as in the single run); `teesim` last: it replaces the three parties, and no DKG works after it |
+| `gates` | `crash upgrade gate-client dkg-flow gate-sepolia gate-base teesim` | cases that stand alone (`upgrade` after `crash`, as in the single run); `teesim` last: it replaces the three parties, and no DKG works after it |
 
 What each case needs before it, on a fresh lane:
 
-- Stated to stand alone: `crash` (books its own gas), `gate` (any order), `gate-sepolia` (alone or after `gate`). The others have no known dependency; each group keeps the relative order the single run had, and each group passed on its own fresh lane.
+- Stated to stand alone: `crash` (books its own gas), `gate` (any order), `gate-sepolia` and `gate-base` (alone or after `gate`). The others have no known dependency; each group keeps the relative order the single run had, and each group passed on its own fresh lane.
 - Needs `gate`: `zone`, `gate-change` and `gate-cert`. The last two run `gate.sh` but do not put the release values back; the first `gate.sh` on a lane changes them, and only `gate` may (`smoke/values-changes`). Alone on a fresh lane they fail the values check (`gate-change` in CI run 49653670367, `gate-cert` locally).
 - Runs `gate.sh` and puts the values back itself: `gate-onboarding`, `shard-record`, `hot-shard`.
 - Kept after `crash`: `upgrade`. On a loaded machine it saw one refused connection during the roll without `crash` before it (2 of 2) and none after it; CI passed it either way.
@@ -77,7 +78,7 @@ Run one group on a lane, as one CI job does (best on a fresh `make kind-up`):
 make kind-smoke GROUP=shards
 ```
 
-`make kind-smoke` with no `GROUP` runs the line `@all` of the same file on one lane: the single-lane order `main` ran before the split (`install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia teesim`), not the groups one after another, so the cases' states build on each other as they always did (for example `crash` and `upgrade` before any case adds a hot shard). CI runs only the groups; it ignores `@all`. `ci/kind/smoke/run.sh --list [--group NAME]` prints what would run. Every case (a `smoke/*.sh` that is not `run.sh` or a `*-lib.sh`) must be in exactly one group and exactly once in `@all`; a `*-lib.sh` is a library, only sourced, and the guard fails on an executable one (a case so named would never run): `run.sh` with no case named fails before running anything when one is left out, and `ci/kind/groups_test.sh` (in `ci/prepush.sh` and in every kind job) also checks that the CI matrix runs exactly the file's groups (the `- { group: ... }` items under `include:`; a commented-out item does not count). A new case goes into a group's line and into `@all`; a new group needs a matrix entry with its timeout (about 1.5x its measured job time).
+`make kind-smoke` with no `GROUP` runs the line `@all` of the same file on one lane: the single-lane order `main` ran before the split (`install console netpol withdraw crash upgrade admission certs gate gate-change gate-client gate-cert dkg-flow gate-onboarding shard-record hot-shard zone gate-sepolia gate-base teesim`), not the groups one after another, so the cases' states build on each other as they always did (for example `crash` and `upgrade` before any case adds a hot shard). CI runs only the groups; it ignores `@all`. `ci/kind/smoke/run.sh --list [--group NAME]` prints what would run. Every case (a `smoke/*.sh` that is not `run.sh` or a `*-lib.sh`) must be in exactly one group and exactly once in `@all`; a `*-lib.sh` is a library, only sourced, and the guard fails on an executable one (a case so named would never run): `run.sh` with no case named fails before running anything when one is left out, and `ci/kind/groups_test.sh` (in `ci/prepush.sh` and in every kind job) also checks that the CI matrix runs exactly the file's groups (the `- { group: ... }` items under `include:`; a commented-out item does not count). A new case goes into a group's line and into `@all`; a new group needs a matrix entry with its timeout (about 1.5x its measured job time).
 
 Measured on CI (run 49671682195; each job includes checkout, tools and a `kind-up` of about 13 minutes): `base` 20.4 min, `shards` 24.9 min, `gates` 21.9 min, in parallel. The single job took 44-46 min. Timeouts: 31, 37, 33 min.
 
@@ -192,7 +193,7 @@ Opt-in: `make kind-gate ... KEEP=1` (or `QV_KIND_KEEP_GATE=1` in the environment
 | Again on the same cluster | nothing restored, exported or restarted; the three parties' status and the address are checked against the keep dir |
 | `make kind-gate-forget` | deletes the keep dir (asks first unless `YES=1`; removes only a dir with the lane's mark). The next `kind-gate` makes a new key and address |
 
-The keep dir is `~/.qv-kind-keep/<cluster name>/` (`QV_KIND_KEEP_DIR` wins; `lib.sh` `keep_dir` refuses a path whose real path, symbolic links resolved and letter case ignored on macOS, is inside or above this checkout or the repository's main checkout; a keep dir that is a symbolic link is refused), mode 0700, files 0600, with a `README`. It is **testnet-only key material**: the three backups plus `recovery.private` are the whole signing key. Nothing prints it. The cluster name comes from the checkout's path (`QV_KIND_NAME`), so the keep dir belongs to one checkout unless the name is set. A cluster whose parties already hold a different `hot-1` (for example `kind-gate` ran there without keep mode) is refused with the two addresses: `kind-down` and `kind-up`, or `kind-gate-forget`. A refresh of `hot-1` would move the parties to a new generation and make the kept generation-1 backups stale; the lane never refreshes `hot-1`. On any failure the exit trap removes the secrets it put into the parties' `keep-tmp` and the keep dir's `tmp`. Only `hot-1` is kept: `hot-0`, `btc-0` and everything else are new on every `kind-up`. `teesim` replaces the parties, so keep mode on that cluster ends with it (the keep dir is untouched). `ci/kind/keep_test.sh` tests the keep dir and forget guards without a cluster; CI runs it, and the `gate` case once in keep mode (the save path). The restore needs a second `kind-up` (about 3 minutes more) and is shown locally (KS1a report), not in CI.
+The keep dir is `~/.qv-kind-keep/<cluster name>/` (`QV_KIND_KEEP_DIR` wins; `lib.sh` `keep_dir` refuses a path whose real path, symbolic links resolved and letter case ignored on macOS, is inside or above this checkout or the repository's main checkout; a keep dir that is a symbolic link is refused), mode 0700, files 0600, with a `README`. It is **key material**, for testnets only unless `kind-gate CHAIN=base` made it: the three backups plus `recovery.private` are the whole signing key. Nothing prints it. The cluster name comes from the checkout's path (`QV_KIND_NAME`), so the keep dir belongs to one checkout unless the name is set. A cluster whose parties already hold a different `hot-1` (for example `kind-gate` ran there without keep mode) is refused with the two addresses: `kind-down` and `kind-up`, or `kind-gate-forget`. A refresh of `hot-1` would move the parties to a new generation and make the kept generation-1 backups stale; the lane never refreshes `hot-1`. On any failure the exit trap removes the secrets it put into the parties' `keep-tmp` and the keep dir's `tmp`. Only `hot-1` is kept: `hot-0`, `btc-0` and everything else are new on every `kind-up`. `teesim` replaces the parties, so keep mode on that cluster ends with it (the keep dir is untouched). `ci/kind/keep_test.sh` tests the keep dir and forget guards without a cluster; CI runs it, and the `gate` case once in keep mode (the save path). The restore needs a second `kind-up` (about 3 minutes more) and is shown locally (KS1a report), not in CI.
 
 ## Keycloak keeps its state
 
@@ -231,6 +232,63 @@ make kind-gate CHAIN=base-sepolia PUBKEY=gate.pub KID=gate-1 OUT=/abs/out    # N
 | Deposits | off: the factory is a placeholder address with no code (both configs need one). Deposits would need a factory deployed on Base Sepolia with shard 0 as destination |
 
 An `http://<service>.<namespace>.svc:<port>` URL in `RPC_URL_FILE` names a node **in the cluster** that stands in for the chain: egress to that namespace's port only, no keep mode. The `gate-sepolia` smoke case runs this against an anvil in namespace `qv-sepolia-sim` (`deps/sepolia-sim.yaml`) with a private chain id (`lib.sh` `QV_KIND_SEPOLIA_SIM_CHAIN_ID`, anvil's own, not Base Sepolia's: `chain_id` in the output is that id, and no authorization signed for the stand-in's token is valid on the real chain) and the EIP-3009 mock at Circle's address, and a pre-funded account that plays the human: onboard (balance 0), fund by transfer, onboard again (books it), pay 0.01 USDC from a pod (200, the signature checked against the domain read from the chain, the transfer mines), the refusals, a third run changes nothing, the zone refuses a credential-less job, nothing of Gate's on the anvil chain, Reconcile clean, and only the release's core and worker reach the node.
+
+## Gate on Base mainnet (pilot)
+
+`CHAIN=base`: a small, capped mainnet pilot. Gate's hot shard 1 pays **real USDC on Base mainnet**. It works as "Gate on Base Sepolia" above does; this section says what differs. What the pilot is not is in [Limits](../../docs/limits.md): one kind node, SoftHSM, self-signed certificates, no external audit.
+
+Use a cluster of its own, and name it in every command:
+
+```bash
+export QV_KIND_NAME=qv-kind-base-pilot
+make kind-up
+make kind-gate CHAIN=base PUBKEY=gate.pub KID=gate-1 OUT=/abs/out RPC_URL_FILE=/abs/url    # NAMESPACE=agentgate
+```
+
+| | |
+|---|---|
+| RPC | `RPC_URL_FILE` is required (a 0600 file); there is no default. `https` on port 443 only; `user:password@` is refused. The URL is never printed. The node's chain id must be `lib.sh` `QV_KIND_BASE_CHAIN_ID`. Only the release's core and worker reach the RPC host, on 443, at the addresses it had when `kind-gate` ran: if the provider moves them, run the same `kind-gate` again |
+| Token | Circle's USDC, `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`. **Before a key exists** `kind-gate` reads `name()`, `version()`, `decimals()` and `DOMAIN_SEPARATOR()`, recomputes the separator, and refuses a mismatch or an address with no contract. Every address in `ci/kind` must pass its EIP-55 checksum (`kindcfg` test) |
+| Names | keyset `hot-main-1`, release `qv-business-base`, wallet `qv-us/base/USDC/hot/omnibus/1`; shard 0 is `main-0`, never funded |
+| Limits | 0.05 USDC per payment, 0.50 per hour, 1.00 per day. `kindgate` refuses any higher value on this chain. A new cluster starts with empty hour and day totals |
+| Funding | no `FUND`. Make the backup first (below), then send a small amount of USDC yourself to the address it prints, and run the same `kind-gate` again: it books the transfer |
+| ETH | none is needed. Deposits, and so sweeps, are off; the refill is your own transfer; nothing is cancelled on chain (an unused authorization expires). Gate's facilitator submits each payment and pays its gas, the L1 data fee included. **The other side of this:** USDC leaves the wallet only as x402 payments, at most 1.00 a day, so do not send more than you can leave there |
+| Final after | 12 blocks (Base Sepolia: 2) |
+
+**The key stays in this mode.** Anvil mode, `base-sepolia`, both stand-ins, `kind-gate-flow` and `kind-smoke` refuse a cluster or keep dir that holds the mainnet key. `CHAIN=base` refuses a cluster that another mode has used and a keep dir that another mode made. Three marks say which mode a key belongs to, and any one is enough to refuse: the keep dir's `chain`, the work dir's `gate/real-chain-base`, and the annotation `quorumvault.io/gate-key-mode` on namespace `qv-signing`. `make kind-gate-forget` needs `YES=1 MAINNET=<wallet address>`; `REAL=1` is not enough.
+
+### Stop and resume
+
+```bash
+make kind-gate-pause
+make kind-gate-resume
+```
+
+`kind-gate-pause` returns success only when the gateway and both cosigners show the pause; otherwise it fails and names the ones that do not. From then on the Vault signs nothing for the Gate wallet: Gate gets `403 kid_unknown`, also for a complete, valid request. **An authorization signed before the pause stays valid until its `validBefore`, at most 600 s.**
+
+The pause is a signed Gate setting in the three guard databases: the wallet stays Gate-governed, with no limits and no usable Gate key. It therefore survives pod restarts, a node restart and a helm upgrade. Running `kind-gate` again keeps it and prints `PAUSED`; so does a new cluster restored from the keep dir. Only `kind-gate-resume` lifts it, or a `gate_setting` change that the operators approve in the console. Both commands work for any Gate that `kind-gate` onboarded, not for one of `kind-gate-flow`.
+
+### Backup and restore
+
+```bash
+make kind-gate-backup OUT=/abs/wallet.backup
+make kind-gate-backup-check IN=/abs/wallet.backup    # ADDRESS=0x... on a machine that does not know the wallet
+```
+
+The backup is one encrypted file (scrypt, AES-256-GCM; 0600) with the three party shares, their recovery key and the wallet id. The passphrase (12 characters or more) comes from a prompt, or from `PASSPHRASE_FILE=` (a 0600 file). **The file and the passphrase together are the wallet's key:** keep them apart, and off this machine. Without a backup, losing this machine's disk loses the funds.
+
+The check touches no cluster. It decrypts the file, matches the wallet address with the public key and the three shares, opens each share with the recovery key, and runs `mpc-party backup verify` on each share in the lane's local image. Without that image it prints `NOT RUN` for the last step.
+
+To restore, on this or another machine:
+
+1. Make sure the old cluster is gone for good. Two clusters with one key would each allow the whole limits.
+2. `make kind-gate-restore IN=/abs/wallet.backup`. It writes a new keep dir, marked paused, and never writes over an existing one.
+3. `make kind-up`, then the same `make kind-gate CHAIN=base ...`. It restores the key into the parties (no DKG, same address), books the balance and stays paused.
+4. `make kind-gate-resume`.
+
+### The stand-in
+
+An `http://<service>.<namespace>.svc:<port>` URL names a node in the cluster, with a private chain id, as for Base Sepolia. Its key is marked `base-stand-in` and is never accepted as the mainnet key. It is kept only with `QV_KIND_BASE_SIM_KEEP=1`. The `gate-base` smoke case runs onboarding, payment, pause, restarts, resume and backup against it; `gate-base_test.sh` tests every refusal without a cluster.
 
 ## Small machines (`QV_KIND_PROFILE=small`)
 
