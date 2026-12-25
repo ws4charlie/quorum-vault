@@ -12,11 +12,13 @@ import (
 	"flag"
 	"fmt"
 	"math/big"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -138,12 +140,48 @@ func readTokenInfo(ctx context.Context, ec *ethclient.Client, a abi.ABI, tok, wa
 	return ti, nil
 }
 
+// checkLogChunk bounds RPC_LOG_CHUNK as the core's log_chunk_blocks does.
+func checkLogChunk(n uint64) error {
+	if n < 1 || n > evm.MaxLogChunkBlocks {
+		return fmt.Errorf("RPC_LOG_CHUNK %d: want 1 to %d", n, evm.MaxLogChunkBlocks)
+	}
+	return nil
+}
+
+// probeLogs asks for the query the core settles x402 payments with (AuthorizationUsed of the token, here of no payer) over span blocks up to head. A provider
+// that refuses it would leave every payment unbooked. A chain shorter than span is asked for all it has.
+func probeLogs(ctx context.Context, ec *ethclient.Client, tok common.Address, head, span uint64) error {
+	if err := checkLogChunk(span); err != nil {
+		return err
+	}
+	from := uint64(0)
+	if head+1 > span {
+		from = head + 1 - span
+	}
+	_, err := ec.FilterLogs(ctx, ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(from), ToBlock: new(big.Int).SetUint64(head), Addresses: []common.Address{tok},
+		Topics: [][]common.Hash{{crypto.Keccak256Hash([]byte("AuthorizationUsed(address,bytes32)"))}, {common.Hash{}}}})
+	if err != nil {
+		return fmt.Errorf("refusing: the RPC provider does not answer eth_getLogs over %d blocks, so payments would never be booked. Give its limit as RPC_LOG_CHUNK=<blocks> (10 on Alchemy's free plan). It says: %w", span, err)
+	}
+	return nil
+}
+
+// hostOf is the host of an RPC URL, for messages: never the rest, which may carry a key.
+func hostOf(raw string) string {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return "the RPC"
+	}
+	return u.Hostname()
+}
+
 // chaininfo checks the node (chain id, the token has code) and prints the token's domain fields and the wallet's balances (JSON). Read only.
 func chaininfo(args []string) (err error) {
 	fs := flag.NewFlagSet("chaininfo", flag.ExitOnError)
 	rpcFile := fs.String("rpc-file", "", "file with the chain's RPC URL as this machine reaches it")
 	tok := fs.String("usdc", "", "the token (default: Circle's USDC on the chain)")
 	wallet := fs.String("wallet", common.Address{}.Hex(), "the Gate wallet's address (default: none yet, the zero address)")
+	logChunk := fs.Uint64("probe-log-chunk", 0, "also ask the node for the token's logs over this many blocks, and refuse a node that does not allow it (0: no probe)")
 	standIn := fs.Bool("stand-in", false, "the node is the in-cluster stand-in (its chain id is the private one of lib.sh), not the real chain")
 	chain := chainFlag(fs)
 	fs.Parse(args)
@@ -181,6 +219,11 @@ func chaininfo(args []string) (err error) {
 	ti, err := readTokenInfo(ctx, ec, a, common.HexToAddress(*tok), common.HexToAddress(*wallet), *chainID, ch.Mainnet)
 	if err != nil {
 		return err
+	}
+	if *logChunk > 0 {
+		if err := probeLogs(ctx, ec, common.HexToAddress(*tok), ti.Block, *logChunk); err != nil {
+			return fmt.Errorf("%s: %w", hostOf(url), err)
+		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(ti)
 }
@@ -325,6 +368,7 @@ func cfgSepolia(args []string) error {
 	l1fee := fs.String("l1-fee", "", "the custody config's l1_fee: empty (Base Sepolia: required) or none (an anvil stand-in)")
 	confirmations := fs.Uint64("confirmations", 2, "blocks before the core counts an event final")
 	startHeight := fs.Uint64("start-height", 0, "the scan's first block (the chain has no deposits: its head when the mode was set up)")
+	logChunk := fs.Uint64("log-chunk", evm.DefaultLogChunkBlocks, "blocks per eth_getLogs call (the core's log_chunk_blocks): at most what the RPC provider allows")
 	perPayment := fs.String("per-payment", "50000", "fast lane and x402: the largest single payment (base units; 50000 = 0.05 USDC)")
 	perHour := fs.String("per-hour", "500000", "fast lane: the total in a rolling hour")
 	perDay := fs.String("per-day", "1000000", "fast lane: the total in a rolling day")
@@ -335,6 +379,9 @@ func cfgSepolia(args []string) error {
 		return err
 	}
 	if err := ch.checkLimits(*perPayment, *perHour, *perDay); err != nil {
+		return err
+	}
+	if err := checkLogChunk(*logChunk); err != nil {
 		return err
 	}
 	if *name == "" || *version == "" {
@@ -397,6 +444,9 @@ func cfgSepolia(args []string) error {
 		Withdrawal: lane.Withdrawal,
 		Scan:       custody.ScanFile{Interval: "10s", StartHeight: *startHeight},
 		Cold:       custody.ColdFile{PlanInterval: "60s"},
+	}
+	if *logChunk != evm.DefaultLogChunkBlocks { // the default stays out of the file: a cluster whose images are older than the setting refuses an unknown field
+		cf.Chain.LogChunkBlocks = logChunk
 	}
 	cf.Withdrawal.Tiers = map[string][]custody.TierFile{"ETH": {{MinAmount: "0", Approvals: 1, Auto: true}}, asset: {{MinAmount: "0", Approvals: 1, Auto: true}}}
 	custodyName := "custody-" + ch.Name + ".json"

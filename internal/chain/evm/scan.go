@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	logChunkBlocks = 2000 // block span per eth_getLogs call
-	logChunkAddrs  = 200  // topic-2 addresses per eth_getLogs call
-	scanWorkers    = 8
+	logChunkAddrs = 200 // topic-2 addresses per eth_getLogs call
+	scanWorkers   = 8
 )
 
 type depositAddr struct {
@@ -108,8 +107,9 @@ func (a *Adapter) scanTokens(ctx context.Context, set map[common.Address]deposit
 	topic := erc20ABI.Events["Transfer"].ID
 
 	var out []chain.ObservedDeposit
-	for lo := from; lo <= to; lo += logChunkBlocks {
-		hi := min(lo+logChunkBlocks-1, to)
+	span := a.cfg.LogChunk()
+	for lo := from; lo <= to; lo += span {
+		hi := min(lo+span-1, to)
 		for i := 0; i < len(addrs); i += logChunkAddrs {
 			part := addrs[i:min(i+logChunkAddrs, len(addrs))]
 			logs, err := a.ec.FilterLogs(ctx, ethereum.FilterQuery{

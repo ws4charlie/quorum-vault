@@ -382,16 +382,17 @@ kind-down:
 #     Sepolia (README "Gate on Base Sepolia"): no FUND (it prints the address to fund from Circle's faucet), keep mode implied
 #   make kind-gate CHAIN=base PUBKEY=gate.pub KID=gate-1 OUT=/abs/out RPC_URL_FILE=/abs/url [NAMESPACE=agentgate]   Base MAINNET, a small, capped pilot (README
 #     "Gate on Base mainnet (pilot)"): RPC_URL_FILE is required (https), no FUND, a cluster of its own
+#     RPC_LOG_CHUNK=<blocks> (both chains, default 2000): blocks per eth_getLogs call, at most what the RPC provider allows (10 on Alchemy's free plan)
 NAMESPACE ?= agentgate
 kind-gate:
 	@if [ "$(CHAIN)" = base ]; then \
 	  test -z "$(FUND)" || { echo "kind-gate: FUND is refused with CHAIN=base: nothing is minted on Base mainnet; send USDC yourself to the address it prints" >&2; exit 2; }; \
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" -a -n "$(RPC_URL_FILE)" || { echo "usage: make kind-gate CHAIN=base PUBKEY=<file> KID=<kid> OUT=<dir> RPC_URL_FILE=<file with an https URL> [NAMESPACE=agentgate]   (RPC_URL_FILE is required: no default)" >&2; exit 2; }; \
-	  ci/kind/gate.sh --chain base --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" --rpc-url-file "$(RPC_URL_FILE)"; \
+	  ci/kind/gate.sh --chain base --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" --rpc-url-file "$(RPC_URL_FILE)" $(if $(RPC_LOG_CHUNK),--rpc-log-chunk "$(RPC_LOG_CHUNK)"); \
 	elif [ -n "$(CHAIN)" ] && [ "$(CHAIN)" != evm-kind ]; then \
 	  test -z "$(FUND)" || { echo "kind-gate: FUND is refused with CHAIN=$(CHAIN): nothing is minted there; fund the address it prints from Circle's faucet" >&2; exit 2; }; \
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(OUT)" || { echo "usage: make kind-gate CHAIN=base-sepolia PUBKEY=<file> KID=<kid> OUT=<dir> [NAMESPACE=agentgate] [RPC_URL_FILE=<file>]" >&2; exit 2; }; \
-	  ci/kind/gate.sh --chain "$(CHAIN)" --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" $(if $(RPC_URL_FILE),--rpc-url-file "$(RPC_URL_FILE)"); \
+	  ci/kind/gate.sh --chain "$(CHAIN)" --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --out "$(OUT)" $(if $(RPC_URL_FILE),--rpc-url-file "$(RPC_URL_FILE)") $(if $(RPC_LOG_CHUNK),--rpc-log-chunk "$(RPC_LOG_CHUNK)"); \
 	else \
 	  test -n "$(PUBKEY)" -a -n "$(KID)" -a -n "$(FUND)" -a -n "$(OUT)" || { echo "usage: make kind-gate PUBKEY=<file> KID=<kid> FUND=<atomic USDC> OUT=<dir> [NAMESPACE=agentgate]" >&2; exit 2; }; \
 	  $(KIND_KEEP_ENV)ci/kind/gate.sh --pubkey "$(PUBKEY)" --kid "$(KID)" --namespace "$(NAMESPACE)" --fund "$(FUND)" --out "$(OUT)"; \

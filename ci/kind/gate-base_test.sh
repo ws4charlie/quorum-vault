@@ -65,6 +65,8 @@ for c in "http://mainnet.base.org/SECRETKEY|must be https" "https://user:SECRETK
   "http://10.0.0.1:8545/SECRETKEY|must be https" "SECRETKEY|has no host" "https://base.qv-base-sim.svc/SECRETKEY|must name a public host"; do
   i=$((i + 1)); echo "${c%%|*}" > "$t/u$i"; refused "bad URL $i (no cluster)" "${c##*|}" mk RPC_URL_FILE="$t/u$i"
 done
+for c in 0 10001 10x; do refused "RPC_LOG_CHUNK=$c" "must be 1 to 10000 blocks" mk RPC_URL_FILE="$t/u1" RPC_LOG_CHUNK="$c"; done
+refused "a log chunk on anvil" "is for --chain base-sepolia and --chain base" gate --fund 1 --rpc-log-chunk 10
 refused "a good URL with no cluster" "run make kind-up first" base
 [ -z "$(find "$W" -name 'hot-*' -o -name 'main-0*' -o -name 'real-chain*')" ] && [ ! -e "$KD" ] && ok || no "a refused run left key files or a keep dir"
 fi   # interface

@@ -28,10 +28,10 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() { echo "usage: gate.sh --pubkey FILE --kid KID [--namespace agentgate] --fund ATOMIC_USDC --out DIR" >&2
-  echo "       gate.sh --chain base-sepolia --pubkey FILE --kid KID [--namespace agentgate] --out DIR [--rpc-url-file FILE]" >&2
-  echo "       gate.sh --chain base --pubkey FILE --kid KID [--namespace agentgate] --out DIR --rpc-url-file FILE   (Base mainnet)" >&2; exit 2; }
+  echo "       gate.sh --chain base-sepolia --pubkey FILE --kid KID [--namespace agentgate] --out DIR [--rpc-url-file FILE] [--rpc-log-chunk BLOCKS]" >&2
+  echo "       gate.sh --chain base --pubkey FILE --kid KID [--namespace agentgate] --out DIR --rpc-url-file FILE [--rpc-log-chunk BLOCKS]   (Base mainnet)" >&2; exit 2; }
 abs() { case "$1" in /*) printf %s "$1";; *) printf %s "$PWD/$1";; esac; }
-PUBKEY="" KID="" GNS=agentgate FUND="" OUT="" CHAIN="" RPC_URL_FILE=""
+PUBKEY="" KID="" GNS=agentgate FUND="" OUT="" CHAIN="" RPC_URL_FILE="" LOG_CHUNK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --pubkey) PUBKEY="$(abs "${2:?}")"; shift 2;;
@@ -41,6 +41,7 @@ while [ $# -gt 0 ]; do
     --out) OUT="$(abs "${2:?}")"; shift 2;;
     --chain) CHAIN="${2:?}"; shift 2;;
     --rpc-url-file) RPC_URL_FILE="$(abs "${2:?}")"; shift 2;;
+    --rpc-log-chunk) LOG_CHUNK="${2:?}"; shift 2;;
     *) usage;;
   esac
 done
@@ -59,6 +60,10 @@ case "$CHAIN" in
     FUND=0 ;;
   *) echo "gate.sh: --chain must be evm-kind (the lane's anvil, default), base-sepolia or base" >&2; exit 2 ;;
 esac
+# RPC_LOG_CHUNK: blocks per eth_getLogs call of the core on a real chain, at most what its RPC provider allows (the core's log_chunk_blocks)
+[ -z "$LOG_CHUNK" ] || [ -n "$CHAIN" ] || { echo "gate.sh: --rpc-log-chunk (RPC_LOG_CHUNK) is for --chain base-sepolia and --chain base" >&2; exit 2; }
+LOG_CHUNK="${LOG_CHUNK:-2000}"
+[[ "$LOG_CHUNK" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$LOG_CHUNK" -le 10000 ] || { echo "gate.sh: --rpc-log-chunk (RPC_LOG_CHUNK) must be 1 to 10000 blocks" >&2; exit 2; }
 [ -n "$PUBKEY" ] && [ -n "$KID" ] && [ -n "$FUND" ] && [ -n "$OUT" ] || usage
 [ -s "$PUBKEY" ] || { echo "gate.sh: no public key file $PUBKEY" >&2; exit 2; }
 [[ "$FUND" =~ ^[0-9]+$ ]] || { echo "gate.sh: --fund must be atomic USDC units (an integer)" >&2; exit 2; }
@@ -135,7 +140,8 @@ MODE_NAME="${CHAIN:-evm-kind} mode"
 if [ "$CHAIN" = "$MAIN_CHAIN" ]; then
   log "$SEP_TITLE${SEP_SIM:+ (stand-in)}: the node and the token $SEP_USDC (read only)"
   sep_host_url "$G/tmp/host_rpc"
-  "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
+  # also that the provider answers eth_getLogs over LOG_CHUNK blocks: without it no payment would be booked
+  "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -probe-log-chunk "$LOG_CHUNK" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   echo "token: $(jq -r '"\(.name) version \(.version), \(.decimals) decimals, DOMAIN_SEPARATOR recomputed: equal"' "$G/tmp/info.json")" >&2
 fi
 
@@ -252,7 +258,7 @@ else
   if [ -n "$SEP_SIM" ]; then l1=none conf=0; else l1="" conf="$SEP_CONFIRMATIONS"; fi   # anvil reports no OP-stack l1Fee; Base and Base Sepolia do (custody l1_fee default)
   "$G/kindgate" cfg-sepolia -chain "$SEP_CHAIN" -in "$C" -out "$G" -rpc-url-file "$SEP_URL_FILE" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" \
     -hot1 "$HOT" -sep0 "$G/$SEP_SHARD0.json" -name "$(jq -r .name "$G/tmp/info.json")" -version "$(jq -r .version "$G/tmp/info.json")" \
-    -l1-fee "$l1" -confirmations "$conf" -start-height "$(cat "$G/$SEP_START")" > "$G/tmp/cfg.json"
+    -l1-fee "$l1" -confirmations "$conf" -start-height "$(cat "$G/$SEP_START")" -log-chunk "$LOG_CHUNK" > "$G/tmp/cfg.json"
 fi
 PART="$(jq -r .partition "$G/tmp/cfg.json")"
 
