@@ -2,6 +2,8 @@
 
 **Rule: every version of one Bitcoin payment spends the same first input (its anchor), so at most one version can ever confirm. Upgrade every zone party first; only then turn `anchor_mode` on.**
 
+> **Do not turn `anchor_mode` on outside test lanes** (it is off by default). A replacement the zone refuses on the keyset rule parks its payment, and today nobody can cancel a parked payment: its outputs stay reserved and its signed version stays out there. Two things lift this rule, both in the backlog: (a) an end-to-end test of a cosigner refusal through to the cancel and the coin's reuse (the fee-caps path); (b) an operator route to cancel a parked payment.
+
 > **Upgrade every zone party (the gateway, cosigners B and C) before the core**, for this release too. A zone party of the version before does not release a payment's claims when its cancel is signed, so an output the new core makes available after a release cancel is still claimed there, and the next payment that picks it is refused (`replay_nonce_taken`).
 
 ## Why
@@ -71,7 +73,7 @@ The payload of an anchored payment carries `anchor_rule`. A zone party of the ve
 
    These triggers catch a bug in the guard's own code. They do not stop someone who controls a party's guard role: that role owns its tables and can drop a trigger. What protects the zone then is that the other parties keep their own records.
 2. Check that every party runs the new version.
-3. Upgrade the core. Then set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
+3. Upgrade the core. Then, only once the note at the top is lifted, set `chain.btc.anchor_mode: true` in the core config (optionally `anchor_min_confirmations`) and restart the workers.
 
 To turn it off, set `anchor_mode: false`. Payments already anchored keep the rule in the zone, and their versions keep spending the anchor.
 
