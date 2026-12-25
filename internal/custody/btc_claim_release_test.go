@@ -19,6 +19,7 @@ type claimReleaseChain struct {
 	settled bool
 	held    []string
 	built   int
+	part    string
 }
 
 func (f *claimReleaseChain) BuildClaimRelease(context.Context, pgx.Tx, string) (btc.ClaimRelease, error) {
@@ -29,8 +30,8 @@ func (f *claimReleaseChain) BuildClaimRelease(context.Context, pgx.Tx, string) (
 		return btc.ClaimRelease{}, btc.ErrNothingHeld
 	}
 	f.built++
-	u := chain.UnsignedTx{Chain: "btc", Digest: []byte{byte(f.built)}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: "p", Path: "m/1/0"}}
-	return btc.ClaimRelease{Unsigned: u, PartitionID: "p", To: "hot", Held: append([]string(nil), f.held...)}, nil
+	u := chain.UnsignedTx{Chain: "btc", Digest: []byte{byte(f.built)}, Payload: []byte(`{}`), KeyRef: chain.KeyRef{PartitionID: f.part, Path: "m/1/0"}}
+	return btc.ClaimRelease{Unsigned: u, PartitionID: f.part, To: "hot", Held: append([]string(nil), f.held...)}, nil
 }
 
 func (f *claimReleaseChain) ReleaseClaimed(context.Context, pgx.Tx, string) ([]string, error) {
@@ -46,7 +47,7 @@ func (f *claimReleaseChain) ReleaseClaimed(context.Context, pgx.Tx, string) ([]s
 func TestReleaseBTCClaimRoute(t *testing.T) {
 	ctx := context.Background()
 	s, fc := newSvc(t)
-	rc := &claimReleaseChain{fakeChain: fc, held: []string{"f:0", "g:1"}}
+	rc := &claimReleaseChain{fakeChain: fc, held: []string{"f:0", "g:1"}, part: s.Cfg.PartitionKey(s.Cfg.Native, 0).String()}
 	s.Chain = rc
 	is, h := apiWith(t, s, false)
 	path := "/v2/btc/claims/w1/release"
@@ -84,7 +85,7 @@ func TestReleaseBTCClaimRoute(t *testing.T) {
 		t.Fatalf("request: %d %s, %d jobs", w.Code, w.Body, jobs())
 	}
 	var kind, intentID string
-	if err := s.Pool.QueryRow(ctx, `SELECT intent->>'kind', intent->>'id' FROM sign_jobs WHERE id='claim-release:w1:a1'`).Scan(&kind, &intentID); err != nil || kind != "cancel" || intentID != "claim-release:w1" {
+	if err := s.Pool.QueryRow(ctx, `SELECT intent->>'Kind', intent->>'ID' FROM sign_jobs WHERE id='claim-release:w1:a1'`).Scan(&kind, &intentID); err != nil || kind != "cancel" || intentID != "claim-release:w1" {
 		t.Fatalf("job intent %s %s %v", kind, intentID, err)
 	}
 	// Not signed yet: nothing released, nothing built again.
