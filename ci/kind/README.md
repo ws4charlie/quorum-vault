@@ -269,7 +269,7 @@ make kind-gate-resume
 
 The pause is a signed Gate setting in the three guard databases: the wallet stays Gate-governed, with no limits and no usable Gate key. It therefore survives pod restarts, a node restart and a helm upgrade. Running `kind-gate` again keeps it and prints `PAUSED`; so does a new cluster restored from the keep dir. Only `kind-gate-resume` lifts it, or a `gate_setting` change that the operators approve in the console. If the databases disagree about a wallet, the pause still goes in, follows the database with the highest version, and prints a warning.
 
-`kind-gate-resume` puts `kind-gate`'s own setting back, so it first reads the full history of settings in the three databases. If anyone else changed a key, a limit or a wallet, before the pause or during it, it refuses and the wallet stays paused. Look at the change in the console, then run `make kind-gate-resume DROP_CHANGES=1` to undo that change and resume. Both commands work for any Gate that `kind-gate` onboarded, not for one of `kind-gate-flow`.
+`kind-gate-resume` puts `kind-gate`'s own setting back, so it first reads the full history of settings in the three databases. If anyone else changed a key, a limit or a wallet, before the pause or during it, it refuses, the wallet stays paused, and it lists the changes as `database:version`. Look at them in the console. To undo them and resume, name exactly that list: `make kind-gate-resume QV_KIND_RESUME_DROP=gateway:7,cosigner-b:7,cosigner-c:7`. Any other list is refused, so a change made after you looked is not lost. Both commands work for any Gate that `kind-gate` onboarded, not for one of `kind-gate-flow`.
 
 ### Backup and restore
 

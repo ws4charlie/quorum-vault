@@ -136,6 +136,13 @@ func TestOnlyOurs(t *testing.T) {
 	pLimit := pause(s)
 	pLimit.Wallets = append([]gateway.GateWalletFile(nil), limit.Wallets...)
 	type S = []gateway.GateSettingFile
+	rule := func(h map[string][]pastSetting, own S, drop string) error {
+		f, err := onlyOurs(h, own)
+		if err != nil {
+			return err
+		}
+		return checkDrop(f, drop)
+	}
 	for name, c := range map[string]struct {
 		b  S // cosigner-b's history; the other two have s, p
 		ok bool
@@ -161,15 +168,15 @@ func TestOnlyOurs(t *testing.T) {
 				h[n] = append(h[n], pastSetting{Version: int64(i + 1), Setting: b})
 			}
 		}
-		if err := onlyOurs(h, S{s, s0}); (err == nil) != c.ok {
+		if err := rule(h, S{s, s0}, ""); (err == nil) != c.ok {
 			t.Errorf("%s: %v, want ok %v", name, err, c.ok)
-		} else if err != nil && !strings.Contains(err.Error(), "cosigner-b version") {
+		} else if err != nil && !strings.Contains(err.Error(), "cosigner-b:") {
 			t.Errorf("%s: %v does not name the database", name, err)
 		}
 	}
 	b, _ := json.Marshal(s)
 	h := map[string][]pastSetting{"gateway": {{Version: 1, Setting: b}}, "cosigner-b": {{Version: 1, Setting: b}}, "cosigner-c": {{Version: 1, Setting: b, Envelope: true}}}
-	if err := onlyOurs(h, S{s}); err == nil {
+	if err := rule(h, S{s}, ""); err == nil {
 		t.Error("a console change passed as kind-gate's")
 	}
 	if err := inForce(h, s); err != nil {
@@ -179,7 +186,51 @@ func TestOnlyOurs(t *testing.T) {
 		t.Error("another setting passed as the one in force")
 	}
 	delete(h, "gateway")
-	if err := onlyOurs(h, S{s}); err == nil {
+	if err := rule(h, S{s}, ""); err == nil {
 		t.Error("a database that was not read passed")
+	}
+}
+
+func TestCheckDropNamesExactlyTheForeignChanges(t *testing.T) {
+	f := []string{"gateway:2", "gateway:3", "cosigner-b:2"}
+	for drop, ok := range map[string]bool{
+		"gateway:2,gateway:3,cosigner-b:2": true, "cosigner-b:2, gateway:3,gateway:2": true,
+		"": false, "1": false, "gateway:2,gateway:3": false, "gateway:2,gateway:3,cosigner-b:2,cosigner-c:2": false, "gateway:2,gateway:3,cosigner-b:4": false,
+	} {
+		if err := checkDrop(f, drop); (err == nil) != ok {
+			t.Errorf("%q: %v, want ok %v", drop, err, ok)
+		} else if err != nil && !strings.Contains(err.Error(), "gateway:2,gateway:3,cosigner-b:2") {
+			t.Errorf("%q: %v does not list the changes", drop, err)
+		}
+	}
+	if err := checkDrop(nil, ""); err != nil {
+		t.Error(err)
+	}
+	if err := checkDrop(nil, "gateway:2"); err == nil {
+		t.Error("a left-over list passed with nothing to drop")
+	}
+}
+
+func TestAnyPausedFailsWhenItCannotTell(t *testing.T) {
+	l := func(db, kid string) string {
+		return fmt.Sprintf("%-12s version 1, audience \"a\", keys %s, wallets w1 (p) (next version 2)\n", db, kid)
+	}
+	fresh := func(db string) string {
+		return fmt.Sprintf("%-12s no signed version: no wallet is Gate-governed (next version 1)\n", db)
+	}
+	for name, c := range map[string]struct {
+		text     string
+		yes, err bool
+	}{
+		"none":           {l("gateway", "k") + l("cosigner-b", "k") + l("cosigner-c", "k"), false, false},
+		"fresh":          {fresh("gateway") + fresh("cosigner-b") + fresh("cosigner-c"), false, false},
+		"one":            {l("gateway", "k") + l("cosigner-b", pausedKID) + l("cosigner-c", "k"), true, false},
+		"a strange line": {l("gateway", "k") + "cosigner-b   something else\n" + l("cosigner-c", "k"), false, true},
+		"one missing":    {l("gateway", "k") + l("cosigner-c", "k"), false, true},
+		"empty":          {"", false, true},
+	} {
+		if yes, err := anyPaused(c.text); yes != c.yes || (err != nil) != c.err {
+			t.Errorf("%s: %v %v", name, yes, err)
+		}
 	}
 }

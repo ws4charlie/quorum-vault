@@ -136,6 +136,28 @@ func shardOf(part string) string {
 
 var guardNames = []string{"gateway", "cosigner-b", "cosigner-c"}
 
+// exitNotPaused is the exit code of -check any-paused for a sure "no": a failure of any kind (1, a crash, a missing tool) is never read as one.
+const exitNotPaused = 3
+
+// anyPaused says whether a database shows the pause. It fails when it cannot tell: a line it does not understand, or a database with no line.
+func anyPaused(text string) (bool, error) {
+	shown, err := parseShown(text)
+	if err != nil {
+		return false, err
+	}
+	for _, n := range guardNames {
+		if !regexp.MustCompile(`(?m)^` + n + `\s`).MatchString(text) {
+			return false, fmt.Errorf("%s: not shown", n)
+		}
+	}
+	for _, s := range shown {
+		if s.paused() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // checkShown fails unless each of the three databases is shown once and every one is paused (paused true) or none is.
 func checkShown(shown []shownSetting, paused bool) error {
 	state := map[string]bool{}
@@ -186,21 +208,21 @@ func canonFile(f gateway.GateSettingFile) string {
 // onlyOurs is the rule of resume: walking back from the newest row, a database has only pauses of kind-gate's own settings until one of those settings itself (or
 // the start: a cluster restored while paused). Anything else is a change somebody signed, before the pause or during it, and putting kind-gate's setting back would undo it.
 // own are the settings kind-gate has put in force on this cluster and the one it would put back. A pause of a wallet kind-gate did not make is not a pause of these.
-func onlyOurs(hist map[string][]pastSetting, own []gateway.GateSettingFile) error {
+// What is not is returned, as database:version, every one down to the newest setting of kind-gate's.
+func onlyOurs(hist map[string][]pastSetting, own []gateway.GateSettingFile) (foreign []string, err error) {
 	live, paused := map[string]bool{}, map[string]bool{}
 	for _, f := range own {
 		live[canonFile(f)] = true
 		p, _, err := pauseSetting(f, nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		paused[canonFile(p)] = true
 	}
-	var bad []string
 	for _, n := range guardNames {
 		rows, ok := hist[n]
 		if !ok {
-			return fmt.Errorf("%s: its settings were not read", n)
+			return nil, fmt.Errorf("%s: its settings were not read", n)
 		}
 		for i := len(rows) - 1; i >= 0; i-- {
 			c, err := canonSetting(rows[i].Setting)
@@ -208,15 +230,35 @@ func onlyOurs(hist map[string][]pastSetting, own []gateway.GateSettingFile) erro
 				break
 			}
 			if err != nil || !paused[c] || rows[i].Envelope {
-				bad = append(bad, fmt.Sprintf("%s version %d", n, rows[i].Version))
-				break
+				foreign = append(foreign, fmt.Sprintf("%s:%d", n, rows[i].Version))
 			}
 		}
 	}
-	if len(bad) > 0 {
-		return fmt.Errorf("the Gate setting was changed by something other than kind-gate and kind-gate-pause (%s)", strings.Join(bad, ", "))
+	return foreign, nil
+}
+
+// checkDrop lets a resume go ahead: nothing foreign and nothing named to drop, or drop names exactly the foreign changes. An old value, or a change made after
+// the operator looked, is another set and refuses.
+func checkDrop(foreign []string, drop string) error {
+	named := map[string]bool{}
+	for _, d := range strings.FieldsFunc(drop, func(r rune) bool { return r == ',' || r == ' ' }) {
+		named[d] = true
 	}
-	return nil
+	same := true
+	set := map[string]bool{}
+	for _, f := range foreign {
+		set[f] = true
+		same = same && named[f]
+	}
+	switch {
+	case same && len(set) == len(named):
+		return nil
+	case len(foreign) == 0:
+		return fmt.Errorf("QV_KIND_RESUME_DROP=%q names changes to drop, and there are none: unset it", drop)
+	case len(named) > 0:
+		return fmt.Errorf("QV_KIND_RESUME_DROP=%q is not the set of changes made by something other than kind-gate and kind-gate-pause: %s", drop, strings.Join(foreign, ","))
+	}
+	return fmt.Errorf("the Gate setting was changed by something other than kind-gate and kind-gate-pause: %s", strings.Join(foreign, ","))
 }
 
 // inForce fails unless the newest row of every database is exactly in.
@@ -313,8 +355,9 @@ func readOwn(path string, in gateway.GateSettingFile) ([]gateway.GateSettingFile
 	return own, nil
 }
 
-// pauseCmd: pause -show FILE -setting S -out F writes the pause of S; -check paused|resumed fails unless all three databases show it (any-paused: unless one does);
-// -history H -setting S -only-ours is the rule of resume, -history H -setting S -in-force fails unless S is the newest setting everywhere.
+// pauseCmd: pause -show FILE -setting S -out F writes the pause of S; -check paused|resumed fails unless all three databases show it;
+// -check any-paused exits 0 when one does, exitNotPaused when all three were read and none does, and 1 when it cannot tell;
+// -history H -setting S -only-ours [-drop LIST] is the rule of resume, -history H -setting S -in-force fails unless S is the newest setting everywhere.
 func pauseCmd(args []string) error {
 	fs := flag.NewFlagSet("pause", flag.ExitOnError)
 	show := fs.String("show", "", "output of qv-approvers gate-show")
@@ -324,6 +367,7 @@ func pauseCmd(args []string) error {
 	out := fs.String("out", "", "write the pause of -setting here")
 	check := fs.String("check", "", "paused, resumed or any-paused: what the databases must show")
 	ours := fs.Bool("only-ours", false, "fail when -history has a change that is neither kind-gate's setting nor its pause")
+	drop := fs.String("drop", "", "with -only-ours: exactly the changes to undo, database:version,...")
 	force := fs.Bool("in-force", false, "fail unless -setting is the newest setting of every database in -history")
 	fs.Parse(args)
 	var shown []shownSetting
@@ -341,12 +385,15 @@ func pauseCmd(args []string) error {
 	case "paused", "resumed":
 		return checkShown(shown, *check == "paused")
 	case "any-paused":
-		for _, s := range shown {
-			if s.paused() {
-				return nil
-			}
+		b, err := os.ReadFile(*show)
+		if err != nil {
+			return err
 		}
-		return errors.New("no database shows the pause")
+		yes, err := anyPaused(string(b))
+		if err == nil && !yes {
+			os.Exit(exitNotPaused)
+		}
+		return err
 	default:
 		return fmt.Errorf("-check %q: want paused, resumed or any-paused", *check)
 	}
@@ -366,7 +413,11 @@ func pauseCmd(args []string) error {
 		if err != nil {
 			return err
 		}
-		return onlyOurs(hist, all)
+		foreign, err := onlyOurs(hist, all)
+		if err != nil {
+			return err
+		}
+		return checkDrop(foreign, *drop)
 	}
 	p, notes, err := pauseSetting(in, shown)
 	for _, n := range notes {

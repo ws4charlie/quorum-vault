@@ -56,6 +56,15 @@ gs_marked() { local kd; kd="$(gs_keep_of_cluster)"; [ -e "$G/$GS_PAUSED" ] && { 
 # gs_own: records setting.json as one that kind-gate put in force on this cluster, before it is applied. resume compares the databases' history with these
 GS_OWN=own-settings
 gs_own() { local s; s="$(jq -cS . "$G/setting.json")" && { grep -qxF -- "$s" "$G/$GS_OWN" 2>/dev/null || printf '%s\n' "$s" >> "$G/$GS_OWN"; }; }
+# gs_keep_paused SHOW: whether gate.sh must keep the pause: a mark says so, or a database shows it (whatever became of the mark). When it cannot tell, it ends the
+# script, before any setting is applied: only the exit code that means a sure "no" is one
+gs_keep_paused() {
+  local rc=0
+  ! gs_paused || return 0
+  "$G/kindgate" pause -show "$1" -check any-paused >&2 || rc=$?
+  case "$rc" in 0) return 0;; 3) return 1;; esac
+  echo "gate.sh: cannot tell whether a guard database is paused (above): no setting applied" >&2; exit 1
+}
 gs_mark_paused() {
   local kd; kd="$(gs_keep_of_cluster)"
   [ -e "$G/$GS_PAUSED" ] || ( umask 077; date -u +%Y-%m-%dT%H:%M:%SZ > "$G/$GS_PAUSED" ) || return 1

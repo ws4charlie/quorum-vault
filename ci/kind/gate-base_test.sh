@@ -244,7 +244,15 @@ for c in 'limit before|.wallets[0].limits.USDC.per_day="5"|' 'key before|.keys[0
   [ -z "$before" ] || put_db "$before"; says "$name: pause" "PAUSED:" ps_ ci/kind/pause.sh pause; [ -z "$during" ] || put_db "$during"
   refused "$name: resume" "NOT RESUMED, still paused" ps_ ci/kind/pause.sh resume; is "$name: databases" "$(state)" "kind-gate-paused "; is "$name: marks" "$(marked)" yes
 done
-says "DROP_CHANGES" "RESUMED:" env DROP_CHANGES=1 PATH="$bin:$PATH" FAKE_DB="$db" make -s kind-gate-resume; is "DROP_CHANGES: databases" "$(state)" "k1 "
+# the override names exactly what it drops: a left-over flag, another list, or a change made after the operator looked is refused
+drop() { env QV_KIND_RESUME_DROP="$1" PATH="$bin:$PATH" FAKE_DB="$db" make -s kind-gate-resume; }
+refused "drop: the old flag" "NOT RESUMED, still paused" env DROP_CHANGES=1 PATH="$bin:$PATH" FAKE_DB="$db" make -s kind-gate-resume
+refused "drop: 1" "NOT RESUMED, still paused" drop 1
+refused "drop: too few" "gateway:3,cosigner-b:3,cosigner-c:3" drop gateway:3,cosigner-b:3
+put_db '.wallets[0].limits.USDC.per_day="2"' cosigner-b; refused "drop: a later change" "cosigner-b:4" drop gateway:3,cosigner-b:3,cosigner-c:3
+is "drop refused: databases" "$(state)" "kind-gate-paused "
+says "drop: exactly" "RESUMED:" drop gateway:3,cosigner-b:4,cosigner-b:3,cosigner-c:3; is "drop: databases" "$(state)" "k1 "
+ps_ ci/kind/pause.sh pause > /dev/null 2>&1; refused "drop: left over, nothing to drop" "there are none" drop gateway:3,cosigner-b:4,cosigner-b:3,cosigner-c:3
 # half-applied, then run again: a pause that reached only the gateway, a resume that reached only the gateway
 lane; ps_ ci/kind/pause.sh pause > /dev/null 2>&1; for d in cosigner-b cosigner-c; do sed -i.bak '$d' "$db/$d"; done
 says "half a pause, again" "PAUSED:" ps_ ci/kind/pause.sh pause; is "half a pause: databases" "$(state)" "kind-gate-paused "
@@ -256,6 +264,15 @@ lane; put_db '.wallets[0].partition="qv-us/base/USDC/hot/omnibus/2"' cosigner-b
 says "disagreement: pause" "WARNING: the databases disagree" ps_ ci/kind/pause.sh pause; is "disagreement: databases" "$(state)" "kind-gate-paused "
 is "disagreement: the highest version's partition" "$(for d in $dbs; do tail -1 "$db/$d" | jq -r '.setting.wallets[].partition'; done | sort -u)" qv-us/base/USDC/hot/omnibus/2
 refused "disagreement: resume" "NOT RESUMED, still paused" ps_ ci/kind/pause.sh resume
+
+# gate.sh keeps a pause a database shows, applies its own setting only on a sure "not paused", and stops when it cannot tell
+keeps() { ( G="$G" S=x GS_TMP=x KEEP=""; . ci/kind/lib.sh; . ci/kind/gate-setting.sh; if gs_keep_paused "$1"; then echo keep; else echo apply; fi ) 2>/dev/null || echo abort; }
+clean; line() { echo "$1 version 1, audience \"qv\", keys $2, wallets w1 (p) (next version 2)"; }
+{ line gateway k1; line cosigner-b k1; line cosigner-c k1; } > "$t/s1"; is "gate.sh: not paused" "$(keeps "$t/s1")" apply
+sed 's/^cosigner-b\(.*\)k1/cosigner-b\1kind-gate-paused/' "$t/s1" > "$t/s2"; is "gate.sh: one paused, no mark" "$(keeps "$t/s2")" keep
+echo "cosigner-c what is this" >> "$t/s1"; is "gate.sh: a line it does not know" "$(keeps "$t/s1")" abort
+is "gate.sh: no tool" "$(rm -f "${G:?}/kindgate"; keeps "$t/s2")" abort
+grep -q '^if gs_keep_paused "$G/tmp/show.txt"; then$' ci/kind/gate.sh && ok || no "gate.sh does not ask gs_keep_paused"
 fi   # pause
 
 grep -q SECRETKEY "$t/all-output" && no "an output carries the URL's secret" || ok

@@ -2,7 +2,7 @@
 # Stops and resumes signing for the wallet of the Gate that kind-gate onboarded (README "Stop and resume").
 #   make kind-gate-pause     the Vault signs nothing for the Gate wallet from the moment it reports success, until kind-gate-resume
 #   make kind-gate-resume    puts kind-gate's own setting back in force. Refused, and still paused, when anything but kind-gate and this script changed the setting
-#                            (before the pause or during it): the databases' own append-only history says so. DROP_CHANGES=1 undoes those changes
+#                            (before the pause or during it): the databases' own append-only history says so. QV_KIND_RESUME_DROP=<exactly the changes it names> undoes them
 # The pause is a gate setting (kindgate pause): the wallet stays Gate-governed, every limit is 0 and no usable Gate key is left. It is signed by the lane's two
 # operators and applied to the guard databases of the gateway and of both cosigners, where each of them reads it at every decision. It is chosen over scaling the
 # gateway or the cosigners to 0 because it is state of the signing side, not of a Deployment: pod restarts, a node restart and a helm upgrade keep it.
@@ -105,10 +105,10 @@ KEEP="$(gs_keep_of_cluster)"
 show_all
 if ! gs_paused && shows resumed 2> /dev/null; then echo "not paused: nothing to resume on $QV_KIND_NAME"; exit 0; fi
 history || { echo "pause.sh: NOT RESUMED, still paused: cannot read the settings of every guard database (above). Run kind-gate-resume again" >&2; exit 1; }
-if ! "$G/kindgate" pause -history "$GS_TMP/history" -setting "$G/setting.json" -own "$G/$GS_OWN" -only-ours; then
-  [ "${DROP_CHANGES:-}" = 1 ] || { echo "pause.sh: NOT RESUMED, still paused: kind-gate's setting would undo the change above (a key, limit or wallet). Look at it in the console (gate_setting changes). To undo it and resume: make kind-gate-resume DROP_CHANGES=1" >&2; exit 1; }
-  echo "pause.sh: DROP_CHANGES=1: the change above is undone" >&2
+if ! "$G/kindgate" pause -history "$GS_TMP/history" -setting "$G/setting.json" -own "$G/$GS_OWN" -only-ours -drop "${QV_KIND_RESUME_DROP:-}"; then
+  echo "pause.sh: NOT RESUMED, still paused: kind-gate's setting would undo the change above (a key, limit or wallet). Look at it in the console (gate_setting changes). To undo it and resume: make kind-gate-resume QV_KIND_RESUME_DROP=<the list above, as it is>" >&2; exit 1
 fi
+[ -z "${QV_KIND_RESUME_DROP:-}" ] || echo "pause.sh: undoing $QV_KIND_RESUME_DROP" >&2
 gs_own
 log "resume: kind-gate's own setting, in: $GS_ALL"
 put "$G/setting.json"
