@@ -196,10 +196,11 @@ jobs:
           ./scripts/setup-softhsm.sh
       - run: go vet ./...
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
+      # -timeout 20m: internal/gateway alone takes about 560s, near go test's 10m default (VB4b-fix4a).
       # -p 1: test binaries share the SoftHSM token files; a process that
       # C_Initialize's while another writes a token object can miss that
       # token for its whole lifetime (seen as "token not found").
-      - run: go test -short -count=1 -p 1 ./...
+      - run: go test -short -count=1 -p 1 -timeout 20m ./...
         if: ${{ !(needs.changes.result == 'success' && (needs.changes.outputs.skip == 'true' || contains(needs.changes.outputs.skip_jobs, ',test,'))) }}
       # The guards of the `changes` job (classifier and selector tests, the guards, the group check) are not required checks themselves: `test` is, so it
       # fails when they did. Every test above still ran (with every job, as `changes` decided nothing).
