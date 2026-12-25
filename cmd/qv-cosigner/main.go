@@ -168,9 +168,10 @@ func run(log *slog.Logger) error {
 			}()
 		}
 	}
-	// The zone chain check against THIS cosigner's own bitcoind (btc_chain_check of its own config; docs/runbooks/btc-zone-chain-check.md). VB4a: observe or
-	// off, and only the node probe and the metrics run here; the decider calls the check from VB4b on.
-	chainCheck, err := chaincheck.Open(*auditSource, cfg.ChainCheck, log)
+	// The zone chain check against THIS cosigner's own bitcoind (btc_chain_check of its own config; docs/runbooks/btc-zone-chain-check.md): off, observe or
+	// enforce. The decider runs it before the first claim of an outpoint (Cosigner.SetChainCheck); the probe and the metrics run here. In enforce, a node on
+	// another network stops the start.
+	chainCheck, err := chaincheck.Open(ctx, *auditSource, cfg.ChainCheck, log)
 	if err != nil {
 		return err
 	}
@@ -179,6 +180,7 @@ func run(log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	c.SetChainCheck(chainCheck)
 	cosRef.Store(c)
 	go func() { // records stored while this process was down, or whose reload failed
 		for {

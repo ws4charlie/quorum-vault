@@ -753,7 +753,8 @@ func (s *Service) SettleBatchCancel(ctx context.Context, id, cancelTx string) er
 }
 
 // DiscardBatch ends a batch that was never signed: its coins are released and its members go back to the queue at their original place, in one
-// transaction. It reports false, changing nothing, when a signature of the batch may exist (the batch then needs a cancel). refused says the signing
+// transaction. It reports false, changing nothing, when a signature of the batch may exist (the batch then needs a cancel). With refused, while
+// another input's job is still signing (Bitcoin), it returns ErrSiblingSigning, changing nothing, so the retry keeps the refusal's reason and flag. refused says the signing
 // zone refused it: a member the refusal names is parked with an alert; if it names none, every member's count of refusals goes up and one that reaches
 // three is parked.
 func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused bool, log *slog.Logger) (bool, error) {
@@ -772,6 +773,13 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 			return nil
 		}
 		if b.Status == BatchSigning {
+			if refused { // a refusal is decided only once every input's job is: the retry keeps its reason and flag (btcSiblingSigning)
+				if waiting, err := s.btcSiblingSigning(ctx, tx, b.Owner()); err != nil {
+					return err
+				} else if waiting {
+					return ErrSiblingSigning
+				}
+			}
 			released, err := s.releaseIfUnsignedTx(ctx, tx, b.Owner())
 			if err != nil || !released {
 				return err

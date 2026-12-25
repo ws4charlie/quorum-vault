@@ -402,10 +402,12 @@ type system struct {
 	gwGuard  string
 	cosGuard string // party B's cosigner's guard database (withdraw)
 	cosPath  string // party B's cosigner's zone config (withdraw)
-	// opts.chainCheck: each zone party's own regtest node (VB4a)
-	gwNode, cosNode partyNode
-	ops             map[string]ed25519.PrivateKey
-	woKeys          map[string]ed25519.PrivateKey // opts.console: the zone operators alice and bob (VW2)
+	// opts.chainCheck: each zone party's own regtest node (VB4a), and where each process writes its chain check metrics (VB4b): the gateway's textfile
+	// (-mpc-metrics-file; the series are in its -chaincheck.prom sibling) and the cosigner's loopback /metrics
+	gwNode, cosNode       partyNode
+	gwMetrics, cosMetrics string
+	ops                   map[string]ed25519.PrivateKey
+	woKeys                map[string]ed25519.PrivateKey // opts.console: the zone operators alice and bob (VW2)
 	// opts.console: the zone's write-off verdict key (VW1-fix2a), generated per test into its temp dir (never in the repo); the gateway signs with it
 	verdictKeyPath, verdictPub string
 	tc                         client.Client
@@ -432,6 +434,10 @@ type opts struct {
 	// chainCheck (with withdraw) starts each zone party's own regtest node (compose bitcoind-gateway and bitcoind-cosigner-b, following bitcoind over P2P) and
 	// puts the zone chain check in mode observe against it into that party's config (VB4a, zonecheck_test.go).
 	chainCheck bool
+	// gwChainCheck is the gateway's btc_chain_check mode with chainCheck (default observe; the cosigner stays in observe).
+	gwChainCheck string
+	// gwLagGrace is the gateway's btc_chain_check lag_grace with chainCheck ("": the default).
+	gwLagGrace string
 	// console turns the core's console on (org e2e-org), which change requests need (the write-off of an output resolved spent is one). With withdraw it
 	// also makes alice and bob Ed25519 zone operators (change_org e2e-org), so the gateway verifies write-off approvals (VW2). The core's Reconcile timer
 	// is on but at 1h (write-off requests need it on); a test that needs its ticks restarts the core with reconcileTimer("2s") for that stretch only:

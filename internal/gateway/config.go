@@ -605,6 +605,9 @@ func (f File) build() (*Config, error) {
 		}
 		c.Chains[name] = cc
 	}
+	if err := bindChainCheck(c); err != nil {
+		return nil, err
+	}
 	if f.MPCRoute != nil {
 		if c.Route, err = f.MPCRoute.build(enabled); err != nil {
 			return nil, err
@@ -612,6 +615,53 @@ func (f File) build() (*Config, error) {
 		c.RouteFile = f.MPCRoute
 	}
 	return c, nil
+}
+
+// bindChainCheck ties btc_chain_check to the zone (VB4b): the node must report the zone's Bitcoin network (one Bitcoin chain, so one node per party),
+// and the check's time budget per job stays below half the sign timeout. A cosigner runs the check inside party A's signing call, which the sign
+// timeout bounds, and the gateway's job lease (2m by default) is longer than the sign timeout, so the budget is below both with room for the guard
+// transaction and the signing itself.
+func bindChainCheck(c *Config) error {
+	if c.ChainCheck.Mode == chaincheck.ModeOff {
+		return nil
+	}
+	var btcChains []*ChainConfig
+	for _, cc := range c.Chains {
+		if cc.Family == FamilyBTC {
+			btcChains = append(btcChains, cc)
+		}
+	}
+	if len(btcChains) != 1 {
+		return fmt.Errorf("gateway: config: btc_chain_check needs exactly one Bitcoin chain (its node checks that chain's outputs), the zone has %d", len(btcChains))
+	}
+	network, err := chaincheck.NodeChain(btcChains[0].BTC.Network)
+	if err != nil {
+		return fmt.Errorf("gateway: config: %w", err)
+	}
+	c.ChainCheck.Network = network
+	if c.ChainCheck.Budget*2 > c.SignTimeout {
+		return fmt.Errorf("gateway: config: btc_chain_check budget %s must be at most half of sign_timeout %s (a cosigner checks inside party A's signing call)",
+			c.ChainCheck.Budget, c.SignTimeout)
+	}
+	if c.ChainCheck.LagGrace > c.MaxIntentAge {
+		return fmt.Errorf("gateway: config: btc_chain_check lag_grace %s must be at most max_intent_age %s (what a job may wait)", c.ChainCheck.LagGrace, c.MaxIntentAge)
+	}
+	return nil
+}
+
+// CheckChainCheckLease is qv-gateway's start check of the zone chain check against its job lease: the check's budget is at most half the lease, and
+// the check plus the signing call (budget + sign_timeout) end before the lease does, so a job is never decided twice at once.
+func CheckChainCheckLease(c *Config, lease time.Duration) error {
+	if c.ChainCheck.Mode == chaincheck.ModeOff {
+		return nil
+	}
+	if c.ChainCheck.Budget*2 > lease {
+		return fmt.Errorf("btc_chain_check budget %s must be at most half of -lease %s", c.ChainCheck.Budget, lease)
+	}
+	if c.ChainCheck.Budget+c.SignTimeout >= lease {
+		return fmt.Errorf("btc_chain_check budget %s plus sign_timeout %s must be less than -lease %s", c.ChainCheck.Budget, c.SignTimeout, lease)
+	}
+	return nil
 }
 
 func amount(what, s string) (*big.Int, error) {

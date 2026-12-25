@@ -131,10 +131,14 @@ func run(log *slog.Logger) error {
 		return 0, ""
 	})
 	go gateway.RunZoneStatus(ctx, jobs, guard, cfg, "gateway", 15*time.Second, log)
-	// The zone chain check against the gateway's own bitcoind (btc_chain_check; docs/runbooks/btc-zone-chain-check.md). VB4a: observe or off, and only the
-	// node probe and the metrics run here; the decider calls the check from VB4b on.
-	chainCheck, err := chaincheck.Open("gateway", cfg.ChainCheck, log)
+	// The zone chain check against the gateway's own bitcoind (btc_chain_check; docs/runbooks/btc-zone-chain-check.md): off, observe or enforce. The decider
+	// runs it before the first claim of an outpoint (gateway.Options.ChainCheck); the probe and the metrics run here. In enforce, a node on another network
+	// stops the start. Its time budget per job stays below half the job lease and, with the sign timeout, below the lease (gateway.CheckChainCheckLease).
+	chainCheck, err := chaincheck.Open(ctx, "gateway", cfg.ChainCheck, log)
 	if err != nil {
+		return err
+	}
+	if err := gateway.CheckChainCheckLease(cfg, *lease); err != nil {
 		return err
 	}
 	go chainCheck.RunProbe(ctx, 30*time.Second)
@@ -273,7 +277,7 @@ func run(log *slog.Logger) error {
 		id = fmt.Sprintf("%s-%d", h, os.Getpid())
 	}
 	gw, err := gateway.New(cfg, nil, signers, guard, jobs, gateway.Options{WorkerID: id, Lease: *lease, Logger: log, MessageSigners: hotMsg, DepositSigners: depositMsg,
-		Generations: gateway.ComposeGenerationSigners(genSigners...)})
+		Generations: gateway.ComposeGenerationSigners(genSigners...), ChainCheck: chainCheck})
 	if err != nil {
 		return err
 	}

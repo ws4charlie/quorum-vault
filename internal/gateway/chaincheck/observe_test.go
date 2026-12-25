@@ -99,7 +99,7 @@ func TestObserveUnavailableNode(t *testing.T) {
 
 // Mode off: no node, nothing checked, only the mode series.
 func TestObserveOff(t *testing.T) {
-	o, err := Open("gateway", Config{Mode: ModeOff}, nil)
+	o, err := Open(context.Background(), "gateway", Config{Mode: ModeOff}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +122,11 @@ func TestObserveOff(t *testing.T) {
 
 // Open in mode observe reads the auth file at start: a bad one stops the party.
 func TestOpenReadsTheAuthFile(t *testing.T) {
-	if _, err := Open("gateway", Config{Mode: ModeObserve, RPCURL: "http://127.0.0.1:1", RPCAuthFile: authFile(t, "u:p", 0o644), AnchorMinConf: 1, InputMinConf: 1}, nil); err == nil {
+	if _, err := Open(context.Background(), "gateway", Config{Mode: ModeObserve, RPCURL: "http://127.0.0.1:1", RPCAuthFile: authFile(t, "u:p", 0o644), AnchorMinConf: 1, InputMinConf: 1}, nil); err == nil {
 		t.Fatal("a world-readable auth file was accepted")
 	}
 	var logs bytes.Buffer
-	o, err := Open("gateway", Config{Mode: ModeObserve, RPCURL: "http://127.0.0.1:1", RPCAuthFile: authFile(t, "u:secretpw", 0o600), AnchorMinConf: 6, InputMinConf: 1}, slog.New(slog.NewTextHandler(&logs, nil)))
+	o, err := Open(context.Background(), "gateway", Config{Mode: ModeObserve, RPCURL: "http://127.0.0.1:1", RPCAuthFile: authFile(t, "u:secretpw", 0o600), AnchorMinConf: 6, InputMinConf: 1}, slog.New(slog.NewTextHandler(&logs, nil)))
 	if err != nil || o.Mode() != ModeObserve {
 		t.Fatalf("%v", err)
 	}

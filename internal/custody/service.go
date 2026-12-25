@@ -52,7 +52,8 @@ type Service struct {
 
 	keysets atomic.Pointer[map[partition.ShardID]partition.Keyset] // the active keyset of every shard of this chain, from the registry (nil until Bootstrap)
 
-	sweepAlerted sync.Map // address -> true: the ALERT for a refused sweep of a later key generation was given (per process)
+	sweepAlerted   sync.Map // address -> true: the ALERT for a refused sweep of a later key generation was given (per process)
+	siblingAlerted sync.Map // owner track -> true: the ALERT for a refused attempt whose other input has been signing too long was given (per process)
 
 	reconSkipSince  atomic.Int64 // Unix time the chain comparisons of Reconcile began to be skipped (0: they are not)
 	nodeBehind      atomic.Bool  // the last Reconcile read came from a node behind the books (ALERTed once per episode: booksdiff.go)

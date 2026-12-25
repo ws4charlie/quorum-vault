@@ -17,8 +17,40 @@ tests:
           - exp_labels: {severity: ticket, party: gateway}
             exp_annotations:
               summary: "The zone chain check of gateway cannot reach its own bitcoind"
-              description: "The party's node is down, slow, refusing its credentials or in initial block download. Observe mode: signing goes on, unchecked. Restore the node before any party moves to enforce (it would pause that party's signing). Runbook: docs/runbooks/btc-zone-chain-check.md"
+              description: "The party's node is down, slow, refusing its credentials, on another network or in initial block download. Observe mode: signing goes on, unchecked. Restore the node before the party moves to enforce (it would pause that party's signing). Runbook: docs/runbooks/btc-zone-chain-check.md"
       - {eval_time: 11m, alertname: QVZoneChainCheckNodeUnavailable, exp_alerts: []}
+  # a party in enforce whose node goes down: a page after 2 minutes, no ticket for it; the observe party's node down at the same time: its ticket only
+  - interval: 1m
+    input_series:
+      - series: 'qv_zone_chain_check_unavailable{party="cosigner-b"}'
+        values: '0 1 1 1 1 1 1 1 0 0'
+      - series: 'qv_zone_chain_check_mode{party="cosigner-b",mode="enforce"}'
+        values: '1x9'
+      - series: 'qv_zone_chain_check_mode{party="cosigner-b",mode="observe"}'
+        values: '0x9'
+      - series: 'qv_zone_chain_check_unavailable{party="gateway"}'
+        values: '0 1 1 1 1 1 1 1 0 0'
+      - series: 'qv_zone_chain_check_mode{party="gateway",mode="enforce"}'
+        values: '0x9'
+      - series: 'qv_zone_chain_check_mode{party="gateway",mode="observe"}'
+        values: '1x9'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: QVZoneChainCheckNodeUnavailableEnforce, exp_alerts: []}
+      - eval_time: 3m
+        alertname: QVZoneChainCheckNodeUnavailableEnforce
+        exp_alerts:
+          - exp_labels: {severity: page, party: cosigner-b}
+            exp_annotations:
+              summary: "cosigner-b signs no Bitcoin: its zone chain check (enforce) cannot reach its own bitcoind"
+              description: "The party is in enforce and its node is down, slow, refusing its credentials, on another network or in initial block download: every first claim is a retryable chain_unavailable, so its Bitcoin signing is paused. Restore the node, or set the party to observe. Runbook: docs/runbooks/btc-zone-chain-check.md"
+      - eval_time: 7m
+        alertname: QVZoneChainCheckNodeUnavailable
+        exp_alerts:
+          - exp_labels: {severity: ticket, party: gateway}
+            exp_annotations:
+              summary: "The zone chain check of gateway cannot reach its own bitcoind"
+              description: "The party's node is down, slow, refusing its credentials, on another network or in initial block download. Observe mode: signing goes on, unchecked. Restore the node before the party moves to enforce (it would pause that party's signing). Runbook: docs/runbooks/btc-zone-chain-check.md"
+      - {eval_time: 9m, alertname: QVZoneChainCheckNodeUnavailableEnforce, exp_alerts: []}
   # a blip shorter than 5 minutes: nothing
   - interval: 1m
     input_series:
@@ -42,7 +74,7 @@ tests:
           - exp_labels: {severity: ticket, party: cosigner-b, reason: value_mismatch}
             exp_annotations:
               summary: "The zone chain check of cosigner-b found value_mismatch"
-              description: "A pinned input and cosigner-b's own node disagree. Observe mode: the signing was not refused; enforce would refuse it. The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"
+              description: "A pinned input and cosigner-b's own node disagree. Observe: the signing was not refused; enforce: it was refused (zone_chain_check: <reason>). The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"
       - {eval_time: 20m, alertname: QVZoneChainCheckMismatch, exp_alerts: []}
   # a new pod whose first scraped sample is already 1 (the mismatch came before the first scrape): still a ticket
   - interval: 1m
@@ -56,4 +88,4 @@ tests:
           - exp_labels: {severity: ticket, party: gateway, reason: missing}
             exp_annotations:
               summary: "The zone chain check of gateway found missing"
-              description: "A pinned input and gateway's own node disagree. Observe mode: the signing was not refused; enforce would refuse it. The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"
+              description: "A pinned input and gateway's own node disagree. Observe: the signing was not refused; enforce: it was refused (zone_chain_check: <reason>). The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"

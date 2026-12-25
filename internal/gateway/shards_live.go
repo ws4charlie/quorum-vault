@@ -63,6 +63,7 @@ func (g *Gateway) ReloadShards(ctx context.Context, base *Config, router *mpcsig
 	}
 	dec := NewDecider(eff, codecs, g.guard, ModeGateway, g.opt.Now)
 	dec.SetPaymentRule(g.opt.PaymentRule)
+	dec.SetChainCheck(g.opt.ChainCheck)
 	g.viewMu.Lock()
 	g.cfg, g.codecs, g.signers, g.dec, g.shardVersion = eff, codecs, merged, dec, set.Version
 	_, g.shardHash = set.ShardHead()

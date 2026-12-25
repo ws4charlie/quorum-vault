@@ -5,7 +5,7 @@
 cmd/qv-approval-web/main_test.go	1	web/approval/*	checks the page's files
 e2e/btc/harness_test.go	1	docker-compose.yml	runs docker compose from the repository root (the bitcoind cookie)
 e2e/btc/refill_stuck_test.go	1	docker-compose.yml	restarts the compose bitcoind from the repository root
-e2e/btc/zonecheck_test.go	2	docker-compose.yml	runs docker compose from the repository root (starts and stops the zone parties' own nodes, reads their cookies)
+e2e/btc/zonecheck_test.go	1	docker-compose.yml	runs docker compose from the repository root (creates, stops and starts the zone parties' own nodes, reads their cookies)
 e2e/custody/approvalweb_test.go	1	web/approval/*	serves the approval page's files
 e2e/custody/harness_test.go	2	internal/chain/evm/testdata/*	the token's bytecode and ABI
 e2e/custody/load_test.go	1	-	the load run's output directory (data/load, written, not read)

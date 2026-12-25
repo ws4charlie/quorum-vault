@@ -358,8 +358,9 @@ services:
 
   # The zone chain check's own nodes (VB4, docs/runbooks/btc-zone-chain-check.md): one wallet-free regtest bitcoind per signing party of the e2e stack (the
   # gateway and party B's cosigner; the 2-party lane has no cosigner-c), each following the chain of `bitcoind` above over P2P only (-connect), as a production
-  # party's own node follows the network. The RPC port is published on an ephemeral host port (`docker compose port bitcoind-gateway 18443`), so no lane needs
-  # a port of its own for them. Cookie authentication as above. The e2e test that needs them starts them (`docker compose up -d --wait`): no other target does.
+  # party's own node follows the network. The RPC host port is the one the test picks free (QV_PARTY_NODE_PORT_*; unset: an ephemeral port), so no lane
+  # reserves one, and it stays the same across a stop and start of the node (an ephemeral one would not). Cookie authentication as above. The e2e test that
+  # needs them (re)creates them (`docker compose up -d --wait --force-recreate`): no other target does.
   bitcoind-gateway: &party-bitcoind
     profiles: ["btc"]
     image: bitcoin/bitcoin:29.0
@@ -374,13 +375,16 @@ services:
       - -rpcport=18443
       - -persistmempool=0
     ports:
-      - "127.0.0.1::18443"
+      - "127.0.0.1:${QV_PARTY_NODE_PORT_GATEWAY:-}:18443"
     healthcheck:
       test: ["CMD-SHELL", "bitcoin-cli -datadir=/home/bitcoin/.bitcoin -regtest -rpcport=18443 getblockcount"]
       interval: 2s
       timeout: 3s
       retries: 30
-  bitcoind-cosigner-b: *party-bitcoind
+  bitcoind-cosigner-b:
+    <<: *party-bitcoind
+    ports:
+      - "127.0.0.1:${QV_PARTY_NODE_PORT_COSIGNER_B:-}:18443"
 
   # ---- Solana (profile "solana"; `make sol-up`) ----
   # solana-test-validator (Agave v3.0.14, built from the pinned release tarball: ci/solana/Dockerfile), RPC on 8899 inside, QV_SOL_PORT outside.

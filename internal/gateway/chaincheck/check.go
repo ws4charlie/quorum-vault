@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/ws4charlie/quorum-vault/internal/chain/btc"
@@ -27,12 +28,19 @@ const (
 	TooFewConfirmations Reason = "too_few_confirmations"
 	// ChainUnavailable: the node is down, timed out, answered an error or is in initial block download. Retryable.
 	ChainUnavailable Reason = "chain_unavailable"
+	// ChainRecheck: the decider found an input to be a first claim under the guard's lock that was held when the check ran, so it has no answer for it
+	// (gateway chaincheck_hook.go). Enforce retries; observe signs and counts it.
+	ChainRecheck Reason = "chain_recheck"
 )
 
 // Results is every outcome, in the order the metrics list them.
-var Results = []Reason{ResultOK, ResultExempt, Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations, ChainUnavailable}
+var Results = []Reason{ResultOK, ResultExempt, Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations, ChainUnavailable, ChainRecheck}
 
-// Mismatches are the outcomes that say the pin and the chain disagree: what enforce (VB4b) will refuse without retry.
+// Lagging reports whether r is an answer a node behind the chain gives for a good coin (missing, too_few_confirmations): a retry within lag_grace.
+func Lagging(r Reason) bool { return r == Missing || r == TooFewConfirmations }
+
+// Mismatches are the outcomes that say the pin and the chain disagree. value_mismatch and script_mismatch are final at once; missing and
+// too_few_confirmations become final once lag_grace has passed for the outpoint (before that they are a retry, and not counted here).
 var Mismatches = []Reason{Missing, ValueMismatch, ScriptMismatch, TooFewConfirmations}
 
 // Input is one outpoint a signing would claim, with what the job pins for it.
@@ -53,23 +61,32 @@ type Input struct {
 // Outpoint is txid:vout.
 func (in Input) Outpoint() string { return fmt.Sprintf("%s:%d", in.Txid, in.Vout) }
 
-// Params are the confirmation floors.
+// Params are the confirmation floors and the network the node must be on.
 type Params struct {
-	AnchorMinConf int64 // N
-	InputMinConf  int64 // M
+	AnchorMinConf int64  // N
+	InputMinConf  int64  // M
+	Network       string // getblockchaininfo's chain the node must report ("": not compared)
 }
 
-// ParamsOf takes the floors from a config.
+// ParamsOf takes the floors and the network from a config.
 func ParamsOf(c Config) Params {
-	return Params{AnchorMinConf: c.AnchorMinConf, InputMinConf: c.InputMinConf}
+	return Params{AnchorMinConf: c.AnchorMinConf, InputMinConf: c.InputMinConf, Network: c.Network}
 }
+
+// Exempt is what Check returns for the caller's own signed CPFP parent: not asked of the node and not a pass (ReasonOf gives ResultExempt). A caller
+// that reads any non-nil result as "not ok" refuses it, never signs it as checked.
+var Exempt = errors.New("zone chain check: exempt (the caller's own signed CPFP parent; not asked of the node)")
 
 // Error is a check that did not pass.
 type Error struct {
 	Reason   Reason
 	Outpoint string
 	Detail   string
+	cause    error
 }
+
+// Unwrap is the node's own error behind a ChainUnavailable (a NetworkError, a timeout), when there is one.
+func (e *Error) Unwrap() error { return e.cause }
 
 func (e *Error) Error() string {
 	return fmt.Sprintf("zone chain check %s: %s: %s", e.Outpoint, e.Reason, e.Detail)
@@ -78,10 +95,13 @@ func (e *Error) Error() string {
 // Retryable says whether the same check may pass later without anything changing in the job: only a node that could not answer.
 func (e *Error) Retryable() bool { return e.Reason == ChainUnavailable }
 
-// ReasonOf is the outcome class of a Check result: ResultOK for nil, the Error's reason otherwise.
+// ReasonOf is the outcome class of a Check result: ResultOK for nil, ResultExempt for Exempt, the Error's reason otherwise.
 func ReasonOf(err error) Reason {
 	if err == nil {
 		return ResultOK
+	}
+	if err == Exempt {
+		return ResultExempt
 	}
 	if e, ok := err.(*Error); ok {
 		return e.Reason
@@ -89,32 +109,69 @@ func ReasonOf(err error) Reason {
 	return ChainUnavailable
 }
 
-// Check asks node about one input. It returns nil when the input passes (or is the caller's own signed parent, see Exempt), and an *Error with the
-// reason otherwise. The node is in initial block download, down or slow: ChainUnavailable, never a pass.
+// Check asks node about one input. It returns nil when the input passes, Exempt for the caller's own signed parent, and an *Error with the reason
+// otherwise. The node is down, slow, in initial block download or on another network: ChainUnavailable, never a pass.
 func Check(ctx context.Context, node Node, p Params, in Input) error {
-	op := in.Outpoint()
-	fail := func(r Reason, format string, a ...any) error {
-		return &Error{Reason: r, Outpoint: op, Detail: fmt.Sprintf(format, a...)}
-	}
 	if in.OwnSignedParent {
-		return nil
+		return Exempt
 	}
+	if err := staticCheck(in); err != nil {
+		return err
+	}
+	if err := Ready(ctx, node, p.Network); err != nil {
+		return &Error{Reason: ChainUnavailable, Outpoint: in.Outpoint(), Detail: err.Error(), cause: err}
+	}
+	return checkOut(ctx, node, p, in)
+}
+
+// staticCheck is what can be judged without the node.
+func staticCheck(in Input) error {
 	if b, err := hex.DecodeString(in.Txid); err != nil || len(b) != 32 {
-		return fail(Missing, "the txid is not 32 bytes of hex")
+		return &Error{Reason: Missing, Outpoint: in.Outpoint(), Detail: "the txid is not 32 bytes of hex"}
 	}
 	if len(in.Script) == 0 {
-		return fail(ScriptMismatch, "no pinned script")
+		return &Error{Reason: ScriptMismatch, Outpoint: in.Outpoint(), Detail: "no pinned script"}
 	}
+	return nil
+}
+
+// NetworkError is a node on another network than the zone's: chain_unavailable, with its own log text.
+type NetworkError struct{ Node, Zone string }
+
+func (e *NetworkError) Error() string {
+	return fmt.Sprintf("node on network %s, zone on %s", e.Node, e.Zone)
+}
+
+// IsWrongNetwork reports whether err (or an *Error's detail source) is a NetworkError.
+func IsWrongNetwork(err error) bool {
+	var ne *NetworkError
+	return errors.As(err, &ne)
+}
+
+// Ready asks getblockchaininfo whether the node can answer for the zone: an error when it is down, slow, in initial block download or on another
+// network than network ("": not compared).
+func Ready(ctx context.Context, node Node, network string) error {
 	ci, err := node.ChainInfo(ctx)
 	if err != nil {
-		return fail(ChainUnavailable, "%v", err)
+		return err
+	}
+	if network != "" && ci.Chain != network {
+		return &NetworkError{Node: ci.Chain, Zone: network}
 	}
 	if ci.InitialBlockDownload {
-		return fail(ChainUnavailable, "the node is in initial block download (blocks %d, headers %d)", ci.Blocks, ci.Headers)
+		return fmt.Errorf("the node is in initial block download (blocks %d, headers %d)", ci.Blocks, ci.Headers)
+	}
+	return nil
+}
+
+// checkOut is the gettxout part of Check, for a node Ready answered for.
+func checkOut(ctx context.Context, node Node, p Params, in Input) error {
+	fail := func(r Reason, format string, a ...any) error {
+		return &Error{Reason: r, Outpoint: in.Outpoint(), Detail: fmt.Sprintf(format, a...)}
 	}
 	out, err := node.TxOut(ctx, in.Txid, in.Vout)
 	if err != nil {
-		return fail(ChainUnavailable, "%v", err)
+		return &Error{Reason: ChainUnavailable, Outpoint: in.Outpoint(), Detail: err.Error(), cause: err}
 	}
 	if out == nil {
 		return fail(Missing, "no unspent output in a block")
