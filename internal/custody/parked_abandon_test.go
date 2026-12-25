@@ -27,7 +27,10 @@ type abChain struct {
 	calls                map[string]int
 	applied              []string // the change ids ApplyAbandonReservation ran for
 	failApply            bool
+	gone                 map[string]error // BatchGone's answer per batch (PC0's proof for the batches a member was resent from); missing: gone
 }
+
+func (c *abChain) BatchGone(_ context.Context, batch, _ string) error { return c.gone[batch] }
 
 func (c *abChain) ProveAbandon(_ context.Context, q chain.AbandonQuery) (chain.AbandonEvidence, error) {
 	c.calls["prove"]++
@@ -333,4 +336,135 @@ func (e *abEnv) signJob(id, status string) {
 		id, e.part, e.s.Cfg.Chain, status); err != nil {
 		e.t.Fatal(err)
 	}
+}
+
+// abBatch: batch B1 broadcast and parked; members m1 and m2 in it with holds; m2 was resent from B0, a cancelled batch.
+func newAbBatch(t *testing.T) *abEnv {
+	t.Helper()
+	e := &abEnv{prEnv: newPrEnv(t), c: &abChain{calls: map[string]int{}, gone: map[string]error{},
+		ev: chain.AbandonEvidence{Spender: "s1", Block: "b1", Height: 4990, Consumed: "aa:0"}}}
+	e.s.Chain = e.c
+	e.batch("B0", "broadcast", "")
+	if _, err := e.s.Pool.Exec(e.ctx, `UPDATE btc_batches SET status='cancelled', cancel_tx='k0' WHERE id='B0'`); err != nil {
+		t.Fatal(err)
+	}
+	e.batch("B1", "broadcast", reasonForeign)
+	for i, m := range []string{"m1", "m2"} {
+		e.withdrawal(m, "broadcast", "", false)
+		resend := ""
+		if m == "m2" {
+			resend = "B0"
+		}
+		if _, err := e.s.Pool.Exec(e.ctx, `UPDATE withdrawals SET batch_id='B1', resend_of=NULLIF($2,'') WHERE id=$1`, m, resend); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.Pool.Exec(e.ctx, `INSERT INTO btc_batch_items (batch_id, withdrawal_id, position, vout, amount, resend_of) VALUES ('B1', $1, $2, $2, 1000, NULLIF($3,''))`, m, i, resend); err != nil {
+			t.Fatal(err)
+		}
+		if err := InTx(e.ctx, e.s.Pool, func(tx pgx.Tx) error {
+			return e.s.Led.Hold(e.ctx, tx, ledger.HoldReq{ID: "wd-hold:" + m, Account: custAcct("c1", e.s.Cfg.Chain, btc.Native), CounterAccount: wdAcct(e.s.Cfg.Chain, btc.Native),
+				Amount: big.NewInt(1000), Metadata: map[string]any{"withdrawal": m}})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return e
+}
+
+func (e *abEnv) batchApplied() string {
+	e.t.Helper()
+	code, out := e.post("batch", "B1", "abandon", "kb", map[string]any{"note": "INC-12", "incident": "INC-12"})
+	if code != 201 {
+		e.t.Fatalf("propose: %d %v", code, out)
+	}
+	cid := out["change"].(string)
+	pk := &pkEnv{woEnv: e.woEnv, change: cid}
+	pk.approve("bob", "carol")
+	ops := []string{"bob", "carol"}
+	pk.mark(true, ops, time.Now().UTC().Truncate(time.Second), e.vkey, func(c Change, at time.Time) change.Verdict {
+		return change.ParkedVerdict(c.Org, c.ID, c.Hash[:], true, ops, at, change.ParkedActionAbandon)
+	})
+	if o, err := e.s.ApplyParkedRelease(e.ctx, cid); err != nil || o != ParkedApplied {
+		e.t.Fatalf("apply: %s %v", o, err)
+	}
+	return cid
+}
+
+func (e *abEnv) state(table, id string) string {
+	var st string
+	e.s.Pool.QueryRow(e.ctx, `SELECT status FROM `+table+` WHERE id=$1`, id).Scan(&st)
+	return st
+}
+
+func (e *abEnv) hold(id string) string {
+	var st string
+	e.s.Pool.QueryRow(e.ctx, `SELECT status FROM ledger_holds WHERE id=$1`, "wd-hold:"+id).Scan(&st)
+	return st
+}
+
+// B1 (a): every member voided (never resent; resend_of kept) and the batch row abandoned in one transaction; an earlier cancelled batch must be proven
+// gone (PC0) for each member resent from it, else wait or refuse naming the member and the batch; never part of a batch.
+func TestParkedAbandonBatch(t *testing.T) {
+	untouched := func(t *testing.T, e *abEnv, cid string) {
+		t.Helper()
+		if e.state("btc_batches", "B1") != "broadcast" || e.state("withdrawals", "m1") != "broadcast" || e.state("withdrawals", "m2") != "broadcast" ||
+			e.hold("m1") != "pending" || e.hold("m2") != "pending" || len(e.c.applied) != 0 {
+			t.Fatalf("partly abandoned: B1 %s m1 %s/%s m2 %s/%s", e.state("btc_batches", "B1"), e.state("withdrawals", "m1"), e.hold("m1"), e.state("withdrawals", "m2"), e.hold("m2"))
+		}
+		if st, _ := e.resolution(cid); st != ResolutionOpen {
+			t.Fatalf("resolution %s", st)
+		}
+	}
+	t.Run("all proven: every member voided, the batch abandoned", func(t *testing.T) {
+		e := newAbBatch(t)
+		cid := e.batchApplied()
+		out, err := e.s.ReleaseAbandon(e.ctx, cid)
+		if err != nil || out.Status != ResolutionAbandoned {
+			t.Fatalf("%+v %v", out, err)
+		}
+		if e.state("btc_batches", "B1") != BatchAbandoned || e.state("withdrawals", "m1") != "failed" || e.state("withdrawals", "m2") != "failed" ||
+			e.hold("m1") != "voided" || e.hold("m2") != "voided" {
+			t.Fatal("not abandoned")
+		}
+		var resend string
+		e.s.Pool.QueryRow(e.ctx, `SELECT COALESCE(resend_of,'') FROM withdrawals WHERE id='m2'`).Scan(&resend)
+		if resend != "B0" {
+			t.Fatalf("resend_of dropped: %q", resend)
+		}
+		if e.count(`SELECT count(*) FROM withdrawals WHERE status='approved'`) != 0 {
+			t.Fatal("a member was resent")
+		}
+	})
+	t.Run("an earlier batch not proven gone: refused naming the member and the batch", func(t *testing.T) {
+		e := newAbBatch(t)
+		cid := e.batchApplied()
+		e.c.gone["B0"] = fmt.Errorf("%w: batch B0: a version may have paid", chain.ErrBatchMayHavePaid)
+		out, err := e.s.ReleaseAbandon(e.ctx, cid)
+		if err != nil || out.Status != AbandonRefused || !strings.Contains(out.Why, "member m2 of batch B1") || !strings.Contains(out.Why, "B0") {
+			t.Fatalf("%+v %v", out, err)
+		}
+		untouched(t, e, cid)
+	})
+	t.Run("the node cannot answer for an earlier batch: wait", func(t *testing.T) {
+		e := newAbBatch(t)
+		cid := e.batchApplied()
+		e.c.gone["B0"] = fmt.Errorf("%w: rpc", chain.ErrNodeUnavailable)
+		if out, err := e.s.ReleaseAbandon(e.ctx, cid); err != nil || out.Status != AbandonWait || !strings.Contains(out.Why, "member m2") {
+			t.Fatalf("%+v %v", out, err)
+		}
+		untouched(t, e, cid)
+	})
+	t.Run("one member's void fails: nothing changes (one transaction)", func(t *testing.T) {
+		e := newAbBatch(t)
+		cid := e.batchApplied()
+		if _, err := e.s.Pool.Exec(e.ctx, `DELETE FROM ledger_holds WHERE id='wd-hold:m2'`); err != nil {
+			t.Skip("holds cannot be removed here:", err)
+		}
+		if _, err := e.s.ReleaseAbandon(e.ctx, cid); err == nil {
+			t.Fatal("no error")
+		}
+		if e.state("btc_batches", "B1") != "broadcast" || e.state("withdrawals", "m1") != "broadcast" || e.hold("m1") != "pending" {
+			t.Fatal("partly abandoned")
+		}
+	})
 }

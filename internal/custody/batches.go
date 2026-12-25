@@ -29,6 +29,7 @@ const (
 	BatchConfirmed = "confirmed" // an attempt confirmed: every member is booked
 	BatchCancelled = "cancelled" // a cancel of the whole batch confirmed: the members are back in the queue
 	BatchDiscarded = "discarded" // nothing was signed: the coins were released and the members are back in the queue
+	BatchAbandoned = "abandoned" // PC2 B1 (a): a named S consumed what every version needed: every member voided, nothing resent
 )
 
 // refusalsToPark is how many batches the signing zone may refuse with the same withdrawal in them, none of them naming it, before it is parked.
@@ -668,6 +669,9 @@ func (s *Service) SettleBatch(ctx context.Context, id, txHash string) error {
 		if b.Status == BatchConfirmed {
 			return nil
 		}
+		if b.Status == BatchAbandoned {
+			return fmt.Errorf("custody: batch %s was abandoned (its members voided): it cannot have confirmed", id)
+		}
 		items, err := batchItems(ctx, tx, id)
 		if err != nil {
 			return err
@@ -746,6 +750,9 @@ func (s *Service) SettleBatchCancel(ctx context.Context, id, cancelTx string) er
 		if b.Status == BatchCancelled {
 			return nil
 		}
+		if b.Status == BatchAbandoned {
+			return fmt.Errorf("custody: batch %s was abandoned (its members voided): a cancel of it cannot have settled", id)
+		}
 		if st, ok := s.Chain.(chain.Settler); ok {
 			if err := st.Settle(ctx, tx, OwnerKindBatch, id, cancelTx, facts); err != nil {
 				return err
@@ -786,7 +793,7 @@ func (s *Service) DiscardBatch(ctx context.Context, id, reason string, refused b
 		if err != nil {
 			return err
 		}
-		if b.Status == BatchDiscarded || b.Status == BatchCancelled || b.Status == BatchConfirmed {
+		if b.Status == BatchDiscarded || b.Status == BatchCancelled || b.Status == BatchConfirmed || b.Status == BatchAbandoned {
 			done = true
 			return nil
 		}

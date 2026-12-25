@@ -78,7 +78,7 @@ type ownerSpec struct {
 
 var ownerSpecs = map[string]ownerSpec{
 	"withdrawal":         {"withdrawals", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
-	OwnerKindBatch:       {"btc_batches", "reason", "partition_id", []string{"confirmed", "cancelled", "discarded"}},
+	OwnerKindBatch:       {"btc_batches", "reason", "partition_id", []string{"confirmed", "cancelled", "discarded", "abandoned"}},
 	"sweep":              {"sweeps", "failure_reason", "to_partition_id", []string{"confirmed", "failed"}},
 	OwnerKindToCold:      {"cold_moves", "failure_reason", "partition_id", []string{"confirmed", "failed"}},
 	OwnerKindConsolidate: {"consolidations", "failure_reason", "partition_id", []string{"confirmed", "failed"}},

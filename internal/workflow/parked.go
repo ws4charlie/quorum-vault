@@ -323,7 +323,7 @@ func ownerFinal(kind, status string) (final, paid bool) {
 	switch status {
 	case "confirmed":
 		return true, true
-	case "failed", custody.BatchDiscarded, custody.BatchCancelled:
+	case "failed", custody.BatchDiscarded, custody.BatchCancelled, custody.BatchAbandoned:
 		return true, false
 	}
 	return false, false

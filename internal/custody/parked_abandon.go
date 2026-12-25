@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -224,6 +225,14 @@ func (s *Service) ReleaseAbandon(ctx context.Context, changeID string) (AbandonO
 	} else if err != nil {
 		return AbandonOutcome{}, err
 	}
+	// B1 (a): a batch's members, each proven by PC0's chain for the cancelled batches it was resent from, before the transaction (chain calls)
+	var members []string
+	if o.kind == OwnerKindBatch {
+		var out AbandonOutcome
+		if members, out, err = s.abandonBatchMembers(ctx, o.id); err != nil || out.Status != "" {
+			return out, err
+		}
+	}
 	result := fmt.Sprintf("abandoned: %s consumed %s in block %s at height %d", p.Proof.Spender, p.Proof.Consumed, p.Proof.Block, p.Proof.Height)
 	if p.Proof.SpenderOwner != "" {
 		result += " (a transaction of our " + p.Proof.SpenderOwner + ")"
@@ -257,7 +266,7 @@ func (s *Service) ReleaseAbandon(ctx context.Context, changeID string) (AbandonO
 			return err
 		}
 		why := "resolved by change " + changeID + ": " + result
-		if err := s.abandonOwnerTx(ctx, tx, now, why); err != nil {
+		if err := s.abandonOwnerTx(ctx, tx, now, why, members); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE parked_resolutions SET status=$2, result=$3, updated_at=now(), ended_at=now() WHERE change_id=$1 AND status='open'`,
@@ -326,7 +335,7 @@ func abandonOutcomeOf(err error) (AbandonOutcome, bool) {
 // abandonOwnerTx ends the owner of an applied abandon in the release's transaction (B3): a withdrawal's hold is voided (the money back to the customer's
 // balance); a move ends failed, from planned, signing or broadcast. Only here, only with the applied abandon row: the Fail*BeforeBroadcast functions are
 // unchanged. The reservation must already be closed (ApplyAbandonReservation, in the same transaction).
-func (s *Service) abandonOwnerTx(ctx context.Context, tx pgx.Tx, o parkedOwner, why string) error {
+func (s *Service) abandonOwnerTx(ctx context.Context, tx pgx.Tx, o parkedOwner, why string, members []string) error {
 	ow := o.owner()
 	open, err := s.ReservationOpen(ctx, tx, ow)
 	if err != nil {
@@ -352,7 +361,7 @@ func (s *Service) abandonOwnerTx(ctx context.Context, tx pgx.Tx, o parkedOwner, 
 		}
 		return emit(ctx, tx, outbox.TopicWithdrawals, o.id, "withdrawal.failed", map[string]any{"customer": w.Customer, "reason": why, "abandoned": true})
 	case OwnerKindBatch:
-		return s.abandonBatchTx(ctx, tx, o, why)
+		return s.abandonBatchTx(ctx, tx, o, why, members)
 	}
 	table, col, _, _ := ownerTable(o.kind)
 	var event, topic string
@@ -390,9 +399,70 @@ func (s *Service) abandonOwnerTx(ctx context.Context, tx pgx.Tx, o parkedOwner, 
 	return emit(ctx, tx, topic, o.id, event, map[string]any{"reason": why, "abandoned": true})
 }
 
-// abandonBatchTx ends an abandoned batch: the next commit (B1, option a).
-func (s *Service) abandonBatchTx(ctx context.Context, tx pgx.Tx, o parkedOwner, why string) error {
-	return fmt.Errorf("%w: batch abandon is not in this build yet", ErrNotPending)
+// abandonBatchMembers lists an abandoned batch's open members and checks, for each, that every cancelled batch it was resent from is gone on the
+// chain (CheckResendVoid, PC0). A node that cannot answer waits; an unproven earlier batch refuses, naming the member and the batch. Never part of a batch.
+func (s *Service) abandonBatchMembers(ctx context.Context, id string) ([]string, AbandonOutcome, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id FROM withdrawals WHERE batch_id=$1 AND status NOT IN ('confirmed','failed') ORDER BY id`, id)
+	if err != nil {
+		return nil, AbandonOutcome{}, err
+	}
+	members, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, AbandonOutcome{}, err
+	}
+	for _, m := range members {
+		err := s.CheckResendVoid(ctx, m)
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrResendNodeUnavailable):
+			return nil, AbandonOutcome{Status: AbandonWait, Why: fmt.Sprintf("member %s of batch %s: %v", m, id, err)}, nil
+		case errors.Is(err, ErrResendUnproven):
+			return nil, AbandonOutcome{Status: AbandonRefused, Why: fmt.Sprintf("member %s of batch %s: an earlier batch it was resent from is not proven gone: %v", m, id, err)}, nil
+		default:
+			return nil, AbandonOutcome{}, err
+		}
+	}
+	return members, AbandonOutcome{}, nil
+}
+
+// abandonBatchTx ends an abandoned batch (B1, option a): every open member voided (its hold back to the customer, failed, never resent; resend_of
+// kept) and the batch row "abandoned", all in the release's transaction. The members must be exactly those checked before it.
+func (s *Service) abandonBatchTx(ctx context.Context, tx pgx.Tx, o parkedOwner, why string, checked []string) error {
+	rows, err := tx.Query(ctx, `SELECT id FROM withdrawals WHERE batch_id=$1 AND status NOT IN ('confirmed','failed') ORDER BY id FOR UPDATE`, o.id)
+	if err != nil {
+		return err
+	}
+	members, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(members, checked) {
+		return fmt.Errorf("custody: batch %s: its members changed since they were checked (%v, now %v)", o.id, checked, members)
+	}
+	for _, m := range members {
+		var customer string
+		if err := tx.QueryRow(ctx, `SELECT customer_id FROM withdrawals WHERE id=$1`, m).Scan(&customer); err != nil {
+			return err
+		}
+		if err := s.Led.Void(ctx, tx, "wd-hold:"+m, "wd-void:"+m); err != nil {
+			return fmt.Errorf("custody: batch %s member %s: %w", o.id, m, err)
+		}
+		mwhy := "batch " + o.id + " abandoned: " + why
+		if _, err := tx.Exec(ctx, `UPDATE withdrawals SET status='failed', failure_reason=$2, hot_reserved=false, updated_at=now() WHERE id=$1`, m, truncRunes(mwhy, 1024)); err != nil {
+			return err
+		}
+		if err := emit(ctx, tx, outbox.TopicWithdrawals, m, "withdrawal.failed", map[string]any{"customer": customer, "reason": mwhy, "abandoned": true, "batch": o.id}); err != nil {
+			return err
+		}
+	}
+	tag, err := tx.Exec(ctx, `UPDATE btc_batches SET status=$2, reason=$3, updated_at=now() WHERE id=$1 AND status IN ('sealed','signing','broadcast')`, o.id, BatchAbandoned, truncRunes(why, 1024))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("custody: batch %s is not sealed, signing or broadcast", o.id)
+	}
+	return emit(ctx, tx, outbox.TopicWithdrawals, o.id, "batch.abandoned", map[string]any{"members": members, "reason": why})
 }
 
 // recheckAbandonForApply checks an approved abandon's evidence again for the apply, once the zone verified it: wait (the chain cannot answer now: the
