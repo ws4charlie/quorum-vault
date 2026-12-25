@@ -143,3 +143,23 @@ func KeyPathScript(acct *btc.Account, gen uint32, path []uint32) ([]byte, error)
 	}
 	return btc.OutputScript(addr, acct.Params)
 }
+
+// InputsOf is the inputs of a sign job's payload as the check takes them: the pinned value and the script of each input's key path (under its
+// generation), input 0 the anchor when the payload asks for the anchor rule, and ownParent (may be nil) marking the outpoints of the caller's own
+// signed CPFP parents. A generation above 1 needs acct's generation loader.
+func InputsOf(p btc.Payload, acct *btc.Account, ownParent func(txid string, vout uint32) bool) ([]Input, error) {
+	out := make([]Input, 0, len(p.Inputs))
+	for i, pi := range p.Inputs {
+		gen := pi.Gen
+		if gen == 0 {
+			gen = 1
+		}
+		script, err := KeyPathScript(acct, gen, pi.Path)
+		if err != nil {
+			return nil, fmt.Errorf("zone chain check: input %d (%s:%d): %w", i, pi.TxID, pi.Vout, err)
+		}
+		out = append(out, Input{Txid: pi.TxID, Vout: pi.Vout, ValueSats: pi.Value, Script: script, Anchor: p.AnchorRule && i == 0,
+			OwnSignedParent: ownParent != nil && ownParent(pi.TxID, pi.Vout)})
+	}
+	return out, nil
+}

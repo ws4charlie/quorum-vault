@@ -340,3 +340,36 @@ func TestKeyPathScript(t *testing.T) {
 		t.Fatal("a hardened path was accepted")
 	}
 }
+
+// InputsOf carries the pins over, marks input 0 the anchor only under the anchor rule, and marks the own signed parent.
+func TestInputsOf(t *testing.T) {
+	master, _ := hdkeychain.NewMaster(bytes.Repeat([]byte{8}, 32), &chaincfg.RegressionNetParams)
+	pubKey, _ := master.Neuter()
+	acct, err := btc.NewAccount("regtest", pubKey.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	txB := strings.Repeat("22", 32)
+	p := btc.Payload{Version: 2, AnchorRule: true, Inputs: []btc.PayloadInput{
+		{TxID: txidA, Vout: 1, Value: 70_000, Path: []uint32{1, 0}, Sequence: btc.SequenceRBF},
+		{TxID: txB, Vout: 0, Value: 5_000, Path: []uint32{0, 7}, Sequence: btc.SequenceRBF},
+	}}
+	ins, err := InputsOf(p, acct, func(txid string, vout uint32) bool { return txid == txB && vout == 0 })
+	if err != nil {
+		t.Fatal(err)
+	}
+	s0, _ := KeyPathScript(acct, 1, []uint32{1, 0})
+	s1, _ := KeyPathScript(acct, 1, []uint32{0, 7})
+	if len(ins) != 2 || !ins[0].Anchor || ins[1].Anchor || ins[0].ValueSats != 70_000 || ins[0].Vout != 1 || !bytes.Equal(ins[0].Script, s0) ||
+		!bytes.Equal(ins[1].Script, s1) || ins[0].OwnSignedParent || !ins[1].OwnSignedParent {
+		t.Fatalf("%+v", ins)
+	}
+	p.AnchorRule = false
+	if ins, _ = InputsOf(p, acct, nil); ins[0].Anchor || ins[1].OwnSignedParent {
+		t.Fatalf("without the anchor rule or parents: %+v", ins)
+	}
+	p.Inputs[1].Path = []uint32{9}
+	if _, err := InputsOf(p, acct, nil); err == nil {
+		t.Fatal("a bad path was accepted")
+	}
+}

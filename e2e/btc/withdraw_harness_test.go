@@ -145,12 +145,20 @@ func (s *system) setupWithdrawals(o opts) {
 		s.verdictKey(t)
 		gf.WriteoffVerdictKey = &gateway.VerdictKeyFile{Kid: "e2e-zone-1", PrivateKeyFile: s.verdictKeyPath}
 	}
+	if o.chainCheck { // each party's config names that party's own node (VB4a)
+		s.gwNode, s.cosNode = s.startPartyNode("bitcoind-gateway"), s.startPartyNode("bitcoind-cosigner-b")
+		gf.BTCChainCheck = s.gwNode.chainCheckFile()
+	}
 	s.gwFile = gf
 	s.gwPath = filepath.Join(s.dir, "gateway.json")
 	writeJSONFile(t, s.gwPath, gf)
 	cf := gf
 	cf.Signers = nil
+	if o.chainCheck {
+		cf.BTCChainCheck = s.cosNode.chainCheckFile()
+	}
 	cosPath := filepath.Join(s.dir, "cosigner.json")
+	s.cosPath = cosPath
 	writeJSONFile(t, cosPath, cf)
 	_, s.gwGuard = gatewaytest.NewGuardDB(t)
 	_, cosGuard := gatewaytest.NewGuardDB(t)

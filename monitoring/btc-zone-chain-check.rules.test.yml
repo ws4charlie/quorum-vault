@@ -1,0 +1,59 @@
+rule_files:
+  - btc-zone-chain-check.rules.yml
+evaluation_interval: 1m
+tests:
+  # the gateway's node goes down for 8 minutes: the ticket opens after its 5 minutes and closes when the node answers; cosigner-b's stays up
+  - interval: 1m
+    input_series:
+      - series: 'qv_zone_chain_check_unavailable{party="gateway"}'
+        values: '0 0 1 1 1 1 1 1 1 1 0 0 0'
+      - series: 'qv_zone_chain_check_unavailable{party="cosigner-b"}'
+        values: '0x12'
+    alert_rule_test:
+      - {eval_time: 5m, alertname: QVZoneChainCheckNodeUnavailable, exp_alerts: []}
+      - eval_time: 8m
+        alertname: QVZoneChainCheckNodeUnavailable
+        exp_alerts:
+          - exp_labels: {severity: ticket, party: gateway}
+            exp_annotations:
+              summary: "The zone chain check of gateway cannot reach its own bitcoind"
+              description: "The party's node is down, slow, refusing its credentials or in initial block download. Observe mode: signing goes on, unchecked. Restore the node before any party moves to enforce (it would pause that party's signing). Runbook: docs/runbooks/btc-zone-chain-check.md"
+      - {eval_time: 11m, alertname: QVZoneChainCheckNodeUnavailable, exp_alerts: []}
+  # a blip shorter than 5 minutes: nothing
+  - interval: 1m
+    input_series:
+      - series: 'qv_zone_chain_check_unavailable{party="cosigner-c"}'
+        values: '0 1 1 1 0 0 0 0'
+    alert_rule_test:
+      - {eval_time: 4m, alertname: QVZoneChainCheckNodeUnavailable, exp_alerts: []}
+      - {eval_time: 7m, alertname: QVZoneChainCheckNodeUnavailable, exp_alerts: []}
+  # one value mismatch on cosigner-b: a ticket with the reason for the 15-minute window, then quiet; the other reasons at 0 say nothing
+  - interval: 1m
+    input_series:
+      - series: 'qv_zone_chain_check_mismatch_total{party="cosigner-b",reason="value_mismatch"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+      - series: 'qv_zone_chain_check_mismatch_total{party="cosigner-b",reason="missing"}'
+        values: '0x24'
+    alert_rule_test:
+      - {eval_time: 2m, alertname: QVZoneChainCheckMismatch, exp_alerts: []}
+      - eval_time: 4m
+        alertname: QVZoneChainCheckMismatch
+        exp_alerts:
+          - exp_labels: {severity: ticket, party: cosigner-b, reason: value_mismatch}
+            exp_annotations:
+              summary: "The zone chain check of cosigner-b found value_mismatch"
+              description: "A pinned input and cosigner-b's own node disagree. Observe mode: the signing was not refused; enforce would refuse it. The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"
+      - {eval_time: 20m, alertname: QVZoneChainCheckMismatch, exp_alerts: []}
+  # a new pod whose first scraped sample is already 1 (the mismatch came before the first scrape): still a ticket
+  - interval: 1m
+    input_series:
+      - series: 'qv_zone_chain_check_mismatch_total{party="gateway",reason="missing"}'
+        values: '_ _ _ 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: QVZoneChainCheckMismatch
+        exp_alerts:
+          - exp_labels: {severity: ticket, party: gateway, reason: missing}
+            exp_annotations:
+              summary: "The zone chain check of gateway found missing"
+              description: "A pinned input and gateway's own node disagree. Observe mode: the signing was not refused; enforce would refuse it. The ALERT line 'zone chain check mismatch' in the party's log names the job and the outpoint. Runbook: docs/runbooks/btc-zone-chain-check.md"
