@@ -171,9 +171,10 @@ func TestK8sSecretDeliveryNeverCreates(t *testing.T) {
 // Guard: Deliveries dispatches on the mode: sealed gives a blob and no Secret write; k8s_secret without a writer is refused; an unknown mode is invalid.
 func TestDeliveriesModes(t *testing.T) {
 	k, _ := GenerateSealKey()
+	const secret = "not in base64: zz" // the spaces and ":" are outside base64, so the random sealed text can never contain it by chance ("zz" did, in 3% of runs)
 	d := Deliveries{}
-	got, err := d.Deliver(context.Background(), "agentgate-acme", NewSecret("zz"), DeliveryRequest{Mode: ModeSealed, SealKey: k.Public})
-	if err != nil || got.Mode != ModeSealed || got.Sealed == "" || strings.Contains(got.Sealed, "zz") || got.At.IsZero() {
+	got, err := d.Deliver(context.Background(), "agentgate-acme", NewSecret(secret), DeliveryRequest{Mode: ModeSealed, SealKey: k.Public})
+	if err != nil || got.Mode != ModeSealed || got.Sealed == "" || strings.Contains(got.Sealed, secret) || got.At.IsZero() {
 		t.Fatalf("sealed: %+v %v", got, err)
 	}
 	var rf *RefusedError

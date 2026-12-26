@@ -22,4 +22,10 @@ printf 'dkg-flow\tqv/qv-business\treason\n' > "$T/allow2"
 values_diff "$T/before" "$T/changed" dkg-flow "$T/allow2" > "$T/o"; [ $? = 1 ] && ok "the list is per release" || bad "another release got the allowance"
 printf '# a comment\n*\t*\tall\n' > "$T/allow3"
 values_diff "$T/before" "$T/changed" any "$T/allow3" > "$T/o" && ok "* matches any case and release" || bad "* did not match"
+# the lane's own list: `gate` (anvil mode) after gate-sepolia or gate-base removes their release; another case may not
+for r in qv/qv-business-base-sepolia qv/qv-business-base; do
+  { cat "$T/before"; tab "$r" ddd; } > "$T/second"
+  values_diff "$T/second" "$T/before" gate "$(dirname "$0")/smoke/values-changes" > "$T/o" && ok "gate may remove $r" || bad "gate may not remove $r: $(cat "$T/o")"
+  values_diff "$T/second" "$T/before" zone "$(dirname "$0")/smoke/values-changes" > "$T/o"; [ $? = 1 ] && ok "zone may not remove $r" || bad "zone may remove $r"
+done
 exit $fail

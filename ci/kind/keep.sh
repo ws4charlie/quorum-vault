@@ -149,7 +149,9 @@ keep_restore() {
     ptmp_clear "$r"
     pput "$r" r.private "$KEEP/recovery.private"
     pput "$r" b "$KEEP/$GATE_KEYSET-$r.backup"
-    rc=0; out="$(pexec "$r" mpc-party backup restore -config "$CFG_IN_POD" -recovery-private "$PARTY_TMP/r.private" -file "$PARTY_TMP/b" -no-records < /dev/null 2>&1)" || rc=$?
+    # not in $(...): a refusal may be the "already has" below, which is no failure (lib.sh trace_failures)
+    rc=0; pexec "$r" mpc-party backup restore -config "$CFG_IN_POD" -recovery-private "$PARTY_TMP/r.private" -file "$PARTY_TMP/b" -no-records < /dev/null > "$G/tmp/restore-$r.out" 2>&1 || rc=$?
+    out="$(cat "$G/tmp/restore-$r.out")"
     ptmp_clear "$r"
     if [ "$rc" != 0 ]; then
       # a run that died after this party's restore and before the restart: the share is on disk already (the tool refuses to write it twice)

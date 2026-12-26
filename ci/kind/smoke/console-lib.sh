@@ -14,10 +14,10 @@ login() {
   rm -f "$d/jar"; VERIFIER="$(openssl rand -hex 32)"; CODE=""
   ch="$(printf %s "$VERIFIER" | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d '=')"
   q="client_id=allowra-console&response_type=code&scope=openid&state=st1&nonce=n1&redirect_uri=$(jq -rn --arg u "$r" '$u|@uri')&code_challenge=$ch&code_challenge_method=S256"
-  AUTH_STATUS="$(kc -c "$d/jar" -o "$d/form.html" -w '%{http_code}' "$ISS/protocol/openid-connect/auth?$q")"
-  action="$(grep -o 'action="[^"]*"' "$d/form.html" 2>/dev/null | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')"
+  AUTH_STATUS="$(kc -c "$d/jar" -o "$d/form.html" -w '%{http_code}' "$ISS/protocol/openid-connect/auth?$q" || true)"   # a try that fails ends below, by what is missing (lib.sh trace_failures: no status in $(...))
+  action="$(grep -o 'action="[^"]*"' "$d/form.html" 2>/dev/null | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g' || true)"
   [ -n "$action" ] || { LOGIN_STATUS=none; return 1; }
-  hdr="$(kc -b "$d/jar" -c "$d/jar" -o "$d/login.html" -D - -w '%{http_code}' --data-urlencode "username=$u" --data-urlencode password@"$d/$u.pwf" "$action")"
+  hdr="$(kc -b "$d/jar" -c "$d/jar" -o "$d/login.html" -D - -w '%{http_code}' --data-urlencode "username=$u" --data-urlencode password@"$d/$u.pwf" "$action" || true)"
   LOGIN_STATUS="${hdr##*$'\n'}"
   loc="$(printf '%s\n' "$hdr" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | head -1)"
   case "$loc" in "$r?"*) ;; *) return 1;; esac
