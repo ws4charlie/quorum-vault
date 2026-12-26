@@ -28,7 +28,8 @@ main_keep_dirs() {
 }
 keep_mark_of() { cat "$1/chain" 2>/dev/null || true; }   # DIR: its chain mark, empty if none
 
-# main_held: whether the work dir or a keep dir of this cluster says a mainnet key is here; prints why
+# main_held: prints why the work dir or a keep dir of this cluster says a mainnet key is here, and nothing when none does. Its status is 0 both times: another one means it
+# could not look (lib.sh trace_failures says why "no" is not a status)
 main_held() {
   local d m
   if [ -e "$WORK/gate/$MAIN_WORK_MARK" ]; then echo "the work dir records the Base mainnet wallet $(cat "$WORK/gate/$MAIN_WORK_MARK")"; return 0; fi
@@ -38,14 +39,15 @@ main_held() {
     # an unmarked mainnet-named key file is taken for the real thing
     if [ -z "$m" ] && [ -e "$d/$MAIN_KEYSET.json" ]; then echo "the keep dir $d holds a $MAIN_KEYSET with no mark"; return 0; fi
   done <<< "$(main_keep_dirs)"
-  return 1
+  return 0
 }
 main_refuse_msg() { echo "$1: refusing $2: this cluster holds the key of the Base mainnet wallet ($3), and it runs in no mode but CHAIN=base. Use another cluster (QV_KIND_NAME) with its own keep dir" >&2; }
 
 # main_refuse_other SCRIPT MODE: every other mode calls it first (no cluster needed). It also refuses the base stand-in's keep dir: that key belongs to its mode
 main_refuse_other() {
   local why d
-  if why="$(main_held)"; then main_refuse_msg "$1" "$2" "$why"; return 1; fi
+  why="$(main_held)" || { echo "$1: cannot tell whether this cluster holds the key of the Base mainnet wallet: refused" >&2; return 1; }
+  if [ -n "$why" ]; then main_refuse_msg "$1" "$2" "$why"; return 1; fi
   while read -r d; do
     [ "$(keep_mark_of "$d")" != "$MAIN_SIM_MARK" ] || [ "${3:-}" = sim ] || { echo "$1: refusing $2: the keep dir $d is the base stand-in's (mark $MAIN_SIM_MARK). Use another QV_KIND_KEEP_DIR" >&2; return 1; }
   done <<< "$(main_keep_dirs)"

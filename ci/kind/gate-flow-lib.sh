@@ -89,12 +89,12 @@ gf_forwards() { # (re)start the port-forwards of core and Keycloak (a core resta
 }
 gf_adminlogin() { # a fresh console-admin token
   pwfile console-admin-1 "$d/console/users.json"
-  login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER")" = 200 ] || return 1
+  login console-admin-1 "$R1" && [ "$(exchange "$VERIFIER" || true)" = 200 ] || return 1
   ( umask 077; jq -r '"Authorization: Bearer " + .access_token' "$d/tok.json" > "$d/auth.h" )
 }
 con() { curl -sS --cacert "$S/ca-business.crt" --connect-to "qv-core.qv.svc:8443:127.0.0.1:$P_CORE" -H @"$d/auth.h" "$@"; }
 kw() { "$GFB/kindwd" -core "127.0.0.1:$P_CORE" -kc "127.0.0.1:$P_KC" -ca "$S/ca-business.crt" -secrets "$S" -rpc http://127.0.0.1:1 -btc http://127.0.0.1:1 "$@"; }
-v2() { local o; o="$(kw v2 -user ops -method "$1" -path "$2" ${3:+-data "$3"} 2> "$d/v2.err")" || { cat "$d/v2.err" >&2; echo 000; return 0; }; printf '%s' "$o" | sed '1d' > "$d/v2.body"; printf '%s' "$o" | head -n1; }
+v2() { local o; kw v2 -user ops -method "$1" -path "$2" ${3:+-data "$3"} > "$d/v2.out" 2> "$d/v2.err" || { cat "$d/v2.err" >&2; echo 000; return 0; }; o="$(cat "$d/v2.out")"; printf '%s' "$o" | sed '1d' > "$d/v2.body"; printf '%s' "$o" | head -n1; }
 getflow() { gf_adminlogin && con -o "$d/f.json" "$API/flows/$1"; }
 stepst() { jq -r --arg n "$1" '.steps[] | select(.name==$n) | .status' "$d/f.json"; }
 stepres() { jq -r --arg n "$1" --arg k "$2" '.steps[] | select(.name==$n) | .result[$k] // empty' "$d/f.json"; }
@@ -107,7 +107,7 @@ gf_failed_why() { { kn "$NS_BIZ" logs deploy/qv-business-worker --since=30m 2>&1
 gf_reconcile() { # STATEFILE: keeps the retry count of this lane's reconcile (the entry: in the lane's gate-flow dir)
   local i rf code st="${1:?gf_reconcile STATEFILE}" n=1 base key rc
   for i in $(seq 1 40); do
-    code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft")"
+    code="$(con -o "$d/draft.json" -w '%{http_code}' "$API/gate-settings/draft" || true)"   # tried again below
     [ "$code" = 200 ] && { jq -e '.version == 0 or .base_confirmed == true' "$d/draft.json" > /dev/null && return 0; jq -e '.consistent == true' "$d/draft.json" > /dev/null && break; }
     sleep 3; gf_adminlogin
   done
@@ -148,7 +148,7 @@ gf_reconcile() { # STATEFILE: keeps the retry count of this lane's reconcile (th
 # between the POST and the record), the key moves on only when no gate_setting flow is live at all, else the live ones are named and the run stops.
 gf_recon_next() {
   local st="$1" base="$2" n="$3" key="$4" prev="" s live
-  [ "$(sed -n 1p "$st" 2>/dev/null)" = "$base" ] && [ "$(sed -n 2p "$st")" = "$n" ] && prev="$(sed -n 3p "$st")"
+  [ "$(sed -n 1p "$st" 2>/dev/null || true)" = "$base" ] && [ "$(sed -n 2p "$st")" = "$n" ] && prev="$(sed -n 3p "$st")"
   if [ -n "$prev" ]; then
     gf_adminlogin
     [ "$(con -o "$d/prev.json" -w '%{http_code}' "$API/flows/$prev")" = 200 ] || { echo "gate-flow: reconcile key $key: its flow $prev cannot be read: $(head -c 300 "$d/prev.json")" >&2; return 1; }
@@ -187,7 +187,7 @@ gf_approve_change() {
   local kind="$1" chg="$2" who st n=0; shift 2
   for who in "$@"; do
     gf_adminlogin
-    if [ "$(con -o "$d/appr.json" -w '%{http_code}' "$API/approvals/$kind/$chg")" = 200 ]; then
+    if [ "$(con -o "$d/appr.json" -w '%{http_code}' "$API/approvals/$kind/$chg" || true)" = 200 ]; then
       st="$(jq -r .status "$d/appr.json")"
       if jq -e --arg w "$who" 'any(.approvals[]; .approver == $w)' "$d/appr.json" > /dev/null; then echo "gate-flow: $who already approved $kind $chg" >&2; continue; fi
       [ "$st" = pending ] || { echo "gate-flow: $kind $chg is $st: $who does not approve" >&2; continue; }

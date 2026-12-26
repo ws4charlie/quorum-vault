@@ -49,14 +49,15 @@ pinned_digest() { printf '%s\n' "$PINNED_IMAGES" | awk -F'|' -v t="$1" '$1==t{pr
 # docker pull with a bounded retry: 4 tries, 10s/20s/40s apart (a registry rate limit or a network blip failed the nightly of 2026-11-26). The last
 # failure stops the lane with docker's own message.
 pull_retry() {
-  local ref="$1" try out
+  local ref="$1" try out log; log="$(mktemp "$WORK/pull.XXXXXX")"
   for try in 1 2 3 4; do
-    if out="$(docker pull -q --platform "linux/$(arch)" "$ref" 2>&1)"; then return 0; fi
+    if docker pull -q --platform "linux/$(arch)" "$ref" > "$log" 2>&1; then rm -f "$log"; return 0; fi   # not in $(...): trace_failures
+    out="$(cat "$log")"
     [ "$try" = 4 ] && break
     echo "pull $ref failed (try $try of 4), again in $((10 * 2 ** (try - 1)))s: $out" >&2
     sleep $((10 * 2 ** (try - 1)))
   done
-  echo "pull $ref failed 4 times: $out" >&2
+  rm -f "$log"; echo "pull $ref failed 4 times: $out" >&2
   return 1
 }
 # Pull by digest, retag, load into the node. Docker's containerd image store cannot `kind load docker-image` a multi-arch image, so ONE archive is made for this
@@ -225,4 +226,7 @@ pf_stop() {
 }
 
 # A failing command in a setup script must say which one and where (set -e alone exits silently: a CI run once stopped right after "guard databases" with no error text). Call it right after sourcing this file.
+# FAILED must mean a failure. bash 3.2 (macOS) runs the trap inside $(...) even where the caller handles the status (`if v="$(f)"`, `v="$(f)" || ...`,
+# `[ "$(f)" = x ] || ...`); bash 5 does not, so CI does not show it. So a command in $(...) never says "no" by its status: it prints nothing and returns 0, or ends
+# in `|| true` inside the $(...), or runs outside it with its output in a file. A status that is a real failure stays (gate-base_test.sh trace).
 trace_failures() { set -E; trap 'echo "FAILED (exit $?): ${BASH_SOURCE[0]##*/}:$LINENO: $BASH_COMMAND" >&2' ERR; }

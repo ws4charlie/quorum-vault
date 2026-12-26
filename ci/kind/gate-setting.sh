@@ -45,7 +45,7 @@ gs_sign() {
 GS_PAUSED=paused
 gs_keep_of_cluster() { # the keep dir that holds the key of this work dir, if any
   local kd f
-  kd="$(keep_dir 2>/dev/null)" && [ -f "$kd/$KEEP_MARK" ] || return 0
+  kd="$(keep_dir 2>/dev/null || true)"; [ -n "$kd" ] && [ -f "$kd/$KEEP_MARK" ] || return 0
   for f in hot-1.json hot-main-1.json; do
     if [ -s "$kd/$f" ] && [ -s "$G/$f" ] && [ "$(jq -r .address "$kd/$f" | tr A-Z a-z)" = "$(jq -r .address "$G/$f" | tr A-Z a-z)" ]; then printf %s "$kd"; return 0; fi
   done

@@ -70,7 +70,7 @@ sep_guard_real_key() {
 # sep_mark_work ADDR: a real-mode run marks the cluster's work dir as soon as the parties hold its hot-1 (before the backup), and sep_mark_keep its keep
 # dir: the kept hot-1 is the funded key (sep_guard_real_key, forget.sh)
 sep_mark_work() { ( umask 077; echo "$1" > "$G/$SEP_REAL_MARK" ); }
-sep_mark_keep() { [ "$(cat "$KEEP/$SEP_MARK_FILE" 2>/dev/null)" = "$SEP_KEEP_MARK" ] || ( umask 077; echo "$SEP_KEEP_MARK" > "$KEEP/$SEP_MARK_FILE" ); }   # an existing mark is left as it is
+sep_mark_keep() { [ "$(cat "$KEEP/$SEP_MARK_FILE" 2>/dev/null || true)" = "$SEP_KEEP_MARK" ] || ( umask 077; echo "$SEP_KEEP_MARK" > "$KEEP/$SEP_MARK_FILE" ); }   # an existing mark is left as it is
 USED_KEY_MSG="was made by another mode (anvil or the stand-in) and has signed there; it never becomes the funded key. Run make kind-down and make kind-up first"
 
 # sep_refuse_used_key: real mode on a cluster whose hot-1 was made by another mode (anvil, the stand-in) and is not kept: that key has signed there

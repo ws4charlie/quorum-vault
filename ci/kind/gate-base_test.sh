@@ -5,8 +5,9 @@
 #   - key isolation, both ways, across the modes (anvil, base-sepolia real and stand-in, base stand-in, kind-gate-flow, kind-smoke, base): from the work dir's
 #     mark, a keep dir's mark, an unmarked mainnet-named key, and the cluster's annotation (a stub kubectl)
 #   - the limits' ceiling; kind-gate-forget; the refusals of pause and backup
+#   - the word FAILED: no successful run prints it, a real failure does (lib.sh trace_failures)
 # The parts that need a node or real key shares: kindgate's Go tests (token checks, backup) and smoke/gate-base.sh.
-# The sections share nothing (each has its own cluster name and home), so they run at the same time:   gate-base_test.sh [interface|marks|cluster|base|keep|pause]
+# The sections share nothing (each has its own cluster name and home), so they run at the same time:   gate-base_test.sh [interface|marks|cluster|base|keep|pause|trace]
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 root="$PWD"
@@ -14,7 +15,7 @@ sec="${1:-}"
 if [ -z "$sec" ]; then
   o="$(mktemp -d)"; trap 'rm -rf "${o:?}"' EXIT
   go build -o "$o/kindgate" ./ci/kind/tools/kindgate || { echo "gate-base_test: cannot build kindgate"; exit 1; }
-  pids=(); secs="interface marks cluster base keep pause"
+  pids=(); secs="interface marks cluster base keep pause trace"
   for s in $secs; do KINDGATE_BUILT="$o/kindgate" "$0" "$s" > "$o/$s" 2>&1 & pids+=("$!"); done
   rc=0; i=0
   for s in $secs; do wait "${pids[$i]}" || rc=1; i=$((i + 1)); cat "$o/$s"; done
@@ -277,6 +278,44 @@ echo "cosigner-c what is this" >> "$t/s1"; is "gate.sh: a line it does not know"
 is "gate.sh: no tool" "$(rm -f "${G:?}/kindgate"; keeps "$t/s2")" abort
 grep -q '^if gs_keep_paused "$G/tmp/show.txt"; then$' ci/kind/gate.sh && ok || no "gate.sh does not ask gs_keep_paused"
 fi   # pause
+
+if [ "$sec" = trace ]; then
+# ---- FAILED means a failure. Only bash 3.2 (macOS) runs the ERR trap in a $(...) whose status the caller handles, so on Linux the runs below cannot show a
+# false one; the check of the scripts' text at the end works on both
+quiet() { # NAME WANT CMD...: the output has WANT and no FAILED
+  local name="$1" want="$2" out; shift 2; out="$("$@" 2>&1 < /dev/null)"
+  if grep -q "FAILED (exit" <<< "$out"; then no "$name: $out"; elif grep -qF -- "$want" <<< "$out"; then ok; else no "$name: $out"; fi; }
+cat > "$t/tr.sh" <<'X'
+#!/usr/bin/env bash
+. ci/kind/lib.sh; trace_failures; G="$WORK/gate"; . ci/kind/gate-sepolia.sh; . ci/kind/gate-base.sh; . ci/kind/gate-setting.sh; mkdir -p "$G/tmp"
+eval "$1"; echo END
+X
+tr_() { bash "$t/tr.sh" "$1"; }
+clean; quiet "gate.sh: anvil" "stopping (QV_KIND_GATE_STOP_AFTER=mode)" stop gate --fund 1
+clean; quiet "gate.sh: base-sepolia stand-in" "stopping (QV_KIND_GATE_STOP_AFTER=mode)" stop gate --chain base-sepolia --rpc-url-file "$t/sepsim"
+clean; quiet "gate.sh: base-sepolia" "stopping (QV_KIND_GATE_STOP_AFTER=mode)" stop gate --chain base-sepolia
+clean; quiet "gate.sh: base stand-in" "stopping (QV_KIND_GATE_STOP_AFTER=mode)" stop base "$t/sim"
+clean; quiet "gate.sh: base" "stopping (QV_KIND_GATE_STOP_AFTER=mode)" stop base
+clean; quiet "main_refuse_other: no mainnet key" END tr_ 'main_refuse_other x y'
+clean; mkdir -p "$KD"; quiet "the first mark of a keep dir" END tr_ 'KEEP="$(keep_dir)"; sep_mark_keep; [ "$(cat "$KEEP/chain")" = base-sepolia ]'
+clean; quiet "the pause mark, with a keep dir that is refused" END env QV_KIND_KEEP_DIR=relative bash "$t/tr.sh" 'gs_mark_paused; gs_marked'
+clean; quiet "a pull that succeeds at the second try" END tr_ 'sleep() { :; }; docker() { [ -e "$G/pulled" ] || { : > "$G/pulled"; echo "rate limit"; return 1; }; }; pull_retry x@y'
+clean; mkdir -p "$KD"; echo b > "$KD/hot-1-a.backup"; echo r > "$KD/recovery.private"
+quiet "a restore of a share the party already has" "already holds hot-1 on disk" tr_ '. ci/kind/keep.sh; KEEP="$(keep_dir)"
+  pexec() { case "$*" in *"backup restore"*) echo "party already has keyset \"hot-1\""; return 1;; esac; }; keep_restore a'
+# a real failure is still named
+says "a failing command" "FAILED (exit 1): tr.sh:" tr_ 'grep -q x /dev/null'
+says "a failing command in a function in \$(...)" "FAILED (exit 1): tr.sh:" tr_ 'f() { grep -q x /dev/null; }; v="$(f)"'
+says "a restore that fails" "restore on party a failed: no such party" tr_ '. ci/kind/keep.sh; KEEP="$(keep_dir)"; pexec() { case "$*" in *"backup restore"*) echo "no such party"; return 1;; esac; }; keep_restore a'
+says "a pull that never succeeds" "FAILED (exit 1): " tr_ 'sleep() { :; }; docker() { echo "rate limit"; return 1; }; pull_retry x@y'
+# main_held cannot look: refused, and it names the command where bash does so in a $(...) whose status is handled
+broken='main_keep_dirs() { return 5; }; main_held() { local d; d="$(main_keep_dirs)" || return 5; }; main_refuse_other x y'
+clean; refused "main_held fails" "cannot tell whether this cluster holds the key" tr_ "$broken"
+[ "${BASH_VERSINFO[0]}" != 3 ] || says "main_held fails: named" "FAILED (exit 5)" tr_ "$broken"
+# the text: `if v="$(f)"` and the like take a status inside $(...) for an answer
+bad_="$(for f in $(grep -l '^trace_failures$' ci/kind/*.sh) ci/kind/{lib,keep,gate-setting,gate-sepolia,gate-base,gate-flow-lib}.sh; do grep -HnE '^[^#]*(if|elif|while|until|!) +(! +)?[A-Za-z_]+="?\$\(' "$f"; done)"
+[ -z "$bad_" ] && ok || no "a command inside \$(...) answers by its status (lib.sh trace_failures): $bad_"
+fi   # trace
 
 grep -q SECRETKEY "$t/all-output" && no "an output carries the URL's secret" || ok
 grep -q "a long passphrase" "$t/all-output" && no "an output carries the passphrase" || ok
