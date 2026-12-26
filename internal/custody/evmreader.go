@@ -105,20 +105,19 @@ func (r *EVMReader) Receipt(ctx context.Context, txHash string) (Receipt, bool, 
 // authorizationUsedTopic is keccak256("AuthorizationUsed(address,bytes32)"), the event of EIP-3009 tokens (Circle USDC among them).
 var authorizationUsedTopic = crypto.Keccak256Hash([]byte("AuthorizationUsed(address,bytes32)"))
 
-// x402LogChunk is the block span of one eth_getLogs call (public RPC nodes limit it).
-const x402LogChunk = 2000
-
 var _ AuthorizationReader = (*EVMReader)(nil)
 
-// AuthorizationsUsed implements AuthorizationReader: the AuthorizationUsed events of the token configured as asset, for payer, in blocks [from, to].
+// AuthorizationsUsed implements AuthorizationReader: the AuthorizationUsed events of the token configured as asset, for payer, in blocks [from, to],
+// read in spans of the chain's log_chunk_blocks (RPC providers limit one eth_getLogs). A span that fails fails the whole call: the caller books nothing.
 func (r *EVMReader) AuthorizationsUsed(ctx context.Context, asset, payer string, from, to uint64) ([]UsedAuthorization, error) {
 	a, ok := r.cfg.Assets[asset]
 	if !ok || a.Native() {
 		return nil, fmt.Errorf("custody: %q is not a token", asset)
 	}
 	var out []UsedAuthorization
-	for lo := from; lo <= to; lo += x402LogChunk {
-		hi := min(lo+x402LogChunk-1, to)
+	span := r.cfg.EVM.LogChunk()
+	for lo := from; lo <= to; lo += span {
+		hi := min(lo+span-1, to)
 		logs, err := r.ec.FilterLogs(ctx, ethereum.FilterQuery{FromBlock: new(big.Int).SetUint64(lo), ToBlock: new(big.Int).SetUint64(hi),
 			Addresses: []common.Address{a.Address}, Topics: [][]common.Hash{{authorizationUsedTopic}, {common.BytesToHash(common.HexToAddress(payer).Bytes())}}})
 		if err != nil {

@@ -7,6 +7,9 @@
 #   make kind-gate CHAIN=base-sepolia PUBKEY=FILE KID=KID NAMESPACE=agentgate OUT=DIR [RPC_URL_FILE=FILE]
 # --chain base-sepolia (gate-sepolia.sh, README "Gate on Base Sepolia"): Gate's shard 1 pays real Circle USDC on Base Sepolia through a second EVM chain and
 # a second qv-business release; no --fund (nothing is minted: the human funds the printed address from Circle's faucet), keep mode implied.
+# --chain base (gate-base.sh, README "Gate on Base mainnet (pilot)"): the same on Base mainnet, a small, capped mainnet pilot: --rpc-url-file required, keyset
+# hot-main-1, release qv-business-base, and a key no other mode ever uses.
+# A lane stopped by make kind-gate-pause (pause.sh) stays stopped: gate.sh keeps the pause setting, only make kind-gate-resume lifts it.
 # QV_KIND_KEEP_GATE=1 (make KEEP=1): keep mode, keyset hot-1 is kept in a keep dir outside .work and restored after kind-down / kind-up (keep.sh, README "Keep mode").
 # Relative paths are read against the caller's directory, so another repository can call "$QV_REPO/ci/kind/gate.sh" from its own. QV_KIND_NAME names the cluster.
 #
@@ -25,9 +28,10 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() { echo "usage: gate.sh --pubkey FILE --kid KID [--namespace agentgate] --fund ATOMIC_USDC --out DIR" >&2
-  echo "       gate.sh --chain base-sepolia --pubkey FILE --kid KID [--namespace agentgate] --out DIR [--rpc-url-file FILE]" >&2; exit 2; }
+  echo "       gate.sh --chain base-sepolia --pubkey FILE --kid KID [--namespace agentgate] --out DIR [--rpc-url-file FILE] [--rpc-log-chunk BLOCKS]" >&2
+  echo "       gate.sh --chain base --pubkey FILE --kid KID [--namespace agentgate] --out DIR --rpc-url-file FILE [--rpc-log-chunk BLOCKS]   (Base mainnet)" >&2; exit 2; }
 abs() { case "$1" in /*) printf %s "$1";; *) printf %s "$PWD/$1";; esac; }
-PUBKEY="" KID="" GNS=agentgate FUND="" OUT="" CHAIN="" RPC_URL_FILE=""
+PUBKEY="" KID="" GNS=agentgate FUND="" OUT="" CHAIN="" RPC_URL_FILE="" LOG_CHUNK=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --pubkey) PUBKEY="$(abs "${2:?}")"; shift 2;;
@@ -37,18 +41,29 @@ while [ $# -gt 0 ]; do
     --out) OUT="$(abs "${2:?}")"; shift 2;;
     --chain) CHAIN="${2:?}"; shift 2;;
     --rpc-url-file) RPC_URL_FILE="$(abs "${2:?}")"; shift 2;;
+    --rpc-log-chunk) LOG_CHUNK="${2:?}"; shift 2;;
     *) usage;;
   esac
 done
 case "$CHAIN" in
-  ""|evm-kind) CHAIN=""; [ -z "$RPC_URL_FILE" ] || { echo "gate.sh: --rpc-url-file is for --chain base-sepolia" >&2; exit 2; } ;;
+  ""|evm-kind) CHAIN=""; [ -z "$RPC_URL_FILE" ] || { echo "gate.sh: --rpc-url-file is for --chain base-sepolia and --chain base" >&2; exit 2; } ;;
   base-sepolia)
     # the real chain: no mock token, no mint, no setBalance. Gate's wallet is funded by a person from Circle's faucet
     [ -z "$FUND" ] || { echo "gate.sh: --fund is refused with --chain base-sepolia: nothing is minted there; fund the address it prints from Circle's faucet" >&2; exit 2; }
     [ -z "$RPC_URL_FILE" ] || [ -s "$RPC_URL_FILE" ] || { echo "gate.sh: no RPC URL file $RPC_URL_FILE" >&2; exit 2; }
     FUND=0 ;;
-  *) echo "gate.sh: --chain must be evm-kind (the lane's anvil, default) or base-sepolia" >&2; exit 2 ;;
+  base)
+    # Base mainnet: real money. Nothing is minted, and there is no default RPC (whose it is, the operator says)
+    [ -z "$FUND" ] || { echo "gate.sh: --fund is refused with --chain base: nothing is minted on Base mainnet; send USDC yourself to the address it prints" >&2; exit 2; }
+    [ -n "$RPC_URL_FILE" ] || { echo "gate.sh: --chain base needs --rpc-url-file (RPC_URL_FILE): a 0600 file with an https URL of a Base mainnet node; there is no default" >&2; exit 2; }
+    [ -s "$RPC_URL_FILE" ] || { echo "gate.sh: no RPC URL file $RPC_URL_FILE" >&2; exit 2; }
+    FUND=0 ;;
+  *) echo "gate.sh: --chain must be evm-kind (the lane's anvil, default), base-sepolia or base" >&2; exit 2 ;;
 esac
+# RPC_LOG_CHUNK: blocks per eth_getLogs call of the core on a real chain, at most what its RPC provider allows (the core's log_chunk_blocks)
+[ -z "$LOG_CHUNK" ] || [ -n "$CHAIN" ] || { echo "gate.sh: --rpc-log-chunk (RPC_LOG_CHUNK) is for --chain base-sepolia and --chain base" >&2; exit 2; }
+LOG_CHUNK="${LOG_CHUNK:-2000}"
+[[ "$LOG_CHUNK" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$LOG_CHUNK" -le 10000 ] || { echo "gate.sh: --rpc-log-chunk (RPC_LOG_CHUNK) must be 1 to 10000 blocks" >&2; exit 2; }
 [ -n "$PUBKEY" ] && [ -n "$KID" ] && [ -n "$FUND" ] && [ -n "$OUT" ] || usage
 [ -s "$PUBKEY" ] || { echo "gate.sh: no public key file $PUBKEY" >&2; exit 2; }
 [[ "$FUND" =~ ^[0-9]+$ ]] || { echo "gate.sh: --fund must be atomic USDC units (an integer)" >&2; exit 2; }
@@ -59,6 +74,22 @@ trace_failures
 cd "$QV_KIND_ROOT"
 S="$WORK/secrets"; C="$WORK/cfg"; G="$WORK/gate"; mkdir -p "$G"; chmod 700 "$G"
 [ -d "$OUT" ] || { mkdir -p "$OUT"; chmod 700 "$OUT"; }   # a directory the caller made keeps its own mode
+. "$here/gate-sepolia.sh"; . "$here/gate-base.sh"
+[ "$CHAIN" != "$MAIN_CHAIN" ] || base_profile
+# Base mainnet: a URL that is not one is refused before anything else, also with no cluster. Every other mode first refuses a cluster or keep dir that holds
+# the mainnet key, and base mode one that holds another mode's
+if [ "$CHAIN" = "$MAIN_CHAIN" ]; then
+  mkdir -p "$G/url.$$"; chmod 700 "$G/url.$$"
+  [ ! -x "$G/kindgate" ] || cp -p "$G/kindgate" "$G/url.$$/kindgate"   # an earlier run's, if it is current: go build then links nothing
+  go build -o "$G/url.$$/kindgate" ./ci/kind/tools/kindgate && ( umask 077; tr -d '\r' < "$RPC_URL_FILE" | sed -n '/./{p;q;}' | tr -d ' \t' > "$G/url.$$/u" ) \
+    && url_info="$("$G/url.$$/kindgate" urlinfo -chain "$CHAIN" -file "$G/url.$$/u")" || { rm -rf "${G:?}/url.$$"; exit 2; }
+  rm -rf "${G:?}/url.$$"
+  if [ "$(jq -r .stand_in <<< "$url_info")" = true ]; then
+    main_refuse_other gate.sh "base mode with a stand-in" sim || exit 1
+    SEP_KEEP_MARK=$MAIN_SIM_MARK
+    [ "${QV_KIND_BASE_SIM_KEEP:-}" != 1 ] || base_refuse_keep || exit 1
+  else base_refuse_keep && base_refuse_work || exit 1; fi
+else main_refuse_other gate.sh "${CHAIN:-evm-kind} mode" || exit 1; fi
 [ -s "$C/signing.json" ] && [ -s "$C/custody-evm.json" ] || { echo "gate.sh: no lane configs in $C: run make kind-up first (cluster $QV_KIND_NAME)" >&2; exit 1; }
 # one run at a time per cluster (macOS has no flock): a lock dir with the owner's pid; a lock whose owner is gone is taken over
 LOCK="$G/lock"
@@ -87,8 +118,13 @@ trap cleanup EXIT
 mkdir -p "$G/tmp"; chmod 700 "$G/tmp"
 log "build the lane's gate helper"
 go build -o "$G/kindgate" ./ci/kind/tools/kindgate
-. "$here/gate-sepolia.sh"
-if [ -n "$CHAIN" ]; then
+if [ "$CHAIN" = "$MAIN_CHAIN" ]; then
+  sep_init "$RPC_URL_FILE"
+  # the real chain: keep mode, as on Base Sepolia; the checks above again, now under the lock. The stand-in keeps its key only when the test says so
+  if [ -z "$SEP_SIM" ]; then base_refuse_keep; base_refuse_work; export QV_KIND_KEEP_GATE=1
+  elif [ "${QV_KIND_BASE_SIM_KEEP:-}" = 1 ]; then export QV_KIND_KEEP_GATE=1
+  else unset QV_KIND_KEEP_GATE; fi
+elif [ -n "$CHAIN" ]; then
   sep_init "$RPC_URL_FILE"
   # the real chain: keep mode is implied (a funded address must survive kind-down), and never with a key another mode made. The in-cluster stand-in
   # never reads or writes any keep dir, whatever the caller's QV_KIND_KEEP_GATE / KEEP=1 says
@@ -97,46 +133,65 @@ fi
 # test hook of the lane (gate-sepolia_test.sh): stop after the mode is decided, before anything touches the cluster
 [ "${QV_KIND_GATE_STOP_AFTER:-}" != mode ] || { echo "gate.sh: mode ${CHAIN:-evm-kind}${SEP_SIM:+ (stand-in)}, keep ${QV_KIND_KEEP_GATE:-off}; stopping (QV_KIND_GATE_STOP_AFTER=mode)" >&2; exit 3; }
 
+MODE_NAME="${CHAIN:-evm-kind} mode"
+[ "$CHAIN" = "$MAIN_CHAIN" ] && [ -z "$SEP_SIM" ] || main_refuse_other gate.sh "$MODE_NAME" "${SEP_SIM:+sim}"   # again, under the lock
+# Base mainnet (and its stand-in): the node and the token are checked before a key exists: the chain id, code at the address, name, version, decimals and the
+# DOMAIN_SEPARATOR recomputed from them
+if [ "$CHAIN" = "$MAIN_CHAIN" ]; then
+  log "$SEP_TITLE${SEP_SIM:+ (stand-in)}: the node and the token $SEP_USDC (read only)"
+  sep_host_url "$G/tmp/host_rpc"
+  # also that the provider answers eth_getLogs over LOG_CHUNK blocks: without it no payment would be booked
+  "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -probe-log-chunk "$LOG_CHUNK" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
+  echo "token: $(jq -r '"\(.name) version \(.version), \(.decimals) decimals, DOMAIN_SEPARATOR recomputed: equal"' "$G/tmp/info.json")" >&2
+fi
+
 # ---- 1. Gate's hot shard 1: keyset hot-1 (once; kindctl rebuilds its public result from the party's keyset status if a run lost the file). In keep mode
 # (QV_KIND_KEEP_GATE=1, keep.sh) a keep dir that holds hot-1 is restored into the parties instead of a DKG, so the address survives kind-down / kind-up.
 KEEP_MODE=""; [ "${QV_KIND_KEEP_GATE:-}" != 1 ] || { KEEP_MODE=1; . "$here/keep.sh"; keep_open; }
 # real mode: the keep dir carries the base-sepolia mark from the start, before any backup lands in it (sep_refuse_used_key accepted it above)
-if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_keep; fi
-if [ ! -s "$G/hot-1.json" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; }; then
+if [ -n "$CHAIN" ] && { [ -z "$SEP_SIM" ] || [ -n "$KEEP_MODE" ]; }; then sep_mark_keep; fi
+HOT="$G/$GATE_KEYSET.json"   # hot-1, or Base mainnet's hot-main-1
+if [ ! -s "$HOT" ] || { [ -n "$KEEP_MODE" ] && [ -s "$KEEP/$GATE_KEYSET.json" ]; }; then
+  # the cluster's own mark, before a key is made or restored in it (gate-base.sh)
+  if [ "$CHAIN" = "$MAIN_CHAIN" ] && [ -z "$SEP_SIM" ]; then base_claim_cluster
+  else main_refuse_cluster gate.sh "$MODE_NAME"; [ "$CHAIN" != "$MAIN_CHAIN" ] || main_mark_cluster "$MAIN_SIM_MARK"; fi
   g() { kn "$NS_SIGN" get secret qv-signing-gateway-party-tls -o jsonpath="{.data.$1}" | base64 -d; }
   g 'tls\.crt' > "$G/tmp/gwp.crt"; ( umask 077; g 'tls\.key' > "$G/tmp/gwp.key" )
   go build -o "$G/kindctl" ./ci/kind/tools/kindctl
-  if [ -n "$KEEP_MODE" ] && [ -s "$KEEP/hot-1.json" ]; then
+  if [ -n "$KEEP_MODE" ] && [ -s "$KEEP/$GATE_KEYSET.json" ]; then
     # keep mode with a kept hot-1, on every run: each party (A, B, C) must hold it, and the ones that lack it restore it (keep.sh keep_sync: status
     # calls and restores only, never a DKG). The address check below compares the result with the keep dir.
-    keep_sync "$G/tmp/hot-1.json"
-    [ -s "$G/hot-1.json" ] || mv "$G/tmp/hot-1.json" "$G/hot-1.json"
+    keep_sync "$G/tmp/hot.json"
+    [ -s "$HOT" ] || mv "$G/tmp/hot.json" "$HOT"
   else
     PA="$(kn "$NS_SIGN" get secret qv-signing-mpc-party-a-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256 -hex | awk '{print $NF}')"
     fwd P_A "$NS_SIGN" svc/qv-party-a-caller 7001
     # real mode makes hot-1 only where none exists: a hot-1 party A already holds (the work dir lost its record) came from another mode (kindctl dkg
     # would hand back that existing keyset)
     if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then
-      rc=0; "$G/kindctl" status -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id hot-1 > "$G/tmp/hot-1.status" 2>&1 || rc=$?
-      case "$rc" in
-        3) ;;   # no hot-1 on party A: make it here
-        0|4) echo "gate.sh: refusing base-sepolia mode: party A already holds a hot-1 ($(jq -r .address "$G/tmp/hot-1.status" 2>/dev/null)) that no base-sepolia keep dir holds: it $USED_KEY_MSG" >&2; exit 1 ;;
-        *) echo "gate.sh: cannot read party A's keyset hot-1 (kindctl status rc=$rc): $(tail -1 "$G/tmp/hot-1.status")" >&2; exit 1 ;;
-      esac
+      # Base mainnet: hot-1 must not be there either (another mode used this cluster)
+      for ks in "$GATE_KEYSET" $([ "$CHAIN" != "$MAIN_CHAIN" ] || echo hot-1); do
+        rc=0; "$G/kindctl" status -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id "$ks" > "$G/tmp/hot.status" 2>&1 || rc=$?
+        case "$rc" in
+          3) ;;   # not on party A: make it here
+          0|4) echo "gate.sh: refusing $CHAIN mode: party A already holds a $ks ($(jq -r .address "$G/tmp/hot.status" 2>/dev/null)) that no $CHAIN keep dir holds: it $USED_KEY_MSG" >&2; exit 1 ;;
+          *) echo "gate.sh: cannot read party A's keyset $ks (kindctl status rc=$rc): $(tail -1 "$G/tmp/hot.status")" >&2; exit 1 ;;
+        esac
+      done
     fi
-    log "DKG: keyset hot-1 (Gate's hot shard 1) on parties A, B, C"
+    log "DKG: keyset $GATE_KEYSET (Gate's hot shard 1) on parties A, B, C"
     # as dkg.sh: a pod is Ready before its peer port takes calls, so a DKG that fails before it starts is tried again
     for i in 1 2 3 4 5 6; do
-      "$G/kindctl" dkg -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id hot-1 -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$G/tmp/hot-1.json" && break
-      [ "$i" = 6 ] && { echo "gate.sh: DKG hot-1 failed 6 times" >&2; exit 1; }
+      "$G/kindctl" dkg -addr "127.0.0.1:$P_A" -cert "$G/tmp/gwp.crt" -key "$G/tmp/gwp.key" -pin "$PA" -id "$GATE_KEYSET" -seed "$S/admin.seed" -scheme ecdsa-2of3 > "$G/tmp/hot.json" && break
+      [ "$i" = 6 ] && { echo "gate.sh: DKG $GATE_KEYSET failed 6 times" >&2; exit 1; }
       sleep 10
     done
-    mv "$G/tmp/hot-1.json" "$G/hot-1.json"
+    mv "$G/tmp/hot.json" "$HOT"
   fi
 fi
 
 # real mode: the work dir records the key the parties now hold as the real-mode key, before the backup (sep_mark_work: forget cannot clear it)
-if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_work "$(jq -r .address "$G/hot-1.json")"; fi
+if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_work "$(jq -r .address "$HOT")"; fi
 
 # dkg_keyset ID FILE: a DKG of keyset ID through party A (retried as dkg.sh does). base-sepolia mode makes sep-0 with it (gate-sepolia.sh)
 dkg_keyset() {
@@ -159,25 +214,27 @@ dkg_keyset() {
 [ -z "$KEEP_MODE" ] || [ ! -s "$KEEP/wallet_id" ] || [ -s "$G/wallet_id" ] || cp "$KEEP/wallet_id" "$G/wallet_id"   # keep mode: the kept wallet id
 [ -s "$G/wallet_id" ] || { h="$(openssl rand -hex 16)"; printf '%s-%s-4%s-%x%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:13:3}" "$(( (0x${h:16:1} & 3) | 8 ))" "${h:17:3}" "${h:20:12}" > "$G/wallet_id"; }
 WALLET_ID="$(cat "$G/wallet_id")"
-WALLET="$(jq -r .address "$G/hot-1.json")"
+WALLET="$(jq -r .address "$HOT")"
 # keep mode: a keep dir that holds hot-1 must hold THIS address (a restored key, or one kept from this cluster); one that does not yet gets this keyset
 if [ -n "$KEEP_MODE" ]; then
-  if [ -s "$KEEP/hot-1.json" ]; then
-    keep_check_address "$G/hot-1.json"
+  if [ -s "$KEEP/$GATE_KEYSET.json" ]; then
+    keep_check_address "$HOT"
     [ ! -s "$KEEP/wallet_id" ] || [ "$(cat "$KEEP/wallet_id")" = "$WALLET_ID" ] || { echo "gate.sh: keep: wallet id $WALLET_ID differs from the kept $(cat "$KEEP/wallet_id")" >&2; exit 1; }
   else
     keep_save
   fi
 fi
 # a key a real-mode run funded on Base Sepolia never signs anywhere else (anvil, the stand-in), although both have private chain ids: gate-sepolia.sh
-if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_keep; else sep_guard_real_key "$G/hot-1.json" "${CHAIN:-evm-kind} mode"; fi
+if [ -n "$CHAIN" ] && [ -z "$SEP_SIM" ]; then sep_mark_keep; elif [ "$CHAIN" != "$MAIN_CHAIN" ]; then sep_guard_real_key "$HOT" "$MODE_NAME"; fi
+# the Base mainnet key's cluster mark, on every run of another mode (its other marks were read at the start)
+[ "$CHAIN" = "$MAIN_CHAIN" ] && [ -z "$SEP_SIM" ] || main_refuse_cluster gate.sh "$MODE_NAME"
 if [ -z "$CHAIN" ]; then
   log "mock USDC on anvil ($QV_KIND_CHAIN_ID), wallet $WALLET topped up to $FUND"
   fwd P_ANVIL "$NS_BIZ" svc/anvil 8545
   USDC="$("$G/kindgate" usdc -rpc "http://127.0.0.1:$P_ANVIL" -chain-id "$QV_KIND_CHAIN_ID" -state "$G/usdc.json" -to "$WALLET" -fund "$FUND" -pending "$G/usdc-mints")"
 
   # ---- 3. the configs: the zone's and the core's, and the gate setting (validated by the services' own parsers)
-  "$G/kindgate" cfg -in "$C" -out "$G" -usdc "$USDC" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" -hot1 "$G/hot-1.json" > "$G/tmp/cfg.json"
+  "$G/kindgate" cfg -in "$C" -out "$G" -usdc "$USDC" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" -hot1 "$HOT" > "$G/tmp/cfg.json"
   # `cfg` starts from the lane's base configs (shards 0 and 1). A shard recorded in $G/added-shards/<index>.json (kept for lanes that added one by a config patch before V14c; today's flows add shards by signed records, which live in the zone's and the core's registries and need no config) is added again, in index order: the
   # core's books keep its keyset and partitions for good, so a config without it would give its index to the next shard and the core could not register that one.
   i=2
@@ -188,20 +245,20 @@ if [ -z "$CHAIN" ]; then
   done
 else
   # base-sepolia: shard 0 is Vault's own sweep destination there, a keyset of its own (sep-0, never funded, never kept), not the lane's hot-0 that signs
-  # on anvil
-  if [ ! -s "$G/sep-0.json" ]; then
-    log "DKG: keyset sep-0 (base-sepolia shard 0, Vault's sweep destination, unfunded)"
-    dkg_keyset sep-0 "$G/tmp/sep-0.json"; mv "$G/tmp/sep-0.json" "$G/sep-0.json"
+  # on anvil. Base mainnet the same: main-0
+  if [ ! -s "$G/$SEP_SHARD0.json" ]; then
+    log "DKG: keyset $SEP_SHARD0 ($SEP_CHAIN shard 0, Vault's sweep destination, unfunded)"
+    dkg_keyset "$SEP_SHARD0" "$G/tmp/$SEP_SHARD0.json"; mv "$G/tmp/$SEP_SHARD0.json" "$G/$SEP_SHARD0.json"
   fi
   log "$SEP_CHAIN: the node, Circle USDC $SEP_USDC and the wallet's balance (read only)"
   sep_host_url "$G/tmp/host_rpc"
-  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
+  "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   USDC="$SEP_USDC"
-  [ -s "$G/sep-start-height" ] || jq -r .block "$G/tmp/info.json" > "$G/sep-start-height"   # the scan starts at the head the mode was set up at (no deposits)
-  if [ -n "$SEP_SIM" ]; then l1=none conf=0; else l1="" conf=2; fi   # anvil reports no OP-stack l1Fee; Base Sepolia does (custody l1_fee default)
-  "$G/kindgate" cfg-sepolia -in "$C" -out "$G" -rpc-url-file "$SEP_URL_FILE" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" \
-    -hot1 "$G/hot-1.json" -sep0 "$G/sep-0.json" -name "$(jq -r .name "$G/tmp/info.json")" -version "$(jq -r .version "$G/tmp/info.json")" \
-    -l1-fee "$l1" -confirmations "$conf" -start-height "$(cat "$G/sep-start-height")" > "$G/tmp/cfg.json"
+  [ -s "$G/$SEP_START" ] || jq -r .block "$G/tmp/info.json" > "$G/$SEP_START"   # the scan starts at the head the mode was set up at (no deposits)
+  if [ -n "$SEP_SIM" ]; then l1=none conf=0 scan=10s; else l1="" conf="$SEP_CONFIRMATIONS" scan=30s; fi   # 300 blocks are 60 s: both chains make 5 blocks a second. anvil reports no OP-stack l1Fee; Base and Base Sepolia do (custody l1_fee default)
+  "$G/kindgate" cfg-sepolia -chain "$SEP_CHAIN" -in "$C" -out "$G" -rpc-url-file "$SEP_URL_FILE" -wallet-id "$WALLET_ID" -audience "$AUDIENCE" -kid "$KID" -pubkey "$PUBKEY" -ops "$S" \
+    -hot1 "$HOT" -sep0 "$G/$SEP_SHARD0.json" -name "$(jq -r .name "$G/tmp/info.json")" -version "$(jq -r .version "$G/tmp/info.json")" \
+    -l1-fee "$l1" -confirmations "$conf" -scan-interval "$scan" -start-height "$(cat "$G/$SEP_START")" -log-chunk "$LOG_CHUNK" > "$G/tmp/cfg.json"
 fi
 PART="$(jq -r .partition "$G/tmp/cfg.json")"
 
@@ -221,44 +278,23 @@ wait_all "${pids[@]}"
 # ---- 5. the gate setting: signed by an Ed25519 operator and a passkey operator, applied to every guard database (skipped when the same setting is in force everywhere)
 log "gate setting: sign (op1 Ed25519, op3 passkey) and apply to gateway, cosigner-b, cosigner-c"
 go build -o "$G/qv-approvers" ./cmd/qv-approvers
-# the three guard databases, each through its own port-forward with the certificate of the service that owns it (gateway: role and database
-# qv_gateway_guard; cosigner B/C: role qv_cosigner_<b|c>_guard, database qv_cosigner_guard), as the chart's signed-settings Job logs in. A forward dies when
-# Postgres resets a connection (kubectl "lost connection to pod"), so each qv-approvers call gets fresh ones.
-guards_up() {
-  local row name ns db role d port
-  guards=()
-  for row in "gateway $NS_SIGN qv_gateway_guard qv_gateway_guard" "cosigner-b $NS_B qv_cosigner_guard qv_cosigner_b_guard" "cosigner-c $NS_C qv_cosigner_guard qv_cosigner_c_guard"; do
-    read -r name ns db role <<< "$row"; d="$G/tmp/$name"
-    if [ ! -s "$d/tls.key" ]; then
-      mkdir -p "$d"
-      for f in tls.crt tls.key ca.crt; do kn "$ns" get secret "qv-signing-$name-tls" -o jsonpath="{.data.${f//./\\.}}" | base64 -d > "$d/$f"; done; chmod 600 "$d/tls.key"
-    fi
-    fwd port "$ns" svc/qv-guard-rw 5432
-    guards+=(-guard-dsn "$name=postgres://$role@127.0.0.1:$port/$db?sslmode=verify-full&sslrootcert=$d/ca.crt&sslcert=$d/tls.crt&sslkey=$d/tls.key")
-  done
-}
-approvers() { # CMD [FILE...]: qv-approvers with the Gate zone config and the three guard databases; the forwards it opened are closed after
-  local cmd="$1" n="${#PF_PIDS[@]}" rc=0 i; shift
-  guards_up
-  "$G/qv-approvers" "$cmd" -config "$G/signing.json" "${guards[@]}" "$@" || rc=$?
-  for ((i = n; i < ${#PF_PIDS[@]}; i++)); do kill "${PF_PIDS[$i]}" 2>/dev/null || true; rm -f "${PF_LOGS[$i]}"; done
-  PF_PIDS=("${PF_PIDS[@]:0:$n}") PF_LOGS=("${PF_LOGS[@]:0:$n}")
-  return $rc
-}
+GS_TMP="$G/tmp"; . "$here/gate-setting.sh"   # guards_up, approvers, gs_sign and the pause mark, shared with pause.sh
 approvers gate-show > "$G/tmp/show.txt"   # not in $(...): the forwards it opens must stay this shell's, to be closed by pid
 show="$(cat "$G/tmp/show.txt")"
-next="$(sed -n 's/.*(next version \([0-9]*\)).*/\1/p' <<< "$show" | sort -n | tail -1)"
-want="$(jq -cS . "$G/setting.json")"
+# a paused lane (kind-gate-pause) stays paused: the setting kept in force is the pause, made again from the lane's wallets (a new KID or wallet changes nothing)
+SETTING="$G/setting.json"
+if gs_keep_paused "$G/tmp/show.txt"; then
+  gs_mark_paused
+  "$G/kindgate" pause -show "$G/tmp/show.txt" -setting "$G/setting.json" -out "$G/setting.paused.json"; SETTING="$G/setting.paused.json"
+  echo "PAUSED: this lane was stopped with kind-gate-pause: the Gate wallet signs nothing, and this run does not lift it (make kind-gate-resume does)" >&2
+else gs_own; fi
+want="$(jq -cS . "$SETTING")"
 if [ -s "$G/applied.json" ] && [ "$(jq -cS .setting "$G/applied.json")" = "$want" ] && \
    [ "$(sed -n 's/.*(next version \([0-9]*\)).*/\1/p' <<< "$show" | sort -u)" = "$(( $(jq .version "$G/applied.json") + 1 ))" ]; then
   echo "gate setting version $(jq .version "$G/applied.json") is in force everywhere: nothing to apply" >&2
 else
-  v="$next"
-  # op1 signs with an Ed25519 key, op3 with a passkey (a software authenticator, simulated): a mixed set, verified by the gateway and both cosigners
-  "$G/qv-approvers" gate-sign -operator op1 -key "$S/op1.key" -setting "$G/setting.json" -version "$v" -out "$G/tmp/gate-v.json" 2>/dev/null
-  chal="$("$G/qv-approvers" challenge -kind gate -file "$G/tmp/gate-v.json")"
-  "$G/kindgate" passkey-assert -ops "$S" -challenge "$chal" -out "$G/tmp/gate-v.assertion"
-  "$G/qv-approvers" attach -kind gate -file "$G/tmp/gate-v.json" -operator op3 -assertion "$G/tmp/gate-v.assertion" -out "$G/tmp/gate-v.json"
+  v="$(gs_next "$G/tmp/show.txt")"
+  gs_sign "$SETTING" "$v" "$G/tmp/gate-v.json"
   approvers gate-apply "$G/tmp/gate-v.json" >&2
   jq -n --argjson v "$v" --argjson s "$want" '{version:$v, setting:$s}' > "$G/applied.json"
 fi
@@ -293,7 +329,7 @@ kc "$R/users/$SA/role-mappings/realm" | jq -c '[.[] | select(.name!="gate") | {i
 
 # ---- 7. the core: custody config with the gate section, agentgate on, the client a service client
 if [ -n "$CHAIN" ]; then
-  # base-sepolia: release qv-business serves the lane's anvil chain with its plain config again (no gate section, no shard 1, agentgate off); the
+  # base-sepolia (Base mainnet the same, release qv-business-base): release qv-business serves the lane's anvil chain with its plain config again (no gate section, no shard 1, agentgate off); the
   # second release serves base-sepolia with Gate's wallet. Restart gating as below, per release (gate-sepolia.sh sep_apply_custody)
   log "core: qv-business back to the lane's plain config; release $SEP_REL for $SEP_CHAIN with the gate section"
   sep_apply_custody qv-business qv-custody-config "$C/custody-evm.json" "$G/custody.restarted-hash"
@@ -303,22 +339,24 @@ if [ -n "$CHAIN" ]; then
     hm upgrade --install qv-business deploy/helm/qv-business -n "$NS_BIZ" $(biz_values) $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null
   fi
   sep_restart qv-business "$G/custody.restarted-hash"
-  sep_apply_custody "$SEP_REL" "$SEP_SECRET" "$G/custody-base-sepolia.json" "$G/custody-base-sepolia.restarted-hash"
-  sep_values "$G/values-base-sepolia.yaml"; sep_egress_values "$G/values-base-sepolia-egress.json"
+  # the other chain's release goes, if this cluster ran that mode (one Gate shard, one chain at a time)
+  if [ "$CHAIN" = "$MAIN_CHAIN" ]; then sep_remove_release base-sepolia; else sep_remove_release "$MAIN_CHAIN"; fi
+  sep_apply_custody "$SEP_REL" "$SEP_SECRET" "$G/custody-$SEP_CHAIN.json" "$G/custody-$SEP_CHAIN.restarted-hash"
+  sep_values "$G/values-$SEP_CHAIN.yaml"; sep_egress_values "$G/values-$SEP_CHAIN-egress.json"
   sep_idp_policy
-  hm upgrade --install "$SEP_REL" deploy/helm/qv-business -n "$NS_BIZ" $(kind_values qv-business) -f "$G/values-base-sepolia.yaml" \
-    -f "$G/values-base-sepolia-egress.json" $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null
-  sep_restart "$SEP_REL" "$G/custody-base-sepolia.restarted-hash"
+  hm upgrade --install "$SEP_REL" deploy/helm/qv-business -n "$NS_BIZ" $(kind_values qv-business) -f "$G/values-$SEP_CHAIN.yaml" \
+    -f "$G/values-$SEP_CHAIN-egress.json" $(trust_args "$NS_BIZ") --wait --timeout 6m > /dev/null
+  sep_restart "$SEP_REL" "$G/custody-$SEP_CHAIN.restarted-hash"
   CORE_REL="$SEP_REL"
 
-  log "books: what $SEP_CHAIN holds on the shards and the books do not (the human's faucet funding: the operator's seed)"
+  log "books: what $SEP_CHAIN holds on the shards and the books do not (the human's $([ "$CHAIN" = "$MAIN_CHAIN" ] && echo transfer || echo 'faucet funding'): the operator's seed)"
   fwd P_DB "$NS_BIZ" svc/qv-business-db-rw 5432
   d="$G/tmp/core"; mkdir -p "$d"
   for f in tls.crt tls.key ca.crt; do kn "$NS_BIZ" get secret qv-core-tls -o jsonpath="{.data.${f//./\\.}}" | base64 -d > "$d/$f"; done; chmod 600 "$d/tls.key"
-  "$G/kindgate" seed -cfg "$G/custody-base-sepolia.json" -rpc-file "$G/tmp/host_rpc" \
+  "$G/kindgate" seed -cfg "$G/custody-$SEP_CHAIN.json" -rpc-file "$G/tmp/host_rpc" \
     -dsn "postgres://qv_core@127.0.0.1:$P_DB/quorumvault?sslmode=verify-ca&sslrootcert=$d/ca.crt&sslcert=$d/tls.crt&sslkey=$d/tls.key" >&2
 else
-  sep_remove_release   # a cluster that ran base-sepolia mode: its release goes (gate-sepolia.sh)
+  sep_remove_release base-sepolia; sep_remove_release "$MAIN_CHAIN"   # a cluster that ran base-sepolia mode or base's stand-in: that release goes (gate-sepolia.sh)
   CORE_REL=qv-business
   log "core: gate section, agentgate.enabled, service client $CLIENT"
   want_hash="$(shasum < "$G/custody.json" | cut -c1-40)"
@@ -390,7 +428,14 @@ fi
 w usdc_address "$USDC"
 log "done: Gate $KID onboarded, wallet $WALLET_ID ($WALLET), USDC $USDC"
 if [ -n "$CHAIN" ]; then
-  "$G/kindgate" chaininfo -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
+  "$G/kindgate" chaininfo -chain "$SEP_CHAIN" -rpc-file "$G/tmp/host_rpc" -usdc "$SEP_USDC" -wallet "$WALLET" ${SEP_SIM:+-stand-in} > "$G/tmp/info.json"
   echo "$SEP_CHAIN: $WALLET holds $(jq -r .usdc_balance "$G/tmp/info.json") USDC base units (block $(jq -r .block "$G/tmp/info.json"))"
-  echo "fund $WALLET with ~1 USDC (Circle faucet), then run the same kind-gate again: it books the funding"
+  if [ "$CHAIN" = "$MAIN_CHAIN" ]; then
+    echo "limits: 0.05 USDC per payment, 0.50 per hour, 1.00 per day"
+    echo "before any funds: make kind-gate-backup OUT=<file>, then make kind-gate-backup-check IN=<file>"
+    echo "then send a small amount of USDC on $SEP_TITLE to $WALLET yourself and run the same kind-gate again: it books the transfer"
+  else
+    echo "fund $WALLET with ~1 USDC (Circle faucet), then run the same kind-gate again: it books the funding"
+  fi
 fi
+if gs_paused; then echo "PAUSED: the Gate wallet signs nothing until make kind-gate-resume"; fi

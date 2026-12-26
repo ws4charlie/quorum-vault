@@ -5,4 +5,4 @@
 kind delete cluster --name "$QV_KIND_NAME" || true   # down is idempotent: no cluster is not an error
 rm -rf "$WORK"
 echo "removed $QV_KIND_NAME"
-if k="$(keep_dir 2>/dev/null)" && [ -f "$k/$KEEP_MARK" ]; then echo "kept $k (Gate's keyset hot-1, address $(jq -r '.address // "?"' "$k/hot-1.json" 2>/dev/null || echo '?')): make kind-gate-forget deletes it"; fi
+if k="$(keep_dir 2>/dev/null)" && [ -f "$k/$KEEP_MARK" ]; then echo "kept $k (Gate's keyset, address $(cat "$k/hot-1.json" "$k/hot-main-1.json" 2>/dev/null | jq -rs '.[0].address // "?"')): make kind-gate-forget deletes it"; fi

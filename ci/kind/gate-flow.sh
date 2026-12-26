@@ -57,6 +57,8 @@ cd "$QV_KIND_ROOT"
 S="$WORK/secrets"; C="$WORK/cfg"; G="$WORK/gate"; ST="$WORK/gate-flow"; KST="$ST/kid-$KID"
 [ "$QV_KIND_NAME" != allowra-sepolia ] || mock_only "cluster allowra-sepolia"
 . "$here/gate-sepolia.sh"   # SEP_REAL_MARK (constants and functions only)
+. "$here/gate-base.sh"
+main_refuse_other gate-flow.sh "kind-gate-flow" || exit 1   # Base mainnet's key (or its stand-in's keep dir): gate-base.sh
 [ ! -e "$G/$SEP_REAL_MARK" ] || mock_only "this lane's parties hold a real-chain key ($G/$SEP_REAL_MARK)"
 mkdir -p "$G" "$ST" "$KST"; chmod 700 "$G" "$ST" "$KST"
 [ -s "$C/signing.json" ] && [ -s "$C/custody-evm.json" ] || { echo "gate-flow.sh: no lane configs in $C: run make kind-up first (cluster $QV_KIND_NAME)" >&2; exit 1; }
@@ -96,9 +98,12 @@ done
 log "build the lane's tools"
 gf_tools "$ST/bin" || die "tools"
 
+main_refuse_cluster gate-flow.sh "kind-gate-flow" || exit 1
+
 # ---- 1. the lane's mode: the zone base is gate.sh's, this entry's own, or made now
 custody_now() { kn "$NS_BIZ" get secret qv-custody-config -o jsonpath='{.data.config\.json}' | base64 -d; }
 hm status qv-business-base-sepolia -n "$NS_BIZ" > /dev/null 2>&1 && die "the lane is in base-sepolia mode (kind-gate CHAIN=base-sepolia or its smoke case): run make kind-gate (anvil) first, or kind-down and kind-up"
+hm status qv-business-base -n "$NS_BIZ" > /dev/null 2>&1 && die "the lane is in base mode (kind-gate CHAIN=base or its smoke case): run make kind-gate (anvil) first, or kind-down and kind-up"
 if [ ! -e "$ST/base.pending" ] && custody_now | jq -e '.gate != null and (.chain.x402.USDC != null)' > /dev/null; then
   if [ -s "$ST/base.json" ]; then echo "zone base: this entry's (made $(jq -r .at "$ST/base.json"))" >&2; else echo "zone base: gate.sh's Gate (anvil mode)" >&2; fi
 elif [ ! -e "$ST/base.pending" ] && { [ -s "$G/hot-1.json" ] || [ -s "$G/applied.json" ]; }; then

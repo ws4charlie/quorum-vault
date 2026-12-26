@@ -35,6 +35,23 @@ The zone decodes the payment into `TxInfo.Payment` (`chain` as `eip155:<id>`, `a
 
 Check them again before a deployment: `cast call <token> "name()(string)" --rpc-url <rpc>`, then `version()` and `DOMAIN_SEPARATOR()`. A wrong name or version makes every signature useless (the token recovers another address), and the zone refuses a domain that differs from its config.
 
+## The USDC on Base mainnet (chain 8453)
+
+Used by the kind lane's small, capped mainnet pilot ([README](../../ci/kind/README.md#gate-on-base-mainnet-pilot)).
+
+| Field | Value | Source |
+|:---|:---|:---|
+| Token | `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913` | Circle, USDC contract addresses: https://developers.circle.com/stablecoins/usdc-contract-addresses; the address has code on the chain |
+| EIP-712 name | `USD Coin` (not `USDC`) | `name()` of the contract, read with `eth_call` against `https://mainnet.base.org` on 2026-12-25 |
+| EIP-712 version | `2` | `version()`, same read |
+| Chain id | `8453` | `eth_chainId`, same read |
+| Domain separator | `0x02fa7265e7c5d81118673727957699e4d68f74cd74b7db77da710fe8a2c7834f` | `DOMAIN_SEPARATOR()`, same read; it equals the one recomputed from the three values above |
+| Decimals | 6 | `decimals()`, same read |
+
+`kind-gate CHAIN=base` reads and recomputes all of this at each run and hard-codes only the address.
+
+**No ETH on Base is needed for x402.** The facilitator submits `transferWithAuthorization` and pays the gas, including the L1 data fee. The Vault sends no transaction: it has no `cancelAuthorization` (an unused authorization expires), and the pilot has no deposits to sweep and no refill of its own. ETH, and then the L1 data fee, matter only if the Vault itself sends a transaction from the wallet, such as an ordinary withdrawal.
+
 ## Configuration
 
 Signing zone (`chains.<name>.evm`; the token also needs its `tokens` entry and an asset policy):
@@ -47,11 +64,15 @@ Signing zone (`chains.<name>.evm`; the token also needs its `tokens` entry and a
 Business core (`chain`; same values, plus the hot shard that pays):
 
 ```json
-"chain_id": 84532, "confirmations": 12,
+"chain_id": 84532, "confirmations": 300,
 "x402": { "USDC": { "name": "USDC", "version": "2", "max_window_seconds": 600, "per_payment_limit": "500000", "shard": 0 } }
 ```
 
 The core and the zone must agree: a payload built from the core's values that differs from the zone's is refused (`tx_mismatch`). `per_payment_limit` is in the token's base units (500000 = 0.5 USDC).
+
+`confirmations` is in blocks. Base and Base Sepolia make a block every 200 ms, so 300 is 60 s.
+
+`log_chunk_blocks` in the core's `chain` block (1 to 10000, default 2000) is the block span of one `eth_getLogs` call. Set it to the RPC provider's limit when that is lower. Above the limit every log query fails: no payment and no deposit is booked, no authorization is released, and nothing is skipped; it goes on where it stopped once the span fits. A small span also means many calls: at 5 blocks a second, 10 is too small for a free plan ([RPC calls](../../ci/kind/README.md#rpc-calls)).
 
 **Pointing a dev deployment at the public Base Sepolia** is configuration only: `chain.rpc_url` to a Base Sepolia node (`https://sepolia.base.org` is rate limited; use a provider for anything steady), `chain_id` 84532, and the two blocks above. Nothing in CI does this: CI and every test use a local node (`make base-up` starts one; the tests also take any lane's anvil and set its chain id to 84532). Fund the hot address with test USDC from Circle's faucet, and test ETH is not needed for x402 (the facilitator pays the gas).
 
@@ -80,5 +101,5 @@ Reconcile adds a check `x402_liability` (the hold on the account equals the open
 |:---|:---|:---|
 | `wallet_not_gate_governed`, `credential_missing` or another credential code | The wallet is not in this checker's Gate setting, or the credential failed a check | [Gate setting](gate-setting.md), the job's reason and the `gate` field of the audit event |
 | `tx_mismatch` on a new authorization | The core's and the zone's `x402` blocks differ, or the token's domain is not the configured one | Compare both configs with the token's `name()`, `version()` and `DOMAIN_SEPARATOR()` |
-| `x402_liability` fails | The open rows and the holds differ, or the reader cannot read events | Look at `x402_authorizations` and `ledger_holds`; check the node's `eth_getLogs` range limit (the reader asks 2000 blocks at a time) |
+| `x402_liability` fails | The open rows and the holds differ, or the reader cannot read events | Look at `x402_authorizations` and `ledger_holds`; check the node's `eth_getLogs` range limit (the reader asks `log_chunk_blocks` blocks at a time, 2000 by default) |
 | `hot` fails after a payment | Paid on chain, not booked, and not explained | Check the worker log for the x402 pass; an authorization released as expired and then used is a real loss of the books' view: find the transaction and book it by hand |

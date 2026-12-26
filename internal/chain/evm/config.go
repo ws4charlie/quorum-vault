@@ -57,6 +57,23 @@ type Config struct {
 	MaxTxFeeWei *big.Int
 	// L1Fee says whether the chain's receipts carry an OP-stack L1 data fee (receiptfee.go). Empty: DefaultL1FeeMode(ChainID).
 	L1Fee L1FeeMode
+	// LogChunkBlocks is the block span of one eth_getLogs call, 1 to MaxLogChunkBlocks; 0 means DefaultLogChunkBlocks. RPC providers limit it (some free
+	// plans to 10 blocks); a smaller span costs more calls and finds the same events.
+	LogChunkBlocks uint64
+}
+
+// The bounds of Config.LogChunkBlocks.
+const (
+	DefaultLogChunkBlocks = 2000
+	MaxLogChunkBlocks     = 10000
+)
+
+// LogChunk is the block span of one eth_getLogs call.
+func (c Config) LogChunk() uint64 {
+	if c.LogChunkBlocks == 0 {
+		return DefaultLogChunkBlocks
+	}
+	return c.LogChunkBlocks
 }
 
 // ErrUnknownAsset is returned for an asset that is neither native nor configured.
@@ -87,6 +104,8 @@ func (c Config) validate() error {
 		return errors.New("evm: config: chain id must be > 0")
 	case c.L1Fee != "" && c.L1Fee != L1FeeRequired && c.L1Fee != L1FeeNone:
 		return fmt.Errorf("evm: config: l1 fee mode %q is not %q or %q", c.L1Fee, L1FeeRequired, L1FeeNone)
+	case c.LogChunkBlocks > MaxLogChunkBlocks:
+		return fmt.Errorf("evm: config: log chunk of %d blocks: want 1 to %d", c.LogChunkBlocks, MaxLogChunkBlocks)
 	case c.Factory == (common.Address{}):
 		return errors.New("evm: config: factory address is required")
 	case c.SweepDestination == (common.Address{}):

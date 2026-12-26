@@ -209,6 +209,9 @@ type ChainFile struct {
 	// and OP mainnet and their Sepolias (evm.DefaultL1FeeMode), none otherwise. A local node that keeps such a chain id but does not report the
 	// fee (anvil) sets "none".
 	L1Fee string `json:"l1_fee,omitempty"`
+	// LogChunkBlocks is the block span of one eth_getLogs call, 1 to 10000 (default 2000). Set it to the RPC provider's limit when that is lower: above it
+	// every log query fails, so no deposit and no x402 payment is booked until it is lowered (nothing is skipped).
+	LogChunkBlocks *uint64 `json:"log_chunk_blocks,omitempty"`
 }
 
 // AssetFile is one asset. Address is empty for the native asset.
@@ -936,10 +939,17 @@ func (c *Config) buildEVM(cf ChainFile) (map[string]common.Address, error) {
 	if err != nil {
 		return nil, fmt.Errorf("custody: config: %w", err)
 	}
+	span := uint64(evm.DefaultLogChunkBlocks)
+	if cf.LogChunkBlocks != nil {
+		if span = *cf.LogChunkBlocks; span < 1 || span > evm.MaxLogChunkBlocks {
+			return nil, fmt.Errorf("custody: config: chain log_chunk_blocks is %d: want 1 to %d", span, evm.MaxLogChunkBlocks)
+		}
+	}
 	c.EVM = evm.Config{
 		Chain: cf.Name, ChainID: cf.ChainID, RPCURL: cf.RPCURL, Confirmations: cf.Confirmations,
 		Factory: common.HexToAddress(cf.Factory), SweepDestination: dest, HotAddresses: hot,
 		Assets: evmAssets, NativeAsset: c.Native, MaxTxFeeWei: fee, StuckAfterBlocks: cf.StuckAfterBlocks, L1Fee: l1Fee,
+		LogChunkBlocks: span,
 	}
 	for sym, x := range cf.X402 {
 		lim, err := amount("x402 "+sym+" per_payment_limit", x.PerPaymentLimit)

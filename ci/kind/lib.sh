@@ -22,6 +22,10 @@ export QV_KIND_SEPOLIA_CHAIN_ID=84532
 # The chain id of the in-cluster stand-in for Base Sepolia (deps/sepolia-sim.yaml, the gate-sepolia case): anvil's own, like the lane's, so no signature
 # made in CI for the stand-in's token (Circle's address and domain) is valid on the real chain.
 export QV_KIND_SEPOLIA_SIM_CHAIN_ID=31337
+# The same two for Base mainnet (kind-gate CHAIN=base, README "Gate on Base mainnet (pilot)"): the real chain's id, fixed, and its stand-in's, anvil's own. No other
+# file of the lane carries the real one (kindcfg TestKindBaseChainIDs).
+export QV_KIND_BASE_CHAIN_ID=8453
+export QV_KIND_BASE_SIM_CHAIN_ID=31337
 export KUBECONFIG="${QV_KIND_KUBECONFIG:-$WORK/kubeconfig}"
 # QV_KIND_PROFILE (README "Small machines"): how much CPU the lane's pods REQUEST. Decided and checked only here.
 #   default (or unset): every request as the manifests and values-kind files write it

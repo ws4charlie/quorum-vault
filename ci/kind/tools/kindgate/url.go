@@ -90,13 +90,21 @@ func parseRPCURL(raw string) (urlInfo, error) {
 func urlinfo(args []string) error {
 	fs := flag.NewFlagSet("urlinfo", flag.ExitOnError)
 	file := fs.String("file", "", "file with the RPC URL")
+	chain := chainFlag(fs)
 	fs.Parse(args)
+	ch, err := chain()
+	if err != nil {
+		return err
+	}
 	raw, err := readURL(*file)
 	if err != nil {
 		return err
 	}
 	info, err := parseRPCURL(raw)
 	if err != nil {
+		return err
+	}
+	if err := ch.checkURL(info); err != nil {
 		return err
 	}
 	return json.NewEncoder(os.Stdout).Encode(info)
